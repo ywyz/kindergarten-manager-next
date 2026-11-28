@@ -5,7 +5,10 @@
 ; branch declares SignTool=certum before SignedUninstaller=yes. Inno 6.7.3
 ; otherwise enters manual uninstaller signing and exits non-zero.
 ; Syntax-only build: pass /DUnsignedSyntaxCheck=1 with private placeholders.
-; This script has no [Run] entry and never starts the application.
+; There is no [Run] entry that starts the application.  The single conditional
+; [Run] invocation below runs the packaged exe with --refresh-shortcut-only,
+; which re-points an *existing* desktop shortcut at the freshly installed
+; payload/icon and exits without creating a window or touching any data.
 
 #ifndef AppSource
   #error AppSource is required (pass /DAppSource=<verified app directory>)
@@ -88,16 +91,32 @@ Source: "{#UpdaterSource}\*"; DestDir: "{app}\updater"; Flags: ignoreversion rec
 
 [Icons]
 ; New shortcuts point at the canonical payload and preserve signed-preview
-; business and credential roots.
-Name: "{userprograms}\幼儿园信息管理系统\幼儿园信息管理系统"; Filename: "{app}\app\{#AppExeName}"; WorkingDir: "{app}\app"; Parameters: "--data ""{localappdata}\KindergartenManagerSignedPreview\data"" --credential-root ""{localappdata}\KindergartenManagerSignedPreview\credentials"""
-Name: "{userdesktop}\幼儿园信息管理系统"; Filename: "{app}\app\{#AppExeName}"; WorkingDir: "{app}\app"; Parameters: "--data ""{localappdata}\KindergartenManagerSignedPreview\data"" --credential-root ""{localappdata}\KindergartenManagerSignedPreview\credentials"""; Tasks: desktopicon
+; business and credential roots.  IconFilename is stated explicitly so a
+; shortcut (newly created or refreshed by an overwrite install) never depends
+; on an older icon association: the shell resolves the icon from the current
+; exe resource at this exact path.
+Name: "{userprograms}\幼儿园信息管理系统\幼儿园信息管理系统"; Filename: "{app}\app\{#AppExeName}"; IconFilename: "{app}\app\{#AppExeName}"; IconIndex: 0; WorkingDir: "{app}\app"; Parameters: "--data ""{localappdata}\KindergartenManagerSignedPreview\data"" --credential-root ""{localappdata}\KindergartenManagerSignedPreview\credentials"""
+Name: "{userdesktop}\幼儿园信息管理系统"; Filename: "{app}\app\{#AppExeName}"; IconFilename: "{app}\app\{#AppExeName}"; IconIndex: 0; WorkingDir: "{app}\app"; Parameters: "--data ""{localappdata}\KindergartenManagerSignedPreview\data"" --credential-root ""{localappdata}\KindergartenManagerSignedPreview\credentials"""; Tasks: desktopicon
 
 [InstallDelete]
 ; Remove only the previously verified Start Menu shortcut. Never delete the
 ; old KGNext-E14.exe, app/, updater/, or any business/credential data.
 Type: files; Name: "{userprograms}\KindergartenManager Signed Preview\KindergartenManager Signed Preview.lnk"
 
+[Run]
+; Refresh (never create) an existing desktop shortcut during an overwrite
+; install, so a shortcut the teacher already has keeps its custom arguments
+; but is re-pointed at the current payload and icon.  The application itself
+; performs the same refresh on first start after an in-app update.
+Filename: "{app}\app\{#AppExeName}"; Parameters: "--refresh-shortcut-only"; Flags: runhidden waituntilterminated; Check: DesktopShortcutExists
+
 [Code]
+function DesktopShortcutExists(): Boolean;
+begin
+  { Only refresh a shortcut the teacher already has; never create one here. }
+  Result := FileExists(ExpandConstant('{userdesktop}\幼儿园信息管理系统.lnk'));
+end;
+
 function WithTrailingSlash(Value: String): String;
 begin
   Result := Lowercase(Value);

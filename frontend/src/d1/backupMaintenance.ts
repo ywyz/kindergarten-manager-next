@@ -9,6 +9,39 @@
  */
 
 export type MaintenanceKind = 'backup' | 'restore'
+export type BackupMode = 'full' | 'incremental'
+
+export interface BackupScheduleView {
+  enabled: boolean
+  destination: 'local' | 'webdav'
+  local_time: string
+  interval_days: number
+  folder_display?: string
+  encrypted: boolean
+  last_success?: string | null
+  last_error?: string | null
+}
+
+export interface BackupScheduleSaveInput {
+  enabled: boolean
+  destination: 'local' | 'webdav'
+  local_time: string
+  interval_days: number
+  folder_id?: string | null
+  password?: string | null
+  explicit_plaintext?: boolean
+}
+
+export interface BackupScheduleFolder {
+  folderId: string
+  displayName: string
+}
+
+export interface BackupScheduleHost {
+  getBackupSchedule(): Promise<BackupScheduleView>
+  setBackupSchedule(input: BackupScheduleSaveInput): Promise<BackupScheduleView>
+  chooseBackupScheduleFolder(): Promise<BackupScheduleFolder>
+}
 
 export type MaintenancePhase =
   | 'idle'
@@ -58,6 +91,7 @@ export interface BackupStartInput extends MaintenanceRequestRef {
   targetId: string
   password: string | null
   explicitPlaintext: boolean
+  backupMode?: BackupMode
 }
 
 export interface RestoreVerifyInput extends MaintenanceRequestRef {
@@ -365,6 +399,7 @@ export interface WebdavBackupStartInput extends MaintenanceRequestRef {
    */
   password: string | null
   explicitPlaintext: boolean
+  backupMode?: BackupMode
 }
 
 export interface WebdavDownloadInput extends MaintenanceRequestRef {
@@ -516,6 +551,7 @@ export function createWebdavHost(): WebdavHostMethods {
           request_id: input.requestId,
           password: input.password,
           explicit_plaintext: input.explicitPlaintext === true,
+          ...(input.backupMode ? { backup_mode: input.backupMode } : {}),
         }),
       )
     },
@@ -566,4 +602,121 @@ export function resolveWebdavHost(host: BackupRestoreHost): WebdavHostMethods {
     return candidate as WebdavHostMethods
   }
   return createWebdavHost()
+}
+
+function scheduleView(raw: unknown): BackupScheduleView {
+  const value = (raw ?? {}) as Record<string, unknown>
+  const destination = value.destination === 'webdav' ? 'webdav' : 'local'
+  const localTime =
+    typeof value.local_time === 'string' && /^\d{2}:\d{2}$/.test(value.local_time)
+      ? value.local_time
+      : '02:00'
+  return {
+    enabled: value.enabled === true,
+    destination,
+    local_time: localTime,
+    interval_days:
+      Number.isInteger(value.interval_days) && Number(value.interval_days) >= 1
+        ? Number(value.interval_days)
+        : 1,
+    folder_display:
+      typeof value.folder_display === 'string' ? value.folder_display : undefined,
+    encrypted: value.encrypted === true,
+    last_success:
+      typeof value.last_success === 'string' ? value.last_success : null,
+    last_error: typeof value.last_error === 'string' ? value.last_error : null,
+  }
+}
+
+function scheduleResult(raw: unknown): BackupScheduleView {
+  const value = (raw ?? {}) as Record<string, unknown>
+  if (value.error) {
+    const error = (value.error ?? {}) as Record<string, unknown>
+    throw new WebdavHostError(
+      String(error.code ?? 'BACKUP_SCHEDULE_ERROR'),
+      String(error.message ?? '备份计划操作失败，请稍后重试'),
+    )
+  }
+  return scheduleView(value.schedule)
+}
+
+/**
+ * Default pywebview adapter for the automatic-backup schedule.  The host owns
+ * the folder id, password/DPAPI storage and native timer; this adapter only
+ * passes display-safe fields.
+ */
+export function createBackupScheduleHost(): BackupScheduleHost {
+  return {
+    async getBackupSchedule() {
+      const api = webdavBridgeApi()
+      if (!api || typeof api.get_backup_schedule !== 'function') {
+        throw new WebdavHostError('BACKUP_SCHEDULE_UNAVAILABLE', '本机未启用自动备份计划')
+      }
+      const raw = (await (api.get_backup_schedule as () => Promise<unknown>)()) ?? {}
+      return scheduleResult(raw)
+    },
+    async setBackupSchedule(input) {
+      const api = webdavBridgeApi()
+      if (!api || typeof api.set_backup_schedule !== 'function') {
+        throw new WebdavHostError('BACKUP_SCHEDULE_UNAVAILABLE', '本机未启用自动备份计划')
+      }
+      const raw =
+        (await (
+          api.set_backup_schedule as (payload: unknown) => Promise<unknown>
+        )({
+          enabled: input.enabled,
+          destination: input.destination,
+          local_time: input.local_time,
+          interval_days: input.interval_days,
+          ...(input.folder_id ? { folder_id: input.folder_id } : {}),
+          ...(input.password ? { password: input.password } : {}),
+          explicit_plaintext: input.explicit_plaintext === true,
+        })) ?? {}
+      return scheduleResult(raw)
+    },
+    async chooseBackupScheduleFolder() {
+      const api = webdavBridgeApi()
+      if (!api || typeof api.choose_backup_schedule_folder !== 'function') {
+        throw new WebdavHostError('BACKUP_SCHEDULE_UNAVAILABLE', '本机未启用自动备份目录选择')
+      }
+      const raw =
+        (await (
+          api.choose_backup_schedule_folder as () => Promise<Record<string, unknown>>
+        )()) ?? {}
+      if (raw.error) {
+        const error = (raw.error ?? {}) as Record<string, unknown>
+        throw new WebdavHostError(
+          String(error.code ?? 'BACKUP_SCHEDULE_ERROR'),
+          String(error.message ?? '无法选择自动备份目录'),
+        )
+      }
+      return {
+        folderId: String(raw.folder_id ?? ''),
+        displayName: String(raw.display_name ?? ''),
+      }
+    },
+  }
+}
+
+export function resolveBackupScheduleHost(
+  host: BackupRestoreHost,
+): BackupScheduleHost | null {
+  const candidate = host as unknown as Partial<BackupScheduleHost>
+  if (
+    typeof candidate.getBackupSchedule === 'function' &&
+    typeof candidate.setBackupSchedule === 'function' &&
+    typeof candidate.chooseBackupScheduleFolder === 'function'
+  ) {
+    return candidate as BackupScheduleHost
+  }
+  const api = webdavBridgeApi()
+  if (
+    api &&
+    typeof api.get_backup_schedule === 'function' &&
+    typeof api.set_backup_schedule === 'function' &&
+    typeof api.choose_backup_schedule_folder === 'function'
+  ) {
+    return createBackupScheduleHost()
+  }
+  return null
 }

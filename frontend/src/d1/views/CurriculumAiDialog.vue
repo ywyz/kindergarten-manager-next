@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   applyCurriculumAiPatch,
@@ -19,6 +19,7 @@ import {
   curriculumFieldLabel,
   getCurriculumAiTask,
   getCurriculumAiTaskProgress,
+  listCurriculumAiTasks,
   isCurriculumAiIndeterminateError,
   newCurriculumRecordId,
   validateCurriculumSelection,
@@ -37,6 +38,7 @@ import {
   type CurriculumDocument,
 } from '../curriculum'
 import type { AiTaskProgress } from '../types'
+import AiInlineProgress, { type AiInlineItem } from '../ai-inline-progress.vue'
 
 const props = defineProps<{
   open: boolean
@@ -86,6 +88,15 @@ const lastKind = ref<CurriculumAiKind>('split')
 const progress = ref<AiTaskProgress | null>(null)
 const progressReceivedAt = ref(0)
 const progressNow = ref(Date.now())
+const minimized = ref(false)
+const resumeWithoutReset = ref(false)
+const inlineDismissed = ref(false)
+const retryingInline = ref(false)
+const lastSubmission = ref<{
+  body: CurriculumAiCreateBody
+  kind: CurriculumAiKind
+  label: string
+} | null>(null)
 let progressSeq = 0
 let progressFetching = false
 let progressTimer: ReturnType<typeof setInterval> | null = null
@@ -136,6 +147,96 @@ const progressElapsed = computed(() => {
     : Math.max(0, progressNow.value - progressReceivedAt.value)
   return Math.max(0, Math.floor((value.elapsed_ms + local) / 1000))
 })
+
+const inlineItems = computed<AiInlineItem[]>(() => {
+  if (!lastTaskId.value || inlineDismissed.value) return []
+  const status = task.value?.status ?? (pendingSubmit.value ? 'pending' : '')
+  if (!status) return []
+  const actions: AiInlineItem['actions'] = []
+  if (status === 'succeeded' && candidate.value) {
+    actions.push({ key: 'view', label: '查看候选', kind: 'primary' })
+  } else if (
+    status === 'failed'
+    || status === 'paused'
+    || status === 'outcome_unknown'
+  ) {
+    actions.push({
+      key: status === 'outcome_unknown' ? 'query' : 'retry',
+      label: status === 'outcome_unknown' ? '核对任务' : '手动重试',
+      kind: status === 'outcome_unknown' ? 'default' : 'danger',
+    })
+  }
+  return [
+    {
+      key: 'curriculum-ai',
+      title: `课程审议 · ${kindLabel(lastKind.value)}`,
+      phase: progress.value?.phase ?? status,
+      status,
+      detail: task.value?.execution?.attempt_no
+        ? `第 ${task.value.execution.attempt_no} 次尝试`
+        : '',
+      summary:
+        status === 'retry_wait'
+          ? '本次未生成候选，正在用同一输入自动重试；请勿重复提交。'
+          : status === 'failed'
+            ? `失败原因：${task.value ? curriculumAiTaskMessage(task.value) : '生成未完成'}；当前草稿与输入已保留。`
+            : status === 'outcome_unknown'
+              ? '无法确认供应商是否已处理；不会自动重发，请先核对任务。'
+              : status === 'succeeded'
+                ? '候选已生成；可查看、编辑并采用，草稿不会自动覆盖。'
+                : '',
+      elapsedSeconds: progress.value ? progressElapsed.value : undefined,
+      attemptNo: task.value?.execution?.attempt_no ?? null,
+      actions,
+      dismissible: !['pending', 'claimed', 'dispatching', 'retry_wait'].includes(status),
+    },
+  ]
+})
+
+function openInlineCandidate(): void {
+  resumeWithoutReset.value = true
+  emit('update:open', true)
+}
+
+async function retryInlineTask(): Promise<void> {
+  const last = lastSubmission.value
+  if (!last) {
+    // A task restored from another mount has no local body; show its retained
+    // stage/input instead of clearing it.
+    resumeWithoutReset.value = true
+    emit('update:open', true)
+    return
+  }
+  // A definite failure is not an unknown submission: one explicit manual
+  // retry may resend the retained input with a fresh request id. Questions,
+  // resolutions and both-stage progress stay intact.
+  retryingInline.value = true
+  try {
+    await submitTask(
+      { ...last.body, request_id: newCurriculumRecordId() },
+      last.kind,
+      last.label,
+    )
+  } finally {
+    retryingInline.value = false
+  }
+}
+
+async function onInlineAction(_key: string, action: string): Promise<void> {
+  if (action === 'view' || action === 'retry') {
+    if (action === 'retry') {
+      await retryInlineTask()
+      return
+    }
+    openInlineCandidate()
+    return
+  }
+  if (action === 'query') {
+    resumeWithoutReset.value = true
+    emit('update:open', true)
+    await queryTask()
+  }
+}
 
 function snapshotNow(): CurriculumAiSnapshot {
   return captureCurriculumAiSnapshot({
@@ -341,15 +442,34 @@ function reset(): void {
   pendingSubmit.value = null
   lastTaskId.value = ''
   lastKind.value = props.mode === 'edit' ? 'edit' : 'split'
+  minimized.value = false
+  resumeWithoutReset.value = false
+  inlineDismissed.value = false
+  retryingInline.value = false
+  lastSubmission.value = null
 }
 
 watch(
   () => props.open,
   (open) => {
     if (open) {
+      if (resumeWithoutReset.value) {
+        // Reopened by the teacher from the inline result card: keep the exact
+        // task/candidate state and polling.
+        resumeWithoutReset.value = false
+        minimized.value = false
+        return
+      }
+      if (minimized.value) {
+        minimized.value = false
+        return
+      }
       reset()
       return
     }
+    // A successful submit closes the input dialog and keeps the task running
+    // in the page-level inline card; it is not a cancel.
+    if (minimized.value) return
     operationSeq += 1
     stopPolling()
     stopProgressTimer()
@@ -364,6 +484,43 @@ watch(
   () => [props.recordId, props.profileEpoch, props.mode] as const,
   () => {
     if (props.open) reset()
+  },
+)
+
+let restoreSeq = 0
+function kindFromTaskType(value: string): CurriculumAiKind {
+  if (value === 'curriculum_review') return 'review'
+  if (value === 'curriculum_edit') return 'edit'
+  return 'split'
+}
+
+/** Reopening the record exposes its still-running task in the inline card. */
+async function restoreLiveTask(): Promise<void> {
+  if (!props.recordId || props.open || lastTaskId.value) return
+  const seq = ++restoreSeq
+  try {
+    const page = await listCurriculumAiTasks(props.recordId, { limit: 20 })
+    if (seq !== restoreSeq || props.open || lastTaskId.value) return
+    const live = page.items.find((item) => curriculumAiTaskIsLive(item.status))
+    if (!live) return
+    const detail = await getCurriculumAiTask(props.recordId, live.task_id)
+    if (seq !== restoreSeq || props.open || lastTaskId.value) return
+    if (!curriculumAiTaskIsLive(detail.status)) return
+    lastTaskId.value = detail.id
+    lastKind.value = kindFromTaskType(live.task_type)
+    inlineDismissed.value = false
+    handleTask(detail, lastKind.value, operationSeq)
+  } catch {
+    // A failed read never fabricates a task; the teacher can open the task
+    // history or generate as usual.
+  }
+}
+
+onMounted(() => void restoreLiveTask())
+watch(
+  () => props.recordId,
+  () => {
+    if (!props.open) void restoreLiveTask()
   },
 )
 
@@ -428,17 +585,37 @@ async function submitTask(
   pendingSubmit.value = null
   task.value = null
   candidate.value = null
-  stage.value = 'config'
+  // A review sent after the split/question stage keeps that stage visible on
+  // failure, so manual retry never clears questions/resolutions or asks the
+  // teacher to configure the whole flow again.
+  stage.value =
+    kind === 'review' && questions.value.length > 0 ? 'questions' : 'config'
   lastKind.value = kind
+  lastSubmission.value = {
+    body: { ...body },
+    kind,
+    label,
+  }
   stopProgressTimer()
   clearProgress()
   try {
     const result = await createCurriculumAiTask(props.recordId, body)
-    if (seq !== operationSeq || !props.open) return
+    if (
+      seq !== operationSeq
+      || (!props.open && !minimized.value && !retryingInline.value)
+    ) return
     lastTaskId.value = result.id
+    inlineDismissed.value = false
     handleTask(result, kind, seq)
+    // The request is accepted: close the configuration dialog and report the
+    // real task stage in the page-level inline card. Reopening is explicit.
+    minimized.value = true
+    emit('update:open', false)
   } catch (error) {
-    if (seq !== operationSeq || !props.open) return
+    if (
+      seq !== operationSeq
+      || (!props.open && !minimized.value && !retryingInline.value)
+    ) return
     if (isCurriculumAiIndeterminateError(error)) {
       pendingSubmit.value = {
         requestId: body.request_id,
@@ -663,13 +840,17 @@ async function retryPendingSubmit(): Promise<void> {
   await submitTask(pending.body, pending.kind, pending.label)
 }
 
+function pollerVisible(): boolean {
+  return props.open || minimized.value || retryingInline.value
+}
+
 function schedulePoll(
   taskId: string,
   kind: CurriculumAiKind,
   seq: number,
 ): void {
   stopPolling()
-  if (seq !== operationSeq || !props.open) return
+  if (seq !== operationSeq || !pollerVisible()) return
   pollTimer = setTimeout(() => {
     pollTimer = null
     void pollTask(taskId, kind, seq)
@@ -681,11 +862,11 @@ async function pollTask(
   kind: CurriculumAiKind,
   seq: number,
 ): Promise<void> {
-  if (seq !== operationSeq || !props.open) return
+  if (seq !== operationSeq || !pollerVisible()) return
   polling.value = true
   try {
     const next = await getCurriculumAiTask(props.recordId, taskId)
-    if (seq !== operationSeq || !props.open) return
+    if (seq !== operationSeq || !pollerVisible()) return
     handleTask(next, kind, seq)
     if (curriculumAiTaskIsLive(next.status)) void fetchProgress()
   } catch {
@@ -725,6 +906,9 @@ function startOver(): void {
   candidateSnapshot.value = null
   pendingSubmit.value = null
   lastTaskId.value = ''
+  lastSubmission.value = null
+  retryingInline.value = false
+  minimized.value = false
 }
 
 function close(): void {
@@ -826,6 +1010,11 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
+  <AiInlineProgress
+    :items="inlineItems"
+    @action="onInlineAction"
+    @close="inlineDismissed = true"
+  />
   <el-dialog
     :model-value="props.open"
     title="AI 审议建议"
@@ -1196,15 +1385,7 @@ onBeforeUnmount(() => {
         <span class="muted">已等待 {{ progressElapsed }} 秒</span>
       </div>
       <p class="muted progress-note">
-        供应商返回的中间内容，最终结果尚未校验；只读，不写入正文。
-      </p>
-      <pre
-        v-if="progress?.reasoning"
-        class="progress-text"
-        data-d1="curriculum-ai-progress-reasoning"
-      >{{ progress.reasoning }}</pre>
-      <p v-else class="muted" data-d1="curriculum-ai-progress-waiting">
-        尚未收到思考文字；无文字不表示失败，请勿重复提交。
+        只显示任务阶段和耗时；供应商的中间推理文字不展示，也不会写入正文。
       </p>
     </div>
     <div
@@ -1271,18 +1452,6 @@ onBeforeUnmount(() => {
 }
 .progress-note {
   margin: 4px 0;
-}
-.progress-text {
-  margin: 4px 0 0;
-  padding: 8px;
-  max-height: 180px;
-  overflow: auto;
-  white-space: pre-wrap;
-  word-break: break-word;
-  background: var(--kgm-surface);
-  border: 1px solid var(--kgm-border);
-  border-radius: 4px;
-  font-size: 0.8rem;
 }
 .field {
   display: flex;

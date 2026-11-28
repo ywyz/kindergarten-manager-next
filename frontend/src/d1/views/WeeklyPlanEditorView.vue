@@ -953,12 +953,9 @@ async function startAi(
   columns?: WeeklyAiColumn[],
 ): Promise<void> {
   if (props.disabled || !aiPanel.value || sectionDialogOpen.value) return
-  // The panel owns the local error/progress/candidate state. Bring its pane
-  // into view before the request so a pre-save refusal, a missing-material
-  // notice or an accepted task is visible where it is reported.
-  activeSection.value = 'ai'
-  await nextTick()
-  if (!aiPanel.value) return
+  // Keep the teacher's current column on screen. The panel reports live
+  // progress in the page-level inline card; the AI pane opens only when the
+  // teacher explicitly asks to review a generated candidate.
   if (kind === 'games') await aiPanel.value.startGames()
   else if (kind === 'columns') await aiPanel.value.startColumns(columns)
   else await aiPanel.value.startMaterials()
@@ -967,10 +964,11 @@ async function startAi(
 /** Scoped game generation: only the current slot or focus area. */
 async function startScopedGame(scope: string): Promise<void> {
   if (props.disabled || !aiPanel.value || sectionDialogOpen.value) return
-  activeSection.value = 'ai'
-  await nextTick()
-  if (!aiPanel.value) return
   await aiPanel.value.startGames(scope)
+}
+
+function showWeeklyAiCandidates(): void {
+  activeSection.value = 'ai'
 }
 
 function openCurrentDirectional(
@@ -1801,6 +1799,7 @@ defineExpose({ resetForContext })
               @busy="onAiBusy"
               @blocking="onAiBlocking"
               @focus-area="onAiFocusArea"
+              @show-candidates="showWeeklyAiCandidates"
             />
           </div>
         </article>

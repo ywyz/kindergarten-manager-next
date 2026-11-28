@@ -3563,13 +3563,12 @@ async function main() {
     await new Promise((resolve) => setTimeout(resolve, 1700))
     await settle()
     assert.equal(hook.aiTaskReason(), '')
-    assert.equal(hook.aiThinking(), '当前执行思考')
+    assert.equal(hook.aiTaskPhase(), 'thinking')
     assert.equal(hook.aiTaskElapsedMs(), 2000)
     assert.equal(hook.aiTaskSeq(), 1)
-    assert.equal(hook.aiThinkingOpen(), true)
     harness.unmount()
     await settle()
-    ok('R07/R08 stale execution progress is ignored and thinking is visible')
+    ok('R07/R08 stale execution progress is ignored and only the stage is visible')
   }
 
 
@@ -5002,7 +5001,6 @@ async function main() {
     assert.equal(posts[0].expected_execution_id, 'e1')
     assert.equal(typeof posts[0].request_id, 'string')
     assert.equal(hook.aiTaskStatus(), 'pending')
-    assert.equal(hook.aiThinking(), '')
     harness.unmount()
     await settle()
     ok('R16 observation unknown requires ack and one manual retry only')
@@ -5176,7 +5174,6 @@ async function main() {
     await settle()
     assert.equal(posts.length, 1)
     assert.equal(hook.aiTaskStatus(), 'pending')
-    assert.equal(hook.aiThinking(), '')
     assert.equal(hook.aiTaskElapsedMs(), 0)
 
     // A claimed new execution still receives a late old progress frame.
@@ -5184,7 +5181,6 @@ async function main() {
     execution = { id: 'new-e2', attempt_no: 2 }
     await new Promise((resolve) => setTimeout(resolve, 850))
     await settle()
-    assert.equal(hook.aiThinking(), '')
     assert.equal(hook.aiTaskElapsedMs(), 0)
 
     // A genuinely new progress frame is displayed.
@@ -5198,7 +5194,7 @@ async function main() {
     }
     await new Promise((resolve) => setTimeout(resolve, 850))
     await settle()
-    assert.equal(hook.aiThinking(), 'NEW_EXECUTION_REASONING')
+    assert.equal(hook.aiTaskPhase(), 'thinking')
     assert.equal(hook.aiTaskElapsedMs(), 1000)
     assert.equal(hook.aiTaskSeq(), 5)
 
@@ -5206,7 +5202,7 @@ async function main() {
     progress = { ...progress, reasoning: 'SEQ_REGRESSION', seq: 3 }
     await new Promise((resolve) => setTimeout(resolve, 850))
     await settle()
-    assert.equal(hook.aiThinking(), 'NEW_EXECUTION_REASONING')
+    assert.equal(hook.aiTaskPhase(), 'thinking')
     execution = { id: 'new-e2', attempt_no: 3 }
     progress = {
       phase: 'thinking',
@@ -5218,7 +5214,6 @@ async function main() {
     }
     await new Promise((resolve) => setTimeout(resolve, 850))
     await settle()
-    assert.equal(hook.aiThinking(), '')
     assert.equal(hook.aiTaskElapsedMs(), 0)
 
     progress = {
@@ -5231,7 +5226,7 @@ async function main() {
     }
     await new Promise((resolve) => setTimeout(resolve, 850))
     await settle()
-    assert.equal(hook.aiThinking(), 'CURRENT_ATTEMPT')
+    assert.equal(hook.aiTaskPhase(), 'thinking')
     assert.equal(hook.aiTaskElapsedMs(), 3000)
     harness.unmount()
     await settle()

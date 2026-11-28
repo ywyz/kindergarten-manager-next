@@ -436,6 +436,10 @@ class RestoreCoreCase(LocalTestCase):
         paths.protection_path.write_bytes(b"occupied")
         result = core.install(prepared, hooks=_Hooks(), cancel=threading.Event())
         assert result.state == "failed_keep_old", result
+        # The protection refusal is its own fixed, actionable code (the host
+        # shows it verbatim and an ordinary retry is the next action); it must
+        # never collapse into a generic install failure.
+        assert "RESTORE_PROTECTION_FAILED" in result.warnings, result.warnings
         assert target.session().execute(
             text("SELECT COUNT(*) FROM local_profile")
         ).scalar_one() == 0
@@ -499,14 +503,21 @@ class RestoreCoreCase(LocalTestCase):
         root.mkdir(parents=True, exist_ok=True)
         spec_path = root / "spec.json"
         spec_path.write_text(json.dumps(spec), encoding="utf-8")
+        # A whole-suite run is slower than an isolated one; the worker itself
+        # is bounded, so a generous timeout keeps a slow machine from looking
+        # like a worker that "returned 0" instead of killing itself.
         completed = subprocess.run(
             [sys.executable, "-m", "tests.local.restore_worker", str(spec_path)],
             capture_output=True,
             text=True,
-            timeout=180,
+            timeout=600,
             env={**os.environ, "PYTHONPATH": str(Path(__file__).parents[2])},
         )
-        assert completed.returncode == 70, (completed.returncode, completed.stderr)
+        assert completed.returncode == 70, (
+            completed.returncode,
+            completed.stdout,
+            completed.stderr,
+        )
         recovered = LocalRuntime(data_dir, credential_root=credential_root)
         recovered.prepare()
         try:

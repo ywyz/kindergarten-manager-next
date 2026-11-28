@@ -280,6 +280,9 @@ vm.runInNewContext(js, {
     }
     if (spec === '../listening-ai') return ai
     if (spec === '../ai-progress') return aiProgress
+    if (spec === '../ai-inline-progress.vue') {
+      return { __esModule: true, default: { props: ['items'], emits: ['action', 'close'], setup: () => () => null } }
+    }
     if (spec === '../listening') {
       const domains = ['health', 'language', 'social', 'science', 'art']
       return {
@@ -387,7 +390,7 @@ assert.equal(state.draft.value, false, 'viewing a candidate is not an edit')
 await state.loadProgress(task)
 assert.equal(state.progressForTask(task)?.task_id, 'task-1')
 assert.equal(state.progressForTask(task)?.phase, 'thinking')
-assert.match(state.progressReasoningFor(task), /思考增量/)
+assert.doesNotMatch(JSON.stringify(state.inlineItems.value), /思考增量/, 'reasoning never enters the inline card')
 assert.equal(
   state.progressForTask({ ...task, execution: { id: 'other-exec', attempt_no: 1 } }),
   null,
@@ -1017,6 +1020,18 @@ async function mountCandidatePanel(groups) {
       state.batchResults.value.every((item) => item.status === 'succeeded'),
     )
     assert.match(state.batchMessage.value, /已完成/)
+    assert.ok(
+      state.inlineItems.value.some((item) => item.key === 'listening-batch'),
+      'the batch entry itself is visible in the page-level inline card',
+    )
+    assert.ok(
+      state.inlineItems.value.some((item) => item.key.startsWith('batch-task-')),
+      'each real batch task returned by the API enters the page-level inline card',
+    )
+    assert.ok(
+      state.inlineItems.value.length <= 4,
+      'the inline stack does not become a second unbounded task dialog',
+    )
   } finally {
     ai.createListeningAITask = previousCreate
     ai.getListeningAITask = previousGetTask

@@ -2622,7 +2622,8 @@ def _listening_checks(connection: sqlite3.Connection) -> None:
                         )
             assets = connection.execute(
                 "SELECT id, relative_path, content_hash, byte_size, width, "
-                "height, orientation, mime_type FROM local_listening_assets "
+                "height, orientation, mime_type, rotation_quarters "
+                "FROM local_listening_assets "
                 "WHERE record_id = ?",
                 (record_id,),
             ).fetchall()
@@ -2635,6 +2636,7 @@ def _listening_checks(connection: sqlite3.Connection) -> None:
                 height,
                 orientation,
                 mime_type,
+                rotation_quarters,
             ) in assets:
                 prefix = (
                     f"observations/assets/listening/{record_id}/{asset_id}/"
@@ -2680,6 +2682,14 @@ def _listening_checks(connection: sqlite3.Connection) -> None:
                         "BACKUP_DB_LOGICAL_INVALID",
                         "备份数据库倾听照片方向不合法",
                     )
+                if (
+                    type(rotation_quarters) is not int
+                    or rotation_quarters not in (0, 1, 2, 3)
+                ):
+                    raise BackupValidationError(
+                        "BACKUP_DB_LOGICAL_INVALID",
+                        "备份数据库倾听照片旋转不合法",
+                    )
                 if mime_type not in (
                     "image/jpeg",
                     "image/png",
@@ -2694,6 +2704,11 @@ def _listening_checks(connection: sqlite3.Connection) -> None:
                 asset_meta.setdefault(record_id, {})[asset_id] = {
                     "content_hash": content_hash,
                     "byte_size": byte_size,
+                    "width": width,
+                    "height": height,
+                    "orientation": orientation,
+                    "mime_type": mime_type,
+                    "rotation_quarters": rotation_quarters,
                 }
 
         # Operation receipts are the retry identity.  A forged result that
@@ -2706,6 +2721,12 @@ def _listening_checks(connection: sqlite3.Connection) -> None:
             "listening_domain_save",
             "listening_asset_import",
             "listening_asset_remove",
+            # Teacher feedback #39 batch publish: several targets in one
+            # operation, each with its own domain/group/asset identity.
+            "listening_asset_batch_import",
+            # Manual display rotation: changes only rotation_quarters on one
+            # existing asset, never the stored original bytes.
+            "listening_asset_rotate",
             "listening_photo_reorder",
         }
         operations = connection.execute(
@@ -2875,6 +2896,116 @@ def _listening_checks(connection: sqlite3.Connection) -> None:
                     raise BackupValidationError(
                         "BACKUP_DB_LOGICAL_INVALID",
                         "备份数据库倾听照片移除回执归属不合法",
+                    )
+            elif operation_kind == "listening_asset_batch_import":
+                # One batch publishes 1-15 photos in one transaction.  Every
+                # item must name a group of its own domain on this record, must
+                # point at an asset that belongs to this record, and must agree
+                # with that asset's stored hash and dimensions.  A forged item
+                # that borrows another record's asset or group is refused, and
+                # so is a batch that silently replaces an occupied slot
+                # (``old_asset_id`` is always None in the write path).
+                items = result.get("items")
+                visited_groups: set[str] = set()
+                visited_assets: set[str] = set()
+                if (
+                    not isinstance(items, list)
+                    or not 1 <= len(items) <= 15
+                ):
+                    raise BackupValidationError(
+                        "BACKUP_DB_LOGICAL_INVALID",
+                        "备份数据库倾听批量回执项不合法",
+                    )
+                for entry in items:
+                    if not isinstance(entry, dict):
+                        raise BackupValidationError(
+                            "BACKUP_DB_LOGICAL_INVALID",
+                            "备份数据库倾听批量回执项不合法",
+                        )
+                    domain = entry.get("domain")
+                    group_id = entry.get("group_id")
+                    asset_id = entry.get("asset_id")
+                    if (
+                        domain not in listening_templates.DOMAINS
+                        or not isinstance(group_id, str)
+                        or not isinstance(asset_id, str)
+                        or asset_id not in asset_meta.get(record_id, {})
+                        or group_id not in group_meta.get((record_id, domain), {})
+                        or group_id in visited_groups
+                        or asset_id in visited_assets
+                        or entry.get("old_asset_id") is not None
+                    ):
+                        raise BackupValidationError(
+                            "BACKUP_DB_LOGICAL_INVALID",
+                            "备份数据库倾听批量回执归属不合法",
+                        )
+                    asset = asset_meta[record_id][asset_id]
+                    if (
+                        entry.get("content_hash") != asset["content_hash"]
+                        or entry.get("byte_size") != asset["byte_size"]
+                        or entry.get("width") != asset["width"]
+                        or entry.get("height") != asset["height"]
+                        or entry.get("orientation") != asset["orientation"]
+                    ):
+                        raise BackupValidationError(
+                            "BACKUP_DB_LOGICAL_INVALID",
+                            "备份数据库倾听批量回执归属不合法",
+                        )
+                    visited_groups.add(group_id)
+                    visited_assets.add(asset_id)
+                    if entry.get("format") not in (
+                        "jpeg",
+                        "png",
+                        "webp",
+                        "gif",
+                        "bmp",
+                    ):
+                        raise BackupValidationError(
+                            "BACKUP_DB_LOGICAL_INVALID",
+                            "备份数据库倾听批量回执格式不合法",
+                        )
+                checksum = result.get("batch_checksum")
+                if (
+                    not isinstance(checksum, str)
+                    or _HEX64.fullmatch(checksum) is None
+                ):
+                    raise BackupValidationError(
+                        "BACKUP_DB_LOGICAL_INVALID",
+                        "备份数据库倾听批量回执摘要不合法",
+                    )
+            elif operation_kind == "listening_asset_rotate":
+                # A rotation receipt changes only the display quarter-turns of
+                # one existing asset of this record.  The receipt records the
+                # value at that moment, so a later rotation legitimately makes
+                # it differ from the asset's current value: only the stable
+                # facts (ownership, EXIF orientation, legal 0-3 quarter
+                # turns) are bound here.
+                domain = result.get("domain")
+                group_id = result.get("group_id")
+                asset_id = result.get("asset_id")
+                asset = asset_meta.get(record_id, {}).get(asset_id)
+                old_rotation = result.get("old_rotation_quarters")
+                new_rotation = result.get("rotation_quarters")
+                if (
+                    domain not in listening_templates.DOMAINS
+                    or not isinstance(group_id, str)
+                    or group_id not in group_meta.get((record_id, domain), {})
+                    or asset is None
+                ):
+                    raise BackupValidationError(
+                        "BACKUP_DB_LOGICAL_INVALID",
+                        "备份数据库倾听旋转回执归属不合法",
+                    )
+                if (
+                    result.get("orientation") != asset["orientation"]
+                    or type(old_rotation) is not int
+                    or old_rotation not in (0, 1, 2, 3)
+                    or type(new_rotation) is not int
+                    or new_rotation not in (0, 1, 2, 3)
+                ):
+                    raise BackupValidationError(
+                        "BACKUP_DB_LOGICAL_INVALID",
+                        "备份数据库倾听旋转回执取值不合法",
                     )
             elif operation_kind == "listening_photo_reorder":
                 domain = result.get("domain")

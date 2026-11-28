@@ -6,7 +6,8 @@ import { computed, onBeforeUnmount, onMounted, ref, toRaw, watch } from 'vue'
 import { createWeeklyApi, newWeeklyRequestId } from '../weekly'
 import { getSessionEpoch } from '../client'
 import { isIndeterminate } from '../operations'
-import { acceptedProgress, progressPhaseLabel, progressMatchesTask, type AiProgressView } from '../ai-progress'
+import { acceptedProgress, progressElapsedSeconds, progressMatchesTask, progressPhaseLabel, type AiProgressView } from '../ai-progress'
+import AiInlineProgress, { type AiInlineItem } from '../ai-inline-progress.vue'
 import { WEEKLY_AI_COLUMNS, candidateLines, createWeeklyAiApi, gameScopeLabel, groupStatus, groupStatusLabel, eligibilityLabel, taskStatusLabel, certaintyLabel, targetLabel, projectWeeklyAiError, weeklyEditSignature, type WeeklyAiCandidate, type WeeklyAiColumn, type WeeklyAiCreateOut, type WeeklyAiSelection, type WeeklyAiTask, type WeeklyAiAdoptionPreview, type WeeklyAiAdoptionResult } from '../weekly-ai'
 import DirectionalRevisionDialog from '../components/DirectionalRevisionDialog.vue'
 import DirectionalRevisionTrigger from '../components/DirectionalRevisionTrigger.vue'
@@ -24,7 +25,7 @@ import {
   type DirectionalSelection,
 } from '../directional-revision'
 const props = withDefaults(defineProps<{ controller: WeeklyEditorController; planId: string; detail: WeeklyDetail | null; focusSelected?: boolean; selectedColumns?: WeeklyAiColumn[]; disabled?: boolean; profileEpoch?: number; sessionEpoch?: number }>(), { disabled: false, focusSelected: false, selectedColumns: () => [] as WeeklyAiColumn[], profileEpoch: 0, sessionEpoch: 0 })
-const emit = defineEmits<{ (e: 'busy', value: boolean): void; (e: 'blocking', value: BlockingDraft | null): void; (e: 'focus-area'): void; (e: 'update:selectedColumns', value: WeeklyAiColumn[]): void }>()
+const emit = defineEmits<{ (e: 'busy', value: boolean): void; (e: 'blocking', value: BlockingDraft | null): void; (e: 'focus-area'): void; (e: 'show-candidates'): void; (e: 'update:selectedColumns', value: WeeklyAiColumn[]): void }>()
 const api = createWeeklyAiApi()
 const weeklyApi = createWeeklyApi()
 const tasks = ref<WeeklyAiTask[]>([])
@@ -70,6 +71,8 @@ function beginAiBusy(): number { const token = ++aiBusyToken; aiBusy.value = tru
 function endAiBusy(token: number): void { if (token === aiBusyToken) aiBusy.value = false }
 onBeforeUnmount(() => { alive = false; aiBusyToken += 1; refreshGeneration += 1; panelRequestFlight = false; stopTaskPoll(); directionalOpen.value = false; directionalBusy.value = false; directionalRequest.value = null; releaseAdoptGate(); emit('busy', false); emit('blocking', null) })
 const progress = ref<Record<string, AiProgressView>>({})
+const inlineTaskIds = ref<Record<string, boolean>>({})
+const inlineDismissed = ref<Record<string, boolean>>({})
 const materialsFocusReady = computed(() => props.focusSelected || Boolean(props.controller.getContent().focus_area))
 const focusHint = '未选择重点区域时，AI 只依据当前班级年龄、已保存周主题和已有可靠选择给出“建议材料”，每项无原文证据，请预览核对后采用。'
 watch(materialsFocusReady, (ready) => { if (ready && notice.value === focusHint) notice.value = '' })
@@ -604,6 +607,9 @@ function activateBatch(response: WeeklyAiCreateOut, preservePrevious = false): v
   batch.value = response
   tasks.value = []
   candidates.value = []
+  const marked: Record<string, boolean> = { ...inlineTaskIds.value }
+  for (const task of response.tasks) marked[task.task_id] = true
+  inlineTaskIds.value = marked
   batchReadPending.value = true
   readError.value = ''
 }
@@ -637,6 +643,14 @@ async function refreshBatch(): Promise<void> {
     }
     if (!currentEpoch(ctx) || !currentGeneration()) return
     tasks.value = taskRows
+    const marked: Record<string, boolean> = { ...inlineTaskIds.value }
+    for (const task of taskRows) {
+      if (LIVE_TASK_STATUSES.has(task.status)) {
+        marked[task.task_id] = true
+        inlineDismissed.value = { ...inlineDismissed.value, [task.task_id]: false }
+      }
+    }
+    inlineTaskIds.value = marked
     candidates.value = details
     syncCandidateEdits()
     batchReadPending.value = false
@@ -747,8 +761,102 @@ function progressFor(task: WeeklyAiTask): AiProgressView | null {
     : null
 }
 
-function progressReasoningFor(task: WeeklyAiTask): string {
-  return progressFor(task)?.reasoning?.trim() ?? ''
+function inlineTitleFor(task: WeeklyAiTask): string {
+  const scope = task.game_scope ? `（${gameScopeLabel(task.game_scope)}）` : ''
+  return `周计划 · ${targetLabel(task.target)}${scope}`
+}
+
+function inlineActionsFor(task: WeeklyAiTask): AiInlineItem['actions'] {
+  const actions: NonNullable<AiInlineItem['actions']> = []
+  if (task.allowed_actions.includes('cancel')) {
+    actions.push({ key: 'cancel', label: '取消', disabled: aiBusy.value })
+  }
+  if (task.allowed_actions.includes('resume')) {
+    actions.push({ key: 'resume', label: '继续', disabled: aiBusy.value })
+  }
+  if (
+    task.status === 'failed'
+    && task.allowed_actions.includes('retry')
+    && !!task.execution
+  ) {
+    actions.push({
+      key: 'retry',
+      label: task.retry_requires_ack ? '确认可能重复计费并重试' : '手动重试',
+      kind: 'danger',
+      disabled: aiBusy.value,
+    })
+  }
+  if (task.status === 'succeeded') {
+    actions.push({ key: 'show-candidates', label: '查看候选', kind: 'primary' })
+  }
+  if (task.status === 'outcome_unknown') {
+    actions.push({ key: 'show-candidates', label: '核对任务' })
+  }
+  return actions
+}
+
+function inlineSummaryFor(task: WeeklyAiTask): string {
+  if (task.status === 'retry_wait') {
+    return '本次未生成候选，正在用同一输入自动重试；请勿重复提交。'
+  }
+  if (task.status === 'failed') {
+    return '当前周内容与输入已保留；手动重试会发起新的请求。'
+  }
+  if (task.status === 'outcome_unknown') {
+    return '无法确认供应商是否已处理；不会自动重发，请先核对任务。'
+  }
+  if (task.status === 'succeeded') {
+    return '候选已生成；请在 AI 面板核对并采用，正文不会自动覆盖。'
+  }
+  return ''
+}
+
+const inlineTasks = computed(() =>
+  tasks.value
+    .filter((task) => LIVE_TASK_STATUSES.has(task.status) || inlineTaskIds.value[task.task_id])
+    .filter((task) => !inlineDismissed.value[task.task_id])
+    .slice(0, 4),
+)
+
+const inlineItems = computed<AiInlineItem[]>(() =>
+  inlineTasks.value.map((task) => {
+    const progress = progressFor(task)
+    return {
+      key: task.task_id,
+      title: inlineTitleFor(task),
+      phase: progress?.phase ?? task.status,
+      status: task.status,
+      detail: task.target,
+      summary: inlineSummaryFor(task),
+      elapsedSeconds: progress ? progressElapsedSeconds(progress) : undefined,
+      attemptNo: task.execution?.attempt_no ?? null,
+      actions: inlineActionsFor(task),
+      dismissible: !LIVE_TASK_STATUSES.has(task.status),
+    }
+  }),
+)
+
+function dismissInline(taskId: string): void {
+  inlineDismissed.value = { ...inlineDismissed.value, [taskId]: true }
+}
+
+async function onInlineAction(taskId: string, actionKey: string): Promise<void> {
+  const task = tasks.value.find((item) => item.task_id === taskId)
+  if (!task) return
+  if (actionKey === 'show-candidates') {
+    emit('show-candidates')
+    return
+  }
+  if (actionKey === 'retry') {
+    if (task.retry_requires_ack) {
+      retryAckByTask.value = { ...retryAckByTask.value, [task.task_id]: true }
+    }
+    await action(task, 'retry')
+    return
+  }
+  if (actionKey === 'cancel' || actionKey === 'resume') {
+    await action(task, actionKey)
+  }
 }
 
 async function loadProgress(task: WeeklyAiTask): Promise<void> {
@@ -830,6 +938,11 @@ async function pollLiveTasks(): Promise<void> {
     if (!allTaskRows || !stillCurrent()) return
     const taskRows = scopedTaskRows(allTaskRows)
     tasks.value = taskRows
+    const marked: Record<string, boolean> = { ...inlineTaskIds.value }
+    for (const task of taskRows) {
+      if (LIVE_TASK_STATUSES.has(task.status)) marked[task.task_id] = true
+    }
+    inlineTaskIds.value = marked
     const progressTargets = taskRows.filter((task) => {
       const before = previous.get(task.task_id)
       return LIVE_TASK_STATUSES.has(task.status)
@@ -1283,6 +1396,11 @@ defineExpose({
 </script>
 
 <template>
+  <AiInlineProgress
+    :items="inlineItems"
+    @action="onInlineAction"
+    @close="dismissInline"
+  />
   <section
     class="weekly-ai"
     data-d1="weekly-ai"
@@ -1336,7 +1454,6 @@ defineExpose({
           <span v-if="progressFor(task)" class="muted" data-d1="weekly-ai-progress-phase">
             {{ progressPhaseLabel(progressFor(task)?.phase ?? '') }}
           </span>
-          <pre v-if="progressReasoningFor(task)" class="progress-reasoning" data-d1="weekly-ai-progress-reasoning">{{ progressReasoningFor(task) }}</pre>
         </div>
       </div>
       <div v-for="candidate in visibleCandidates" :key="candidate.candidate_id" class="candidate" :data-d1="`weekly-candidate-${candidate.candidate_id}`">
@@ -1525,15 +1642,6 @@ defineExpose({
 </template>
 
 <style scoped>
-.progress-reasoning {
-  max-height: 180px;
-  overflow: auto;
-  white-space: pre-wrap;
-  margin: 6px 0 0;
-  padding: 6px 8px;
-  background: var(--kgm-bg);
-  border-radius: 4px;
-}
 .weekly-ai { margin: 1rem 0; }
 .ai-head { display: flex; align-items: center; justify-content: space-between; gap: .5rem; flex-wrap: wrap; }
 .ai-head h3 { margin: .3rem 0; }

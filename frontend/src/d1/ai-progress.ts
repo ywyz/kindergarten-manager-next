@@ -62,6 +62,72 @@ export function acceptedProgress(
   return { ...progress, receivedAt: Date.now() }
 }
 
+export type AiProgressTone =
+  | 'active'
+  | 'retry'
+  | 'success'
+  | 'failed'
+  | 'unknown'
+  | 'paused'
+  | 'cancelled'
+
+/**
+ * Visual tone for an inline progress card. `retry_wait` is the one and only
+ * automatic retry: it stays yellow. A second/definite failure is red and only
+ * offers a teacher-confirmed manual retry.
+ */
+export function progressToneFor(taskStatus: string, phase: string): AiProgressTone {
+  if (taskStatus === 'retry_wait' || phase === 'retry_wait') return 'retry'
+  if (taskStatus === 'succeeded') return 'success'
+  if (taskStatus === 'failed' || phase === 'failed') return 'failed'
+  if (taskStatus === 'outcome_unknown' || phase === 'unknown') return 'unknown'
+  if (taskStatus === 'paused' || phase === 'paused') return 'paused'
+  if (taskStatus === 'cancelled' || phase === 'cancelled') return 'cancelled'
+  return 'active'
+}
+
+/** Teacher-facing phase/failure line; never includes provider reasoning text. */
+export function progressRetryMessage(
+  taskStatus: string,
+  attemptNo: number | null,
+  phase = '',
+): string {
+  if (taskStatus === 'retry_wait' || phase === 'retry_wait') {
+    const attempt = attemptNo && attemptNo > 0 ? `第 ${attemptNo} 次` : '首次'
+    return `${attempt}生成失败，正在自动重试（自动重试，仅一次）`
+  }
+  if (taskStatus === 'failed' || phase === 'failed') {
+    if (attemptNo && attemptNo >= 2) {
+      return '第二次生成失败，不再自动重试；可保留输入后手动重试'
+    }
+    return '生成失败，不会自动重试；可保留输入后手动重试'
+  }
+  if (taskStatus === 'outcome_unknown' || phase === 'unknown') {
+    return '结果不明：请求可能已发送，不会自动重发；请先核对回执'
+  }
+  if (taskStatus === 'paused' || phase === 'paused') {
+    return '已暂停：不会自动重发；请查看原因后再决定'
+  }
+  if (taskStatus === 'cancelled' || phase === 'cancelled') {
+    return '已取消：不会自动重发'
+  }
+  if (taskStatus === 'succeeded') return '候选已生成，等待核对采用'
+  if (taskStatus === 'pending') return '排队等待处理'
+  if (taskStatus === 'claimed') return '准备连接供应商'
+  if (taskStatus === 'dispatching' && phase === 'waiting') return '等待服务响应'
+  return progressPhaseLabel(phase)
+}
+
+/** The first failure is auto-retried once; a live `retry_wait` is that state. */
+export function isAutomaticRetryStatus(taskStatus: string): boolean {
+  return taskStatus === 'retry_wait'
+}
+
+/** No automatic third attempt exists: only a teacher action may retry again. */
+export function manualRetryRequired(taskStatus: string): boolean {
+  return taskStatus === 'failed'
+}
+
 export function progressElapsedSeconds(
   progress: AiProgressView,
   now = Date.now(),

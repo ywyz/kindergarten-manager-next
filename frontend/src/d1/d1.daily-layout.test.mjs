@@ -264,32 +264,25 @@ function between(source, startToken, endToken, needle, label) {
   assert.match(editorSource, /晨间 · \{\{ morningExerciseLabel \}\}/)
   assert.match(editorSource, /:data-d1="`read-post-group-\$\{gi\}`"/, 'every post group keeps its own readable block marker')
 
-  // 修改指定内容: one chooser connects hand editing and each column's
-  // existing AI workflow.
+  // 修改指定内容: one dropdown + requirement + explicit submit.
   assert.match(editorSource, /data-d1="modify-dialog"/)
-  assert.match(
-    editorSource,
-    /:data-d1="`modify-pick-\$\{section\.key\}`"/,
-    'every column is choosable through one dynamic pick binding',
-  )
+  assert.match(editorSource, /data-d1="modify-section-select"/, 'the column dropdown exists')
+  assert.match(editorSource, /data-d1="modify-instruction"/, 'the requirement input exists')
   for (const key of ['raw', 'morning', 'talk', 'group', 'post', 'afternoon', 'reflection']) {
-    assert.ok(editorSource.includes(`{ key: '${key}'`), `the ${key} column stays in the chooser section list`)
+    assert.ok(editorSource.includes(`{ key: '${key}'`), `the ${key} column stays in the section list`)
   }
   assert.match(editorSource, /data-d1="modify-edit"[\s\S]{0,120}@click="submitModifyEdit"/)
   assert.match(editorSource, /function submitModifyEdit\(\): void \{[\s\S]{0,200}openLayoutEditor\(section\)/)
   assert.match(editorSource, /const MODIFY_AI: Partial<Record<DailyLayoutSectionKey, ModifyAiMeta>>/)
   for (const key of ['morning_games', 'morning_talk', 'post_group_games', 'afternoon_outdoor']) {
-    assert.ok(editorSource.includes(`key: '${key}'`), `${key} keeps its existing targeted AI workflow in the chooser`)
+    assert.ok(editorSource.includes(`key: '${key}'`), `${key} keeps its targeted AI workflow`)
   }
-  assert.match(editorSource, /data-d1="modify-ai"[\s\S]{0,200}@click="submitModifyAi"/)
-  assert.match(editorSource, /function submitModifyAi\(\): void \{[\s\S]{0,400}openSectionAi\(meta\.key\)/)
-  assert.match(editorSource, /openReflectionAi\(\)/)
-  assert.match(editorSource, /aiTaskPanelRef\.value\?\.trigger\?\.\('daily_process_adapt'\)/)
-  assert.match(editorSource, /data-d1="section-ai-dialog"/)
-  assert.match(editorSource, /data-d1="section-ai-submit"/)
-  assert.match(editorSource, /data-d1="reflection-ai-dialog"/)
-  assert.match(editorSource, /data-d1="reflection-ai-current"/)
-  assert.match(editorSource, /data-d1="reflection-ai-submit"/)
+  assert.match(editorSource, /data-d1="modify-ai"[\s\S]{0,200}@click="submitModifyRequest"/)
+  assert.match(editorSource, /triggerOtherSection\?\.\(meta\.key, instruction\)/)
+  assert.match(editorSource, /createReflectionTask\(instruction\)/)
+  assert.match(editorSource, /trigger\?\.\('daily_process_adapt', \{ instruction \}\)/)
+  assert.doesNotMatch(editorSource, /openSectionAi\(meta\.key\)/, 'no extra AI chooser layer remains')
+  assert.doesNotMatch(editorSource, /openReflectionAi\(\)/, 'no extra reflection instruction layer remains')
 
   // 任务: the single auxiliary entry leading to AI tasks + version history.
   assert.match(editorSource, /data-d1="tasks-dialog"/)

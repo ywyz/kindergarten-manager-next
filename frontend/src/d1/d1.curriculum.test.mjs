@@ -870,6 +870,10 @@ async function mountAiDialog({
     {
       'element-plus': { ElMessage: messages, ElMessageBox: box },
       '../curriculum': curriculum,
+      '../ai-inline-progress.vue': {
+        __esModule: true,
+        default: { props: ['items'], emits: ['action', 'close'], setup: () => () => null },
+      },
     },
     {
       open: true,
@@ -1465,6 +1469,73 @@ const exportPreview = {
   )
   ok('AI review blocks questions, separates reason, and keeps stale candidate')
 }
+// A second-stage review failure keeps questions/resolutions and manual retry
+// resends the retained review body instead of restarting the split flow.
+{
+  const { client } = makeClient()
+  const curriculum = loadCurriculum(client)
+  const reviewBodies = []
+  let reviewAttempt = 0
+  client.postHandler = async (url, body) => {
+    if (body.kind === 'split') {
+      return {
+        id: 'split-2',
+        status: 'succeeded',
+        reason: null,
+        candidate: {
+          kind: 'split',
+          patch: { goals_original: '整理后的目标' },
+          document: null,
+          questions: [
+            { id: 'q1', source_id: 's1', quote: '原文', question: '归属？', section: null },
+          ],
+          status: 'proposed',
+          reason_suggestion: '',
+        },
+      }
+    }
+    reviewBodies.push(body)
+    reviewAttempt += 1
+    if (reviewAttempt === 1) {
+      return { id: 'review-fail', status: 'failed', reason: 'candidate_contract_invalid', candidate: null }
+    }
+    return {
+      id: 'review-retry',
+      status: 'succeeded',
+      reason: null,
+      candidate: {
+        kind: 'review',
+        patch: { goals_adjustment: '重试成功' },
+        document: null,
+        questions: [],
+        status: 'proposed',
+        reason_suggestion: '',
+      },
+    }
+  }
+  const d = await mountAiDialog({ curriculum, client })
+  await d.state.submitSplit()
+  d.state.setResolution('q1', 'goals')
+  d.state.setQuestionConfirmed('q1', true)
+  await d.state.continueReview()
+  await tick()
+  assert.equal(d.state.task.value.status, 'failed')
+  assert.equal(d.state.stage.value, 'questions', 'the question stage is preserved on failure')
+  assert.equal(d.state.questions.value.length, 1)
+  assert.equal(d.state.resolutions.value.q1, 'goals')
+  assert.equal(d.state.confirmedQuestions.value.q1, true)
+  const firstBody = reviewBodies[0]
+  await d.state.retryInlineTask()
+  await tick()
+  assert.equal(reviewBodies.length, 2, 'manual retry sends one retained review request')
+  assert.notEqual(reviewBodies[1].request_id, firstBody.request_id, 'manual retry uses a fresh request id')
+  assert.equal(reviewBodies[1].split_task_id, firstBody.split_task_id)
+  assert.equal(JSON.stringify(reviewBodies[1].resolutions), JSON.stringify(firstBody.resolutions))
+  assert.equal(d.state.stage.value, 'candidate')
+  assert.equal(d.state.candidate.value.patch.goals_adjustment, '重试成功')
+  ok('AI second-stage failure preserves questions and manual retry resumes the same review input')
+}
+
 // An edit task submits the exact emoji-aware UTF-16 selection.
 {
   const { client } = makeClient()

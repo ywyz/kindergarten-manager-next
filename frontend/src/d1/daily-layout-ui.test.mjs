@@ -579,6 +579,10 @@ async function mountEditor(routes, propsOverrides = {}, options = {}) {
   const harness = new Harness({ fetchImpl })
   if (options.windowInit) options.windowInit(harness)
   if (options.realPanel) {
+    harness.overrides['../ai-inline-progress.vue'] = {
+      __esModule: true,
+      default: harness.loadSfc('ai-inline-progress.vue'),
+    }
     harness.overrides['./AiTaskPanel.vue'] = {
       __esModule: true,
       default: harness.loadSfc('views/AiTaskPanel.vue'),
@@ -843,86 +847,69 @@ async function testMountedRailOrderAndModifyChooser() {
   assert.equal(byD1Button(root, 'open-ai-history'), null, 'the old separate AI history rail entry is gone')
   assert.equal(byD1Button(root, 'open-history'), null, 'the old separate version-history rail entry is gone')
 
-  // 修改指定内容: every column is choosable, with a read-only current copy.
+  // 修改指定内容: one dropdown + requirement + explicit confirmation.
   byD1Button(root, 'open-modify').props.onClick({})
   await settle()
-  assert.equal(hook.modifyOpen(), true, 'the modify chooser opens')
-  const pickKeys = ['raw', 'morning', 'talk', 'group', 'post', 'afternoon', 'reflection']
-  for (const key of pickKeys) {
-    assert.ok(byD1Button(root, `modify-pick-${key}`), `${key} is choosable in the modify list`)
-  }
-  assert.match(nodeText(byD1(root, 'modify-current')), /1\. 猜一猜/, 'the chooser previews the selected column')
-  byD1Button(root, 'modify-pick-morning').props.onClick({})
+  assert.equal(hook.modifyOpen(), true, 'the modify dialog opens directly')
+  assert.ok(byD1(root, 'modify-section-select'), 'the column dropdown exists')
+  assert.ok(byD1(root, 'modify-instruction'), 'the requirement input exists in the same dialog')
+  assert.match(nodeText(byD1(root, 'modify-current')), /1\. 猜一猜/, 'the dialog previews the selected column')
+  hook.chooseModifySection('morning')
   await settle()
-  assert.match(nodeText(byD1(root, 'modify-current')), /自选历史目标/, 'the preview follows the chosen column')
+  assert.match(nodeText(byD1(root, 'modify-current')), /自选历史目标/, 'the preview follows the selected column')
   assert.match(
     nodeText(byD1Button(root, 'modify-ai')),
-    /AI 生成 \/ 定向修改本栏/,
-    'the four other-activity columns expose their existing AI workflow',
+    /提交修改（晨间活动）/,
+    'one button submits the selected column without a second AI chooser',
   )
-  byD1Button(root, 'modify-pick-raw').props.onClick({})
-  await settle()
-  assert.equal(byD1Button(root, 'modify-ai'), null, 'raw has no separate AI action of its own')
-  assert.match(nodeText(root), /拆分原始教案请使用主操作/)
-  byD1Button(root, 'modify-cancel').props.onClick({})
-  await settle()
-  assert.equal(hook.modifyOpen(), false)
-
-  // The chosen column's AI dialog is the existing section AI workflow.
-  byD1Button(root, 'open-modify').props.onClick({})
-  await settle()
-  byD1Button(root, 'modify-pick-morning').props.onClick({})
+  byD1(root, 'modify-instruction').props.onInput({ target: { value: '更贴近本周主题' } })
   await settle()
   byD1Button(root, 'modify-ai').props.onClick({})
+  await waitUntil(() => posts.length === 1, 'section POST')
   await settle()
-  assert.equal(hook.modifyOpen(), false, 'submitting closes the chooser')
-  assert.equal(hook.sectionAiOpen(), true, 'the existing section AI dialog opens')
-  assert.match(nodeText(byD1(root, 'section-ai-current')), /圈圈乐/)
-  byD1(root, 'section-ai-instruction').props.onInput({ target: { value: '更贴近本周主题' } })
-  await settle()
-  byD1Button(root, 'section-ai-submit').props.onClick({})
-  await settle()
-  assert.equal(hook.sectionAiOpen(), false)
-  assert.equal(
-    posts.filter((body) => body.task_type === 'daily_other_activities').length,
-    1,
-    'the section AI dialog registers the existing targeted task',
-  )
+  assert.equal(hook.modifyOpen(), false, 'submitting closes the dialog')
+  assert.equal(byD1(root, 'section-ai-dialog'), null, 'no redundant section AI dialog opens')
+  assert.equal(posts[0].task_type, 'daily_other_activities')
   assert.equal(posts[0].target_section, 'morning_games')
   assert.equal(posts[0].revision_instruction, '更贴近本周主题')
-  assert.equal(hook.aiTaskDialogOpen(), true, 'receipts stay visible behind the 任务 dialog')
+  assert.equal(hook.aiTaskDialogOpen(), false, 'receipts do not force a modal')
 
-  // 一日反思 keeps its existing reflection AI dialog.
+  // 一日反思 without material routes to the material editor (with its own
+  // explicit generate button); no reflection AI instruction dialog opens.
   byD1Button(root, 'open-modify').props.onClick({})
   await settle()
-  byD1Button(root, 'modify-pick-reflection').props.onClick({})
+  hook.chooseModifySection('reflection')
   await settle()
-  assert.match(nodeText(byD1Button(root, 'modify-ai')), /AI 生成 \/ 定向修改反思/)
+  assert.match(nodeText(byD1Button(root, 'modify-ai')), /提交修改（一日反思）/)
   byD1Button(root, 'modify-ai').props.onClick({})
   await settle()
-  assert.equal(hook.reflectionAiOpen(), true, 'the reflection AI dialog opens from the chooser')
-  assert.match(nodeText(byD1(root, 'reflection-ai-materials')), /（未填写实施材料/, 'the dialog discloses the missing material')
-  byD1Button(root, 'reflection-ai-cancel').props.onClick({})
+  assert.equal(byD1(root, 'reflection-ai-dialog'), null, 'no reflection instruction dialog opens')
+  assert.equal(hook.modifyOpen(), false)
+  assert.ok(byD1(root, 'layout-generate-reflection'), 'the material editor offers the generate button')
+  byD1Button(root, 'layout-edit-cancel').props.onClick({})
   await settle()
 
-  // 集体活动 keeps the existing process-adapt trigger with its own guards.
+  // 集体活动 uses the existing process-adapt trigger with the requirement.
   byD1Button(root, 'open-modify').props.onClick({})
   await settle()
-  byD1Button(root, 'modify-pick-group').props.onClick({})
+  hook.chooseModifySection('group')
+  await settle()
+  byD1(root, 'modify-instruction').props.onInput({ target: { value: '只调整导入环节' } })
   await settle()
   const adaptPosts = posts.length
   byD1Button(root, 'modify-ai').props.onClick({})
   await waitUntil(() => posts.length === adaptPosts + 1, 'adapt POST')
   await settle()
   assert.equal(posts[posts.length - 1].task_type, 'daily_process_adapt')
-  assert.equal(hook.aiTaskDialogOpen(), true, 'the adapt receipt stays in the task dialog')
+  assert.equal(posts[posts.length - 1].revision_instruction, '只调整导入环节')
+  assert.equal(hook.aiTaskDialogOpen(), false, 'the adapt receipt stays inline, not in a modal')
   assert.equal(
     calls.filter((call) => call.method === 'POST' && call.path.endsWith('/ai-tasks')).length,
     2,
     'section AI + adapt both register exactly one task',
   )
   app.unmount()
-  ok('mounted rail: four main actions in order; 修改指定内容 connects hand edit and the existing AI workflows')
+  ok('mounted rail: four main actions in order; 修改指定内容 submits its column requirement in one layer')
 }
 
 async function testMountedTasksEntryAndHistoryGuard() {
@@ -981,7 +968,7 @@ async function testMountedEditDialogIndependentCopy() {
 
   byD1Button(root, 'open-modify').props.onClick({})
   await settle()
-  byD1Button(root, 'modify-pick-group').props.onClick({})
+  hook.chooseModifySection('group')
   await settle()
   byD1Button(root, 'modify-edit').props.onClick({})
   await settle()
@@ -1017,7 +1004,7 @@ async function testMountedEditDialogIndependentCopy() {
 
   byD1Button(root, 'open-modify').props.onClick({})
   await settle()
-  byD1Button(root, 'modify-pick-group').props.onClick({})
+  hook.chooseModifySection('group')
   await settle()
   byD1Button(root, 'modify-edit').props.onClick({})
   await settle()
@@ -1058,7 +1045,7 @@ async function testMountedReflectionAndRawDialog() {
   const { root, hook, app } = await mountEditor(saveRoutes(patches))
   byD1Button(root, 'open-modify').props.onClick({})
   await settle()
-  byD1Button(root, 'modify-pick-reflection').props.onClick({})
+  hook.chooseModifySection('reflection')
   await settle()
   byD1Button(root, 'modify-edit').props.onClick({})
   await settle()
@@ -1077,7 +1064,7 @@ async function testMountedReflectionAndRawDialog() {
 
   byD1Button(root, 'open-modify').props.onClick({})
   await settle()
-  byD1Button(root, 'modify-pick-raw').props.onClick({})
+  hook.chooseModifySection('raw')
   await settle()
   byD1Button(root, 'modify-edit').props.onClick({})
   await settle()
@@ -1094,7 +1081,7 @@ async function testMountedCompositionAndFrozenConfirm() {
   const { harness, root, hook, app, controls } = await mountEditor(saveRoutes([]))
   byD1Button(root, 'open-modify').props.onClick({})
   await settle()
-  byD1Button(root, 'modify-pick-group').props.onClick({})
+  hook.chooseModifySection('group')
   await settle()
   byD1Button(root, 'modify-edit').props.onClick({})
   await settle()
@@ -1415,7 +1402,7 @@ async function testRailSplitSavesThenStartsOnce() {
   assert.equal(posts[0].task_type, 'daily_lesson_split')
   assert.equal(posts[0].expected_content_version, 4, 'the split uses the saved content version')
   assert.equal(patches[0].raw_lesson_plan, '更新后的原教案')
-  assert.ok(byD1(root, 'ai-task-backdrop'), 'the task/history dialog opens with the direct split action')
+  assert.equal(byD1(root, 'ai-task-backdrop'), null, 'generation never opens the task/history modal')
   pending.resolve(jsonResponse(202, taskFixture({
     task_type: posts[0].task_type,
     input_summary: {
@@ -1425,8 +1412,9 @@ async function testRailSplitSavesThenStartsOnce() {
     },
   })))
   await settle()
+  assert.ok(byD1(root, 'ai-inline-progress'), 'progress is reported in the page-level inline card')
   app.unmount()
-  ok('rail split: the first click saves, opens task/history and registers one split')
+  ok('rail split: the first click saves, starts one inline-tracked split without a modal')
 }
 
 async function testRailSplitSaveFailureOrUnknownDoesNotStart() {
@@ -1453,7 +1441,7 @@ async function testRailSplitSaveFailureOrUnknownDoesNotStart() {
     await waitUntil(() => hook.phase() === 'save_failed', `save ${mode}`)
     await settle()
     assert.equal(posts.length, 0, `${mode} save never registers a split task`)
-    assert.ok(byD1(root, 'ai-task-backdrop'), 'the task/history dialog stays open for the save result')
+    assert.equal(byD1(root, 'ai-task-backdrop'), null, 'a save failure never opens a progress modal')
     app.unmount()
   }
   ok('rail split: a failed or unknown save never registers a split')
@@ -1505,9 +1493,10 @@ async function testRailSplitCreatesDraftThenStartsOnce() {
   assert.equal(posts.length, 1, 'only one split task is registered after creation')
   assert.equal(posts[0].expected_content_version, 1, 'the split binds the newly created version')
   assert.equal(creates[0].raw_lesson_plan, '新计划原教案')
-  assert.ok(byD1(root, 'ai-task-backdrop'), 'the dialog appears once the task panel mounts')
+  assert.equal(byD1(root, 'ai-task-backdrop'), null, 'no task/history modal is opened')
+  assert.ok(byD1(root, 'ai-inline-progress'), 'the inline progress card appears in the page')
   app.unmount()
-  ok('rail split: an unsaved draft is created first, then exactly one split starts')
+  ok('rail split: an unsaved draft is created first, then exactly one split starts inline')
 }
 
 async function testRailSplitEmptyRawOpensOriginalInputFirst() {

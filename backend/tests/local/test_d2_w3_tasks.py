@@ -578,7 +578,7 @@ class ClaimAndFinalizeTests(TaskCase):
             ({"kind": "auth", "sent": True}, "paused", "auth_rejected", "unknown"),
             ({"kind": "config_rejected", "sent": True}, "paused", "provider_error", "unknown"),
             ({"kind": "provider_error", "sent": True}, "outcome_unknown", "provider_error", "unknown"),
-            ({"kind": "output_invalid", "sent": True}, "failed", "output_invalid", "response_received"),
+            ({"kind": "output_invalid", "sent": True}, "retry_wait", "output_invalid", "response_received"),
             ({"kind": "policy", "sent": False}, "failed", "endpoint_blocked", "not_sent"),
             ({"kind": "policy", "sent": True}, "paused", "endpoint_blocked", "unknown"),
             ({"kind": "unknown", "sent": True}, "outcome_unknown", "timeout_after_dispatch", "unknown"),
@@ -604,7 +604,44 @@ class ClaimAndFinalizeTests(TaskCase):
                     (row.runtime_meta_json or {}).get("processing_certainty"), certainty
                 )
 
-    def test_transient_not_sent_exhausts_to_failed(self):
+    def test_confirmed_candidate_contract_failure_retries_once_with_response_certainty(self):
+        self.configure_ai()
+        plan = self.make_plan()
+        result, _ = self.create(plan["id"])
+        outcome = {
+            "kind": "success",
+            "candidate_text": "{}",
+            "sent": True,
+        }
+        for attempt in (1, 2):
+            claim = self._claim(result["id"])
+            self.assertIsNotNone(claim, attempt)
+            self.assertEqual(claim.attempt_no, attempt)
+            ai_task_service.commit_dispatch_mark(self.session, claim, utc_now())
+            ai_task_service.finalize_success(
+                self.session, claim, outcome, utc_now()
+            )
+            row = self.task_row(result["id"])
+            if attempt == 1:
+                self.assertEqual(row.status, "retry_wait")
+                self.assertEqual(row.reason, "candidate_contract_invalid")
+                self.assertEqual(
+                    (row.runtime_meta_json or {}).get("processing_certainty"),
+                    "response_received",
+                )
+                row.runtime_meta_json = dict(row.runtime_meta_json or {})
+                row.runtime_meta_json["next_attempt_at"] = utc_now().isoformat()
+                self.session.commit()
+            else:
+                self.assertEqual(row.status, "failed")
+                self.assertEqual(row.reason, "candidate_contract_invalid")
+                self.assertEqual(
+                    (row.runtime_meta_json or {}).get("processing_certainty"),
+                    "response_received",
+                )
+        self.assertIsNone(self._claim(result["id"]))
+
+    def test_transient_not_sent_retries_once_then_fails(self):
         self.configure_ai()
         plan = self.make_plan()
         result, _ = self.create(plan["id"])
@@ -614,7 +651,7 @@ class ClaimAndFinalizeTests(TaskCase):
             "transient_not_sent": True,
             "sent": False,
         }
-        for attempt in (1, 2, 3):
+        for attempt in (1, 2):
             claim = self._claim(result["id"])
             self.assertIsNotNone(claim, attempt)
             self.assertEqual(claim.attempt_no, attempt)
@@ -622,7 +659,7 @@ class ClaimAndFinalizeTests(TaskCase):
                 self.session, claim, outcome, utc_now(), wait_seconds=(0, 0)
             )
             row = self.task_row(result["id"])
-            if attempt < 3:
+            if attempt == 1:
                 self.assertEqual(row.status, "retry_wait")
                 # Make the wait due now.
                 row.runtime_meta_json = dict(row.runtime_meta_json or {})
@@ -634,6 +671,8 @@ class ClaimAndFinalizeTests(TaskCase):
                 self.assertEqual(
                     (row.runtime_meta_json or {}).get("processing_certainty"), "not_sent"
                 )
+        # No automatic third attempt is claimable after the second failure.
+        self.assertIsNone(self._claim(result["id"]))
 
 
 class CancelTests(TaskCase):

@@ -798,6 +798,28 @@ export function getListeningAIProgress(
   )
 }
 
+/**
+ * Explicit manual retry after a definite failure. The caller supplies one
+ * request id for the whole click and reuses it for a receipt/retry; an unknown
+ * outcome is never retried automatically.
+ */
+export function retryListeningAITask(input: {
+  recordId: string
+  taskId: string
+  expectedExecutionId: string | null
+  ackDuplicateCost: boolean
+  requestId?: string
+}): Promise<ListeningAITask> {
+  return apiPost(
+    `${ROOT}/records/${pathSegment(input.recordId)}/ai/tasks/${pathSegment(input.taskId)}/retry`,
+    {
+      request_id: input.requestId ?? newRequestId(),
+      expected_execution_id: input.expectedExecutionId,
+      ack_duplicate_cost: input.ackDuplicateCost,
+    },
+  )
+}
+
 export function getListeningAICandidate(
   recordId: string,
   taskId: string,

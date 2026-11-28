@@ -923,18 +923,45 @@ class RestoreCore:
                     "保护副本可用空间不足",
                 )
             self._progress(progress, "protection", 0, 1, "protection")
-            protection = self._service().capture_maintenance_protection(
-                lease=lease,
-                output=paths.protection_path,
-                cancel=cancel,
-                progress=self._snap_progress(progress),
-            )
-            protection_verified = self._service().verify(
-                paths.protection_path,
-                password=None,
-                cancel=cancel,
-                progress=self._snap_progress(progress),
-            )
+            # The protection copy is captured from the *current* archive and
+            # is the only thing standing between the teacher and an
+            # unrecoverable switch.  A refusal here (for example a database
+            # the validator does not accept) must surface as its own fixed,
+            # actionable code: nothing live has changed yet, so the archive is
+            # untouched and an ordinary retry is the next action.  Busy and
+            # cancel are the core's own outcomes and keep their codes.
+            try:
+                protection = self._service().capture_maintenance_protection(
+                    lease=lease,
+                    output=paths.protection_path,
+                    cancel=cancel,
+                    progress=self._snap_progress(progress),
+                )
+                protection_verified = self._service().verify(
+                    paths.protection_path,
+                    password=None,
+                    cancel=cancel,
+                    progress=self._snap_progress(progress),
+                )
+            except RestoreFailure:
+                raise
+            except (
+                backup_barrier.SnapshotBusy,
+                backup_barrier.SnapshotCancelled,
+            ):
+                raise
+            except Exception as exc:  # noqa: BLE001 - controlled refusal
+                raise RestoreFailure(
+                    "RESTORE_PROTECTION_FAILED",
+                    "protection",
+                    "恢复前保护副本创建失败，当前档案未更改；"
+                    "请检查磁盘空间后重试",
+                    details={
+                        "backup_code": str(
+                            getattr(exc, "code", "BACKUP_FAILED")
+                        )
+                    },
+                ) from exc
             journal = restore_journal.set_phase(
                 paths,
                 journal,

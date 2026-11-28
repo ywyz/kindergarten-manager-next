@@ -191,6 +191,10 @@ async function mountDialog({
       'element-plus': { ElMessage: messages, ElMessageBox: box },
       '../client': { getSessionEpoch: client.getSessionEpoch },
       '../directional-revision': curriculum,
+      '../ai-inline-progress.vue': {
+        __esModule: true,
+        default: { props: ['items'], emits: ['action', 'close'], setup: () => () => null },
+      },
     },
     {
       open: true,
@@ -470,6 +474,52 @@ async function mountDialog({
     ),
   )
   ok('directional proposed preview and explicit adoption callback')
+}
+
+// Cross-module directional work closes its input modal, reports inline, and
+// manual retry resends the retained body instead of clearing the requirement.
+{
+  const { client } = makeClient()
+  const curriculum = loadDirectional(client)
+  const bodies = []
+  let attempt = 0
+  client.postHandler = async (_url, body) => {
+    bodies.push(body)
+    attempt += 1
+    if (attempt === 1) {
+      return { id: 'dir-fail', status: 'failed', reason: 'candidate_contract_invalid', candidate: null }
+    }
+    return {
+      id: 'dir-retry',
+      status: 'succeeded',
+      reason: null,
+      candidate: { status: 'proposed', replacement: '明天', question: '', notice: '' },
+    }
+  }
+  const d = await mountDialog({ curriculum, client })
+  d.state.instruction.value = '把今天改成明天，只改选段'
+  await d.state.submit()
+  await tick()
+  assert.ok(
+    d.emitted.some((args) => args[0] === 'update:open' && args[1] === false),
+    'accepted directional work closes the configuration modal',
+  )
+  d.props.open = false
+  await tick()
+  assert.equal(d.state.task.value.status, 'failed')
+  assert.equal(d.state.inlineItems.value[0].status, 'failed')
+  assert.match(d.state.inlineItems.value[0].summary, /失败原因/)
+  const first = bodies[0]
+  await d.state.retryInline()
+  await tick()
+  assert.equal(bodies.length, 2, 'manual retry sends one retained directional request')
+  assert.notEqual(bodies[1].request_id, first.request_id, 'manual retry uses a fresh request id')
+  assert.equal(bodies[1].field_text, first.field_text)
+  assert.equal(bodies[1].selection.text, first.selection.text)
+  assert.equal(bodies[1].instruction, first.instruction)
+  assert.equal(d.state.candidate.value.status, 'proposed')
+  assert.equal(d.state.inlineItems.value[0].status, 'succeeded')
+  ok('directional inline progress closes the modal and manual retry keeps the exact requirement')
 }
 
 function candidateClient(candidate) {

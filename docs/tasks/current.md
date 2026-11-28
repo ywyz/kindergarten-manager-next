@@ -1,5 +1,29 @@
 # 当前任务
 
+## 2026-11-28 本机恢复、桌面图标与教师生成流程
+
+本轮从 11 月 26 日已发布预览所在分支的 `ee10463` 建立 `fix/desktop-feedback-20261128`。OpenCode 和 Command Code 均使用 DeepSeek V4.1 Flash、max。OpenCode 负责教师生成流程、设置界面及增量容器，Command Code 负责恢复、备份计划、WebDAV 版本链及快捷方式。Codex 使用教师授权的隔离副本和独立合成档案复验。[本轮核查记录](../bootstrap/desktop-feedback-20261128-review.md)
+
+- 核对 WebDAV 下载、口令校验、恢复前保护副本、安装及重开。教师原机在预览处结束检查，使用隔离目标验证实际替换。
+
+  11 月 28 日本机 11 月 26 日版可以下载、解密并预览由 11 月 24 日版创建的备份。此前同机失败事件为 `RESTORE_INSTALL_FAILED`。对应安装回执从 `preparing` 进入 `failed_keep_old`。使用教师授权的隔离副本复现时，恢复前保护副本在 `backup_validate._listening_checks` 拒绝了合法的 `listening_asset_batch_import` 与 `listening_asset_rotate` 回执。Command Code 需按实际写入端合同校验两种回执及其关联，保留非法归属拒绝和恢复前保护。复验应覆盖生产入口创建的回执、还原和重开。
+- 验证已有桌面快捷方式在应用内更新、覆盖安装后的图标，以及首次安装时创建的快捷方式。
+- 日计划、一对一倾听、周计划、游戏观察和课程审议的生成进度显示在编辑页右下方。第一次确认生成失败后，进度处提示并自动再试一次。第二次失败后显示失败原因与手动重试按钮。
+- 日计划使用「填写今日活动状况（生成一日活动反思）」入口，填写后在同一流程点击「生成一日活动反思」。打开「修改指定内容」即提供栏目下拉框和修改要求输入框。
+- 追加手动完整备份、增量备份及自动定时备份。完整备份可单独恢复，增量仅记录相对上个成功恢复点的变化。恢复指定版本时在隔离区校验所需基线和增量，重建后走现有预览、确认、保护当前档案及重开流程。现有 1 号格式完整包继续可用。验收覆盖定时与手动竞争、停用、错过执行时间、凭据不可用、失败重试、断链和加密。
+- 通过独立复验后更新规格与结果，提交并推送修复分支，从冻结源码生成新的 Windows 预览 EXE、签名安装程序及在线更新制品，上传 GitHub Release。
+
+源码已通过 829 项后端回归、542 项桌面回归和 65 个前端测试文件。教师原机故障已在授权副本上使用原备份完成恢复，桌面快捷方式已在原机刷新。[恢复、生成及备份复验](../bootstrap/desktop-feedback-20261128-review.md)
+
+### 本轮新增备份的实现分工
+
+OpenCode 负责前端及 `backend/app/local/backup_incremental.py` 的增量容器、合成测试。Command Code 负责 `backup_validate.py` 的回执兼容、桌面维护宿主、本机与 WebDAV 版本链、计划执行及 Windows 快捷方式。两个会话按以下接口对接。
+
+- 增量模块提供 `inspect_incremental(path)`（完整包返回 None，增量返回含 encrypted 的字典）、`read_parent(path, *, password)`（返回直接前序版本的安全文件名）、`create_incremental(service, parent_full, current_full, output, *, parent_name, password, cancel)`、`materialize_incremental(service, parent_full, delta, output, *, password, cancel)`。参数中的 full 是已生成或逐级重建的完整包。每一级按内部快照身份和内容摘要核对。重建输出可由现有完整包读取器校验。不得在加密包之外另存明文资产或口令作为链的依赖。
+- 原生 `start_backup`、`start_webdav_backup` 接受可选 `backup_mode`（`full` 或 `incremental`，缺省保持旧行为）。首次没有基线时创建完整点。选择恢复点后，宿主解析本地同目录或当前 WebDAV 备份集合中的依赖，并在原有口令／预览流程里完成校验。相同目录／端点的并发写入不能覆盖成功版本，失败的上传不得推进已成功位置。
+- 原生 `get_backup_schedule()` 及 `set_backup_schedule(payload)` 成功时返回 `{ok:true, schedule:{enabled, destination, local_time, interval_days, folder_display, encrypted, last_success, last_error}}`。教师选本地文件夹使用原生 `choose_backup_schedule_folder()`，成功返回 `{ok:true,folder_id,display_name}`。保存可带 `folder_id`、`password`、`explicit_plaintext`。地址、路径边界及凭据由宿主管理，页面只显示目标摘要。计划口令沿用 Windows 用户受保护存储，留空修改时保留已有选择。首次启用需要明确选择加密或明文。
+- 教师于北京时间 22:00 确认，应用打开时才执行定时备份，错过多个时段在下次打开补一次。首次自动备份创建完整点，以后默认每天增量。后续完整备份由教师手动触发。同一目的地手动创建的完整点可作为下一次增量的基线。界面提供增量运行的时间和间隔，不提供自动完整周期。验收覆盖跨七天与更久的补做、手动完整点之后的增量、两种目标。
+
 ## 2026-11-26 教师反馈修复与签名预览
 
 从 `dev/0.1` 的 `79d9fa2` 建立 `fix/desktop-feedback-20261126`。本轮由 OpenCode GLM-5.3 与 Command Code GLM-5.3 Flash 分工实现，Codex 用合成档案、任务、备份与服务端数据独立复验。OpenCode 达到本期用量上限后，用户指定原 Command Code 会话接手 WebDAV 和 Nextcloud 的剩余修复。通过后从本轮提交重新构建并签署 Windows 预览版，在 GitHub 发布安装程序、完整更新 ZIP、签名清单和校验和。

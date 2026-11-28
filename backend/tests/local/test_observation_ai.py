@@ -2046,7 +2046,7 @@ class TwoPhotoFailureClassificationTests(ObservationAiCase):
         self.assertEqual(row.reason, "reasoning_only")
         self.assertEqual(attempt, "reasoning_only")
         self.assertEqual(count, 0)
-        self.assertEqual(requests, 1)
+        self.assertEqual(requests, 2, "first definite failure is retried once")
         self.assertEqual(images, 2)
 
         status, row, count, requests, images, attempt = self._run_controlled(
@@ -2058,7 +2058,7 @@ class TwoPhotoFailureClassificationTests(ObservationAiCase):
         self.assertEqual(row.reason, "output_length")
         self.assertEqual(attempt, "output_length")
         self.assertEqual(count, 0)
-        self.assertEqual(requests, 1)
+        self.assertEqual(requests, 2)
         self.assertEqual(images, 2)
 
         invalid = json.dumps({"observation_goal": "只有一栏"}, ensure_ascii=False)
@@ -2071,5 +2071,5 @@ class TwoPhotoFailureClassificationTests(ObservationAiCase):
         self.assertEqual(row.reason, "candidate_contract_invalid")
         self.assertEqual(attempt, "candidate_contract_invalid")
         self.assertEqual(count, 0)
-        self.assertEqual(requests, 1)
+        self.assertEqual(requests, 2)
         self.assertEqual(images, 2)

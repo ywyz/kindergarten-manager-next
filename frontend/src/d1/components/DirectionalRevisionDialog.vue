@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { getSessionEpoch } from '../client'
+import AiInlineProgress, { type AiInlineItem } from '../ai-inline-progress.vue'
 import {
   applyDirectionalReplacement,
   buildDirectionalRevisionBody,
@@ -58,6 +59,11 @@ const pendingSubmit = ref<{
   body: DirectionalRevisionBody
 } | null>(null)
 const lastTaskId = ref('')
+const minimized = ref(false)
+const resumeWithoutReset = ref(false)
+const inlineDismissed = ref(false)
+const retryingInline = ref(false)
+const lastBody = ref<DirectionalRevisionBody | null>(null)
 let operationSeq = 0
 let pollTimer: ReturnType<typeof setTimeout> | null = null
 let unmounted = false
@@ -176,6 +182,87 @@ const adoptTargetLabel = computed(() =>
     : '候选待采用区（仍需正式采用）',
 )
 
+const inlineItems = computed<AiInlineItem[]>(() => {
+  const status = task.value?.status ?? (pendingSubmit.value ? 'pending' : '')
+  if (!status || inlineDismissed.value) return []
+  const actions: AiInlineItem['actions'] = []
+  if (status === 'succeeded' && candidate.value) {
+    actions.push({ key: 'view', label: '查看建议', kind: 'primary' })
+  } else if (status === 'failed') {
+    actions.push({
+      key: 'retry',
+      label: '手动重试',
+      kind: 'danger',
+      disabled: submitting.value || pendingSubmit.value !== null,
+    })
+  } else if (status === 'outcome_unknown') {
+    actions.push({ key: 'query', label: '核对任务' })
+  } else if (status === 'paused') {
+    actions.push({ key: 'view', label: '查看原因' })
+  }
+  return [
+    {
+      key: 'directional-revision',
+      title: `定向修改${fieldLabel.value ? ` · ${fieldLabel.value}` : ''}`,
+      phase: status,
+      status,
+      detail: selectionSummary.value,
+      summary:
+        status === 'retry_wait'
+          ? '本次未生成建议，正在用同一输入自动重试；请勿重复提交。'
+          : status === 'failed'
+            ? `失败原因：${directionalReasonLabel(task.value?.reason) || '生成未完成'}；原文字与输入已保留。`
+            : status === 'outcome_unknown'
+              ? '无法确认供应商是否已处理；不会自动重发，请先核对任务。'
+              : status === 'succeeded'
+                ? '修改建议已生成；可查看并决定是否采用。'
+                : '',
+      actions,
+      dismissible: ![
+        'pending',
+        'claimed',
+        'dispatching',
+        'retry_wait',
+      ].includes(status),
+    },
+  ]
+})
+
+function openInline(): void {
+  resumeWithoutReset.value = true
+  emit('update:open', true)
+}
+
+async function retryInline(): Promise<void> {
+  const body = lastBody.value
+  if (!body) {
+    openInline()
+    return
+  }
+  retryingInline.value = true
+  try {
+    await submitTask({
+      ...body,
+      request_id: newDirectionalRequestId(),
+    })
+  } finally {
+    retryingInline.value = false
+  }
+}
+
+async function onInlineAction(_key: string, action: string): Promise<void> {
+  if (action === 'retry') {
+    await retryInline()
+    return
+  }
+  if (action === 'query') {
+    openInline()
+    await queryTask()
+    return
+  }
+  if (action === 'view') openInline()
+}
+
 function stopPolling(): void {
   if (pollTimer !== null) {
     clearTimeout(pollTimer)
@@ -196,15 +283,30 @@ function reset(): void {
   submittedSnapshot.value = null
   pendingSubmit.value = null
   lastTaskId.value = ''
+  lastBody.value = null
+  minimized.value = false
+  resumeWithoutReset.value = false
+  inlineDismissed.value = false
+  retryingInline.value = false
 }
 
 watch(
   () => props.open,
   (open) => {
     if (open) {
+      if (resumeWithoutReset.value) {
+        resumeWithoutReset.value = false
+        minimized.value = false
+        return
+      }
+      if (minimized.value) {
+        minimized.value = false
+        return
+      }
       reset()
       return
     }
+    if (minimized.value) return
     operationSeq += 1
     stopPolling()
     submitting.value = false
@@ -260,13 +362,25 @@ async function submitTask(body: DirectionalRevisionBody): Promise<void> {
   pendingSubmit.value = null
   task.value = null
   candidate.value = null
+  lastBody.value = { ...body }
   try {
     const result = await createDirectionalRevision(body)
-    if (seq !== operationSeq || !props.open) return
+    if (
+      seq !== operationSeq
+      || (!props.open && !minimized.value && !retryingInline.value)
+    ) return
     lastTaskId.value = result.id
+    inlineDismissed.value = false
     handleTask(result, seq)
+    // Accepted work continues in the page-level inline card; the input modal
+    // never stays open as a generation progress window.
+    minimized.value = true
+    emit('update:open', false)
   } catch (error) {
-    if (seq !== operationSeq || !props.open) return
+    if (
+      seq !== operationSeq
+      || (!props.open && !minimized.value && !retryingInline.value)
+    ) return
     if (
       directionalIsIndeterminate(error) ||
       error instanceof DirectionalResponseError
@@ -321,9 +435,13 @@ function handleTask(result: DirectionalTask, seq: number): void {
   }`
 }
 
+function pollerVisible(): boolean {
+  return props.open || minimized.value || retryingInline.value
+}
+
 function schedulePoll(taskId: string, seq: number): void {
   stopPolling()
-  if (seq !== operationSeq || !props.open) return
+  if (seq !== operationSeq || !pollerVisible()) return
   pollTimer = setTimeout(() => {
     pollTimer = null
     void pollTask(taskId, seq)
@@ -331,11 +449,11 @@ function schedulePoll(taskId: string, seq: number): void {
 }
 
 async function pollTask(taskId: string, seq: number): Promise<void> {
-  if (seq !== operationSeq || !props.open) return
+  if (seq !== operationSeq || !pollerVisible()) return
   polling.value = true
   try {
     const next = await getDirectionalRevision(taskId)
-    if (seq !== operationSeq || !props.open) return
+    if (seq !== operationSeq || !pollerVisible()) return
     handleTask(next, seq)
   } catch (error) {
     if (seq !== operationSeq) return
@@ -374,6 +492,11 @@ function startOver(): void {
   submittedSnapshot.value = null
   pendingSubmit.value = null
   lastTaskId.value = ''
+  lastBody.value = null
+  minimized.value = false
+  resumeWithoutReset.value = false
+  inlineDismissed.value = false
+  retryingInline.value = false
 }
 
 function close(): void {
@@ -477,6 +600,11 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
+  <AiInlineProgress
+    :items="inlineItems"
+    @action="onInlineAction"
+    @close="inlineDismissed = true"
+  />
   <el-dialog
     :model-value="props.open"
     title="定向修改"

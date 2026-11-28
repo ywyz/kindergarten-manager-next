@@ -49,6 +49,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from app.local import backup_format
+from app.local import backup_incremental
 from webdav_credentials import WebdavEndpoint
 
 DAV_NS = "DAV:"
@@ -575,7 +576,7 @@ class WebdavClient:
     # -- upload ----------------------------------------------------------
     @staticmethod
     def _peek_local_header(package: Path) -> backup_format.BackupHeader:
-        """Parse the standard Format 1 header without trusting an extension."""
+        """Parse one full Format 1 header without trusting an extension."""
         try:
             size = package.stat().st_size
             with package.open("rb") as handle:
@@ -588,6 +589,41 @@ class WebdavClient:
             raise WebdavError(
                 "WEBDAV_LOCAL_PACKAGE_INVALID", "本地备份文件格式不正确"
             ) from exc
+
+    @classmethod
+    def _package_mode(cls, package: Path) -> int:
+        """Return the fixed mode for either legal container type.
+
+        A backup series contains full Format 1 packages *and* incremental
+        containers, so the format pre-check must accept both.  Each is parsed
+        by its own strict reader (magic, version, length, header digest); an
+        unknown or malformed file is still refused with the same code.  The
+        return value is the format mode (plaintext or password) so the caller
+        can apply the same upload rules to both kinds.
+        """
+        try:
+            with package.open("rb") as handle:
+                head = handle.read(8)
+        except OSError as exc:
+            raise WebdavError(
+                "WEBDAV_LOCAL_PACKAGE_MISSING", "本地备份文件不可读取"
+            ) from exc
+        if head == backup_incremental._MAGIC:  # noqa: SLF001 - fixed container magic
+            try:
+                info = backup_incremental.inspect_incremental(package)
+            except Exception as exc:  # noqa: BLE001 - container boundary
+                raise WebdavError(
+                    "WEBDAV_LOCAL_PACKAGE_INVALID", "本地备份文件格式不正确"
+                ) from exc
+            if not isinstance(info, dict) or not isinstance(
+                info.get("mode"), int
+            ):
+                raise WebdavError(
+                    "WEBDAV_LOCAL_PACKAGE_INVALID", "本地备份文件格式不正确"
+                )
+            return int(info["mode"])
+        header = cls._peek_local_header(package)
+        return int(header.mode)
 
     def upload(
         self,
@@ -604,8 +640,8 @@ class WebdavClient:
         size = package.stat().st_size
         if size <= 0 or size > self.max_package_bytes:
             raise WebdavError("WEBDAV_SIZE_LIMIT", "备份文件大小超出 WebDAV 上传上限")
-        header = self._peek_local_header(package)
-        if header.mode not in (
+        mode = self._package_mode(package)
+        if mode not in (
             backup_format.MODE_PASSWORD,
             backup_format.MODE_PLAINTEXT,
         ):
@@ -950,10 +986,13 @@ class WebdavClient:
             sink = None
             if declared_size is not None and total != declared_size:
                 raise WebdavError("WEBDAV_TRANSFER_INCOMPLETE", "远端备份下载不完整")
-            if total < backup_format.HEADER_LEN:
+            if total < min(backup_format.HEADER_LEN, 8):
                 raise WebdavError("WEBDAV_TRANSFER_INCOMPLETE", "远端备份不完整")
-            header = self._peek_local_header(target)
-            if header.mode not in (
+            # A remote version may be a full package or an incremental layer:
+            # both are legitimate restore sources, and each is parsed by its
+            # own strict reader.  Anything else stays refused.
+            mode = self._package_mode(target)
+            if mode not in (
                 backup_format.MODE_PASSWORD,
                 backup_format.MODE_PLAINTEXT,
             ):
@@ -965,7 +1004,7 @@ class WebdavClient:
                 name=name,
                 size=total,
                 sha256=hasher.hexdigest(),
-                encrypted=header.mode == backup_format.MODE_PASSWORD,
+                encrypted=mode == backup_format.MODE_PASSWORD,
             )
         except WebdavError:
             if sink is not None:

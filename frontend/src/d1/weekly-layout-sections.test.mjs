@@ -1157,7 +1157,7 @@ async function main() {
     assert.ok(byD1(mountEl, 'weekly-focus-materials'), 'material preparation lives in the focus frame')
     byD1(mountEl, 'weekly-ai-materials').props.onClick({})
     await settle()
-    assert.equal(harness.window.__d1WeeklyEditor.activeSection(), 'ai')
+    assert.equal(harness.window.__d1WeeklyEditor.activeSection(), 'focus', 'generation keeps the current section')
     harness.unmount()
     app.unmount()
     await settle()
@@ -1265,9 +1265,8 @@ async function main() {
     assert.equal(byD1(mountEl, 'weekly-ai-game-collective_1').props.disabled, false)
     byD1(mountEl, 'weekly-ai-game-collective_1').props.onClick({})
     await settle()
-    assert.equal(harness.window.__d1WeeklyEditor.activeSection(), 'ai')
-    assert.notEqual(pane.style.display, 'none')
-    assert.equal(nodeText(byD1(mountEl, 'weekly-ai-stub')), '任务已受理')
+    assert.equal(harness.window.__d1WeeklyEditor.activeSection(), 'collective_1', 'generation keeps the current frame')
+    assert.equal(pane.style.display, 'none', 'the AI task pane does not pop over the page')
     assert.deepEqual(panelCalls, [{ kind: 'games', fields: ['collective_1'] }])
 
     // The overview column action starts all four week-level columns; the task
@@ -1277,8 +1276,8 @@ async function main() {
     assert.equal(pane.style.display, 'none')
     byD1(mountEl, 'weekly-ai-columns').props.onClick({ currentTarget: byD1(mountEl, 'weekly-ai-columns') })
     await settle()
-    assert.equal(harness.window.__d1WeeklyEditor.activeSection(), 'ai')
-    assert.equal(nodeText(byD1(mountEl, 'weekly-ai-stub')), '生成前保存失败：合成原因')
+    assert.equal(harness.window.__d1WeeklyEditor.activeSection(), 'overview', 'the overview stays current')
+    assert.equal(pane.style.display, 'none')
     assert.deepEqual(panelCalls.at(-1), {
       kind: 'columns',
       fields: ['key_week_focus', 'environment_setup', 'habit_culture', 'home_cooperation'],
@@ -1294,7 +1293,7 @@ async function main() {
     }
     byD1(mountEl, 'weekly-ai-column-environment_setup').props.onClick({})
     await settle()
-    assert.equal(harness.window.__d1WeeklyEditor.activeSection(), 'ai')
+    assert.equal(harness.window.__d1WeeklyEditor.activeSection(), 'columns')
     assert.deepEqual(panelCalls.at(-1), { kind: 'columns', fields: ['environment_setup'] })
 
     // Materials stay with the focus area.
@@ -1303,8 +1302,7 @@ async function main() {
     assert.ok(byD1(mountEl, 'weekly-focus-materials'))
     byD1(mountEl, 'weekly-ai-materials').props.onClick({ currentTarget: byD1(mountEl, 'weekly-ai-materials') })
     await settle()
-    assert.equal(harness.window.__d1WeeklyEditor.activeSection(), 'ai')
-    assert.equal(nodeText(byD1(mountEl, 'weekly-ai-stub')), '尚无已采用材料候选')
+    assert.equal(harness.window.__d1WeeklyEditor.activeSection(), 'focus', 'the material area stays current')
     assert.deepEqual(panelCalls.at(-1), { kind: 'materials', fields: [] })
 
     // The existing focus-needed redirect still wins when the panel asks for it.

@@ -368,6 +368,9 @@ vm.runInNewContext(js, {
       return { newRequestId: () => `request-${++uuid}` }
     }
     if (spec === '../ai-progress') return realProgress
+    if (spec === '../ai-inline-progress.vue') {
+      return { __esModule: true, default: { props: ['items'], setup: () => () => null } }
+    }
     if (spec === '../directional-revision') return realDirectional
     if (
       spec === './DirectionalRevisionDialog.vue' ||

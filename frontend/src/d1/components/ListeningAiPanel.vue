@@ -22,6 +22,7 @@ import {
   readListeningGroupNotesCandidate,
   readListeningGroupNotesPreview,
   readListeningProvenance,
+  retryListeningAITask,
   taskIsLive,
   type ListeningProvenanceFlag,
   type ListeningAIAdoptionExpectation,
@@ -42,10 +43,12 @@ import {
 } from '../listening'
 import {
   acceptedProgress,
+  progressElapsedSeconds,
   progressMatchesTask,
   progressPhaseLabel,
   type AiProgressView,
 } from '../ai-progress'
+import AiInlineProgress, { type AiInlineItem } from '../ai-inline-progress.vue'
 import DirectionalRevisionDialog from './DirectionalRevisionDialog.vue'
 import DirectionalRevisionTrigger from './DirectionalRevisionTrigger.vue'
 import {
@@ -113,6 +116,10 @@ const error = ref('')
 const activeTaskId = ref('')
 const progressById = ref<Record<string, AiProgressView>>({})
 const progressLoading = ref<Record<string, boolean>>({})
+const inlineTaskIds = ref<Record<string, boolean>>({})
+const inlineDismissed = ref<Record<string, boolean>>({})
+const rootEl = ref<HTMLElement | null>(null)
+const retryBusy = ref<Record<string, boolean>>({})
 const candidate = ref<ListeningAICandidateEnvelope | null>(null)
 const candidateDomain = ref<ListeningDomain>('health')
 const preview = ref<ListeningAIAdoptionPreview | null>(null)
@@ -362,8 +369,139 @@ function progressForTask(task: ListeningAITask): AiProgressView | null {
     : null
 }
 
-function progressReasoningFor(task: ListeningAITask): string {
-  return progressForTask(task)?.reasoning?.trim() ?? ''
+function inlineTitleFor(task: ListeningAITask): string {
+  return `${DOMAIN_LABELS[task.listening_domain] ?? task.listening_domain} · ${taskTypeLabel(task.task_type)}`
+}
+
+function inlineActionsFor(task: ListeningAITask): AiInlineItem['actions'] {
+  const actions: NonNullable<AiInlineItem['actions']> = []
+  if (
+    task.status === 'failed'
+    && task.allowed_actions?.includes('retry')
+    && !!task.execution?.id
+  ) {
+    actions.push({
+      key: 'retry',
+      label: task.retry_requires_ack ? '确认可能重复计费并重试' : '手动重试',
+      kind: 'danger',
+      disabled: !!retryBusy.value[task.task_id],
+    })
+  }
+  if (task.status === 'succeeded' && task.candidate_id) {
+    actions.push({ key: 'reveal', label: '查看候选', kind: 'primary' })
+  }
+  return actions
+}
+
+function inlineSummaryFor(task: ListeningAITask): string {
+  if (task.status === 'retry_wait') {
+    return '本次未生成候选，正在用同一输入自动重试；请勿重复提交。'
+  }
+  if (task.status === 'failed') {
+    return '当前记录、照片与已保存内容已保留；手动重试会发起新的请求。'
+  }
+  if (task.status === 'outcome_unknown') {
+    return '无法确认供应商是否已处理；不会自动重发，请核对任务回执。'
+  }
+  if (task.status === 'succeeded') {
+    return '候选已生成，请在 AI 面板中核对目标后采用。'
+  }
+  return ''
+}
+
+const inlineTasks = computed(() =>
+  tasks.value
+    .filter((task) => taskIsLive(task) || inlineTaskIds.value[task.task_id])
+    .filter((task) => !inlineDismissed.value[task.task_id])
+    .slice(0, 3),
+)
+
+const inlineItems = computed<AiInlineItem[]>(() => {
+  const items: AiInlineItem[] = inlineTasks.value.map((task) => {
+    const progress = progressForTask(task)
+    return {
+      key: task.task_id,
+      title: inlineTitleFor(task),
+      phase: progress?.phase ?? task.status,
+      status: task.status,
+      detail: task.listening_group_id ? `小组 ${task.listening_group_id}` : '',
+      summary: inlineSummaryFor(task),
+      elapsedSeconds: progress ? progressElapsedSeconds(progress) : undefined,
+      attemptNo: task.execution?.attempt_no ?? null,
+      actions: inlineActionsFor(task),
+      dismissible: !taskIsLive(task),
+    }
+  })
+  if (batchJobs.value.length > 0) {
+    const stopped = !batchRunning.value && /已停止/.test(batchMessage.value)
+    items.unshift({
+      key: 'listening-batch',
+      title: batchMessage.value.startsWith('AI 生成全部（整册五领域）')
+        ? 'AI 生成全部 · 整册五领域'
+        : `AI 生成全部 · ${DOMAIN_LABELS[props.domain] ?? props.domain}领域`,
+      phase: stopped ? 'cancelled' : batchRunning.value ? 'generating' : 'completed',
+      status: stopped
+        ? 'cancelled'
+        : batchRunning.value
+          ? 'dispatching'
+          : batchResults.value.some((item) =>
+              ['failed', 'outcome_unknown'].includes(item.status),
+            )
+            ? 'failed'
+            : 'succeeded',
+      detail: `${batchDone.value} / ${batchJobs.value.length} 项已结束`,
+      summary: `${batchMessage.value || '按顺序发送；每项完成后继续下一项。'} 已完成项和候选保留，可逐项审核。`,
+      dismissible: !batchRunning.value,
+    })
+  }
+  return items
+})
+
+function dismissInline(taskId: string): void {
+  inlineDismissed.value = { ...inlineDismissed.value, [taskId]: true }
+}
+
+/** Insert/update the real task returned by the batch path in the page card. */
+function seedInlineTask(task: ListeningAITask): void {
+  tasks.value = [task, ...tasks.value.filter((row) => row.task_id !== task.task_id)]
+  inlineTaskIds.value = { ...inlineTaskIds.value, [task.task_id]: true }
+  inlineDismissed.value = { ...inlineDismissed.value, [task.task_id]: false }
+}
+
+function revealCandidatePanel(): void {
+  rootEl.value?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+}
+
+async function retryInlineTask(task: ListeningAITask): Promise<void> {
+  if (retryBusy.value[task.task_id]) return
+  retryBusy.value = { ...retryBusy.value, [task.task_id]: true }
+  try {
+    const next = await retryListeningAITask({
+      recordId: props.recordId,
+      taskId: task.task_id,
+      expectedExecutionId: task.execution?.id ?? null,
+      ackDuplicateCost: task.retry_requires_ack === true,
+    })
+    tasks.value = [next, ...tasks.value.filter((row) => row.task_id !== next.task_id)]
+    activeTaskId.value = next.task_id
+    inlineTaskIds.value = { ...inlineTaskIds.value, [next.task_id]: true }
+    inlineDismissed.value = { ...inlineDismissed.value, [next.task_id]: false }
+    schedulePoll()
+  } catch (exc) {
+    error.value = exc instanceof Error ? exc.message : String(exc)
+  } finally {
+    retryBusy.value = { ...retryBusy.value, [task.task_id]: false }
+  }
+}
+
+async function onInlineAction(taskId: string, action: string): Promise<void> {
+  const task = tasks.value.find((item) => item.task_id === taskId)
+  if (!task) return
+  if (action === 'retry') {
+    await retryInlineTask(task)
+    return
+  }
+  if (action === 'reveal') revealCandidatePanel()
 }
 
 async function loadProgress(task: ListeningAITask): Promise<void> {
@@ -496,6 +634,8 @@ function reset(): void {
   clearTransient()
   pendingCreate.value = null
   tasks.value = []
+  inlineTaskIds.value = {}
+  inlineDismissed.value = {}
   selectedGroup.value =
     props.groups.find((group) => group.position === 0)?.group_id ||
     props.groups[0]?.group_id ||
@@ -514,6 +654,8 @@ async function loadTasks(): Promise<void> {
     const live = result.items.find(taskIsLive)
     if (live) {
       activeTaskId.value = live.task_id
+      inlineTaskIds.value = { ...inlineTaskIds.value, [live.task_id]: true }
+      inlineDismissed.value = { ...inlineDismissed.value, [live.task_id]: false }
       schedulePoll()
     } else if (
       !activeTaskId.value &&
@@ -550,7 +692,10 @@ async function pollTask(): Promise<void> {
     const task = await getListeningAITask(props.recordId, taskId)
     if (epoch !== generation) return
     tasks.value = [task, ...tasks.value.filter((row) => row.task_id !== task.task_id)]
+    inlineTaskIds.value = { ...inlineTaskIds.value, [task.task_id]: true }
+    inlineDismissed.value = { ...inlineDismissed.value, [task.task_id]: false }
     if (taskIsLive(task)) {
+      void loadProgress(task)
       schedulePoll()
       return
     }
@@ -731,6 +876,8 @@ async function startTask(taskType: ListeningAITaskType): Promise<void> {
     pendingCreate.value = null
     updateDraft()
     activeTaskId.value = result.task_id
+    inlineTaskIds.value = { ...inlineTaskIds.value, [result.task_id]: true }
+    inlineDismissed.value = { ...inlineDismissed.value, [result.task_id]: false }
     await loadTasks()
     if (epoch !== generation) return
     schedulePoll()
@@ -1678,7 +1825,7 @@ function buildBatchJobs(scope: 'record' | 'domain'): ListeningAiBatchJob[] {
 const batchDone = computed(
   () =>
     batchResults.value.filter((item) =>
-      ['succeeded', 'failed', 'outcome_unknown', 'cancelled'].includes(
+      ['succeeded', 'failed', 'outcome_unknown', 'paused', 'cancelled'].includes(
         item.status,
       ),
     ).length,
@@ -1756,6 +1903,18 @@ async function runBatchNext(): Promise<void> {
     ]
     batchWaitingTaskId.value = result.task_id
     activeTaskId.value = result.task_id
+    const seeded: ListeningAITask = {
+      task_id: result.task_id,
+      task_type: job.taskType,
+      status: 'pending',
+      source_kind: 'one_to_one_listening',
+      listening_record_id: props.recordId,
+      listening_domain: job.domain,
+      listening_group_id: job.groupId,
+      allowed_actions: ['cancel'],
+    }
+    seedInlineTask(seeded)
+    void loadProgress(seeded)
     batchMessage.value = `AI 生成全部：已受理 ${batchJobLabel(job)}，等待任务完成。`
     scheduleBatchPoll()
   } catch (exc) {
@@ -1816,7 +1975,9 @@ async function pollBatchTask(): Promise<void> {
         item.taskId === taskId ? { ...item, status: task.status } : item,
       )
     }
+    seedInlineTask(task)
     if (taskIsLive(task)) {
+      void loadProgress(task)
       batchMessage.value = `AI 生成全部：${taskTypeLabel(task.task_type)}${statusLabel(
         task.status,
       )}，等待完成。`
@@ -1911,7 +2072,13 @@ defineExpose({
 </script>
 
 <template>
+  <AiInlineProgress
+    :items="inlineItems"
+    @action="onInlineAction"
+    @close="dismissInline"
+  />
   <el-card
+    ref="rootEl"
     shadow="never"
     class="ai-panel"
     data-d1="listening-ai-panel"
@@ -2056,11 +2223,6 @@ defineExpose({
       >
         {{ progressPhaseLabel(progressForTask(activeTask)?.phase ?? '') }}
       </span>
-      <pre
-        v-if="progressReasoningFor(activeTask)"
-        class="progress-reasoning"
-        data-d1="listening-ai-progress-reasoning"
-      >{{ progressReasoningFor(activeTask) }}</pre>
     </div>
 
     <div v-if="candidateLoading" class="muted">正在读取候选…</div>

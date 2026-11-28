@@ -147,7 +147,21 @@ OP_CANCEL = "ai_task_cancel"
 OP_RESUME = "ai_task_resume"
 OP_RETRY = "ai_task_retry"
 
-MAX_ATTEMPTS = 3
+MAX_ATTEMPTS = 2
+
+# A complete provider response that failed strict candidate validation is a
+# definite, retryable generation failure: the teacher explicitly asked for one
+# automatic retry. Unknown/sent-without-complete-response failures stay out of
+# this set and are never re-sent automatically.
+_CONFIRMED_RETRYABLE_REASONS = frozenset(
+    {
+        "candidate_contract_invalid",
+        "split_source_mismatch",
+        "output_invalid",
+        "reasoning_only",
+        "output_length",
+    }
+)
 DEFAULT_LIST_LIMIT = 20
 MAX_LIST_LIMIT = 100
 
@@ -3430,7 +3444,15 @@ def finalize_failure(
     if kind == ai_transport.NOT_SENT and result.get("transient_not_sent"):
         if claim.attempt_no < MAX_ATTEMPTS:
             delay = wait_seconds[min(claim.attempt_no - 1, len(wait_seconds) - 1)]
-            return _retry_wait(session, claim, result, now, delay)
+            return _retry_wait(
+                session,
+                claim,
+                result,
+                now,
+                delay,
+                certainty=CERTAINTY_NOT_SENT,
+                reason="connection_unavailable",
+            )
         return _end_failed(session, claim, result, now, reason="connection_unavailable", certainty=CERTAINTY_NOT_SENT)
 
     if kind == ai_transport.AUTH:
@@ -3455,8 +3477,32 @@ def finalize_failure(
         return _end_failed(session, claim, result, now, reason="endpoint_blocked", certainty=CERTAINTY_NOT_SENT)
     if kind == ai_transport.OUTPUT_INVALID:
         # A complete, successfully received but invalid model output *is* a
-        # definite response.
-        return _end_failed(session, claim, result, now, reason=reason or "output_invalid", certainty=CERTAINTY_RESPONSE)
+        # definite response. Strict candidate/contract failures are safely
+        # retryable once with the same frozen input; the retry keeps the real
+        # response_received certainty, never a fabricated not_sent claim.
+        failure_reason = reason or "output_invalid"
+        if (
+            failure_reason in _CONFIRMED_RETRYABLE_REASONS
+            and claim.attempt_no < MAX_ATTEMPTS
+        ):
+            delay = wait_seconds[min(claim.attempt_no - 1, len(wait_seconds) - 1)]
+            return _retry_wait(
+                session,
+                claim,
+                result,
+                now,
+                delay,
+                certainty=CERTAINTY_RESPONSE,
+                reason=failure_reason,
+            )
+        return _end_failed(
+            session,
+            claim,
+            result,
+            now,
+            reason=failure_reason,
+            certainty=CERTAINTY_RESPONSE,
+        )
     if kind == ai_transport.NOT_SENT:
         return _end_failed(session, claim, result, now, reason=reason or "connection_unavailable", certainty=CERTAINTY_NOT_SENT)
     return _end_unknown(session, claim, result, now, reason=reason or "provider_error")
@@ -3541,7 +3587,16 @@ def _end_failed(session, claim, result, now, *, reason, certainty) -> bool:
         raise
 
 
-def _retry_wait(session, claim, result, now, delay) -> bool:
+def _retry_wait(
+    session,
+    claim,
+    result,
+    now,
+    delay,
+    *,
+    certainty: str = CERTAINTY_NOT_SENT,
+    reason: str | None = None,
+) -> bool:
     begin_immediate(session)
     try:
         attempt, execution, task = _context(session, claim)
@@ -3550,12 +3605,14 @@ def _retry_wait(session, claim, result, now, delay) -> bool:
             return False
         _finish_attempt(attempt, "retry_wait", result, now)
         next_at = now + timedelta(seconds=delay)
-        meta = _meta(CERTAINTY_NOT_SENT, next_attempt_at=next_at)
+        meta = _meta(certainty, next_attempt_at=next_at)
         execution.state = "retry_wait"
         execution.runtime_meta_json = meta
         execution.ended_at = None
         task.status = "retry_wait"
-        task.reason = None
+        # Keep the definite failure reason for the yellow first-failure card;
+        # the second failure replaces it with the final failed state.
+        task.reason = reason
         task.runtime_meta_json = meta
         task.updated_at = now
         session.commit()

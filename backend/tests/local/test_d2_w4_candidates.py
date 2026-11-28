@@ -295,15 +295,87 @@ class SplitHeadingRegressionTests(W4Case):
                 outcome = dict(result, sent=True, http_status=200, returned_model="synthetic-model", usage={"completion_tokens": 123})
                 finalize = ai_task_service.finalize_success if result["kind"] == "success" else ai_task_service.finalize_failure
                 self.assertTrue(finalize(self.session, claim, outcome, utc_now()))
-                row = query_rows(self.db, "SELECT status, reason FROM local_ai_tasks WHERE id=?", (task["id"],))[0]
-                self.assertEqual(row, {"status": "failed", "reason": expected})
+                row = query_rows(
+                    self.db,
+                    "SELECT status, reason, runtime_meta_json FROM local_ai_tasks WHERE id=?",
+                    (task["id"],),
+                )[0]
+                self.assertEqual(row["status"], "retry_wait", "the first definite failure is retried once")
+                self.assertEqual(row["reason"], expected)
+                self.assertEqual(
+                    json.loads(row["runtime_meta_json"])["processing_certainty"],
+                    "response_received",
+                )
                 attempts = query_rows(self.db, "SELECT evidence_code, returned_model, usage_json FROM local_ai_attempts WHERE execution_id=?", (claim.execution_id,))
                 self.assertEqual(len(attempts), 1)
                 self.assertEqual(attempts[0]["evidence_code"], expected)
                 self.assertEqual(attempts[0]["returned_model"], "synthetic-model")
                 self.assertEqual(json.loads(attempts[0]["usage_json"]), {"completion_tokens": 123})
                 self.assertEqual(query_scalar(self.db, "SELECT count(*) FROM local_ai_candidates WHERE task_id=?", (task["id"],)), 0)
-                self.assertIsNone(ai_task_service.claim_next(self.runtime, now=utc_now(), started_ticks=1))
+
+                # Make the single bounded retry due, then let the platform
+                # claim the same task for its second (terminal) attempt.
+                meta = json.loads(row["runtime_meta_json"])
+                meta["next_attempt_at"] = utc_now().isoformat()
+                execute_sql(
+                    self.db,
+                    "UPDATE local_ai_tasks SET runtime_meta_json=? WHERE id=?",
+                    (json.dumps(meta), task["id"]),
+                )
+                second_claim = ai_task_service.claim_next(
+                    self.runtime, now=utc_now(), started_ticks=1
+                )
+                self.assertIsNotNone(second_claim)
+                self.assertEqual(second_claim.task_id, task["id"])
+                self.assertEqual(second_claim.attempt_no, 2)
+                self.assertTrue(
+                    ai_task_service.commit_dispatch_mark(
+                        self.session, second_claim, utc_now()
+                    )
+                )
+                self.assertTrue(
+                    finalize(self.session, second_claim, outcome, utc_now())
+                )
+                row = query_rows(
+                    self.db,
+                    "SELECT status, reason, runtime_meta_json FROM local_ai_tasks WHERE id=?",
+                    (task["id"],),
+                )[0]
+                self.assertEqual(
+                    (row["status"], row["reason"]),
+                    ("failed", expected),
+                )
+                self.assertEqual(
+                    json.loads(row["runtime_meta_json"])["processing_certainty"],
+                    "response_received",
+                )
+                attempts = query_rows(
+                    self.db,
+                    "SELECT evidence_code, returned_model, usage_json FROM local_ai_attempts WHERE execution_id=? ORDER BY attempt_no",
+                    (second_claim.execution_id,),
+                )
+                self.assertEqual(len(attempts), 2, "the same reason is retried exactly once")
+                for attempt in attempts:
+                    self.assertEqual(attempt["evidence_code"], expected)
+                    self.assertEqual(attempt["returned_model"], "synthetic-model")
+                    self.assertEqual(
+                        json.loads(attempt["usage_json"]),
+                        {"completion_tokens": 123},
+                    )
+                self.assertEqual(
+                    query_scalar(
+                        self.db,
+                        "SELECT count(*) FROM local_ai_candidates WHERE task_id=?",
+                        (task["id"],),
+                    ),
+                    0,
+                )
+                self.assertIsNone(
+                    ai_task_service.claim_next(
+                        self.runtime, now=utc_now(), started_ticks=1
+                    ),
+                    "no automatic third attempt is claimable",
+                )
         self.assertEqual(self.plan_content(self.plan["id"])["raw_lesson_plan"], self.raw)
 
 

@@ -1069,7 +1069,7 @@ const AI_REASON_LABELS: Record<string, string> = {
   auth_rejected: '供应商拒绝鉴权：请核对地址、模型与密钥',
   rate_limited: '供应商限流：请稍后再试',
   provider_error: '供应商返回错误',
-  output_invalid: '供应商输出不符合约定结构：本次不会自动纠错重发',
+  output_invalid: '供应商输出不符合约定结构：首次已自动重试一次，仍失败后可手动重试',
   endpoint_blocked: '地址未通过安全校验，已拒绝连接',
   tls_invalid: 'TLS 证书校验失败，已终止本次请求',
   connection_unavailable: '无法连接供应商：请检查网络与地址',

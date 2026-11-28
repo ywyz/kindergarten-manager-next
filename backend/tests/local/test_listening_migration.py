@@ -418,3 +418,177 @@ def test_database_validation_checks_listening_rows(tmp_path) -> None:
         assert caught.value.code == "BACKUP_DB_LOGICAL_INVALID"
     finally:
         runtime.dispose()
+
+
+def test_batch_and_rotation_receipts_validate_and_keep_rejecting_forgeries(
+    tmp_path,
+) -> None:
+    """2026-11-28 regression: the real batch/rotate write entries must validate.
+
+    The protection capture of the teacher's current archive refused these two
+    legitimate receipts, which surfaced as a failed restore.  The write entries
+    are the production ones (``import_batch_photos`` / ``rotate_group_photo``);
+    every forged variant below must still be refused.
+    """
+    import json
+
+    from app.local import backup_validate, listening_batch_assets
+    from app.local import listening_assets
+    from tests.local.listening_fixture_support import jpeg_bytes
+
+    runtime = _runtime(tmp_path)
+    try:
+        profile_id, term_id = _initials(runtime)
+        session = runtime.session()
+        try:
+            record_id = listening_service.create_record(
+                session,
+                profile_id=profile_id,
+                request_id=__import__("uuid").uuid4(),
+                term_id=term_id,
+                child_name="批量幼儿",
+            )["record_id"]
+        finally:
+            session.close()
+        session = runtime.session()
+        try:
+            record = listening_service.read_record(
+                session, profile_id=profile_id, record_id=record_id
+            )
+            groups = record["domains"][0]["groups"]
+            batched = listening_batch_assets.import_batch_photos(
+                session,
+                runtime,
+                profile_id=profile_id,
+                record_id=record_id,
+                request_id=str(__import__("uuid").uuid4()),
+                expected_revision=record["revision"],
+                assignments=[
+                    {
+                        "index": 0,
+                        "domain": "health",
+                        "group_id": groups[0]["group_id"],
+                        "display_name": "a.jpg",
+                    },
+                    {
+                        "index": 1,
+                        "domain": "health",
+                        "group_id": groups[1]["group_id"],
+                        "display_name": "b.jpg",
+                    },
+                ],
+                files={0: jpeg_bytes(), 1: jpeg_bytes((30, 90, 60))},
+            )
+            rotated = listening_assets.rotate_group_photo(
+                session,
+                profile_id=profile_id,
+                record_id=record_id,
+                domain="health",
+                group_id=groups[0]["group_id"],
+                request_id=str(__import__("uuid").uuid4()),
+                expected_revision=batched["revision"],
+                rotation_quarters=1,
+            )
+            # A second rotation after the first receipt: the earlier receipt
+            # legitimately records a stale quarter-turn and must still pass.
+            listening_assets.rotate_group_photo(
+                session,
+                profile_id=profile_id,
+                record_id=record_id,
+                domain="health",
+                group_id=groups[0]["group_id"],
+                request_id=str(__import__("uuid").uuid4()),
+                expected_revision=rotated["revision"],
+                rotation_quarters=2,
+            )
+        finally:
+            session.close()
+
+        scratch = tmp_path / "schema"
+        scratch.mkdir()
+        copy_path = tmp_path / "batch-copy.db"
+
+        def _copy_database() -> None:
+            source = sqlite3.connect(str(runtime.db_path))
+            target = sqlite3.connect(str(copy_path))
+            try:
+                source.backup(target)
+            finally:
+                target.close()
+                source.close()
+
+        _copy_database()
+        backup_validate.validate_database(
+            copy_path,
+            migrate_old=False,
+            require_current=True,
+            scratch_dir=scratch,
+        )
+
+        def _tamper(kind: str, mutate) -> None:
+            connection = sqlite3.connect(str(copy_path))
+            try:
+                request_id, raw = connection.execute(
+                    "SELECT request_id, result_json "
+                    "FROM local_listening_operations "
+                    "WHERE operation_kind = ? ORDER BY created_at LIMIT 1",
+                    (kind,),
+                ).fetchone()
+                payload = json.loads(raw)
+                mutate(payload)
+                connection.execute(
+                    "UPDATE local_listening_operations SET result_json = ? "
+                    "WHERE request_id = ?",
+                    (json.dumps(payload, ensure_ascii=False), request_id),
+                )
+                connection.commit()
+            finally:
+                connection.close()
+
+        def _refused() -> None:
+            with pytest.raises(backup_validate.BackupValidationError) as caught:
+                backup_validate.validate_database(
+                    copy_path,
+                    migrate_old=False,
+                    require_current=True,
+                    scratch_dir=scratch,
+                )
+            assert caught.value.code == "BACKUP_DB_LOGICAL_INVALID"
+
+        # A batch item that borrows a non-existent asset.
+        _tamper(
+            "listening_asset_batch_import",
+            lambda payload: payload["items"][0].__setitem__(
+                "asset_id", "no-such-asset"
+            ),
+        )
+        _refused()
+        _copy_database()
+
+        # A batch that claims it replaced an occupied slot (the write path
+        # never does: existing photos are never replaced by a batch).
+        _tamper(
+            "listening_asset_batch_import",
+            lambda payload: payload["items"][1].__setitem__(
+                "old_asset_id", payload["items"][0]["asset_id"]
+            ),
+        )
+        _refused()
+        _copy_database()
+
+        # A rotation that names a group of another record/domain.
+        _tamper(
+            "listening_asset_rotate",
+            lambda payload: payload.__setitem__("group_id", "no-such-group"),
+        )
+        _refused()
+        _copy_database()
+
+        # A rotation receipt with an illegal quarter-turn count.
+        _tamper(
+            "listening_asset_rotate",
+            lambda payload: payload.__setitem__("rotation_quarters", 7),
+        )
+        _refused()
+    finally:
+        runtime.dispose()

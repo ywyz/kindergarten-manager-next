@@ -206,6 +206,16 @@ class ClassificationExecutorTests(ExecutorCase):
         self.wait_status(task["id"], {"failed"})
         self.assertEqual(self.task_row(task["id"])["reason"], "candidate_contract_invalid")
         self.assertEqual(self.candidate_count(task["id"]), 0)
+        self.assertEqual(
+            query_scalar(
+                self.db,
+                "SELECT count(*) FROM local_ai_attempts WHERE execution_id = "
+                "(SELECT current_execution_id FROM local_ai_tasks WHERE id = ?)",
+                (task["id"],),
+            ),
+            2,
+            "a definite invalid candidate response is retried exactly once",
+        )
 
     def test_success_persists_candidate(self):
         self.configure_ai(model="w3fake|ready_then_result:0")

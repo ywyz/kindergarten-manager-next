@@ -30,6 +30,7 @@ import {
 } from '../client'
 import { isIndeterminate } from '../operations'
 import { taskStatusLabel, taskTypeLabel } from '../ai'
+import AiInlineProgress, { type AiInlineItem } from '../ai-inline-progress.vue'
 import type { LocalContext } from '../types'
 import type { BlockingDraft, SaveOutcome } from '../leave'
 import {
@@ -341,7 +342,7 @@ const aiTaskStatus = ref('')
 const aiTaskPhase = ref('')
 const aiTaskReason = ref('')
 const aiTaskElapsedMs = ref(0)
-const aiThinkingOpen = ref(true)
+
 const aiTaskExecutionId = ref('')
 const aiTaskAttemptNo = ref<number | null>(null)
 const aiTaskSeq = ref(0)
@@ -349,7 +350,7 @@ const aiBusy = ref(false)
 const aiIntent = ref(false)
 const aiSubmitBusy = ref(false)
 const aiUnknown = ref<{ requestId: string } | null>(null)
-const aiThinking = ref('')
+
 const aiRetryState = ref<AiRetryState | null>(null)
 const aiRetryAck = ref(false)
 const aiRetryBusy = ref(false)
@@ -889,9 +890,9 @@ const AI_REASON_LABELS: Record<string, string> = {
   malformed_response: '供应商响应格式异常，无法解析；不会自动重发',
   incomplete_transfer: '响应传输中断；结果不确定，不会自动重发',
   wire_framing_invalid: '响应分帧无效，传输未完整结束；结果不确定，不会自动重发',
-  reasoning_only: '只收到思考过程，没有可用的四栏正文；本次未生成候选',
-  output_length: '供应商输出达到长度上限，四栏正文被截断；本次未生成候选',
-  candidate_contract_invalid: '响应已完整收到，但四栏结构校验未通过；本次未生成候选',
+  reasoning_only: '只收到思考过程，没有可用的四栏正文；首次已自动重试一次',
+  output_length: '供应商输出达到长度上限，四栏正文被截断；首次已自动重试一次',
+  candidate_contract_invalid: '响应已完整收到，但四栏结构校验未通过；首次已自动重试一次',
   user_stop: '用户停止',
 }
 const aiTaskStatusLabel = computed(
@@ -920,6 +921,81 @@ const aiRetryTitle = computed(() => {
 const aiRetryAlertType = computed(() =>
   aiRetryState.value?.status === 'failed' ? 'error' : 'warning',
 )
+
+const aiInlineDismissed = ref(false)
+const aiInlineItems = computed<AiInlineItem[]>(() => {
+  if (!aiTaskStatus.value || aiInlineDismissed.value) return []
+  const type = aiRetryState.value?.taskType
+  const title =
+    type === 'game_observation_rewrite'
+      ? '游戏观察 · 单栏重写'
+      : type === 'game_observation_generate'
+        ? '游戏观察 · 四栏生成'
+        : '游戏观察 · AI 生成'
+  const actions: AiInlineItem['actions'] = []
+  if (
+    aiTaskStatus.value === 'failed'
+    && aiRetryState.value
+    && !aiRetryBlockedBySource.value
+  ) {
+    actions.push({
+      key: 'retry',
+      label: aiRetryState.value?.requiresAck ? '确认可能重复计费并重试' : '手动重试',
+      kind: 'danger',
+      disabled: aiBusy.value || aiRetryBusy.value,
+    })
+  }
+  if (aiTaskStatus.value === 'succeeded' && candidates.value.length) {
+    actions.push({ key: 'view-candidate', label: '查看候选', kind: 'primary' })
+  }
+  if (aiTaskStatus.value === 'outcome_unknown' || aiTaskStatus.value === 'paused') {
+    actions.push({ key: 'reveal', label: '核对任务' })
+  }
+  return [
+    {
+      key: 'observation-ai',
+      title,
+      phase: aiTaskPhase.value || aiTaskStatus.value,
+      status: aiTaskStatus.value,
+      detail: aiTaskAttemptNo.value ? `第 ${aiTaskAttemptNo.value} 次尝试` : '',
+      summary:
+        aiTaskStatus.value === 'retry_wait'
+          ? '本次未生成候选，正在用同一输入自动重试；请勿重复提交。'
+          : aiTaskStatus.value === 'failed'
+            ? `失败原因：${aiTaskReasonLabel.value}；原正文、照片与已保存版本已保留。`
+            : aiTaskStatus.value === 'outcome_unknown'
+              ? '无法确认供应商是否已处理；不会自动重发，请先核对回执。'
+              : aiTaskStatus.value === 'succeeded'
+                ? '候选已生成；可查看、编辑并采用，正文不会自动覆盖。'
+                : '',
+      elapsedSeconds: aiTaskElapsedMs.value
+        ? Math.max(0, Math.round(aiTaskElapsedMs.value / 1000))
+        : undefined,
+      attemptNo: aiTaskAttemptNo.value,
+      actions,
+      dismissible: !['pending', 'claimed', 'dispatching', 'retry_wait'].includes(aiTaskStatus.value),
+    },
+  ]
+})
+
+function onAiInlineAction(_key: string, action: string): void {
+  if (action === 'retry') {
+    // A definite failed task's inline “手动重试” is the explicit confirmation
+    // for one new request; unknown outcomes never expose this action.
+    if (aiTaskStatus.value === 'failed') aiRetryAck.value = true
+    void retryAiTask()
+    return
+  }
+  if (action === 'view-candidate') {
+    const first = candidates.value[0]
+    if (first) void openCandidate(first.id)
+    return
+  }
+  if (action === 'reveal') {
+    const rail = document.querySelector('[data-d1="obs-ai"]')
+    rail?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+  }
+}
 
 function touchEpoch(): void {
   epoch.value += 1
@@ -2328,6 +2404,7 @@ async function createAiTask(
   aiRetryState.value = null
   aiRetryAck.value = false
   aiRetryNotice.value = ''
+  aiInlineDismissed.value = false
   let taskToPoll: string | null = null
   try {
     const outcome = await saveCurrent('manual')
@@ -2493,7 +2570,6 @@ function resetAiProgress(): void {
   aiTaskSeq.value = 0
   aiTaskPhase.value = ''
   aiTaskElapsedMs.value = 0
-  aiThinking.value = ''
 }
 
 function beginAwaitingNewExecution(previousExecutionId: string): void {
@@ -2563,7 +2639,6 @@ async function pollTask(taskId: string): Promise<void> {
         aiTaskSeq.value = 0
         aiTaskPhase.value = ''
         aiTaskElapsedMs.value = 0
-        aiThinking.value = ''
       }
       // Pending has no current activity even when the backend still exposes
       // the previous execution id. Only a claimed/dispatching attempt may
@@ -2594,9 +2669,6 @@ async function pollTask(taskId: string): Promise<void> {
             aiTaskSeq.value = progress.seq ?? 0
             aiTaskPhase.value = progress.phase
             aiTaskElapsedMs.value = progress.elapsed_ms ?? 0
-            // Persistent failure/unknown reason is never overwritten by the
-            // optional thinking text.
-            if (progress.reasoning) aiThinking.value = progress.reasoning
           }
         } catch {
           // Display progress is optional; the persistent task status governs.
@@ -4072,8 +4144,6 @@ onMounted(() => {
     aiTaskReasonLabel: () => aiTaskReasonLabel.value,
     aiTaskElapsedMs: () => aiTaskElapsedMs.value,
     aiTaskSeq: () => aiTaskSeq.value,
-    aiThinking: () => aiThinking.value,
-    aiThinkingOpen: () => aiThinkingOpen.value,
     aiRetryState: () =>
       aiRetryState.value
         ? {
@@ -4318,6 +4388,11 @@ onBeforeUnmount(() => {
     @compositionstart="composing = true"
     @compositionend="composing = false"
   >
+    <AiInlineProgress
+      :items="aiInlineItems"
+      @action="onAiInlineAction"
+      @close="aiInlineDismissed = true"
+    />
     <div class="toolbar">
       <div class="record-headline">
         <p class="kicker">游戏观察</p>
@@ -4699,12 +4774,7 @@ onBeforeUnmount(() => {
             <p v-if="aiTaskStatus && ['failed','outcome_unknown','paused'].includes(aiTaskStatus)" class="muted" data-d1="obs-task-reason">
               {{ aiTaskStatus === 'paused' ? '暂停原因' : '失败原因' }}：{{ aiTaskReasonLabel }}
             </p>
-            <div v-if="aiTaskStatus" class="ai-thinking" data-d1="obs-thinking">
-              <el-button size="small" text data-d1="obs-thinking-toggle" @click="aiThinkingOpen = !aiThinkingOpen">
-                {{ aiThinkingOpen ? '收起思考' : '展开思考' }}
-              </el-button>
-              <pre v-if="aiThinkingOpen">{{ aiThinking || '尚未收到思考文字；无文字不表示失败，请勿重复提交。' }}</pre>
-            </div>
+
             <el-alert
               v-if="aiRetryNotice"
               type="warning"
@@ -5860,17 +5930,6 @@ label.full {
 .photo-tools {
   display: flex;
   justify-content: space-between;
-}
-.ai-thinking pre {
-  white-space: pre-wrap;
-  word-break: break-word;
-  font-family: inherit;
-  font-size: 0.8rem;
-  background: var(--kgm-bg);
-  padding: 8px;
-  border-radius: 4px;
-  max-height: 180px;
-  overflow: auto;
 }
 .ai-actions {
   display: flex;

@@ -2,7 +2,7 @@
 
 面向幼儿园教师的本地教育工作支持应用，支持每日活动计划、游戏观察记录和周计划。项目由个人维护，原创内容采用 MIT 许可，暂无商业发行计划。
 
-默认分支 `main` 保存稳定源码，开发集成使用 `dev/0.1`，`docs` 用于文档维护。11 月 26 日教师反馈修复位于 `fix/desktop-feedback-20261126`。[当前任务与验收记录](docs/tasks/current.md)
+默认分支 `main` 保存稳定源码，开发集成使用 `dev/0.1`，`docs` 用于文档维护。11 月 28 日的教师反馈与备份修复位于 `fix/desktop-feedback-20261128`。[当前任务与验收记录](docs/tasks/current.md)
 
 Windows 11 x64 测试版提供签名安装程序和在线更新。首次安装可下载 `KGNext-Win11-x64-Preview-Setup.exe`。已有预览版也可以在应用内检查更新，11 月 24 日版升级至本版已通过验证。[11 月 26 日签名预览版下载](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0-listening-test.20261126) · [修复与升级验收记录](docs/bootstrap/desktop-feedback-20261126-review.md)
 
@@ -12,7 +12,8 @@ This Windows desktop application helps kindergarten teachers prepare daily and w
 
 - 编写、保存和查阅每日活动计划，比较历史内容，导出 Word。
 - 使用本人的日计划和手填内容制作周计划，分别选择生成游戏、栏目或材料候选，预览后决定是否采用；保存并确认后可导出指定版本的 Word。详见[周计划规格](docs/specs/desktop-weekly-plan.md)。
-- 按教师主动发起的操作，使用 AI 生成候选内容、重写并选择采用；生成失败或结果不明时可手动重试。
+- 在日计划、一对一倾听、周计划、游戏观察和课程审议编辑页右下方查看 AI 生成进度。首次确认失败后自动再试一次，第二次失败可手动重试。教师预览候选并决定是否采用。
+- 在「设置 → 备份与恢复」选择本地文件夹或已配置的 WebDAV，手动创建完整或增量备份。开启定时备份后默认首次完整、以后每天增量，关闭期间错过的时段在下次打开时补做一次。[备份与恢复说明](docs/specs/desktop-backup-restore.md)
 - 整理游戏观察记录的文字、照片、保存历史和 Word 导出；指定观察 Word 的工程页检与教师回执见[另机测试收口](docs/bootstrap/desktop-weekly-target-test-closeout.md)。
 - 使用本地教师档案、班级及学期配置，无需旧版账号注册和管理员分班。
 - 在本机或 WebDAV 上保存完整备份，恢复前可核对内容。WebDAV 备份可另设独立密码。[备份与恢复](docs/specs/desktop-webdav-and-online-feedback.md)

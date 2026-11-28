@@ -101,6 +101,9 @@ BRIDGE_ALLOWED_ENDPOINTS = frozenset(
         "confirm_restore",
         "query_maintenance",
         "cancel_maintenance",
+        "get_backup_schedule",
+        "set_backup_schedule",
+        "choose_backup_schedule_folder",
         "webdav_get_config",
         "save_webdav_config",
         "webdav_list_versions",
@@ -144,6 +147,11 @@ _SAVE_DIALOG = getattr(
 _OPEN_DIALOG = getattr(
     getattr(webview, "FileDialog", None), "OPEN", getattr(webview, "OPEN_DIALOG", 1)
 )
+_FOLDER_DIALOG = getattr(
+    getattr(webview, "FileDialog", None),
+    "FOLDER",
+    getattr(webview, "FOLDER_DIALOG", 3),
+)
 _WORD_TYPES = ("Word 文档 (*.docx)",)
 _ALLOWED_SUFFIX = ".docx"
 
@@ -184,6 +192,51 @@ def _diagnostics_record(
 # other save/export failure classifies as EXPORT_FAILED (the detailed code
 # stays in the operation result the teacher already sees).
 _EXPORT_WORD_CODE_FALLBACK = "EXPORT_FAILED"
+
+
+def _selection_is_encrypted(path: Path) -> bool:
+    """True when the chosen backup needs a password, for either container type.
+
+    A full Format 1 package and an incremental container both carry a fixed
+    mode byte; each is read by its own parser here, so a plaintext
+    incremental never shows a password prompt.
+
+    A file that is too short to parse often is a copy still being produced or
+    a hand-made header; for the *hint only* the legacy header prefix decides
+    the mode (the real strict validation happens at verify).  Anything else
+    unreadable stays "encrypted", the safe default.
+    """
+    try:
+        from app.local import backup_format, backup_incremental
+    except Exception:  # noqa: BLE001 - backend unavailable in a bare host
+        return True
+    try:
+        with path.open("rb") as handle:
+            raw = handle.read(backup_format.HEADER_LEN)
+        size = path.stat().st_size
+    except OSError:
+        return True
+    if raw[:8] == backup_incremental._MAGIC:  # noqa: SLF001 - fixed container magic
+        try:
+            info = backup_incremental.inspect_incremental(path)
+        except Exception:  # noqa: BLE001 - malformed stays "encrypted"
+            return True
+        if not isinstance(info, dict):
+            return True
+        return int(info.get("mode", backup_format.MODE_PASSWORD)) == (
+            backup_format.MODE_PASSWORD
+        )
+    if len(raw) >= 11 and raw[:8] == backup_format.MAGIC:
+        # The legacy prefix check still answers the mode when the file is too
+        # short to parse fully; the verify step remains the strict gate.
+        if len(raw) >= backup_format.HEADER_LEN:
+            try:
+                header = backup_format.parse_header(raw, file_size=size)
+            except Exception:  # noqa: BLE001 - malformed stays "encrypted"
+                return True
+            return header.mode == backup_format.MODE_PASSWORD
+        return raw[10] != backup_format.MODE_PLAINTEXT
+    return True
 
 
 def _export_word_code(code: object) -> str:
@@ -1795,11 +1848,9 @@ class D1HostApi:
         path = Path(chosen[0] if isinstance(chosen, (list, tuple)) else chosen)
         encrypted = True
         try:
-            with path.open("rb") as handle:
-                head = handle.read(11)
-            encrypted = not (len(head) >= 11 and head[:8] == b"KGMBKP1\0" and head[10] == 1)
-        except OSError:
-            pass
+            encrypted = _selection_is_encrypted(path)
+        except Exception:  # noqa: BLE001 - an unreadable file stays "encrypted"
+            encrypted = True
         selection = host.register_selection(path, path.name, encrypted)
         return {"ok": True, "selection": selection}
 
@@ -1817,6 +1868,7 @@ class D1HostApi:
                 target_id=str(body.get("target_id") or ""),
                 password=body.get("password"),
                 explicit_plaintext=body.get("explicit_plaintext") is True,
+                backup_mode=str(body.get("backup_mode") or "full"),
             )
         except Exception as exc:
             return self._maintenance_error(exc)
@@ -1949,9 +2001,91 @@ class D1HostApi:
                 request_id=str(body.get("request_id") or ""),
                 password=body.get("password"),
                 explicit_plaintext=body.get("explicit_plaintext") is True,
+                backup_mode=str(body.get("backup_mode") or "full"),
             )
         except Exception as exc:  # noqa: BLE001 - bounded host error
             return self._maintenance_error(exc)
+
+    # -- automatic backup schedule -----------------------------------------
+    def get_backup_schedule(self) -> dict:
+        if self._retired:
+            return {
+                "ok": False,
+                "error": {
+                    "code": "HOST_RETIRED",
+                    "message": "宿主已退休，请重新打开应用",
+                },
+            }
+        host = self._maintenance_host
+        if host is None:
+            return {
+                "ok": False,
+                "error": {
+                    "code": "HOST_CORE_UNAVAILABLE",
+                    "message": "维护服务尚未就绪",
+                },
+            }
+        try:
+            return dict(host.get_backup_schedule())
+        except Exception as exc:  # noqa: BLE001 - bounded host error
+            return self._maintenance_error(exc)
+
+    def set_backup_schedule(self, payload: object = None) -> dict:
+        guard = self._maintenance_guard()
+        if guard is not None:
+            return guard
+        host = self._maintenance_host
+        if host is None:
+            return {
+                "error": {
+                    "code": "HOST_CORE_UNAVAILABLE",
+                    "message": "维护服务尚未就绪",
+                }
+            }
+        try:
+            return host.set_backup_schedule(payload)
+        except Exception as exc:  # noqa: BLE001 - bounded host error
+            return self._maintenance_error(exc)
+
+    def choose_backup_schedule_folder(self) -> dict:
+        guard = self._maintenance_guard()
+        if guard is not None:
+            return guard
+        host = self._maintenance_host
+        if host is None:
+            return {
+                "error": {
+                    "code": "HOST_CORE_UNAVAILABLE",
+                    "message": "维护服务尚未就绪",
+                }
+            }
+        try:
+            chosen = self._window().create_file_dialog(
+                _FOLDER_DIALOG,
+                allow_multiple=False,
+            )
+        except Exception:
+            return {
+                "error": {
+                    "code": "DIALOG_FAILED",
+                    "message": "无法打开文件夹选择，请重试",
+                }
+            }
+        if self._retired or not self._page_ready:
+            return {
+                "error": {
+                    "code": "HOST_RETIRED",
+                    "message": "宿主已退休，请重新打开应用",
+                }
+            }
+        if not chosen:
+            return {"ok": False, "canceled": True}
+        path = Path(chosen[0] if isinstance(chosen, (list, tuple)) else chosen)
+        try:
+            registered = host.register_schedule_folder(path, path.name)
+        except Exception as exc:  # noqa: BLE001 - bounded host error
+            return self._maintenance_error(exc)
+        return {"ok": True, **registered}
 
     def start_webdav_download(self, payload: object = None) -> dict:
         guard = self._maintenance_guard()

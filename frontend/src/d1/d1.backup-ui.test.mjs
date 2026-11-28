@@ -1263,6 +1263,69 @@ async function testWebdavTemplateAlertsVisibleOutsideBranches() {
   ok('WebDAV error/notice alerts stay visible in every WebDAV view')
 }
 
+async function testBackupModeAndAutomaticScheduleBridge() {
+  const source = fs.readFileSync(panelFile, 'utf8')
+  assert.doesNotMatch(source, /full_interval_days|完整备份间隔/, 'no automatic full cycle remains in the page')
+  const scheduleCalls = []
+  const fake = makeHost({
+    getBackupSchedule: async () => ({
+      enabled: false,
+      destination: 'local',
+      local_time: '02:00',
+      interval_days: 1,
+      encrypted: true,
+      last_success: null,
+      last_error: null,
+    }),
+    setBackupSchedule: async (input) => {
+      scheduleCalls.push({ name: 'set', input })
+      return {
+        enabled: input.enabled,
+        destination: input.destination,
+        local_time: input.local_time,
+        interval_days: input.interval_days,
+        folder_display: 'D:\\合成的备份文件夹',
+        encrypted: input.explicit_plaintext !== true,
+        last_success: '2026-11-28T02:00:00Z',
+        last_error: null,
+      }
+    },
+    chooseBackupScheduleFolder: async () => {
+      scheduleCalls.push({ name: 'folder' })
+      return { folderId: 'folder-1', displayName: 'D:\\合成的备份文件夹' }
+    },
+  })
+  const { state, unmount } = await mountPanel({ host: fake.host })
+  assert.equal(state.scheduleAvailable.value, true)
+  assert.equal(state.scheduleEnabled.value, false, 'the plan defaults to disabled')
+  await state.chooseScheduleFolder()
+  state.scheduleEnabled.value = true
+  state.scheduleTime.value = '03:30'
+  state.scheduleIntervalDays.value = 1
+  state.schedulePassword.value = 'schedule-pw'
+  await state.saveSchedule()
+  const saved = scheduleCalls.find((call) => call.name === 'set')?.input
+  assert.equal(saved.enabled, true)
+  assert.equal(saved.destination, 'local')
+  assert.equal(saved.folder_id, 'folder-1')
+  assert.equal(saved.local_time, '03:30')
+  assert.equal(saved.interval_days, 1)
+  assert.equal('full_interval_days' in saved, false, 'the UI never sends an automatic full cycle')
+  assert.equal(saved.password, 'schedule-pw')
+  assert.equal(saved.explicit_plaintext, false)
+  assert.match(state.schedule?.value?.last_success ?? '', /2026-11-28/)
+
+  // Manual backup mode reaches both native starts without changing old fields.
+  state.backupMode.value = 'incremental'
+  await state.chooseBackupTarget()
+  state.passwordChoice.value = 'plaintext'
+  state.plaintextAcknowledged.value = true
+  await state.startBackup()
+  assert.equal(lastStart(fake.calls, 'startBackup')?.backupMode, 'incremental')
+  unmount()
+  ok('automatic schedule and incremental manual backup use the documented bridge fields')
+}
+
 async function testUnmountClearsWebdavPasswordAndReleasesSelection() {
   const fake = makeHost()
   const { state, unmount } = await mountPanel({ host: fake.host })
@@ -1309,6 +1372,7 @@ async function main() {
     testSetupModeCanRestoreFromWebdav,
     testWebdavTemplateAlertsVisibleOutsideBranches,
     testUnmountClearsWebdavPasswordAndReleasesSelection,
+    testBackupModeAndAutomaticScheduleBridge,
   ]
   for (const test of tests) {
     await test()

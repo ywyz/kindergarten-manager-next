@@ -101,6 +101,9 @@ ERROR_CODES = frozenset(
         "RESTORE_VERIFY_FAILED",
         "RESTORE_PACKAGE_INVALID",
         "RESTORE_PASSWORD_INVALID",
+        # Protection capture from the live archive refused before any switch:
+        # the archive is untouched and the next action is an ordinary retry.
+        "RESTORE_PROTECTION_FAILED",
         "RESTORE_INSTALL_FAILED",
         "RESTORE_REOPEN_FAILED",
         "RESTORE_RECOVERY_REQUIRED",

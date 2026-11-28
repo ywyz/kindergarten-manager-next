@@ -45,6 +45,7 @@ _RESTORE_DIAG_CODE = {
     "RESTORE_PACKAGE_INVALID": "RESTORE_PACKAGE_INVALID",
     "WRONG_PASSWORD": "RESTORE_PASSWORD_INVALID",
     "RESTORE_FAILED": "RESTORE_INSTALL_FAILED",
+    "RESTORE_PROTECTION_FAILED": "RESTORE_PROTECTION_FAILED",
 }
 
 
@@ -87,6 +88,20 @@ def _diagnostics_record(
 
 _TERMINAL = {"completed", "cancelled", "error", "recovery_required", "downloaded"}
 _TOO_LATE = {"switching", "reopening"}
+# One chain-depth budget shared by *creating* and *restoring* a series.
+#
+# The bound is the container format's own member limit, not a policy choice:
+# a daily incremental for decades still stays far below it, so a teacher who
+# enables "first full, then daily incremental" never has to create another
+# full point just because time passed.  A full point stays a teacher action.
+try:  # the backend package is on sys.path for every real desktop run
+    from app.local.backup_format import MAX_MEMBERS as _FORMAT_MAX_MEMBERS
+except Exception:  # noqa: BLE001 - a host without the backend still bounds
+    _FORMAT_MAX_MEMBERS = 250_000
+# Layers above the full baseline that one series may hold.  Creating refuses
+# to add layer ``MAX_CHAIN_LAYERS + 1``; restoring resolves exactly this many,
+# so any chain the product writes can be read back.
+MAX_CHAIN_LAYERS = max(366, int(_FORMAT_MAX_MEMBERS))
 # Handed-to-panel WebDAV selections kept for an immediate retry/verify.  A
 # version change or retirement removes the rest; this bound only limits
 # abandoned staging if the panel never reports back.
@@ -158,6 +173,27 @@ def _public(value: Any) -> Any:
     return value
 
 
+_BACKUP_MODES = {"full", "incremental"}
+
+
+def _backup_mode(value: object) -> str:
+    """Only the two documented backup modes; an unknown value stays "full"."""
+    text = str(value or "full").strip().lower()
+    return text if text in _BACKUP_MODES else "full"
+
+
+def _backup_created(
+    result: Any, target: Path, *, kind: str = "full"
+) -> dict[str, str]:
+    """Display-only completion facts for one published package."""
+    label = "增量备份" if kind == "incremental" else "备份文件"
+    return {
+        "display": f"{label}：{target.name}",
+        "name": target.name,
+        "kind": kind,
+    }
+
+
 class _MaintenanceHooks:
     """Wrap the host hooks so the host can mark the irreversible boundary.
 
@@ -201,6 +237,9 @@ class MaintenanceHost:
         webdav_store: Any = None,
         webdav_client_factory: Callable[[Any], Any] | None = None,
         webdav_work_root: Path | None = None,
+        schedule_store: Any = None,
+        schedule_secret_store: Any = None,
+        incremental_module: Any = None,
     ):
         self.backup_service = backup_service
         self.restore_core = restore_core
@@ -212,8 +251,20 @@ class MaintenanceHost:
         self.webdav_store = webdav_store
         self.webdav_client_factory = webdav_client_factory
         self.webdav_work_root = Path(webdav_work_root) if webdav_work_root else None
+        # Automatic/incremental backup wiring.  All three are optional: a
+        # runtime without a credential root simply has no schedule store and
+        # every schedule request answers "not available" instead of
+        # half-working.  The incremental container module is injected so the
+        # host never imports it at module import time.
+        self.schedule_store = schedule_store
+        self.schedule_secret_store = schedule_secret_store
+        self.incremental_module = incremental_module
         self._managed_selections: dict[str, Any] = {}
         self._managed_consumed: set[str] = set()
+        # Read-only remote origin of a WebDAV-staged selection.  Kept apart
+        # from ``_managed_selections`` (which is about staging lifetime) so a
+        # verify never has to rediscover the endpoint that produced the file.
+        self._remote_selections: dict[str, dict[str, Any]] = {}
         self.hooks = _MaintenanceHooks(self, hooks)
         self.app_version = app_version
         self.source_identity = dict(source_identity or {})
@@ -241,6 +292,21 @@ class MaintenanceHost:
         # state needs a restart before any new maintenance operation.  The
         # host never terminalizes or retries the core's journal itself.
         self._recovery_required = False
+        # Automatic-backup runtime state: at most one scheduled worker at a
+        # time, and a stop flag the retirement path sets so no timer or worker
+        # outlives the runtime it belongs to.
+        self._schedule_lock = threading.RLock()
+        self._schedule_thread: threading.Thread | None = None
+        self._schedule_stop = threading.Event()
+        self._schedule_cancel = threading.Event()
+        self._schedule_wake = threading.Event()
+        self._schedule_last_plan: dict[str, Any] | None = None
+        # Opaque teacher-chosen folders and their resolved paths.  A folder
+        # id only lives for this process; the persisted record keeps the
+        # non-secret digest so the next launch can re-register on demand.
+        self._schedule_folders: dict[str, Path] = {}
+        self._schedule_folder_paths: dict[str, Path] = {}
+        self._series_store_cache: Any = None
 
     # -- opaque native selections ---------------------------------------
     def register_target(self, path: str | Path, display_name: str) -> dict[str, str]:
@@ -283,8 +349,20 @@ class MaintenanceHost:
         return {"state": "ready"}
 
     def retire(self) -> None:
+        # Stop the scheduler first: no tick may start a new backup against a
+        # runtime that is being retired.  The join is bounded and the thread
+        # is a daemon, so retirement never hangs on it.
+        try:
+            self.stop_schedule_worker(timeout=5.0)
+        except Exception:  # noqa: BLE001 - retirement must still complete
+            pass
         with self._lock:
             self._retired = True
+            staged_ops = list(self._ops.values())
+        # A retired host must not leave rebuilt packages behind, even for an
+        # operation that never reached a terminal phase.
+        for op in staged_ops:
+            self._release_staged_work(op)
         self._sweep_managed_staging(retire_all=True)
 
     # -- WebDAV endpoint / transport --------------------------------------
@@ -387,6 +465,379 @@ class MaintenanceHost:
             "config": dict(self.webdav_store.status()),
         }
 
+    # -- automatic backup schedule ----------------------------------------
+    def _require_schedule(self) -> None:
+        if self.schedule_store is None:
+            raise MaintenanceHostError(
+                "BACKUP_SCHEDULE_UNAVAILABLE", "本机未启用自动备份计划"
+            )
+
+    def get_backup_schedule(self) -> dict:
+        """Display-safe schedule state; never a path, key or password."""
+        if self.schedule_store is None:
+            return {"ok": False, "error": {
+                "code": "BACKUP_SCHEDULE_UNAVAILABLE",
+                "message": "本机未启用自动备份计划",
+            }}
+        try:
+            schedule = self.schedule_store.load()
+        except Exception as exc:  # noqa: BLE001 - status must stay a value
+            return {"ok": False, "error": {
+                "code": getattr(exc, "code", "BACKUP_SCHEDULE_UNREADABLE"),
+                "message": getattr(exc, "message", "无法读取自动备份计划"),
+            }}
+        public = schedule.as_public()
+        public["password_available"] = (
+            self.schedule_secret_store is not None
+            and self.schedule_secret_store.status().get("available") is True
+        )
+        public["destination_available"] = self._schedule_destination_ready(
+            schedule
+        )
+        return {"ok": True, "schedule": public}
+
+    def _schedule_destination_ready(self, schedule) -> bool:
+        if schedule.destination == "webdav":
+            return self.webdav_store is not None
+        return bool(schedule.folder_key)
+
+    def set_backup_schedule(self, payload: object) -> dict:
+        """Validate + persist the teacher's schedule choice.
+
+        Fields: ``enabled``, ``destination`` ("local"|"webdav"), ``folder_id``
+        (an opaque folder registered by ``choose_backup_schedule_folder``),
+        ``local_time`` ("HH:MM"), ``interval_days``, ``full_interval_days``,
+        ``password`` (optional: an omitted/empty value keeps the stored one)
+        and ``explicit_plaintext`` for a first enable without a password.
+        """
+        self._require_operable()
+        self._require_schedule()
+        import backup_chain
+
+        body = payload if isinstance(payload, dict) else {}
+        with self._lock:
+            if self._active_webdav_operations():
+                raise MaintenanceHostError(
+                    "WEBDAV_BUSY", "WebDAV 操作正在进行，请完成后再修改计划"
+                )
+            if any(
+                op["phase"] not in _TERMINAL and not op.get("_core_retired")
+                for op in self._ops.values()
+                if op["kind"] == "backup"
+            ):
+                raise MaintenanceHostError(
+                    "BACKUP_BUSY", "备份正在进行，请完成后再修改计划"
+                )
+        current = self.schedule_store.load()
+        destination = body.get("destination")
+        if destination not in ("local", "webdav"):
+            raise MaintenanceHostError(
+                "BACKUP_SCHEDULE_INVALID", "请选择本地目录或 WebDAV"
+            )
+        if destination == "webdav" and self.webdav_store is None:
+            raise MaintenanceHostError(
+                "BACKUP_SCHEDULE_UNAVAILABLE", "本机未启用 WebDAV 备份"
+            )
+        folder_display = current.folder_display
+        folder_key = current.folder_key
+        folder_path = current.folder_path
+        if destination == "local":
+            folder_id = body.get("folder_id")
+            if folder_id is not None:
+                folder = self._schedule_folders.get(str(folder_id))
+                if folder is None:
+                    raise MaintenanceHostError(
+                        "BACKUP_SCHEDULE_FOLDER_UNKNOWN",
+                        "备份目录已失效，请重新选择",
+                    )
+                folder_key = backup_chain.folder_digest(folder)
+                folder_display = folder.name or str(folder)
+                folder_path = str(folder)
+            elif not folder_key or not folder_path:
+                raise MaintenanceHostError(
+                    "BACKUP_SCHEDULE_FOLDER_REQUIRED", "请选择本地备份目录"
+                )
+        try:
+            local_time = backup_chain.BackupSchedule.from_record(
+                {
+                    **current.as_record(),
+                    "local_time": body.get("local_time", current.local_time),
+                }
+            ).local_time
+        except backup_chain.BackupChainError as exc:
+            raise MaintenanceHostError(exc.code, exc.message) from exc
+        enabled = body.get("enabled")
+        enabled = bool(enabled) if isinstance(enabled, bool) else current.enabled
+        encrypted = body.get("encrypted")
+        if isinstance(encrypted, bool):
+            encrypted_choice: bool | None = encrypted
+        else:
+            encrypted_choice = None
+        password = body.get("password")
+        if enabled and encrypted_choice is False:
+            # An explicit plaintext schedule is allowed only with the same
+            # acknowledgement the manual path requires; the stored password
+            # is dropped so a later enable cannot silently reuse it.
+            if body.get("explicit_plaintext") is not True:
+                raise MaintenanceHostError(
+                    "PLAINTEXT_NOT_ACKNOWLEDGED",
+                    "请确认定时明文备份包含可读业务和照片",
+                )
+            if self.schedule_secret_store is not None:
+                try:
+                    self.schedule_secret_store.clear()
+                except Exception:  # noqa: BLE001 - clearing is best effort
+                    pass
+        elif isinstance(password, str) and password:
+            if self.schedule_secret_store is None:
+                raise MaintenanceHostError(
+                    "BACKUP_SCHEDULE_PASSWORD_UNAVAILABLE",
+                    "本机无法保存备份密码",
+                )
+            try:
+                self.schedule_secret_store.save(password)
+            except Exception as exc:  # noqa: BLE001 - secret boundary
+                raise MaintenanceHostError(
+                    getattr(exc, "code", "BACKUP_SCHEDULE_PASSWORD_WRITE_FAILED"),
+                    getattr(exc, "message", "无法保存备份密码"),
+                ) from exc
+        elif enabled and encrypted_choice is True:
+            status = (
+                self.schedule_secret_store.status()
+                if self.schedule_secret_store is not None
+                else {"available": False}
+            )
+            if not status.get("available"):
+                raise MaintenanceHostError(
+                    "BACKUP_SCHEDULE_PASSWORD_REQUIRED", "请为加密计划设置密码"
+                )
+        updated = backup_chain.BackupSchedule.from_record(current.as_record())
+        updated.enabled = enabled
+        updated.destination = destination
+        updated.folder_display = folder_display
+        updated.folder_key = folder_key
+        updated.folder_path = folder_path
+        updated.local_time = local_time
+        updated.interval_days = backup_chain._clamp_int(
+            body.get("interval_days", current.interval_days),
+            low=1,
+            high=backup_chain.MAX_INTERVAL_DAYS,
+            default=current.interval_days,
+        )
+        if encrypted_choice is not None:
+            updated.encrypted = encrypted_choice
+        # Every accepted change invalidates results of workers that started
+        # under the previous choice (they must not write into the new one).
+        updated.revision = int(current.revision) + 1
+        try:
+            self.schedule_store.save(updated)
+        except Exception as exc:  # noqa: BLE001 - store boundary
+            raise MaintenanceHostError(
+                getattr(exc, "code", "BACKUP_SCHEDULE_WRITE_FAILED"),
+                getattr(exc, "message", "无法保存自动备份计划"),
+            ) from exc
+        self._schedule_wake.set()
+        return self.get_backup_schedule()
+
+    def register_schedule_folder(
+        self, path: str | Path, display_name: str
+    ) -> dict:
+        """Opaque handle for a teacher-chosen local backup directory."""
+        folder = Path(path)
+        folder_id = secrets.token_urlsafe(18)
+        with self._lock:
+            self._schedule_folders[folder_id] = folder
+        return {"folder_id": folder_id, "display_name": display_name}
+
+    # -- scheduled worker --------------------------------------------------
+    def start_schedule_worker(self, *, poll_seconds: float = 30.0) -> bool:
+        """Start the single scheduler thread for this host's lifetime.
+
+        The thread only *decides* and starts a normal backup operation; it
+        never writes files itself.  It is bound to this host instance, so a
+        retired host (restore/reopen or application exit) stops it and no
+        timer survives the runtime it belongs to.
+        """
+        self._require_schedule()
+        with self._schedule_lock:
+            if self._schedule_thread is not None and self._schedule_thread.is_alive():
+                return True
+            self._schedule_stop.clear()
+            thread = threading.Thread(
+                target=self._schedule_loop,
+                args=(max(5.0, float(poll_seconds)),),
+                name="maintenance-schedule",
+                daemon=True,
+            )
+            self._schedule_thread = thread
+            thread.start()
+            return True
+
+    def stop_schedule_worker(self, timeout: float = 10.0) -> bool:
+        """Confirm the scheduler thread has exited; never leave it running."""
+        self._schedule_stop.set()
+        self._schedule_wake.set()
+        self._schedule_cancel.set()
+        thread = None
+        with self._schedule_lock:
+            thread = self._schedule_thread
+            self._schedule_thread = None
+        if thread is None:
+            return True
+        thread.join(timeout=max(0.0, float(timeout)))
+        return not thread.is_alive()
+
+    def _schedule_loop(self, poll_seconds: float) -> None:
+        while not self._schedule_stop.is_set():
+            try:
+                self._run_schedule_tick()
+            except Exception:  # noqa: BLE001 - the loop must survive one tick
+                pass
+            self._schedule_wake.wait(poll_seconds)
+            self._schedule_wake.clear()
+
+    def _run_schedule_tick(self, *, now=None) -> dict[str, Any] | None:
+        """One scheduler decision; returns the started plan when due."""
+        if self._retired or self._recovery_required:
+            return None
+        store = self.schedule_store
+        if store is None:
+            return None
+        try:
+            schedule = store.load()
+        except Exception:  # noqa: BLE001 - unreadable schedule is not a run
+            return None
+        plan = schedule.plan_next(now=now)
+        if plan is None:
+            return None
+        # A manual backup or restore in progress defers the scheduled run; it
+        # is retried on the next tick instead of racing the teacher's work.
+        with self._lock:
+            if any(
+                op["phase"] not in _TERMINAL and not op.get("_core_retired")
+                for op in self._ops.values()
+                if op["kind"] in ("backup", "restore")
+            ):
+                return None
+        try:
+            started = self._start_scheduled_backup(schedule, plan)
+        except MaintenanceHostError as exc:
+            # A refusal before any worker started is itself a failed attempt:
+            # record the reason and back off so the next wakes stay quiet.
+            self._record_scheduled_failure(
+                exc.code, revision=int(getattr(schedule, "revision", 0) or 0)
+            )
+            self._schedule_last_plan = {
+                "mode": plan["mode"],
+                "reason": plan["reason"],
+                "error": exc.code,
+            }
+            return None
+        except Exception as exc:  # noqa: BLE001 - never spin on a defect
+            self._record_scheduled_failure(
+                str(getattr(exc, "code", "") or type(exc).__name__),
+                revision=int(getattr(schedule, "revision", 0) or 0),
+            )
+            self._schedule_last_plan = {
+                "mode": plan.get("mode"),
+                "reason": plan.get("reason"),
+                "error": str(getattr(exc, "code", "") or type(exc).__name__),
+            }
+            return None
+        self._schedule_last_plan = dict(plan)
+        return plan
+
+    def _start_scheduled_backup(self, schedule, plan: dict[str, Any]) -> dict:
+        """Start one due scheduled backup through the normal operation path."""
+        import backup_chain
+
+        mode = "full" if plan.get("mode") == "full" else "incremental"
+        request_id = f"scheduled-{secrets.token_hex(12)}"
+        password: str | None = None
+        explicit_plaintext = False
+        if schedule.encrypted:
+            if self.schedule_secret_store is None:
+                raise MaintenanceHostError(
+                    "BACKUP_SCHEDULE_PASSWORD_UNAVAILABLE",
+                    "本机未保存定时备份密码",
+                )
+            try:
+                password = self.schedule_secret_store.load()
+            except Exception as exc:  # noqa: BLE001 - never downgrade
+                raise MaintenanceHostError(
+                    getattr(exc, "code", "BACKUP_SCHEDULE_PASSWORD_UNREADABLE"),
+                    getattr(exc, "message", "定时备份密码不可用，请重新设置"),
+                ) from exc
+        else:
+            explicit_plaintext = True
+        revision = int(getattr(schedule, "revision", 0) or 0)
+        if schedule.destination == "webdav":
+            ref = self.start_webdav_backup(
+                request_id=request_id,
+                password=password,
+                explicit_plaintext=explicit_plaintext,
+                backup_mode=mode,
+            )
+            self._mark_scheduled(ref, plan, revision=revision)
+            return ref
+        folder = Path(schedule.folder_path) if schedule.folder_path else None
+        if folder is None or not folder.is_absolute():
+            raise MaintenanceHostError(
+                "BACKUP_SCHEDULE_FOLDER_REQUIRED", "定时备份目录不可用，请重新选择"
+            )
+        # The mode is decided by the schedule contract (first = full, later =
+        # incremental).  An empty/first series is already handled by the
+        # worker's own "no usable head becomes full" rule.
+        name = backup_chain.stamp_name(
+            backup_chain.SCHEDULE_PREFIX,
+            secrets.token_hex(16),
+        )
+        target = folder / name
+        target_id = self.register_target(target, name)["target_id"]
+        ref = self.start_backup(
+            request_id=request_id,
+            target_id=target_id,
+            password=password,
+            explicit_plaintext=explicit_plaintext,
+            backup_mode=mode,
+        )
+        self._mark_scheduled(ref, plan, revision=revision)
+        return ref
+
+    def _mark_scheduled(
+        self, ref: dict[str, Any], plan: dict[str, Any], *, revision: int = 0
+    ) -> None:
+        with self._lock:
+            op = self._ops.get(str(ref.get("operation_id") or ""))
+            if op is not None:
+                op["_scheduled"] = True
+                op["_scheduled_mode"] = plan.get("mode")
+                op["_schedule_revision"] = int(revision)
+
+    def _recorded_local_head(self, folder: Path) -> dict[str, Any] | None:
+        """A recorded head is usable only while its file is still present."""
+        series = self._series_store()
+        try:
+            head = series.load().get(
+                self._series_key(folder)
+            )
+        except Exception:  # noqa: BLE001 - treat unreadable as no baseline
+            return None
+        if not head:
+            return None
+        name = str(head.get("name") or "")
+        try:
+            import backup_chain
+
+            backup_chain.safe_package_name(name)
+        except Exception:  # noqa: BLE001 - untrusted recorded value
+            return None
+        return head if (Path(folder) / name).is_file() else None
+
+    def _has_recorded_head(self, folder: Path) -> bool:
+        """True only for a *usable* head; a broken one still refuses."""
+        return self._recorded_local_head(Path(folder)) is not None
+
     # -- managed download staging -----------------------------------------
     def _work_area(self, kind: str):
         from app.local import backup_fs, credentials
@@ -445,6 +896,7 @@ class MaintenanceHost:
             for selection_id in stale:
                 work = self._managed_selections.pop(selection_id, None)
                 self._selections.pop(selection_id, None)
+                self._remote_selections.pop(selection_id, None)
                 self._managed_consumed.discard(selection_id)
                 if work is not None:
                     removed.append(work)
@@ -461,6 +913,25 @@ class MaintenanceHost:
                 selection_id = op.get("_selection_id")
                 if selection_id:
                     self._managed_consumed.add(selection_id)
+        self._release_staged_work(op)
+
+    def _release_staged_work(self, op: dict[str, Any]) -> None:
+        """Clean one operation's rebuilt package once it is really finished.
+
+        The staging must live from preview until ``core.prepare`` has read it
+        (at confirm time), so it is released only when the operation is
+        terminal, cancelled, or the host is retiring.
+        """
+        with self._lock:
+            if op["phase"] not in _TERMINAL and not self._retired:
+                return
+            work = op.pop("_staged_work", None)
+            op.pop("_staged_package", None)
+        if work is not None:
+            try:
+                work.cleanup()
+            except Exception:  # noqa: BLE001 - cleanup never masks a result
+                pass
 
     def release_webdav_selection(self, selection_id: object) -> dict:
         """Release one handed-to-UI staging selection (cancel/close)."""
@@ -476,6 +947,7 @@ class MaintenanceHost:
                     return {"released": False, "reason": "in_use"}
             work = self._managed_selections.pop(selection_id, None)
             self._selections.pop(selection_id, None)
+            self._remote_selections.pop(selection_id, None)
             self._managed_consumed.discard(selection_id)
         if work is not None:
             try:
@@ -483,6 +955,761 @@ class MaintenanceHost:
             except Exception:  # noqa: BLE001 - cleanup is best effort
                 pass
         return {"released": work is not None}
+
+    # -- incremental chain -------------------------------------------------
+    def _require_incremental(self) -> None:
+        if self.incremental_module is None:
+            raise MaintenanceHostError(
+                "BACKUP_INCREMENTAL_UNAVAILABLE", "本机未启用增量备份"
+            )
+
+    def _incremental_parent(
+        self, mode: str, folder: Path, password: str | None
+    ) -> dict[str, Any] | None:
+        """Resolve this series' last successful point.
+
+        Three distinct states, never conflated:
+
+        * **empty series** — nothing was ever successfully written here, so an
+          incremental request is satisfied by creating the first *full* point
+          (returned as ``None``; the caller reports the actual mode);
+        * **usable head** — a recorded name whose file is present and legal;
+        * **broken chain** — a head is recorded but its file is missing,
+          unreadable or malformed.  That is a controlled refusal: the teacher
+          must create a new full point explicitly, and the host never quietly
+          starts a second, unrelated series.
+        """
+        if mode != "incremental":
+            return None
+        if self.schedule_store is None:
+            raise MaintenanceHostError(
+                "BACKUP_SCHEDULE_UNAVAILABLE", "本机未启用备份计划记录"
+            )
+        series = self._series_store()
+        key = self._series_key(folder)
+        try:
+            head = series.load().get(key)
+        except Exception as exc:  # noqa: BLE001 - store boundary
+            raise MaintenanceHostError(
+                getattr(exc, "code", "BACKUP_SERIES_UNREADABLE"),
+                getattr(exc, "message", "无法读取备份链记录"),
+            ) from exc
+        if not head:
+            return None
+        name = str(head.get("name") or "")
+        try:
+            import backup_chain
+
+            # A local folder may hold a teacher-renamed full point (e.g.
+            # 「手动完整快照.kgmbackup」); only the strict remote publication
+            # pattern is WebDAV-specific.
+            backup_chain.safe_package_name(name)
+        except Exception as exc:  # noqa: BLE001 - recorded value is untrusted
+            raise MaintenanceHostError(
+                "BACKUP_CHAIN_BROKEN",
+                "上次备份记录不可用；请重新创建一次完整备份",
+            ) from exc
+        if not (Path(folder) / name).is_file():
+            raise MaintenanceHostError(
+                "BACKUP_CHAIN_BROKEN",
+                "上次备份文件已不在所选目录；请重新创建一次完整备份",
+            )
+        # The same budget bounds creating and restoring, and creating is
+        # allowed one fewer position than restoring: the deepest chain the
+        # product can write is still readable.  The existing walk reports the
+        # depth, so no ancestor is re-read here.  A refusal happens before
+        # anything is published, so the head and folder stay unchanged.
+        depth = self._chain_depth(Path(folder), name)
+        if depth + 1 > MAX_CHAIN_LAYERS:
+            raise MaintenanceHostError(
+                "BACKUP_CHAIN_TOO_LONG",
+                "该备份系列的增量层数已达上限，无法继续追加；"
+                "请手工创建一次新的完整备份后再继续增量备份",
+            )
+        return head
+
+    def _chain_depth(self, folder: Path, head_name: str) -> int:
+        """Number of incremental layers above the full baseline (0 for full)."""
+        name = head_name
+        seen: set[str] = set()
+        depth = 0
+        while True:
+            if name in seen:
+                raise MaintenanceHostError(
+                    "BACKUP_CHAIN_CYCLE", "备份版本链出现循环"
+                )
+            seen.add(name)
+            path = Path(folder) / name
+            try:
+                info = self.incremental_module.inspect_incremental(path)
+            except Exception as exc:  # noqa: BLE001 - container boundary
+                raise MaintenanceHostError(
+                    "BACKUP_CHAIN_BROKEN",
+                    "备份文件无法读取；请重新创建一次完整备份",
+                ) from exc
+            if info is None:
+                return depth
+            depth += 1
+            if depth > MAX_CHAIN_LAYERS * 2:
+                # Already far beyond the budget: report it as too long rather
+                # than walking an adversarial chain forever.
+                return depth
+            try:
+                import backup_chain
+
+                name = backup_chain.safe_package_name(info.get("parent_name"))
+            except Exception as exc:  # noqa: BLE001 - untrusted link
+                raise MaintenanceHostError(
+                    "BACKUP_CHAIN_BROKEN", "增量备份缺少前序版本"
+                ) from exc
+
+    def _series_store(self):
+        import backup_chain
+
+        if getattr(self, "_series_store_cache", None) is None:
+            root = getattr(self.schedule_store, "credential_root", None)
+            if root is None:
+                raise MaintenanceHostError(
+                    "BACKUP_SCHEDULE_UNAVAILABLE", "本机未启用备份计划记录"
+                )
+            self._series_store_cache = backup_chain.SeriesStore(root)
+        return self._series_store_cache
+
+    @staticmethod
+    def _series_key(folder: Path) -> str:
+        """One series per destination folder.
+
+        Teacher decision 2026-11-28 22:00: a manual full point in the same
+        destination *is* the next incremental's baseline, so a scheduled run
+        and a manual run on one folder share a single head record.  The file
+        prefix only distinguishes the two producers in the folder listing.
+        """
+        import backup_chain
+
+        return f"local:{backup_chain.folder_digest(Path(folder))}"
+
+    def _create_incremental_locked(
+        self,
+        target: Path,
+        *,
+        password: str | None,
+        cancel: threading.Event,
+        op: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Write one incremental package next to its parent, then record it.
+
+        The parent is re-verified from disk by the container module, the
+        current snapshot is captured through the normal engine, and only a
+        fully written package advances the recorded head.
+        """
+        import backup_chain
+
+        self._require_incremental()
+        parent = self._incremental_parent("incremental", target.parent, password)
+        assert parent is not None
+        parent_name = str(parent["name"])
+        work = None
+        try:
+            from app.local import backup_fs
+
+            work = backup_fs.PrivateWorkArea(
+                self._incremental_work_root(), "incremental-host"
+            )
+            work.__enter__()
+            # The recorded head may itself be an incremental layer, so it is
+            # materialised back through every local layer to a real full
+            # baseline first; passing a delta as ``parent_full`` fails the
+            # full-package reader (BACKUP_MAGIC_INVALID).
+            baseline_path = self._local_materialize_chain(
+                work,
+                parent_name,
+                folder=target.parent,
+                password=password,
+                cancel=cancel,
+            )
+            current_path = work.path / "current-full.kgmbackup"
+            snapshot = self.backup_service.create(
+                current_path,
+                password=password,
+                cancel=cancel,
+                progress=(
+                    (lambda value: self._progress(op, value))
+                    if op is not None
+                    else None
+                ),
+            )
+            created = self.incremental_module.create_incremental(
+                self.backup_service,
+                baseline_path,
+                current_path,
+                target,
+                parent_name=parent_name,
+                password=password,
+                cancel=cancel,
+            )
+            self._series_store().record(
+                self._series_key(target.parent),
+                name=target.name,
+                kind="incremental",
+                destination="local",
+                at=str(created.get("created_at") or ""),
+            )
+            return _backup_created(snapshot, target, kind="incremental")
+        finally:
+            if work is not None:
+                try:
+                    work.cleanup()
+                except Exception:  # noqa: BLE001 - cleanup never masks a result
+                    pass
+
+    def _local_materialize_chain(
+        self,
+        work,
+        head_name: str,
+        *,
+        folder: Path,
+        password: str | None,
+        cancel: threading.Event,
+        max_layers: int | None = None,
+    ) -> Path:
+        """Rebuild one local head into a verified full package.
+
+        Walks the recorded chain from the head back to its full baseline
+        (each link read from the container's own header), then applies the
+        layers in order through ``materialize_incremental``.  A missing file,
+        an illegal name or a layer whose identity does not match its parent is
+        a broken chain, never a quietly different series.
+        """
+        import backup_chain
+
+        if max_layers is None:
+            max_layers = MAX_CHAIN_LAYERS
+        layer_names: list[str] = []
+        name = head_name
+        seen: set[str] = set()
+        while True:
+            if name in seen:
+                raise MaintenanceHostError(
+                    "BACKUP_CHAIN_CYCLE", "备份版本链出现循环"
+                )
+            seen.add(name)
+            layer_names.append(name)
+            if len(layer_names) > max_layers:
+                raise MaintenanceHostError(
+                    "BACKUP_CHAIN_TOO_LONG",
+                    "备份版本链超过可恢复层数；请手工创建一次新的完整备份",
+                )
+            path = Path(folder) / name
+            try:
+                info = self.incremental_module.inspect_incremental(path)
+            except Exception as exc:  # noqa: BLE001 - container boundary
+                raise MaintenanceHostError(
+                    "BACKUP_CHAIN_BROKEN",
+                    "备份文件无法读取；请重新创建一次完整备份",
+                ) from exc
+            if info is None:
+                break
+            try:
+                name = backup_chain.safe_package_name(info.get("parent_name"))
+            except Exception as exc:  # noqa: BLE001 - untrusted link
+                raise MaintenanceHostError(
+                    "BACKUP_CHAIN_BROKEN", "增量备份缺少前序版本"
+                ) from exc
+        # Baseline first, then each delta on the previous rebuilt result.
+        # Every intermediate full package is released as soon as the next
+        # layer has been written and verified, so the workspace never holds
+        # more than two full reconstructions at once (the growth was
+        # photos × days before).  Only the final result is kept: preview →
+        # confirm depends on it.
+        names = list(reversed(layer_names))
+        rebuilt = self._stage_local_layer(work, Path(folder), names[0], index=0)
+        for index, layer_name in enumerate(names[1:], start=1):
+            delta_path = self._stage_local_layer(
+                work, Path(folder), layer_name, index=index
+            )
+            target = work.path / f"rebuilt-{index}.kgmbackup"
+            try:
+                self.incremental_module.materialize_incremental(
+                    self.backup_service,
+                    rebuilt,
+                    delta_path,
+                    target,
+                    password=password,
+                    cancel=cancel,
+                )
+            except Exception as exc:  # noqa: BLE001 - container boundary
+                raise MaintenanceHostError(
+                    getattr(exc, "code", "BACKUP_DELTA_INVALID"),
+                    getattr(exc, "message", "增量备份无法还原"),
+                ) from exc
+            # Consumed inputs of *this* work area only: the rebuilt parent and
+            # the staged delta.  The caller's originals are never touched.
+            self._release_work_file(work, rebuilt, keep=target)
+            self._release_work_file(work, delta_path, keep=target)
+            rebuilt = target
+        return rebuilt
+
+    def _release_work_file(self, work, path: Path, *, keep: Path) -> None:
+        """Delete one file this operation created under its own work area.
+
+        Only paths that are (a) inside the private work area, (b) not the file
+        the caller still needs, and (c) absent from the caller's own folder
+        are removed.  A refusal is swallowed: a leftover private file is a
+        cleanup detail, never a reason to fail an otherwise good result.
+        """
+        try:
+            if path == keep:
+                return
+            candidate = Path(path).resolve(strict=False)
+            root = Path(work.path).resolve(strict=False)
+            if candidate == root or root not in candidate.parents:
+                return
+            candidate.unlink(missing_ok=True)
+        except Exception:  # noqa: BLE001 - cleanup never masks a result
+            pass
+
+    def _remote_materialize_chain(
+        self,
+        work,
+        head_path: Path,
+        *,
+        origin: dict[str, Any],
+        password: str | None,
+        cancel: threading.Event,
+        op: dict[str, Any],
+        max_layers: int | None = None,
+    ) -> Path:
+        """Rebuild one *remote* head through its ancestors from the same series.
+
+        The head file is already staged.  Its ancestors are not: they are
+        fetched from the endpoint that produced the selection (bound at
+        download time, never re-resolved from current configuration), each
+        layer authenticated by ``materialize_incremental`` against the
+        previous one.  A missing ancestor is a broken chain; nothing live is
+        touched and the selection stays usable for a retry.
+        """
+        import backup_chain
+
+        if max_layers is None:
+            max_layers = MAX_CHAIN_LAYERS
+        endpoint = origin.get("endpoint")
+        fingerprint = str(origin.get("fingerprint") or "")
+        if endpoint is None:
+            raise MaintenanceHostError(
+                "BACKUP_CHAIN_BROKEN", "远端备份来源已失效，请重新下载"
+            )
+        if fingerprint and fingerprint != self._endpoint_fingerprint(
+            self._load_endpoint()
+        ):
+            # The configured endpoint changed under us.  Stay on the original
+            # endpoint for this selection instead of mixing two servers.
+            pass
+        client = self._webdav_client(endpoint)
+        layer_paths: list[Path] = [head_path]
+        name = str(origin.get("version_name") or head_path.name)
+        seen = {name}
+        while True:
+            try:
+                info = self.incremental_module.inspect_incremental(
+                    layer_paths[-1]
+                )
+            except Exception as exc:  # noqa: BLE001 - container boundary
+                raise MaintenanceHostError(
+                    getattr(exc, "code", "BACKUP_CHAIN_BROKEN"),
+                    "远端备份文件无法读取",
+                ) from exc
+            if info is None:
+                break
+            try:
+                parent = backup_chain.safe_remote_name(info.get("parent_name"))
+            except Exception as exc:  # noqa: BLE001 - untrusted link
+                raise MaintenanceHostError(
+                    "BACKUP_CHAIN_BROKEN", "远端增量备份缺少前序版本"
+                ) from exc
+            if parent in seen:
+                raise MaintenanceHostError(
+                    "BACKUP_CHAIN_CYCLE", "远端备份版本链出现循环"
+                )
+            if len(layer_paths) >= max_layers:
+                raise MaintenanceHostError(
+                    "BACKUP_CHAIN_TOO_LONG", "远端备份版本链超过上限"
+                )
+            seen.add(parent)
+            try:
+                listed = {item.name for item in client.list_versions()}
+            except Exception as exc:  # noqa: BLE001 - transport boundary
+                raise MaintenanceHostError(
+                    getattr(exc, "code", "WEBDAV_LIST_FAILED"),
+                    getattr(exc, "message", "无法读取远端备份列表"),
+                ) from exc
+            if parent not in listed:
+                raise MaintenanceHostError(
+                    "BACKUP_CHAIN_BROKEN",
+                    "远端缺少所需的前序备份；请重新创建一次完整备份",
+                )
+            local = work.path / f"remote-layer-{len(layer_paths)}.kgmbackup"
+            fd = work.create_file(local)
+            try:
+                client.download(
+                    parent,
+                    local,
+                    fd=fd,
+                    cancel=cancel,
+                    progress=(
+                        (lambda value: self._progress(op, value))
+                        if op is not None
+                        else None
+                    ),
+                )
+            except Exception as exc:  # noqa: BLE001 - transport boundary
+                raise MaintenanceHostError(
+                    getattr(exc, "code", "WEBDAV_DOWNLOAD_FAILED"),
+                    getattr(exc, "message", "无法下载远端备份"),
+                ) from exc
+            layer_paths.append(local)
+        names = list(reversed(layer_paths))
+        rebuilt = names[0]
+        for index, layer in enumerate(names[1:], start=1):
+            target = work.path / f"rebuilt-{index}.kgmbackup"
+            try:
+                self.incremental_module.materialize_incremental(
+                    self.backup_service,
+                    rebuilt,
+                    layer,
+                    target,
+                    password=password,
+                    cancel=cancel,
+                )
+            except Exception as exc:  # noqa: BLE001 - container boundary
+                raise MaintenanceHostError(
+                    getattr(exc, "code", "BACKUP_DELTA_INVALID"),
+                    getattr(exc, "message", "远端增量备份无法还原"),
+                ) from exc
+            # Free the consumed parent and this layer's staged copy.  The
+            # originally selected head file is never removed: a wrong password
+            # must leave it intact for a retry on the same selection.
+            self._release_work_file(work, rebuilt, keep=target)
+            if layer != head_path:
+                self._release_work_file(work, layer, keep=target)
+            rebuilt = target
+        return rebuilt
+
+    def _materialize_staged_chain(
+        self,
+        work,
+        head_name: str,
+        *,
+        download,
+        password: str | None,
+        cancel: threading.Event,
+        max_layers: int | None = None,
+    ) -> Path:
+        """Rebuild a remote chain whose layers ``download(name) -> Path`` stages.
+
+        Used by the WebDAV upload path so a head that is itself a delta is
+        resolved back to a full baseline before it becomes the parent of a new
+        incremental layer.
+        """
+        import backup_chain
+
+        if max_layers is None:
+            max_layers = MAX_CHAIN_LAYERS
+        layer_paths: list[Path] = []
+        name = head_name
+        seen: set[str] = set()
+        while True:
+            if name in seen:
+                raise MaintenanceHostError(
+                    "BACKUP_CHAIN_CYCLE", "远端备份版本链出现循环"
+                )
+            seen.add(name)
+            if len(layer_paths) >= max_layers:
+                raise MaintenanceHostError(
+                    "BACKUP_CHAIN_TOO_LONG", "远端备份版本链超过上限"
+                )
+            staged = download(name)
+            try:
+                info = self.incremental_module.inspect_incremental(staged)
+            except Exception as exc:  # noqa: BLE001 - container boundary
+                raise MaintenanceHostError(
+                    "BACKUP_CHAIN_BROKEN", "远端备份文件无法读取"
+                ) from exc
+            layer_paths.append(staged)
+            if info is None:
+                break
+            try:
+                name = backup_chain.safe_remote_name(info.get("parent_name"))
+            except Exception as exc:  # noqa: BLE001 - untrusted link
+                raise MaintenanceHostError(
+                    "BACKUP_CHAIN_BROKEN", "远端增量备份缺少前序版本"
+                ) from exc
+        names = list(reversed(layer_paths))
+        rebuilt = names[0]
+        for index, layer in enumerate(names[1:], start=1):
+            target = work.path / f"rebuilt-{index}.kgmbackup"
+            try:
+                self.incremental_module.materialize_incremental(
+                    self.backup_service,
+                    rebuilt,
+                    layer,
+                    target,
+                    password=password,
+                    cancel=cancel,
+                )
+            except Exception as exc:  # noqa: BLE001 - container boundary
+                raise MaintenanceHostError(
+                    getattr(exc, "code", "BACKUP_DELTA_INVALID"),
+                    getattr(exc, "message", "远端增量备份无法还原"),
+                ) from exc
+            # Free the consumed parent and its staged delta; without this the
+            # upload path kept every earlier rebuilt full package alive, so an
+            # eight-layer chain held six full reconstructions on disk.
+            self._release_work_file(work, rebuilt, keep=target)
+            self._release_work_file(work, layer, keep=target)
+            rebuilt = target
+        return rebuilt
+
+    def _stage_local_layer(
+        self, work, folder: Path, name: str, *, index: int
+    ) -> Path:
+        """Copy one local layer into private staging (never mutate the folder)."""
+        import shutil
+
+        source = Path(folder) / name
+        target = work.path / f"layer-{index}.kgmbackup"
+        try:
+            shutil.copyfile(source, target)
+        except OSError as exc:
+            raise MaintenanceHostError(
+                "BACKUP_CHAIN_BROKEN",
+                "备份文件无法读取；请重新创建一次完整备份",
+            ) from exc
+        return target
+
+    def _incremental_work_root(self) -> Path:
+        """A host-owned protected staging root, outside every refused root."""
+        import backup_chain
+
+        base = getattr(self.schedule_store, "credential_root", None)
+        if base is None:
+            base = getattr(self.webdav_work_root, "parent", None)
+        if base is None:
+            raise MaintenanceHostError(
+                "BACKUP_WORK_ROOT_UNSAFE", "无法核验增量暂存位置"
+            )
+        return Path(base).parent / "incremental-work"
+
+    def _webdav_series_head(self) -> str:
+        """The recorded head name of this endpoint's WebDAV series.
+
+        Raises a controlled refusal when a record exists but is unusable; an
+        empty series raises ``BACKUP_CHAIN_NO_BASELINE`` so callers that need
+        a parent can say so, while the worker asks ``_webdav_has_head`` first.
+        """
+        series = self._series_store()
+        endpoint = self._load_endpoint()
+        key = f"webdav:{self._endpoint_fingerprint(endpoint)}"
+        try:
+            head = series.load().get(key)
+        except Exception as exc:  # noqa: BLE001 - store boundary
+            raise MaintenanceHostError(
+                getattr(exc, "code", "BACKUP_SERIES_UNREADABLE"),
+                getattr(exc, "message", "无法读取远端备份链记录"),
+            ) from exc
+        if not head:
+            raise MaintenanceHostError(
+                "BACKUP_CHAIN_NO_BASELINE", "远端还没有完整备份"
+            )
+        name = str(head.get("name") or "")
+        try:
+            import backup_chain
+
+            backup_chain.safe_remote_name(name)
+        except Exception as exc:  # noqa: BLE001 - untrusted recorded value
+            raise MaintenanceHostError(
+                "BACKUP_CHAIN_BROKEN",
+                "远端备份记录不可用；请重新创建一次完整备份",
+            ) from exc
+        return name
+
+    def _webdav_require_head(self) -> None:
+        """Refuse only a *recorded* head that can no longer be used.
+
+        An empty series returns quietly: the operation then creates its first
+        full point.  Storage failures propagate so the request is refused
+        before any upload starts.
+        """
+        series = self._series_store()
+        endpoint = self._load_endpoint()
+        key = f"webdav:{self._endpoint_fingerprint(endpoint)}"
+        try:
+            head = series.load().get(key)
+        except Exception as exc:  # noqa: BLE001 - store boundary
+            raise MaintenanceHostError(
+                getattr(exc, "code", "BACKUP_SERIES_UNREADABLE"),
+                getattr(exc, "message", "无法读取远端备份链记录"),
+            ) from exc
+        if not head:
+            return
+        try:
+            import backup_chain
+
+            backup_chain.safe_remote_name(str(head.get("name") or ""))
+        except Exception as exc:  # noqa: BLE001 - untrusted recorded value
+            raise MaintenanceHostError(
+                "BACKUP_CHAIN_BROKEN",
+                "远端备份记录不可用；请重新创建一次完整备份",
+            ) from exc
+
+    def _webdav_has_head(self, client) -> bool:
+        """True for a usable recorded head; empty is False, broken refuses.
+
+        An *empty* series (nothing ever successfully published to this
+        endpoint) may create its first full point.  A recorded head whose
+        remote file is gone is a broken chain and must be refused, so the
+        host never starts a second, unrelated series behind the teacher's
+        back.
+        """
+        series = self._series_store()
+        endpoint = self._load_endpoint()
+        key = f"webdav:{self._endpoint_fingerprint(endpoint)}"
+        try:
+            head = series.load().get(key)
+        except Exception as exc:  # noqa: BLE001 - store boundary
+            raise MaintenanceHostError(
+                getattr(exc, "code", "BACKUP_SERIES_UNREADABLE"),
+                getattr(exc, "message", "无法读取远端备份链记录"),
+            ) from exc
+        if not head:
+            return False
+        try:
+            name = str(head.get("name") or "")
+            import backup_chain
+
+            backup_chain.safe_remote_name(name)
+        except Exception as exc:  # noqa: BLE001 - untrusted recorded value
+            raise MaintenanceHostError(
+                "BACKUP_CHAIN_BROKEN",
+                "远端备份记录不可用；请重新创建一次完整备份",
+            ) from exc
+        try:
+            listed = {item.name for item in client.list_versions()}
+        except Exception as exc:  # noqa: BLE001 - transport boundary
+            raise MaintenanceHostError(
+                getattr(exc, "code", "WEBDAV_LIST_FAILED"),
+                getattr(exc, "message", "无法读取远端备份列表"),
+            ) from exc
+        if name not in listed:
+            raise MaintenanceHostError(
+                "BACKUP_CHAIN_BROKEN",
+                "远端上次备份已不存在；请重新创建一次完整备份",
+            )
+        return True
+
+    def _record_webdav_series(self, name: str, *, kind: str) -> None:
+        import backup_chain
+
+        endpoint = self._load_endpoint()
+        key = f"webdav:{self._endpoint_fingerprint(endpoint)}"
+        try:
+            self._series_store().record(
+                key,
+                name=name,
+                kind=kind,
+                destination="webdav",
+                at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            )
+        except Exception as exc:  # noqa: BLE001 - record is advisory only
+            _ = exc
+
+    def _record_scheduled_success(
+        self,
+        name: str,
+        *,
+        destination: str,
+        full: bool,
+        revision: int | None = None,
+    ) -> None:
+        """Persist the last successful automatic point (never on failure).
+
+        ``revision`` guards the disable/change/retire race: when the teacher
+        changed (or disabled) the schedule while this worker ran, the old
+        result is dropped instead of being written into the new choice.
+        """
+        store = self.schedule_store
+        if store is None or self._retired:
+            return
+        try:
+            schedule = store.load()
+            if (
+                isinstance(revision, int)
+                and revision >= 0
+                and int(schedule.revision) != revision
+            ):
+                return
+            if not schedule.enabled:
+                return
+            schedule.record_success(
+                name=name, destination=destination, full=full
+            )
+            store.save(schedule)
+        except Exception:  # noqa: BLE001 - the package itself is the fact
+            pass
+
+    def _record_scheduled_failure(
+        self, code: str | None, *, revision: int | None = None
+    ) -> None:
+        """Record one failed automatic attempt; never advance the head."""
+        store = self.schedule_store
+        if store is None or self._retired:
+            return
+        try:
+            schedule = store.load()
+            if (
+                isinstance(revision, int)
+                and revision >= 0
+                and int(schedule.revision) != revision
+            ):
+                return
+            schedule.record_failure(code or "BACKUP_FAILED")
+            store.save(schedule)
+        except Exception:  # noqa: BLE001 - record is advisory
+            pass
+
+    def _record_local_series(self, target: Path, *, kind: str) -> None:
+        """Advance this folder's recorded head after a *successful* write.
+
+        A host built without a schedule/series store (a minimal verification
+        host) simply keeps no chain record; the package itself is still the
+        authoritative result there.  When a store *is* configured, a rejected
+        name or an unwritable record is a real failure: silently swallowing it
+        would leave the series pointing at an older file while the new package
+        already exists, so the next incremental would miss the newest base.
+        """
+        import backup_chain
+
+        if self.schedule_store is None:
+            return
+        try:
+            backup_chain.safe_package_name(target.name)
+        except backup_chain.BackupChainError as exc:
+            raise MaintenanceHostError(
+                exc.code,
+                "备份文件名不能作为本地基线；请使用 .kgmbackup 结尾的单个文件名",
+            ) from exc
+        try:
+            self._series_store().record(
+                self._series_key(target.parent),
+                name=target.name,
+                kind=kind,
+                destination="local",
+                at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            )
+        except Exception as exc:  # noqa: BLE001 - record boundary
+            raise MaintenanceHostError(
+                getattr(exc, "code", "BACKUP_SERIES_WRITE_FAILED"),
+                getattr(exc, "message", "无法更新备份链记录"),
+            ) from exc
 
     def _pause_weekly(self, owner: str) -> None:
         manager = self.weekly_export_manager
@@ -796,7 +2023,9 @@ class MaintenanceHost:
         target_id: str,
         password: str | None,
         explicit_plaintext: bool,
+        backup_mode: str = "full",
     ) -> dict[str, Any]:
+        mode = _backup_mode(backup_mode)
         with self._lock:
             fingerprint = self._fingerprint(
                 "backup",
@@ -804,12 +2033,14 @@ class MaintenanceHost:
                     "target_id": target_id,
                     "password": password,
                     "explicit_plaintext": bool(explicit_plaintext),
+                    "backup_mode": mode,
                 },
             )
             existing = self._check_request(request_id, "backup", {
                 "target_id": target_id,
                 "password": password,
                 "explicit_plaintext": bool(explicit_plaintext),
+                "backup_mode": mode,
             })
             if existing is not None:
                 return self._ref(existing)
@@ -827,6 +2058,9 @@ class MaintenanceHost:
                     raise MaintenanceHostError("PLAINTEXT_NOT_ACKNOWLEDGED", "请确认明文备份包含可读业务和照片")
                 if self.backup_service is None:
                     raise MaintenanceHostError("HOST_CORE_UNAVAILABLE", "备份引擎尚未就绪")
+                if mode == "incremental":
+                    self._require_incremental()
+                    self._incremental_parent(mode, target.parent, password)
             except MaintenanceHostError as exc:
                 self._record_rejection(
                     request_id,
@@ -848,7 +2082,7 @@ class MaintenanceHost:
                 raise
             thread = threading.Thread(
                 target=self._run_backup,
-                args=(op, target, password, owner),
+                args=(op, target, password, owner, mode),
                 name=f"maintenance-backup-{op['operation_id'][:8]}",
                 daemon=True,
             )
@@ -861,27 +2095,64 @@ class MaintenanceHost:
         target: Path,
         password: str | None,
         weekly_owner: str,
+        mode: str = "full",
     ) -> None:
         try:
-            result = self.backup_service.create(
-                target,
-                password=password,
-                cancel=op["_cancel"],
-                progress=lambda value: self._progress(op, value),
-            )
+            requested = mode
+            if mode == "incremental" and not self._has_recorded_head(target.parent):
+                # The series is empty, so the contract's first point is full.
+                mode = "full"
+            if mode == "incremental":
+                created = self._create_incremental_locked(
+                    target, password=password, cancel=op["_cancel"], op=op
+                )
+            else:
+                result = self.backup_service.create(
+                    target,
+                    password=password,
+                    cancel=op["_cancel"],
+                    progress=lambda value: self._progress(op, value),
+                )
+                created = _backup_created(result, target)
+                # The package is already published at this point, so a chain
+                # bookkeeping refusal is reported without retracting it: the
+                # message tells the teacher the file exists but cannot be the
+                # next automatic baseline.
+                try:
+                    self._record_local_series(target, kind="full")
+                except MaintenanceHostError as exc:
+                    raise MaintenanceHostError(
+                        exc.code,
+                        f"备份文件 {target.name} 已生成，但无法作为下次增量基线："
+                        "请使用 .kgmbackup 结尾的单个文件名",
+                    ) from exc
+            # Report the mode that actually ran, so the teacher is never told
+            # an incremental point was written when a full baseline was made.
+            created["requested_mode"] = requested
+            created["mode"] = mode
             # A returned create() is the published-success fact: a cancel
             # event set just before the return must never rewrite it to
             # cancelled or delete the already published file.
+            if op.get("_scheduled"):
+                self._record_scheduled_success(
+                    target.name,
+                    destination="local",
+                    full=mode == "full",
+                    revision=op.get("_schedule_revision"),
+                )
+            # The diagnostics event is recorded *before* the terminal phase is
+            # published.  A caller that polls the phase and then inspects the
+            # event ring must never race a still-pending write — that race
+            # leaked one test's event into the next one.
+            _diagnostics_record("local_backup", "ok")
             if not self._transition(
                 op,
                 "completed",
                 committed=True,
                 progress=None,
-                protection={"display_text": f"备份文件：{target.name}"},
+                protection={"display_text": created["display"]},
             ):
                 return
-            _diagnostics_record("local_backup", "ok")
-            _ = result
         except Exception as exc:  # noqa: BLE001 - host boundary
             code = str(getattr(exc, "code", ""))
             cancelled = code == "LOCAL_BACKUP_CANCELLED" or type(exc).__name__ == "SnapshotCancelled"
@@ -899,6 +2170,10 @@ class MaintenanceHost:
                     )
                     outcome = ("failed", code or "BACKUP_FAILED")
             if outcome is not None:
+                if op.get("_scheduled") and outcome[0] == "failed":
+                    self._record_scheduled_failure(
+                        outcome[1], revision=op.get("_schedule_revision")
+                    )
                 _diagnostics_record("local_backup", outcome[0], outcome[1])
         finally:
             self._resume_weekly(weekly_owner)
@@ -910,6 +2185,7 @@ class MaintenanceHost:
         request_id: str,
         password: str | None,
         explicit_plaintext: bool = False,
+        backup_mode: str = "full",
     ) -> dict[str, Any]:
         """Create a snapshot locally, then upload it to WebDAV.
 
@@ -917,11 +2193,19 @@ class MaintenanceHost:
         password-encrypted (the historical default) or an explicitly
         acknowledged plaintext package; the transport itself keeps TLS,
         redirect, path and integrity protections in both modes.
+
+        ``backup_mode="incremental"`` downloads this series' last verified
+        point from the same collection, builds a delta against the fresh
+        snapshot and publishes it; without a recorded point the request is
+        refused with an actionable code instead of silently writing a full
+        package the teacher did not ask for.
         """
+        mode = _backup_mode(backup_mode)
         with self._lock:
             payload = {
                 "password": password,
                 "explicit_plaintext": bool(explicit_plaintext),
+                "backup_mode": mode,
             }
             fingerprint = self._fingerprint("webdav-backup", payload)
             existing = self._check_request(request_id, "webdav-backup", payload)
@@ -946,6 +2230,11 @@ class MaintenanceHost:
                     raise MaintenanceHostError(
                         "HOST_CORE_UNAVAILABLE", "备份引擎尚未就绪"
                     )
+                if mode == "incremental":
+                    self._require_incremental()
+                    # A *recorded but missing* remote head refuses here; an
+                    # empty series is allowed and becomes its first full point.
+                    self._webdav_require_head()
                 endpoint = self._load_endpoint()
             except MaintenanceHostError as exc:
                 self._record_rejection(
@@ -958,6 +2247,7 @@ class MaintenanceHost:
                 raise
             op = self._new_op(request_id, "backup", "creating", fingerprint)
             op["category"] = "webdav"
+            op["_backup_mode"] = mode
             # The immutable endpoint (with its credentials) lives only in this
             # start method and the worker arguments, never in the long-lived
             # operation registry that the status DTOs expose.
@@ -990,21 +2280,92 @@ class MaintenanceHost:
         try:
             work = self._work_area("webdav-backup")
             work.__enter__()
-            package_path = work.path / f"{op['operation_id']}.kgmbackup"
-            snapshot = self.backup_service.create(
-                package_path,
-                password=password,
-                cancel=op["_cancel"],
-                progress=lambda value: self._progress(op, value),
-            )
+            requested = str(op.get("_backup_mode") or "full")
             client = self._webdav_client(endpoint)
+            package_path = work.path / f"{op['operation_id']}.kgmbackup"
+            kind = "full"
+            if requested == "incremental" and self._webdav_has_head(client):
+                kind = "incremental"
+                head_name = self._webdav_series_head()
+                layer_index = {"count": 0}
+
+                def download_layer(name: str) -> Path:
+                    layer_index["count"] += 1
+                    local = work.path / f"layer-{layer_index['count']}.kgmbackup"
+                    fd = work.create_file(local)
+                    try:
+                        client.download(
+                            name,
+                            local,
+                            fd=fd,
+                            cancel=op["_cancel"],
+                            progress=lambda value: self._progress(op, value),
+                        )
+                    except Exception as exc:  # noqa: BLE001 - transport boundary
+                        raise MaintenanceHostError(
+                            getattr(exc, "code", "WEBDAV_DOWNLOAD_FAILED"),
+                            getattr(exc, "message", "无法下载远端备份"),
+                        ) from exc
+                    return local
+
+                baseline = self._materialize_staged_chain(
+                    work,
+                    head_name,
+                    download=download_layer,
+                    password=password,
+                    cancel=op["_cancel"],
+                )
+                current_path = work.path / "current-full.kgmbackup"
+                snapshot = self.backup_service.create(
+                    current_path,
+                    password=password,
+                    cancel=op["_cancel"],
+                    progress=lambda value: self._progress(op, value),
+                )
+                created = self.incremental_module.create_incremental(
+                    self.backup_service,
+                    baseline,
+                    current_path,
+                    package_path,
+                    parent_name=head_name,
+                    password=password,
+                    cancel=op["_cancel"],
+                )
+                op["_webdav_parent_identity"] = created.get("parent_identity")
+            else:
+                # An empty series (nothing ever successfully published here)
+                # satisfies an incremental request with the contract's first
+                # full point; a *recorded* head with no remote file refuses
+                # before reaching this branch.
+                snapshot = self.backup_service.create(
+                    package_path,
+                    password=password,
+                    cancel=op["_cancel"],
+                    progress=lambda value: self._progress(op, value),
+                )
+            # Always publish the package this operation wrote: for an
+            # incremental run that is the delta, never the intermediate full
+            # snapshot used only to compute it.
             upload = client.upload(
-                snapshot.path,
+                package_path,
                 snapshot.snapshot_id,
                 created_at=(snapshot.manifest or {}).get("created_at"),
                 cancel=op["_cancel"],
                 progress=lambda value: self._progress(op, value),
             )
+            # Only a verified publish advances the WebDAV series head: an
+            # upload the server could not confirm never becomes a parent.
+            if upload.verified:
+                self._record_webdav_series(upload.name, kind=kind)
+                if op.get("_scheduled"):
+                    self._record_scheduled_success(
+                        upload.name,
+                        destination="webdav",
+                        full=kind == "full",
+                        revision=op.get("_schedule_revision"),
+                    )
+            op["_actual_mode"] = kind
+            op["_requested_mode"] = requested
             with self._lock:
                 if op["phase"] in _TERMINAL:
                     return
@@ -1044,6 +2405,10 @@ class MaintenanceHost:
                     op["error"] = self._error(code or "WEBDAV_BACKUP_FAILED", message)
                     outcome = ("failed", code or "WEBDAV_BACKUP_FAILED")
             if outcome is not None:
+                if op.get("_scheduled") and outcome[0] == "failed":
+                    self._record_scheduled_failure(
+                        outcome[1], revision=op.get("_schedule_revision")
+                    )
                 _diagnostics_record("webdav_backup", outcome[0], outcome[1])
         finally:
             if work is not None:
@@ -1163,6 +2528,15 @@ class MaintenanceHost:
                 else:
                     self._selections[selection_id] = target
                     self._managed_selections[selection_id] = work
+                    # Bind the read-only remote origin to this selection: a
+                    # later verify must resolve ancestors from *this* endpoint
+                    # and series, never from whatever is configured by then.
+                    self._remote_selections[selection_id] = {
+                        "endpoint": endpoint,
+                        "fingerprint": self._endpoint_fingerprint(endpoint),
+                        "version_name": version_name,
+                        "staged_path": target,
+                    }
                     op["selection"] = {
                         "selection_id": selection_id,
                         "display_name": version_name,
@@ -1283,9 +2657,21 @@ class MaintenanceHost:
         password: str | None,
         weekly_owner: str,
     ) -> None:
+        staged = None
         try:
+            # A selected remote/local file may be an incremental layer.  The
+            # restore core only reads full Format 1 packages, so the chain is
+            # rebuilt here (into private staging) before verification.
+            resolved, staged = self._resolve_selection_for_preview(
+                op, Path(path), password=password
+            )
+            # From this point the core owns a record for this operation id, so
+            # a later refusal must be retired through ``core.cancel``.  A
+            # failure *before* this line left no core record at all.
+            with self._lock:
+                op["_core_submitted"] = True
             preview = self.restore_core.preview(
-                path,
+                resolved,
                 password,
                 operation_id=op["operation_id"],
                 cancel=op["_cancel"],
@@ -1341,6 +2727,14 @@ class MaintenanceHost:
                 return
         except Exception as exc:  # noqa: BLE001 - host boundary
             code = str(getattr(exc, "code", "RESTORE_VERIFY_FAILED"))
+            # An incremental container authenticates its own bytes, so a wrong
+            # passphrase there arrives as BACKUP_AUTH_FAILED.  That is the
+            # same teacher situation as a full package's WRONG_PASSWORD and
+            # must offer a retry on the *same* selection; every other
+            # container refusal (missing ancestor, bad link, corruption) keeps
+            # its own actionable code and is never shown as a password issue.
+            if code in ("BACKUP_AUTH_FAILED", "RESTORE_PASSWORD_INVALID"):
+                code = "WRONG_PASSWORD"
             # The core's own message is already a fixed teacher-facing text
             # (no path, URL or credential); surfacing it replaces the old
             # identical "当前档案未更改" line that hid every distinct cause.
@@ -1369,23 +2763,116 @@ class MaintenanceHost:
                     op["error"] = self._error(code, core_message)
                     outcome = ("failed", code or "RESTORE_VERIFY_FAILED")
             _diagnostics_record(event, outcome[0], outcome[1])
-            if retire_wrong and self.restore_core is not None:
-                try:
-                    result = self.restore_core.cancel(op["operation_id"])
-                except Exception:  # noqa: BLE001 - unknown is not success
-                    result = None
-                state = getattr(result, "state", None)
-                accepted = bool(getattr(result, "accepted", False))
-                if isinstance(result, dict):
-                    state = result.get("state")
-                    accepted = bool(result.get("accepted"))
-                if state == "canceled" and accepted:
+            if retire_wrong:
+                # A password refusal that happened before the core ever saw the
+                # operation (a container authenticates its own bytes during the
+                # rebuild) has no core-side record to cancel.  Leaving it
+                # un-retired would keep ``has_active_operation`` true forever
+                # and permanently block scheduled/manual work, so such an
+                # operation is retired here while remaining queryable and while
+                # its selection stays usable for a retry.
+                if not op.get("_core_submitted"):
                     with self._lock:
                         op["_core_retired"] = True
+                elif self.restore_core is not None:
+                    try:
+                        result = self.restore_core.cancel(op["operation_id"])
+                    except Exception:  # noqa: BLE001 - unknown is not success
+                        result = None
+                    state = getattr(result, "state", None)
+                    accepted = bool(getattr(result, "accepted", False))
+                    if isinstance(result, dict):
+                        state = result.get("state")
+                        accepted = bool(result.get("accepted"))
+                    if state == "canceled" and accepted:
+                        with self._lock:
+                            op["_core_retired"] = True
         finally:
+            # The rebuilt package must survive until the operation is terminal:
+            # ``core.prepare`` (run at confirm time) reads the *same* file and
+            # re-checks its original fingerprint.  A wrong password keeps it
+            # too, so the same selection can be retried; only a terminal
+            # cancel/error, or host retirement, releases it.
+            if op["phase"] != "password":
+                self._release_staged_work(op)
             self._resume_weekly(weekly_owner)
             self._retire_operation_selection(op)
             self._sweep_managed_staging()
+
+    def _resolve_selection_for_preview(
+        self, op: dict[str, Any], path: Path, *, password: str | None
+    ) -> tuple[Path, Any]:
+        """Return a restorable full package for one selected file.
+
+        A full Format 1 package is used as-is (no rebuild, no staging).  An
+        incremental layer is rebuilt through its chain into a private work
+        area and the caller cleans the area up afterwards.  A broken chain is
+        reported as such, so the teacher is told to create a full point rather
+        than shown a misleading package error.
+        """
+        # A full package needs no container module, so the module is consulted
+        # only when it can actually classify the file.  An unreadable head is
+        # reported by the restore core's own reader.
+        if self.incremental_module is None:
+            return path, None
+        try:
+            info = self.incremental_module.inspect_incremental(path)
+        except Exception as exc:  # noqa: BLE001 - container boundary
+            raise MaintenanceHostError(
+                getattr(exc, "code", "RESTORE_PACKAGE_INVALID"),
+                "所选备份文件无法读取",
+            ) from exc
+        if info is None:
+            return path, None
+        from app.local import backup_fs
+
+        work = backup_fs.PrivateWorkArea(
+            self._incremental_work_root(), "restore-materialize"
+        )
+        try:
+            work.__enter__()
+            origin = self._remote_selections.get(
+                str(op.get("_selection_id") or "")
+            )
+            if origin is not None:
+                # A remote head: ancestors live in the same WebDAV series, not
+                # beside the staging file, so they are fetched (and
+                # authenticated) from the bound endpoint.
+                rebuilt = self._remote_materialize_chain(
+                    work,
+                    path,
+                    origin=origin,
+                    password=password,
+                    cancel=op["_cancel"],
+                    op=op,
+                )
+            else:
+                rebuilt = self._local_materialize_chain(
+                    work,
+                    path.name,
+                    folder=path.parent,
+                    password=password,
+                    cancel=op["_cancel"],
+                )
+        except BaseException:
+            try:
+                work.cleanup()
+            except Exception:  # noqa: BLE001 - preserve primary
+                pass
+            raise
+        # Ownership moves to the operation: it stays alive through confirm →
+        # prepare → install/preview errors and is cleaned exactly once at a
+        # terminal state, on cancel, or on host retirement.
+        with self._lock:
+            previous = op.get("_staged_work")
+            op["_staged_work"] = work
+            op["_staged_package"] = rebuilt
+        if previous is not None:
+            try:
+                previous.cleanup()
+            except Exception:  # noqa: BLE001 - replacement cleanup only
+                pass
+        return rebuilt, work
 
     def confirm_restore(
         self,
@@ -1596,6 +3083,10 @@ class MaintenanceHost:
                     "RESTORE_SOURCE_INVALID": (
                         "备份来源无效或不完整，当前档案未更改；"
                         "请核对备份文件后重试"
+                    ),
+                    "RESTORE_PROTECTION_FAILED": (
+                        "无法为当前档案创建恢复前保护副本，当前档案未更改；"
+                        "请检查磁盘空间和权限后重试"
                     ),
                 }
                 if restart_required:

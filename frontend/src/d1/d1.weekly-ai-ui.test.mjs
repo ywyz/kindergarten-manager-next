@@ -109,7 +109,7 @@ const weeklyStub = { newWeeklyRequestId: () => 'req-test', createWeeklyApi: () =
 const mod = { exports: {} }
 const mounted = []
 const vueStub = { ...vue, onMounted: (fn) => mounted.push(fn), onBeforeUnmount: (fn) => unmounts.push(fn) }
-const requireStub = (spec) => { if (spec === 'vue') return vueStub; if (spec === '../weekly-ai') return aiStub; if (spec === '../ai-progress') return aiProgress; if (spec === '../client') return { getSessionEpoch: () => sessionValue }; if (spec === '../weekly') return weeklyStub; if (spec === '../leave') return {}; if (spec === '../operations') return { isIndeterminate: (error) => error?.status === 0 || (typeof error?.status === 'number' && error.status >= 500) }; if (spec === '../components/DirectionalRevisionDialog.vue' || spec === '../components/DirectionalRevisionTrigger.vue') return { default: {} }; if (spec === '../directional-revision') return directionalCore; throw new Error(`unexpected ${spec}`) }
+const requireStub = (spec) => { if (spec === 'vue') return vueStub; if (spec === '../weekly-ai') return aiStub; if (spec === '../ai-progress') return aiProgress; if (spec === '../ai-inline-progress.vue') return { __esModule: true, default: { props: ['items'], emits: ['action', 'close'], setup() { return () => null } } }; if (spec === '../client') return { getSessionEpoch: () => sessionValue }; if (spec === '../weekly') return weeklyStub; if (spec === '../leave') return {}; if (spec === '../operations') return { isIndeterminate: (error) => error?.status === 0 || (typeof error?.status === 'number' && error.status >= 500) }; if (spec === '../components/DirectionalRevisionDialog.vue' || spec === '../components/DirectionalRevisionTrigger.vue') return { default: {} }; if (spec === '../directional-revision') return directionalCore; throw new Error(`unexpected ${spec}`) }
 const js = ts.transpileModule(compiled, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }, fileName: viewFile }).outputText
 vm.runInNewContext(js, { module: mod, exports: mod.exports, require: requireStub, console, Date, JSON, Math, Promise, URLSearchParams, crypto: { randomUUID: () => 'uuid' } }, { filename: viewFile })
 const emitted = []
@@ -126,7 +126,7 @@ assert.equal(
 await state.loadProgress(state.tasks.value[0])
 assert.equal(state.progressFor(state.tasks.value[0])?.task_id, 't1')
 assert.equal(state.progressFor(state.tasks.value[0])?.phase, 'thinking')
-assert.match(state.progressReasoningFor(state.tasks.value[0]), /思考增量/)
+assert.doesNotMatch(JSON.stringify(state.inlineItems.value), /思考增量/, 'reasoning never enters the inline card')
 assert.equal(
   state.progressFor({ ...state.tasks.value[0], execution: { id: 'other' } }),
   null,
@@ -138,7 +138,7 @@ assert.equal(
   await state.loadProgress(state.tasks.value[0])
   assert.equal(state.tasks.value[0].execution.id, 'e2')
   assert.equal(state.progressFor(state.tasks.value[0])?.execution_id, 'e2')
-  assert.match(state.progressReasoningFor(state.tasks.value[0]), /思考增量/)
+  assert.doesNotMatch(JSON.stringify(state.inlineItems.value), /思考增量/)
 
   progressExecution = 'e1'
   refreshedExecution = 'e2'

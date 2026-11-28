@@ -118,6 +118,15 @@ class Harness {
     if (spec === 'element-plus') {
       return { ElMessage: this.message }
     }
+    if (spec === '../ai-inline-progress.vue') {
+      if (!this.overrides['__ai-inline-progress']) {
+        this.overrides['__ai-inline-progress'] = {
+          __esModule: true,
+          default: this.loadSfc('ai-inline-progress.vue'),
+        }
+      }
+      return this.overrides['__ai-inline-progress']
+    }
     if (spec.endsWith('.vue')) {
       return {}
     }
@@ -157,6 +166,17 @@ class Harness {
     return this._evaluate(compiled, file).default
   }
 
+  loadSfcDom(relativePath) {
+    const file = path.join(d1Dir, relativePath)
+    const source = fs.readFileSync(file, 'utf8')
+    const { descriptor } = parse(source, { filename: file })
+    const compiled = compileScript(descriptor, {
+      id: `dom-${relativePath}`,
+      inlineTemplate: true,
+    }).content
+    return this._evaluate(compiled, file).default
+  }
+
   setup(relativePath, props = {}, onEmit) {
     const component = this.loadSfc(relativePath)
     const emitted = []
@@ -192,6 +212,17 @@ async function waitUntil(condition, what = 'condition') {
   for (let i = 0; i < 600; i += 1) {
     if (condition()) return
     await new Promise((resolve) => setTimeout(resolve, 1))
+  }
+  throw new Error(`timed out waiting for ${what}`)
+}
+
+/** Bounded condition poll for wall-clock-facing UI (parallel CI can be slow). */
+async function waitUntilWithin(condition, what, timeoutMs) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (condition()) return
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    await vue.nextTick()
   }
   throw new Error(`timed out waiting for ${what}`)
 }
@@ -769,6 +800,10 @@ const DomTagStub = {
 async function mountTaskPanelDom({ routes, props = {} }) {
   const fetchImpl = router(routes)
   const harness = new Harness({ fetchImpl })
+  harness.overrides['../ai-inline-progress.vue'] = {
+    __esModule: true,
+    default: harness.loadSfcDom('ai-inline-progress.vue'),
+  }
   const file = path.join(d1Dir, 'views/AiTaskPanel.vue')
   const source = fs.readFileSync(file, 'utf8')
   const { descriptor } = parse(source, { filename: file })
@@ -835,27 +870,24 @@ async function testTaskProgressVisibleCollapsibleAndKeptAfterTerminal() {
   }
   const { root, calls, harness } = await mountTaskPanelDom({ routes })
   await waitUntil(
-    () => byD1(root, 'ai-progress-text-task1') !== null,
-    'streaming progress text',
+    () => byD1(root, 'ai-inline-task1') !== null,
+    'inline progress card',
   )
-  assert.ok(byD1(root, 'ai-progress-task1'), 'progress block must be visible while live')
+  assert.ok(byD1(root, 'ai-progress-task1'), 'progress block is visible while live')
   assert.match(nodeText(byD1(root, 'ai-progress-task1')), /正在思考/)
   assert.match(nodeText(byD1(root, 'ai-progress-task1')), /已等待/)
-  assert.match(nodeText(byD1(root, 'ai-progress-text-task1')), /<img src=x/)
+  assert.ok(byD1(root, 'ai-inline-task1'), 'the fixed inline card mirrors the live task')
+  assert.doesNotMatch(
+    nodeText(byD1(root, 'ai-inline-task1')),
+    /<img src=x|思考中|reasoning/i,
+    'provider reasoning is never shown in the inline card',
+  )
   assert.equal(
     walkElements(root).filter((node) => node.tag === 'img').length,
     0,
-    'reasoning is rendered as text, never HTML',
+    'no reasoning is rendered as HTML',
   )
   assert.ok(progressCalls > 0, 'progress is polled read-only')
-
-  clickNode(byD1Button(root, 'ai-progress-toggle-task1'))
-  await settle()
-  assert.equal(byD1(root, 'ai-progress-text-task1'), null, 'collapsed by explicit action')
-  assert.match(nodeText(byD1Button(root, 'ai-progress-toggle-task1')), /展开思考/)
-  clickNode(byD1Button(root, 'ai-progress-toggle-task1'))
-  await settle()
-  assert.ok(byD1(root, 'ai-progress-text-task1'), 're-expanded text is still available')
 
   live = false
   await waitUntil(
@@ -871,7 +903,7 @@ async function testTaskProgressVisibleCollapsibleAndKeptAfterTerminal() {
     /正在思考/,
     'a persisted terminal task must not keep the thinking phase',
   )
-  assert.match(nodeText(byD1(root, 'ai-progress-text-task1')), /思考中/)
+  assert.equal(byD1(root, 'ai-progress-text-task1'), null, 'no reasoning text is kept')
   const frozen = nodeText(byD1(root, 'ai-progress-task1'))
   harness.window.__d1AiTasks.progressTick()
   await settle()
@@ -885,7 +917,7 @@ async function testTaskProgressVisibleCollapsibleAndKeptAfterTerminal() {
     0,
     'reading progress never creates a new task/provider request',
   )
-  ok('tasks streaming: progress is immediate, collapsible, plain text and kept on terminal')
+  ok('tasks streaming: progress is immediate and terminal state is kept without reasoning text')
 }
 
 async function testExternalReflectionUsesSharedProgressWithoutAnotherSubmit() {
@@ -916,21 +948,15 @@ async function testExternalReflectionUsesSharedProgressWithoutAnotherSubmit() {
   await settle()
   assert.ok(byD1(reflectionSlot, 'ai-progress-task1'), 'accepted task is immediately shown at the reflection section')
   assert.equal(byD1(root, 'ai-progress-task1'), null, 'one progress owner, no duplicated history rendering')
-  await waitUntil(() => byD1(reflectionSlot, 'ai-progress-text-task1') !== null, 'reflection reasoning')
-  assert.match(nodeText(byD1(reflectionSlot, 'ai-progress-text-task1')), /反思思考内容/)
-  clickNode(byD1Button(reflectionSlot, 'ai-progress-toggle-task1'))
-  await settle()
-  assert.equal(byD1(reflectionSlot, 'ai-progress-text-task1'), null)
-  clickNode(byD1Button(reflectionSlot, 'ai-progress-toggle-task1'))
-  await settle()
+  await waitUntil(() => nodeText(byD1(reflectionSlot, 'ai-progress-task1')).includes('正在'), 'reflection phase')
+  assert.equal(byD1(reflectionSlot, 'ai-progress-text-task1'), null, 'no reasoning text is shown')
   done = true
   await waitUntil(() => updates.some((task) => task.status === 'succeeded'), 'reflection completion update')
   assert.equal(updates.at(-1).candidate_id, 'reflection-candidate')
   assert.equal(byD1Button(reflectionSlot, 'ai-view-task1'), null, 'normal reflection completion does not require candidate review')
   assert.match(nodeText(byD1(reflectionSlot, 'ai-progress-task1')), /已收到结果/)
-  assert.match(nodeText(byD1(reflectionSlot, 'ai-progress-text-task1')), /反思思考内容/)
   assert.equal(calls.filter((call) => call.method === 'POST').length, 0, 'progress observation issues no AI/create writes')
-  ok('external reflection starts the shared poller from idle, teleports live reasoning and emits completion without another submit')
+  ok('external reflection starts the shared poller and emits completion without another submit or reasoning text')
 }
 
 async function testTaskProgressReadFailureKeepsShownText() {
@@ -946,15 +972,15 @@ async function testTaskProgressReadFailureKeepsShownText() {
   }
   const { root } = await mountTaskPanelDom({ routes })
   await settle()
-  assert.match(nodeText(byD1(root, 'ai-progress-text-task1')), /已知的思考文字/)
+  assert.match(nodeText(byD1(root, 'ai-progress-task1')), /正在思考/)
   fail = true
   await settle(40)
   assert.match(
-    nodeText(byD1(root, 'ai-progress-text-task1')),
-    /已知的思考文字/,
-    'a lost progress response keeps known text',
+    nodeText(byD1(root, 'ai-progress-task1')),
+    /正在思考/,
+    'a lost progress response keeps the last accepted stage',
   )
-  ok('tasks streaming: a lost progress response never erases known text')
+  ok('tasks streaming: a lost progress response never erases the visible stage')
 }
 
 async function testTaskProgressExecutionChangeReplacesOldText() {
@@ -1136,7 +1162,7 @@ async function testTaskProgressTerminalFailureStopsThinking() {
     'failed phase',
   )
   assert.doesNotMatch(nodeText(byD1(root, 'ai-progress-task1')), /正在思考/)
-  assert.match(nodeText(byD1(root, 'ai-progress-text-task1')), /失败前的思考/)
+  assert.equal(byD1(root, 'ai-progress-text-task1'), null, 'reasoning is not kept for a failed task')
   ok('tasks streaming: a failed terminal task stops the thinking phase')
 }
 
@@ -1165,12 +1191,29 @@ async function testTaskProgressNoSnapshotKeepsStableTimer() {
   }
   const { root } = await mountTaskPanelDom({ routes })
   await waitUntil(
-    () => byD1(root, 'ai-progress-waiting-task1') !== null,
+    () => nodeText(byD1(root, 'ai-progress-task1')).includes('等待服务响应'),
     'waiting feedback',
   )
-  assert.match(nodeText(byD1(root, 'ai-progress-task1')), /等待服务响应/)
-  await new Promise((resolve) => setTimeout(resolve, 1100))
-  await settle()
+  await waitUntilWithin(
+    () => /已等待 [1-9][0-9]* 秒/.test(nodeText(byD1(root, 'ai-progress-task1'))),
+    'positive elapsed timer',
+    8000,
+  )
+  const firstText = nodeText(byD1(root, 'ai-progress-task1'))
+  const firstSeconds = Number(/已等待 ([0-9]+) 秒/.exec(firstText)?.[1] ?? 0)
+  assert.ok(firstSeconds >= 1, 'the first visible timer value is a real positive second')
+  let timerDropped = false
+  await waitUntilWithin(
+    () => {
+      const current = nodeText(byD1(root, 'ai-progress-task1'))
+      const seconds = Number(/已等待 ([0-9]+) 秒/.exec(current)?.[1] ?? 0)
+      if (seconds === 0) timerDropped = true
+      return seconds > firstSeconds
+    },
+    'elapsed timer grows without being reset by polling',
+    8000,
+  )
+  assert.equal(timerDropped, false, 'the elapsed anchor never drops back to zero')
   const text = nodeText(byD1(root, 'ai-progress-task1'))
   assert.doesNotMatch(text, /NaN/)
   assert.match(text, /已等待 [1-9][0-9]* 秒/)
@@ -1297,7 +1340,7 @@ async function testTaskProgressTerminalNeverJumpsBackwards() {
   harness.window.__d1AiTasks.progressTick()
   await settle()
   assert.equal(nodeText(byD1(root, 'ai-progress-task1')), terminalText)
-  assert.match(nodeText(byD1(root, 'ai-progress-text-task1')), /结束前的思考/)
+  assert.equal(byD1(root, 'ai-progress-text-task1'), null, 'reasoning is not rendered at terminal state')
   ok('tasks streaming: terminal elapsed freezes instead of jumping backwards')
 }
 
@@ -1532,9 +1575,10 @@ async function testTaskProgressWaitingAndGeneratingPhases() {
     'GET /api/local/ai/prompts': () => jsonResponse(200, promptsFixture()),
   }
   const { root } = await mountTaskPanelDom({ routes })
-  await settle()
-  assert.ok(byD1(root, 'ai-progress-waiting-task1'))
-  assert.match(nodeText(byD1(root, 'ai-progress-task1')), /等待/)
+  await waitUntil(
+    () => nodeText(byD1(root, 'ai-progress-task1')).includes('等待'),
+    'waiting stage',
+  )
   phase = 'generating'
   await waitUntil(
     () => nodeText(byD1(root, 'ai-progress-task1')).includes('正在生成结果'),
@@ -1830,9 +1874,15 @@ async function testTaskRetryRequiresExplicitAck() {
   ok('tasks: an unknown-outcome retry needs an explicit duplicate-cost acknowledgement')
 }
 
-async function testTaskFailedRetryNeedsCostNotice() {
+async function testTaskFailedRetryExecutesOnOneClick() {
   const routes = tasksRouter(
-    [[taskFixture({ status: 'failed', reason: 'output_invalid', allowed_actions: ['retry', 'view'], retry_requires_ack: false })]],
+    [[taskFixture({
+      status: 'failed',
+      reason: 'output_invalid',
+      execution: liveTask().execution,
+      allowed_actions: ['retry', 'view'],
+      retry_requires_ack: false,
+    })]],
     {
       'POST /api/local/ai/tasks/task1/retry': ({ body }) => {
         assert.equal(body.ack_duplicate_cost, false)
@@ -1842,12 +1892,60 @@ async function testTaskFailedRetryNeedsCostNotice() {
   )
   const { state, calls } = await mountTaskPanel({ routes, saveCurrent: async () => 'unchanged' })
   await settle()
+  state.inlineRecent.value = { task1: true }
+  await settle()
+  assert.match(state.inlineItems.value[0].summary, /新的请求/)
   await state.runAction('task1', 'retry')
-  assert.equal(state.ackPending.value, 'task1')
-  assert.equal(callsTo(calls, 'POST', '/api/local/ai/tasks/task1/retry').length, 0)
-  await state.runAction('task1', 'retry')
+  assert.equal(state.ackPending.value, null)
   assert.equal(callsTo(calls, 'POST', '/api/local/ai/tasks/task1/retry').length, 1)
-  ok('tasks: a plain failed retry also shows the new-request cost notice first')
+  ok('tasks: a definite failed retry executes on one click and states it starts a new request')
+}
+
+async function testInlineFailedRetryClickExecutesOnce() {
+  const posts = []
+  let live = true
+  const routes = {
+    'GET /api/local/ai/tasks': () =>
+      jsonResponse(200, {
+        items: [live
+          ? liveTask()
+          : taskFixture({
+              status: 'failed',
+              reason: 'output_invalid',
+              execution: liveTask().execution,
+              allowed_actions: ['retry', 'view'],
+              retry_requires_ack: false,
+            })],
+        next_cursor: null,
+      }),
+    'POST /api/local/ai/tasks/task1/retry': ({ body }) => {
+      posts.push(body)
+      return jsonResponse(202, taskFixture({
+        status: 'pending',
+        execution: liveTask().execution,
+        allowed_actions: ['cancel'],
+      }))
+    },
+    'GET /api/local/ai/prompts': () => jsonResponse(200, promptsFixture()),
+  }
+  const { root, harness } = await mountTaskPanelDom({ routes })
+  await waitUntil(() => byD1(root, 'ai-inline-task1') !== null, 'live inline card')
+  live = false
+  await harness.window.__d1AiTasks.refresh()
+  await waitUntil(
+    () => byD1Button(root, 'ai-inline-action-task1-retry') !== null,
+    'inline manual retry button',
+  )
+  const retryButton = byD1Button(root, 'ai-inline-action-task1-retry')
+  assert.ok(retryButton)
+  assert.notEqual(retryButton.props.disabled, true)
+  retryButton.props.onClick({})
+  await settle()
+  assert.equal(posts.length, 1, 'one real click posts exactly one retry request')
+  assert.equal(posts[0].ack_duplicate_cost, false)
+  harness.window.__d1AiTasks.progressTick()
+  await settle()
+  ok('inline card: a definite failed manual retry click is not a no-op')
 }
 
 async function testTaskRefreshFullTraversalNoCap() {
@@ -5168,8 +5266,7 @@ async function testPreAdoptionSplitGeneratedChainOnceAndBound() {
   assert.equal(posts().length, 1, 'a live split starts exactly one adapt task')
   assert.equal(posts()[0].body.source_candidate_id, 'cand-split')
   assert.equal(posts()[0].body.target_grade, 'small')
-  assert.equal(editor.state.candidateId.value, 'cand-split')
-  assert.equal(editor.state.candidateOpen.value, true)
+  assert.equal(editor.state.candidateOpen.value, false, 'a generated candidate never opens a modal by itself')
   assert.equal(editor.state.splitFlow.value.status, 'pending')
   await editor.state.onSplitGenerated(splitTask)
   await settle()
@@ -5449,7 +5546,8 @@ const tests = [
   testTaskPanelPaginatesLiveTasks,
   testTaskRefreshFullTraversalNoCap,
   testTaskRetryRequiresExplicitAck,
-  testTaskFailedRetryNeedsCostNotice,
+  testTaskFailedRetryExecutesOnOneClick,
+  testInlineFailedRetryClickExecutesOnce,
   testTaskActionLostResponseQueriesOnly,
   testTaskActionFrozenAndAllowedGuard,
   testTaskGuidanceStatusAndOpen,

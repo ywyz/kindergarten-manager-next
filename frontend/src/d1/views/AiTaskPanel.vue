@@ -17,6 +17,8 @@ import { apiGet, apiPost, ApiError, pathSegment } from '../client'
 import { isIndeterminate, queryAiReceipt, receiptMessage } from '../operations'
 import type { SaveOutcome } from '../leave'
 import type { AiTask, AiTaskList, AiTaskProgress, Grade, OtherSection, PromptList, SplitAdaptContinuation, TaskType } from '../types'
+import AiInlineProgress, { type AiInlineItem } from '../ai-inline-progress.vue'
+import { progressPhaseLabel as phaseLabel } from '../ai-progress'
 import {
   TASK_TYPES,
   TASK_TYPE_HINTS,
@@ -139,6 +141,9 @@ const PROGRESS_PHASE_LABELS: Record<string, string> = {
 
 const progressWaitSince = ref<Record<string, number>>({})
 const progressTerminalAt = ref<Record<string, number>>({})
+/** Tasks that became terminal in this mount stay visible in the inline card. */
+const inlineRecent = ref<Record<string, boolean>>({})
+const inlineDismissed = ref<Record<string, boolean>>({})
 const progressClosingFetched = new Set<string>()
 const pendingSince = ref<Record<string, number>>({})
 const lastTaskStatus = ref<Record<string, string>>({})
@@ -163,6 +168,15 @@ function isTerminalProgressPhase(phase: string): boolean {
 
 function progressKey(task: AiTask): string {
   return `${task.id}:${task.execution?.id ?? ''}:${task.execution?.attempt_no ?? 0}`
+}
+
+function isLiveStatus(status: string | undefined): boolean {
+  return (
+    status === 'pending'
+    || status === 'claimed'
+    || status === 'dispatching'
+    || status === 'retry_wait'
+  )
 }
 
 function waitingView(
@@ -275,7 +289,7 @@ function progressFor(task: AiTask): ProgressView | null {
 
 function progressPhaseLabel(progress: ProgressView): string {
   if (progress.phase === 'waiting' && progress.seq === 0) return '正在提交，等待处理'
-  return PROGRESS_PHASE_LABELS[progress.phase] ?? '处理中'
+  return phaseLabel(progress.phase)
 }
 
 function progressLabelFor(task: AiTask): string {
@@ -454,6 +468,151 @@ const latestByType = computed(() => {
   }
   return out
 })
+
+function inlineTitle(task: AiTask): string {
+  const label = TASK_TYPE_LABELS[task.task_type] ?? task.task_type
+  if (task.task_type === 'daily_other_activities' && task.input_summary.target_section) {
+    return `${label} · ${otherSectionLabel(task.input_summary.target_section)}`
+  }
+  return label
+}
+
+function inlineDetail(task: AiTask): string {
+  const parts: string[] = []
+  if (task.input_summary.target_grade) {
+    parts.push(`目标${GRADE_LABELS[task.input_summary.target_grade] ?? task.input_summary.target_grade}`)
+  }
+  if (task.input_summary.content_version !== null) {
+    parts.push(`内容版本 v${task.input_summary.content_version}`)
+  }
+  if (task.status === 'retry_wait') {
+    if (task.reason) parts.push(taskReasonLabel(task.reason))
+    parts.push('首次失败后自动重试一次，不会自动发起第三次')
+  } else if (task.status === 'failed' && task.reason) {
+    parts.push(taskReasonLabel(task.reason))
+  } else if (task.status === 'outcome_unknown') {
+    parts.push('请求可能已发送；不会自动重发')
+  }
+  return parts.join(' · ')
+}
+
+function inlineActions(task: AiTask): AiInlineItem['actions'] {
+  const actions: NonNullable<AiInlineItem['actions']> = []
+  if (pendingActions.value[task.id]) {
+    actions.push({ key: 'query-action', label: '查询提交结果' })
+    actions.push({ key: 'resubmit-action', label: '重试原提交' })
+    return actions
+  }
+  if (task.allowed_actions.includes('cancel') && isLiveTask(task)) {
+    actions.push({ key: 'cancel', label: '取消' })
+  }
+  if (task.allowed_actions.includes('resume')) {
+    actions.push({ key: 'resume', label: '继续' })
+  }
+  if (
+    task.status === 'failed'
+    && task.allowed_actions.includes('retry')
+    && !!task.execution?.id
+  ) {
+    actions.push({
+      key: 'retry',
+      label:
+        ackPending.value === task.id && task.retry_requires_ack
+          ? '确认可能重复计费并重试'
+          : '手动重试',
+      kind: 'danger',
+    })
+  }
+  if (task.status === 'outcome_unknown') {
+    actions.push({ key: 'open-tasks', label: '核对回执' })
+  }
+  if (task.candidate_id) {
+    actions.push({ key: 'view-candidate', label: '查看候选', kind: 'primary' })
+  }
+  return actions
+}
+
+function inlineSummary(task: AiTask): string {
+  if (task.status === 'succeeded' && task.candidate_id) {
+    return '候选已生成；可查看、编辑并采用，正文不会自动覆盖。'
+  }
+  if (task.status === 'retry_wait') {
+    return '本次未生成候选，正在用同一输入自动重试；请勿重复提交。'
+  }
+  if (task.status === 'failed') {
+    return '当前正文、输入与已保存版本已保留；手动重试会发起新的请求。'
+  }
+  if (task.status === 'outcome_unknown') {
+    return '无法确认供应商是否已处理；请先核对回执，避免重复计费。'
+  }
+  if (task.status === 'paused') {
+    return '任务已暂停，尚未自动重发；查看原因后再决定是否继续。'
+  }
+  if (task.status === 'cancelled') {
+    return '任务已取消；当前正文、输入与已保存版本保持不变。'
+  }
+  return ''
+}
+
+/**
+ * The inline stack shows every live task (concurrent work is never hidden) and
+ * only terminal tasks that this page accepted or watched finish. A page reopen
+ * therefore exposes running work, while old history does not pop over the page.
+ */
+const inlineTasks = computed(() =>
+  orderedTasks.value
+    .filter((task) =>
+      isLiveTask(task)
+      || inlineRecent.value[task.id]
+      || seenLiveTasks.has(task.id)
+      || observedReflectionTaskId.value === task.id,
+    )
+    .filter((task) => !inlineDismissed.value[task.id])
+    .slice(0, 4),
+)
+
+const inlineItems = computed<AiInlineItem[]>(() =>
+  inlineTasks.value.map((task) => ({
+    key: task.id,
+    title: inlineTitle(task),
+    phase: progressFor(task)?.phase ?? task.status,
+    status: task.status,
+    detail: inlineDetail(task),
+    summary: inlineSummary(task),
+    elapsedSeconds: progressFor(task) ? progressElapsedFor(task) : undefined,
+    attemptNo: task.execution?.attempt_no ?? null,
+    actions: inlineActions(task),
+    dismissible: !isLiveTask(task),
+  })),
+)
+
+function dismissInline(taskId: string): void {
+  inlineDismissed.value = { ...inlineDismissed.value, [taskId]: true }
+}
+
+async function onInlineAction(taskId: string, action: string): Promise<void> {
+  const task = tasks.value.find((item) => item.id === taskId)
+  if (!task) return
+  if (action === 'cancel' || action === 'resume' || action === 'retry') {
+    await runAction(taskId, action)
+    return
+  }
+  if (action === 'query-action') {
+    await queryAction(taskId)
+    return
+  }
+  if (action === 'resubmit-action') {
+    await resubmitAction(taskId)
+    return
+  }
+  if (action === 'view-candidate') {
+    viewCandidate(task)
+    return
+  }
+  if (action === 'open-tasks') {
+    emit('update:dialogOpen', true)
+  }
+}
 /** Any unresolved (or in-flight) write: leaving must not lose its key. */
 const panelBusy = computed(
   () =>
@@ -491,6 +650,8 @@ function observeReflectionTask(task: AiTask): boolean {
   // An older list request must not erase a task just accepted by the editor.
   refreshSeq += 1
   observedReflectionTaskId.value = task.id
+  inlineRecent.value = { ...inlineRecent.value, [task.id]: true }
+  inlineDismissed.value = { ...inlineDismissed.value, [task.id]: false }
   putTask(task)
   const key = progressKey(task)
   if (task.status === 'pending' && pendingSince.value[key] === undefined) {
@@ -539,6 +700,8 @@ function announceSplitTask(task: AiTask): void {
  * historical succeeded row loaded at mount never passes through here.
  */
 function trackAcceptedTask(task: AiTask): void {
+  inlineRecent.value = { ...inlineRecent.value, [task.id]: true }
+  inlineDismissed.value = { ...inlineDismissed.value, [task.id]: false }
   if (task.task_type === 'daily_other_activities') {
     seenLiveTasks.add(task.id)
     announceOtherTask(task)
@@ -633,6 +796,12 @@ async function refresh(): Promise<void> {
       taskKeys.add(key)
       taskIds.add(task.id)
       const previousStatus = statuses[task.id]
+      if (isLiveStatus(previousStatus) && !isLiveTask(task)) {
+        inlineRecent.value = { ...inlineRecent.value, [task.id]: true }
+      }
+      if (isLiveTask(task) && inlineDismissed.value[task.id]) {
+        inlineDismissed.value = { ...inlineDismissed.value, [task.id]: false }
+      }
       if (task.status === 'pending') {
         if (previousStatus !== 'pending' || pending[key] === undefined) {
           pending[key] = Date.now()
@@ -838,7 +1007,7 @@ async function trigger(
     if (taskType === 'daily_other_activities' && options.targetSection) {
       body.target_section = options.targetSection
     }
-    if (taskType === 'daily_other_activities' && options.instruction?.trim()) {
+    if (options.instruction?.trim()) {
       body.revision_instruction = options.instruction.trim()
     }
     await submitCreate(taskType, rid, body)
@@ -1026,9 +1195,14 @@ async function runAction(taskId: string, kind: 'cancel' | 'resume' | 'retry'): P
     void refresh()
     return
   }
-  if (kind === 'retry' && ackPending.value !== taskId) {
-    // Both an unknown outcome (possible duplicate processing/billing) and a
-    // plain failed retry (a new billable request) require an explicit click.
+  if (
+    kind === 'retry'
+    && (task.status === 'outcome_unknown' || task.retry_requires_ack)
+    && ackPending.value !== taskId
+  ) {
+    // Only an unknown/possibly-processed result needs a second explicit risk
+    // acknowledgement. A definite failed task's “手动重试” executes on this
+    // click; the inline card already states that it starts a new request.
     ackPending.value = taskId
     return
   }
@@ -1186,6 +1360,11 @@ defineExpose({ trigger, triggerOtherSection, continueAfterSplit, observeReflecti
 </script>
 
 <template>
+  <AiInlineProgress
+    :items="inlineItems"
+    @action="onInlineAction"
+    @close="dismissInline"
+  />
   <div
     v-if="dialogOpen"
     class="ai-task-backdrop"
@@ -1311,35 +1490,9 @@ defineExpose({ trigger, triggerOtherSection, continueAfterSplit, observeReflecti
           <span v-if="progressLastFor(task) !== null" class="muted">
             最近数据 {{ progressLastFor(task) }} 秒前
           </span>
-          <el-button
-            size="small"
-            text
-            :data-d1="`ai-progress-toggle-${task.id}`"
-            @click="toggleProgress(task.id)"
-          >
-            {{ progressCollapsedFor(task.id) ? '展开思考' : '折叠思考' }}
-          </el-button>
         </div>
         <p class="muted progress-note">
-          供应商返回的中间内容，最终结果尚未校验；只读，不写入正文。
-        </p>
-        <pre
-          v-if="!progressCollapsedFor(task.id) && progressTextFor(task)"
-          class="progress-text"
-          :data-d1="`ai-progress-text-${task.id}`"
-        >{{ progressTextFor(task) }}</pre>
-        <p
-          v-else-if="!progressCollapsedFor(task.id)"
-          class="muted"
-          :data-d1="`ai-progress-waiting-${task.id}`"
-        >
-          尚未收到思考文字；无文字不表示失败，请勿重复提交。
-        </p>
-        <p
-          v-if="progressTruncatedFor(task) && !progressCollapsedFor(task.id)"
-          class="muted"
-        >
-          较早的思考内容已省略。
+          只显示任务阶段和耗时；供应商的中间推理文字不展示，也不会写入正文。
         </p>
       </div>
       <el-alert

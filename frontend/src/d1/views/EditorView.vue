@@ -223,15 +223,12 @@ const candidateInlineTarget = ref<HTMLElement | null>(null)
  * 任务 entry — operations are not repeated inside the reading document.
  */
 const aiTaskPanelRef = ref<{
-  trigger?: (taskType: TaskType) => Promise<void>
+  trigger?: (taskType: TaskType, options?: { instruction?: string }) => Promise<void>
   triggerOtherSection?: (section: OtherSection, instruction?: string) => Promise<void>
   continueAfterSplit?: (input: SplitAdaptContinuation, isCurrent: () => boolean) => Promise<AiTask | null>
   observeReflectionTask?: (task: AiTask) => boolean
 } | null>(null)
 const aiTaskDialogOpen = ref(false)
-const sectionAiOpen = ref(false)
-const sectionAiTarget = ref<OtherSection>('morning_games')
-const sectionAiInstruction = ref('')
 const splitFlow = ref<{
   splitTaskId: string
   splitCandidateId: string
@@ -294,13 +291,14 @@ const historyBusy = ref(false)
 const historySettling = ref(false)
 const conflictNotice = ref('')
 /**
- * 2026-11-22 consolidated entries: 修改指定内容 opens one chooser for hand
- * editing a selected column (the existing per-column dialog) and for that
- * column's existing AI targeted modification; 任务 opens the auxiliary entry
- * that leads to the AI task panel dialog and the version-history dialog.
+ * 修改指定内容 shows the column dropdown and the modification requirement in
+ * one step; submitting still asks for the teacher's explicit click. The old
+ * extra "AI 生成 / 定向修改" layer is gone. 任务 stays the auxiliary entry for
+ * AI task history and version history.
  */
 const modifyOpen = ref(false)
 const modifySection = ref<DailyLayoutSectionKey>('group')
+const modifyInstruction = ref('')
 const tasksOpen = ref(false)
 /** Section elements of the continuous document, used for locate/scroll only. */
 const sectionEls = ref<Partial<Record<DailyLayoutSectionKey, HTMLElement | null>>>({})
@@ -1533,22 +1531,6 @@ const reflectionMissingBoard = computed<string>(() => {
   return ''
 })
 const reflectionGateReady = computed(() => reflectionMissingBoard.value === '')
-const sectionAiCurrentText = computed(() => {
-  switch (sectionAiTarget.value) {
-    case 'morning_games':
-      return form.value.morning_games
-        .map((group) => `${group.group_kind === 'collective' ? '集体' : '自选'}：${group.games.map((g) => g.name).join('、')}`)
-        .join('\n')
-    case 'morning_talk':
-      return [form.value.morning_talk.topic, form.value.morning_talk.questions].filter(Boolean).join('\n')
-    case 'post_group_games':
-      return form.value.post_group_games
-        .map((group) => `${group.area}：${group.games.map((g) => g.name).join('、')}`)
-        .join('\n')
-    default:
-      return [form.value.afternoon_outdoor.area, form.value.afternoon_outdoor.games.map((g) => g.name).join('、')].filter(Boolean).join('\n')
-  }
-})
 
 /**
  * 2026-11-22: the continuous preview shows every stored morning group with
@@ -1583,8 +1565,8 @@ const docMetaText = computed(() => {
 // teacher's implementation material describes what actually happened.
 const REFLECTION_TASK_TYPE: TaskType = 'daily_reflection_generate'
 const reflectionMaterials = ref('')
-const reflectionInstruction = ref('')
-const reflectionAiOpen = ref(false)
+/** Requirement typed in 修改指定内容 while the material editor is opened. */
+const reflectionLayoutInstruction = ref('')
 const reflectionTask = ref<AiTask | null>(null)
 const reflectionBusy = ref(false)
 const reflectionRequestActive = ref(false)
@@ -2185,12 +2167,14 @@ function reflectionStatusText(): string {
   if (task.status === 'succeeded' && task.candidate_id) {
     return '反思已生成，正在读取结果。'
   }
-  if (task.status === 'failed') return '反思生成失败：当前反思与已保存版本已保留，未自动重试。'
+  if (task.status === 'failed') {
+    return '反思生成失败：当前反思与已保存版本已保留；自动重试一次后仍未成功，可在右下角手动重试。'
+  }
   if (task.status === 'cancelled') return '反思生成已取消：当前反思与已保存版本已保留。'
   if (task.status === 'outcome_unknown') {
     return '反思生成结果未知：当前反思与已保存版本已保留，未自动重发；可查询原任务。'
   }
-  return '正在生成反思；思考过程与回执可在“任务”入口查看；完成后直接填入草稿。'
+  return '正在生成反思；任务阶段与回执可在右下角或“任务”入口查看；完成后直接填入草稿。'
 }
 
 async function submitReflectionBody(
@@ -2581,25 +2565,8 @@ async function onSplitGenerated(task: AiTask): Promise<void> {
     status: 'pending',
     message: '正在按拆分原过程自动生成适龄过程…',
   }
-  // Open the real candidate dialog unless the teacher has an unsaved/other
-  // blocking edit; the split candidate itself is never written to the plan.
-  if (
-    !dirty.value
-    && !locked.value
-    && !props.frozen
-    && !layoutEditing.value
-    && !candidateDraftActive.value
-    && !candidateOpen.value
-    && !historyOpen.value
-    && !historyRestoreBlocked.value
-  ) {
-    candidateId.value = task.candidate_id
-    candidateSection.value = null
-    candidateInline.value = false
-    candidateInlineTarget.value = null
-    layoutSection.value = 'raw'
-    candidateOpen.value = true
-  }
+  // The split candidate is never written to the plan and its preview opened
+  // only by the teacher's explicit "查看候选" click in the inline card.
   const isCurrent = (): boolean =>
     editorAlive
     && !!plan.value
@@ -2986,32 +2953,10 @@ const AI_ACTION_SECTIONS: Partial<Record<TaskType, DailyLayoutSectionKey>> = {
  */
 function onAiActionStart(taskType: TaskType): void {
   if (layoutEditing.value) return
-  aiTaskDialogOpen.value = true
+  // Generation progress is a page-level inline card; it must never pop a modal
+  // over the teacher's current column.
   const section = AI_ACTION_SECTIONS[taskType]
   if (section) focusLayoutSection(section)
-}
-
-function openSectionAi(section: OtherSection): void {
-  if (layoutEditing.value) {
-    ElMessage.info('栏目编辑弹窗未关闭：请先确定或取消后再发起 AI 操作')
-    return
-  }
-  sectionAiTarget.value = section
-  sectionAiInstruction.value = ''
-  sectionAiOpen.value = true
-}
-
-function submitSectionAi(): void {
-  if (layoutEditing.value) return
-  const section = SECTION_AI.find((item) => item.key === sectionAiTarget.value)
-  if (!section) return
-  sectionAiOpen.value = false
-  focusLayoutSection(section.layout)
-  aiTaskDialogOpen.value = true
-  void aiTaskPanelRef.value?.triggerOtherSection?.(
-    section.key,
-    sectionAiInstruction.value.trim(),
-  )
 }
 
 /**
@@ -3033,9 +2978,10 @@ function startGenerateActivities(): void {
 }
 
 /**
- * 「生成一日活动反思」：一次点击直接发起反思生成。全部活动均有内容时
- * 立即提交（该门槛同样由后端 API 强制）；缺少活动实施材料时给出可操作的
- * 路径——打开反思栏编辑弹窗填写材料，而不是静默失败。
+ * 「填写今日活动状况（生成一日活动反思）」opens the material editor on the
+ * current page. The editor itself carries the explicit 生成一日活动反思 button;
+ * submitting there keeps every activity/materials gate and reports progress in
+ * the page-level inline card, never in a modal.
  */
 function startGenerateReflection(): void {
   if (layoutEditing.value) {
@@ -3043,38 +2989,55 @@ function startGenerateReflection(): void {
     return
   }
   if (!plan.value) {
+    ElMessage.warning('草稿尚未保存：请先保存并创建日计划后再填写活动状况')
+    return
+  }
+  focusLayoutSection('reflection')
+  reflectionLayoutInstruction.value = ''
+  openLayoutEditor('reflection')
+}
+
+function canGenerateReflectionFromLayout(): boolean {
+  return (
+    layoutEditing.value === 'reflection'
+    && !!plan.value
+    && !layoutConfirmDisabled.value
+    && reflectionGateReady.value
+    && layoutDraft.value.materials.trim() !== ''
+  )
+}
+
+function layoutReflectionGenerateTitle(): string {
+  if (!plan.value) return '草稿尚未保存：请先保存并创建日计划后再生成反思'
+  if (!reflectionGateReady.value) return `当日活动未填写完整：缺少${reflectionMissingBoard.value}`
+  if (layoutDraft.value.materials.trim() === '') return '请先填写活动实施材料（只写实际发生的活动情况）'
+  return '保存当前草稿后，直接生成一日活动反思；进度显示在页面右下角'
+}
+
+async function generateReflectionFromLayout(): Promise<void> {
+  if (layoutEditing.value !== 'reflection') return
+  if (!plan.value) {
     ElMessage.warning('草稿尚未保存：请先保存并创建日计划后再生成反思')
     return
   }
-  if (reflectionMaterials.value.trim() === '') {
+  if (!reflectionGateReady.value) {
+    ElMessage.warning(`当日活动未填写完整：缺少${reflectionMissingBoard.value}`)
+    return
+  }
+  if (layoutDraft.value.materials.trim() === '') {
     ElMessage.warning(
-      '请先填写活动实施材料（实际发生的活动情况）：没有材料时不生成，避免编造已发生的课堂。已打开反思栏编辑，请填写“活动实施材料”后再次点击生成。',
+      '请先填写活动实施材料（实际发生的活动情况）：没有材料时不生成，避免编造已发生的课堂',
     )
-    openLayoutEditor('reflection')
     return
   }
-  focusLayoutSection('reflection')
-  aiTaskDialogOpen.value = true
-  void createReflectionTask()
+  // Fill the modal copy back into the live draft first, so the task uses the
+  // materials the teacher just typed (and the current reflection text).
+  await confirmLayoutEdit()
+  if (layoutEditing.value) return
+  await createReflectionTask(reflectionLayoutInstruction.value)
 }
 
-function openReflectionAi(): void {
-  if (layoutEditing.value) {
-    ElMessage.info('栏目编辑弹窗未关闭：请先确定或取消后再发起反思')
-    return
-  }
-  reflectionInstruction.value = ''
-  reflectionAiOpen.value = true
-}
-
-function submitReflectionAi(): void {
-  reflectionAiOpen.value = false
-  focusLayoutSection('reflection')
-  aiTaskDialogOpen.value = true
-  void createReflectionTask(reflectionInstruction.value)
-}
-
-// -- 修改指定内容: one chooser for hand edit + the column's existing AI --------
+// -- 修改指定内容: one dialog for the column and its requirement ---------------
 
 type ModifyAiMeta =
   | { kind: 'section'; key: OtherSection; label: string }
@@ -3083,12 +3046,12 @@ type ModifyAiMeta =
 
 /** The existing AI workflow each column already owns, nothing new invented. */
 const MODIFY_AI: Partial<Record<DailyLayoutSectionKey, ModifyAiMeta>> = {
-  morning: { kind: 'section', key: 'morning_games', label: 'AI 生成 / 定向修改本栏' },
-  talk: { kind: 'section', key: 'morning_talk', label: 'AI 生成 / 定向修改本栏' },
-  group: { kind: 'adapt', label: 'AI 适龄调整集体活动过程' },
-  post: { kind: 'section', key: 'post_group_games', label: 'AI 生成 / 定向修改本栏' },
-  afternoon: { kind: 'section', key: 'afternoon_outdoor', label: 'AI 生成 / 定向修改本栏' },
-  reflection: { kind: 'reflection', label: 'AI 生成 / 定向修改反思' },
+  morning: { kind: 'section', key: 'morning_games', label: '晨间活动' },
+  talk: { kind: 'section', key: 'morning_talk', label: '晨间谈话' },
+  group: { kind: 'adapt', label: '集体活动过程适龄调整' },
+  post: { kind: 'section', key: 'post_group_games', label: '活动后游戏' },
+  afternoon: { kind: 'section', key: 'afternoon_outdoor', label: '下午户外' },
+  reflection: { kind: 'reflection', label: '一日反思' },
 }
 
 const modifyAiMeta = computed(() => MODIFY_AI[modifySection.value] ?? null)
@@ -3174,6 +3137,8 @@ const modifySectionText = computed(() => {
 
 function openModifySection(): void {
   if (props.frozen) return
+  // Keep the last requirement so a failed/unknown generation can be retried
+  // without retyping; the teacher can still replace it before submitting.
   modifyOpen.value = true
 }
 
@@ -3184,21 +3149,37 @@ function submitModifyEdit(): void {
   openLayoutEditor(section)
 }
 
-/** The column's existing AI workflow: section dialog, reflection dialog or
- * the same guarded process-adapt trigger the task panel exposes. */
-function submitModifyAi(): void {
+/**
+ * One confirmation step submits the selected column's existing AI operation
+ * with the requirement typed in this dialog. No second "AI 生成 / 定向修改"
+ * chooser is opened; progress stays in the page-level inline card.
+ */
+function submitModifyRequest(): void {
   const meta = modifyAiMeta.value
-  if (!meta || !plan.value) return
+  if (!meta || !plan.value || props.frozen) return
+  const instruction = modifyInstruction.value.trim()
+  if (meta.kind === 'reflection' && reflectionMaterials.value.trim() === '') {
+    modifyOpen.value = false
+    focusLayoutSection('reflection')
+    reflectionLayoutInstruction.value = instruction
+    openLayoutEditor('reflection')
+    ElMessage.warning('请先填写活动实施材料；没有材料时不生成，避免编造已发生的课堂')
+    return
+  }
   modifyOpen.value = false
   if (meta.kind === 'section') {
-    openSectionAi(meta.key)
+    const section = SECTION_AI.find((item) => item.key === meta.key)
+    if (section) focusLayoutSection(section.layout)
+    void aiTaskPanelRef.value?.triggerOtherSection?.(meta.key, instruction)
     return
   }
   if (meta.kind === 'reflection') {
-    openReflectionAi()
+    focusLayoutSection('reflection')
+    void createReflectionTask(instruction)
     return
   }
-  void aiTaskPanelRef.value?.trigger?.('daily_process_adapt')
+  focusLayoutSection('group')
+  void aiTaskPanelRef.value?.trigger?.('daily_process_adapt', { instruction })
 }
 
 // -- 任务: the auxiliary entry for AI tasks + version history -----------------
@@ -3302,15 +3283,10 @@ const bridge: EditorBridge = {
           message:
             '候选预览有未采用的编辑：请采用并保存，或取消本次候选编辑后再离开',
         }
-      : sectionAiOpen.value && sectionAiInstruction.value.trim() !== ''
+      : modifyOpen.value && modifyInstruction.value.trim() !== ''
         ? {
             kind: 'candidate',
-            message: '栏目 AI 定向修改弹窗有未提交的要求：请生成或取消后再离开',
-          }
-      : reflectionAiOpen.value && reflectionInstruction.value.trim() !== ''
-        ? {
-            kind: 'history',
-            message: '反思定向修改弹窗有未提交的要求：请生成或取消后再离开',
+            message: '修改指定内容有未提交的要求：请提交修改或取消后再离开',
           }
       : layoutDraftDirty.value
         ? {
@@ -3506,7 +3482,7 @@ onMounted(() => {
       modifySection.value = section
     },
     submitModifyEdit: () => submitModifyEdit(),
-    submitModifyAi: () => submitModifyAi(),
+    submitModifyAi: () => submitModifyRequest(),
     tasksOpen: () => tasksOpen.value,
     openTasks: () => {
       tasksOpen.value = true
@@ -3514,8 +3490,6 @@ onMounted(() => {
     openTasksAi: () => openTasksAi(),
     openTasksHistory: () => openTasksHistory(),
     revealTarget: () => (narrowActionsViewport() ? 'actions' : 'document'),
-    sectionAiOpen: () => sectionAiOpen.value,
-    reflectionAiOpen: () => reflectionAiOpen.value,
     aiTaskDialogOpen: () => aiTaskDialogOpen.value,
     startGenerateActivities: () => startGenerateActivities(),
     startGenerateReflection: () => startGenerateReflection(),
@@ -4119,12 +4093,12 @@ onBeforeUnmount(() => {
           生成其他活动内容
         </el-button>
         <el-button
-          :disabled="props.frozen || !!layoutEditing || !reflectionGateReady"
-          :title="reflectionGateReady ? '依据已填写并保存的各栏活动与实施材料，直接生成一日活动反思' : `当日活动未填写完整：缺少${reflectionMissingBoard}`"
+          :disabled="props.frozen || !!layoutEditing"
+          title="打开今日活动状况填写；填写实施材料后，在编辑器中点击“生成一日活动反思”"
           data-d1="open-generate-reflection"
           @click="startGenerateReflection"
         >
-          生成一日活动反思
+          填写今日活动状况（生成一日活动反思）
         </el-button>
         <el-button
           :disabled="props.frozen || !!layoutEditing"
@@ -4508,7 +4482,17 @@ onBeforeUnmount(() => {
         <div class="layout-dialog-actions">
           <el-button data-d1="layout-edit-cancel" @click="cancelLayoutEdit">取消</el-button>
           <el-button
+            v-if="layoutEditing === 'reflection'"
             type="primary"
+            data-d1="layout-generate-reflection"
+            :disabled="!canGenerateReflectionFromLayout()"
+            :title="layoutReflectionGenerateTitle()"
+            @click="generateReflectionFromLayout"
+          >
+            生成一日活动反思
+          </el-button>
+          <el-button
+            :type="layoutEditing === 'reflection' ? 'default' : 'primary'"
             data-d1="layout-edit-confirm"
             :disabled="layoutConfirmDisabled"
             @click="confirmLayoutEdit"
@@ -4516,85 +4500,6 @@ onBeforeUnmount(() => {
             确定填回草稿
           </el-button>
         </div>
-      </template>
-    </el-dialog>
-
-    <el-dialog
-      v-model="reflectionAiOpen"
-      title="AI 定向修改：一日反思"
-      width="min(680px, 94vw)"
-      :close-on-click-modal="false"
-      append-to-body
-      data-d1="reflection-ai-dialog"
-    >
-      <p class="muted">
-        只依据下方真实实施材料调整反思表达；没有材料时不生成，不得补写已发生的课堂事实。结果仍先进入草稿，保存由教师确认。
-      </p>
-      <div class="read-field">
-        <span class="read-label">当前已保存反思正文（定向修改原稿，只读）</span>
-        <pre class="read-pre" data-d1="reflection-ai-current">{{ form.reflection.trim() || '（当前反思为空）' }}</pre>
-      </div>
-      <div class="read-field">
-        <span class="read-label">活动实施材料（当前输入）</span>
-        <pre class="read-pre" data-d1="reflection-ai-materials">{{ reflectionMaterials.trim() || '（未填写实施材料；请先编辑反思与材料）' }}</pre>
-      </div>
-      <div class="field">
-        <label>定向修改要求（可选：调整重点、语气或篇幅）</label>
-        <el-input
-          v-model="reflectionInstruction"
-          type="textarea"
-          :rows="3"
-          maxlength="500"
-          show-word-limit
-          data-d1="reflection-ai-instruction"
-          placeholder="例如：突出幼儿合作与教师支持，保留材料中的事实，不补写未发生的回答。"
-        />
-      </div>
-      <template #footer>
-        <el-button data-d1="reflection-ai-cancel" @click="reflectionAiOpen = false">取消</el-button>
-        <el-button type="primary" data-d1="reflection-ai-submit" @click="submitReflectionAi">
-          生成反思
-        </el-button>
-      </template>
-    </el-dialog>
-
-    <el-dialog
-      v-model="sectionAiOpen"
-      :title="`AI 生成 / 定向修改：${SECTION_AI.find((item) => item.key === sectionAiTarget)?.label || ''}`"
-      width="min(680px, 94vw)"
-      :close-on-click-modal="false"
-      append-to-body
-      data-d1="section-ai-dialog"
-    >
-      <p class="muted">
-        每次只生成所选栏目；其他栏目和已保存内容保持。生成结果先进入当前草稿或候选，核对后由教师保存。
-      </p>
-      <div class="read-field">
-        <span class="read-label">当前栏目内容（只读）</span>
-        <pre class="read-pre" data-d1="section-ai-current">{{ sectionAiCurrentText || '（未填写）' }}</pre>
-      </div>
-      <div class="field">
-        <label>定向修改要求（可选：说明要改哪里、怎么改）</label>
-        <el-input
-          v-model="sectionAiInstruction"
-          type="textarea"
-          :rows="3"
-          maxlength="500"
-          show-word-limit
-          data-d1="section-ai-instruction"
-          placeholder="例如：晨间谈话更贴近本周主题，保留原有问题数量；只调整本栏。"
-        />
-      </div>
-      <template #footer>
-        <el-button data-d1="section-ai-cancel" @click="sectionAiOpen = false">取消</el-button>
-        <el-button
-          type="primary"
-          data-d1="section-ai-submit"
-          :disabled="editDisabled"
-          @click="submitSectionAi"
-        >
-          生成所选栏目
-        </el-button>
       </template>
     </el-dialog>
 
@@ -4607,24 +4512,35 @@ onBeforeUnmount(() => {
       data-d1="modify-dialog"
     >
       <p class="muted">
-        先选择栏目，再手工编辑本栏（独立副本，确定后只填回草稿），或使用该栏已有的 AI 生成 / 定向修改。
+        选择栏目后直接填写修改要求，确认提交后由现有 AI 流程生成或修改该栏；进度在页面右下角显示，不弹任务窗口。
       </p>
-      <div class="modify-section-list" data-d1="modify-section-list">
-        <el-button
-          v-for="section in LAYOUT_SECTIONS"
-          :key="section.key"
-          class="daily-nav-button"
-          :class="{ 'daily-nav-selected': modifySection === section.key }"
-          :type="modifySection === section.key ? 'primary' : 'default'"
-          :data-d1="`modify-pick-${section.key}`"
-          @click="modifySection = section.key"
-        >
-          {{ section.label }}
-        </el-button>
+      <div class="field">
+        <label>选择栏目</label>
+        <el-select v-model="modifySection" data-d1="modify-section-select">
+          <el-option
+            v-for="section in LAYOUT_SECTIONS"
+            :key="section.key"
+            :label="section.label"
+            :value="section.key"
+            :data-d1="`modify-pick-${section.key}`"
+          />
+        </el-select>
       </div>
       <div class="read-field">
         <span class="read-label">当前栏目内容（只读）</span>
         <pre class="read-pre" data-d1="modify-current">{{ modifySectionText || '（未填写）' }}</pre>
+      </div>
+      <div class="field">
+        <label>修改要求（可选：说明要改哪里、怎么改）</label>
+        <el-input
+          v-model="modifyInstruction"
+          type="textarea"
+          :rows="3"
+          maxlength="500"
+          show-word-limit
+          data-d1="modify-instruction"
+          placeholder="例如：保留原有事实和栏目结构，只调整语气与重点；不补写未发生的内容。"
+        />
       </div>
       <p v-if="modifySection === 'raw'" class="muted">
         拆分原始教案请使用主操作「拆分教案并修改」。
@@ -4640,9 +4556,9 @@ onBeforeUnmount(() => {
           type="primary"
           data-d1="modify-ai"
           :disabled="!plan || props.frozen"
-          @click="submitModifyAi"
+          @click="submitModifyRequest"
         >
-          {{ modifyAiMeta.label }}
+          提交修改{{ modifyAiMeta ? `（${modifyAiMeta.label}）` : '' }}
         </el-button>
       </template>
     </el-dialog>

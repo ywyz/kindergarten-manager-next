@@ -440,7 +440,7 @@ async function testNavigationTarget() {
   await settle()
   byD1(root, 'open-modify').props.onClick({})
   await settle()
-  byD1(root, 'modify-pick-group').props.onClick({})
+  hook.chooseModifySection('group')
   await settle()
   byD1(root, 'modify-edit').props.onClick({})
   await settle()

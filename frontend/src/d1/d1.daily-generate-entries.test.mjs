@@ -96,35 +96,41 @@ function ok(name) {
   const anchor = editorSource.indexOf('data-d1="open-generate-reflection"')
   const start = editorSource.lastIndexOf('<el-button', anchor)
   const block = editorSource.slice(start, editorSource.indexOf('</el-button>', anchor))
-  assert.match(block, /@click="startGenerateReflection"/, 'one click issues the reflection task directly')
-  assert.match(block, /!reflectionGateReady/, 'the entry stays disabled until every board has content')
-  assert.match(block, /reflectionMissingBoard/, 'the disabled title names the missing board')
+  assert.match(block, /填写今日活动状况（生成一日活动反思）/, 'the rail entry uses the teacher-facing wording')
+  assert.match(block, /@click="startGenerateReflection"/, 'the entry opens the materials editor')
+  assert.doesNotMatch(block, /!reflectionGateReady/, 'materials can be filled before every board is complete')
   const fnStart = editorSource.indexOf('function startGenerateReflection')
-  const callEnd = editorSource.indexOf('void createReflectionTask()', fnStart) + 'void createReflectionTask()'.length
-  const fnBlock = editorSource.slice(fnStart, callEnd)
-  assert.match(fnBlock, /reflectionMaterials\.value\.trim\(\) === ''/, 'missing materials get an actionable route')
-  assert.match(fnBlock, /openLayoutEditor\('reflection'\)/, 'the route opens the reflection materials editor')
-  assert.match(fnBlock, /void createReflectionTask\(\)/, 'eligible click issues the existing task')
-  assert.doesNotMatch(block, /openReflectionAi/, 'the rail entry no longer opens the instruction dialog first')
-  ok('reflection issues directly with an actionable materials route')
+  const fnEnd = editorSource.indexOf('function canGenerateReflectionFromLayout', fnStart)
+  const fnBlock = editorSource.slice(fnStart, fnEnd)
+  assert.match(fnBlock, /openLayoutEditor\('reflection'\)/, 'the entry opens the reflection materials editor')
+  assert.doesNotMatch(fnBlock, /createReflectionTask/, 'the entrance does not submit the AI task by itself')
+  assert.match(editorSource, /data-d1="layout-generate-reflection"/, 'the editor carries the explicit generate button')
+  const generateStart = editorSource.indexOf('async function generateReflectionFromLayout')
+  const generateBlock = editorSource.slice(generateStart, editorSource.indexOf('// -- 修改指定内容', generateStart))
+  assert.match(generateBlock, /confirmLayoutEdit\(\)/, 'the materials are filled back before generating')
+  assert.match(generateBlock, /createReflectionTask\(reflectionLayoutInstruction\.value\)/, 'the explicit button issues the existing task with retained requirements')
+  assert.match(generateBlock, /reflectionGateReady\.value/, 'the all-activity gate stays enforced')
+  assert.match(generateBlock, /layoutDraft\.value\.materials\.trim\(\) === ''/, 'materials stay required')
+  assert.doesNotMatch(generateBlock, /aiTaskDialogOpen\.value = true/, 'no progress modal is opened')
+  ok('the material entry opens first and its explicit button starts one guarded reflection task')
 }
 
-// -- 修改指定内容 keeps the per-board targeted selection ----------------------
+// -- 修改指定内容: column dropdown + requirement in one layer ------------------
 
 {
   const chooser = editorSource.indexOf('data-d1="modify-dialog"')
-  assert.ok(chooser > 0, 'the modify chooser stays')
-  const sectionStart = editorSource.indexOf('function openSectionAi')
-  const submitStart = editorSource.indexOf('function submitSectionAi')
-  const submitBlock = editorSource.slice(submitStart, editorSource.indexOf('triggerOtherSection', submitStart) + 60)
-  assert.ok(sectionStart > 0, 'per-section targeted generation stays for 修改指定内容')
-  assert.match(submitBlock, /triggerOtherSection\?\.\(/, 'the per-board flow still triggers one section')
-  assert.match(
-    editorSource,
-    /sectionAiTarget\.value = section/,
-    'the per-board flow still sets its own target_section',
-  )
-  ok('individual board selection stays inside 修改指定内容')
+  const chooserBlock = editorSource.slice(chooser, editorSource.indexOf('</el-dialog>', chooser))
+  assert.ok(chooser > 0, 'the modify dialog stays')
+  assert.match(chooserBlock, /data-d1="modify-section-select"/, 'the column is a dropdown')
+  assert.match(chooserBlock, /data-d1="modify-instruction"/, 'the requirement is collected in the same dialog')
+  assert.match(chooserBlock, /@click="submitModifyRequest"/, 'one explicit confirmation submits')
+  assert.doesNotMatch(chooserBlock, /openSectionAi|openReflectionAi/, 'no extra AI chooser layer remains')
+  const submitStart = editorSource.indexOf('function submitModifyRequest')
+  const submitBlock = editorSource.slice(submitStart, editorSource.indexOf('function openTasksAi', submitStart))
+  assert.match(submitBlock, /triggerOtherSection\?\.\(/, 'the selected board still uses its targeted task')
+  assert.match(submitBlock, /createReflectionTask\(instruction\)/, 'reflection passes the requirement directly')
+  assert.match(submitBlock, /trigger\?\.\('daily_process_adapt', \{ instruction \}\)/, 'adapt passes the requirement directly')
+  ok('the modify dialog submits the selected column requirement in one confirmed step')
 }
 
 // -- the real gate computed, evaluated with representative board states -----

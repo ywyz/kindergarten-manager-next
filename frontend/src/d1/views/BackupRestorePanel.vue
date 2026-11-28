@@ -21,9 +21,13 @@ import {
   progressLabel,
   progressPercent,
   REOPEN_FAILED_MESSAGE,
+  resolveBackupScheduleHost,
   resolveWebdavHost,
   statusMatchesRef,
+  type BackupMode,
   type BackupRestoreHost,
+  type BackupScheduleHost,
+  type BackupScheduleView,
   type BackupTargetSelection,
   type MaintenanceCompletion,
   type MaintenanceErrorView,
@@ -56,6 +60,7 @@ const emit = defineEmits<{
 const POLL_MS = 350
 
 const webdav = resolveWebdavHost(props.host)
+const scheduleHost: BackupScheduleHost | null = resolveBackupScheduleHost(props.host)
 
 let disposed = false
 let epoch = 0
@@ -101,6 +106,26 @@ const webdavSelectionId = ref('')
 const webdavPlaintextNotice = ref('')
 const backupTargetKind = ref<'local' | 'webdav'>('local')
 const webdavBackupChoiceOpen = ref(false)
+const backupMode = ref<BackupMode>('full')
+
+// Automatic backup schedule (settings only).  The bridge/host owns the folder
+// id, DPAPI-protected password and native timer; the panel never sees a path.
+const schedule = ref<BackupScheduleView | null>(null)
+const scheduleAvailable = computed(() => scheduleHost !== null)
+const scheduleLoading = ref(false)
+const scheduleSaving = ref(false)
+const scheduleError = ref('')
+const scheduleNotice = ref('')
+const scheduleEnabled = ref(false)
+const scheduleDestination = ref<'local' | 'webdav'>('local')
+const scheduleTime = ref('02:00')
+const scheduleIntervalDays = ref(1)
+const scheduleFolderId = ref('')
+const scheduleFolderDisplay = ref('')
+const scheduleEncrypted = ref(true)
+const schedulePassword = ref('')
+const schedulePlaintextAck = ref(false)
+const scheduleTouched = ref(false)
 
 const webdavConfigured = computed(
   () =>
@@ -342,6 +367,117 @@ async function initialize(): Promise<void> {
     return
   }
   void loadWebdavConfig(myEpoch)
+  if (props.mode === 'settings') void loadSchedule(myEpoch)
+}
+
+function applySchedule(value: BackupScheduleView): void {
+  schedule.value = value
+  scheduleEnabled.value = value.enabled
+  scheduleDestination.value = value.destination
+  scheduleTime.value = value.local_time
+  scheduleIntervalDays.value = value.interval_days
+  scheduleFolderDisplay.value = value.folder_display ?? ''
+  scheduleEncrypted.value = value.encrypted
+  schedulePassword.value = ''
+  schedulePlaintextAck.value = value.encrypted ? false : true
+  scheduleTouched.value = false
+}
+
+async function loadSchedule(myEpoch: number): Promise<void> {
+  if (!scheduleHost) return
+  scheduleLoading.value = true
+  scheduleError.value = ''
+  try {
+    const value = await scheduleHost.getBackupSchedule()
+    if (!active(myEpoch)) return
+    applySchedule(value)
+  } catch (err) {
+    if (!active(myEpoch)) return
+    scheduleError.value = webdavErrorMessage(err)
+  } finally {
+    if (active(myEpoch)) scheduleLoading.value = false
+  }
+}
+
+async function chooseScheduleFolder(): Promise<void> {
+  if (!scheduleHost || scheduleLoading.value || props.frozen) return
+  scheduleError.value = ''
+  scheduleLoading.value = true
+  const myEpoch = epoch
+  try {
+    const folder = await scheduleHost.chooseBackupScheduleFolder()
+    if (!active(myEpoch)) return
+    scheduleFolderId.value = folder.folderId
+    scheduleFolderDisplay.value = folder.displayName
+    scheduleDestination.value = 'local'
+    scheduleTouched.value = true
+  } catch (err) {
+    if (!active(myEpoch)) return
+    scheduleError.value = webdavErrorMessage(err)
+  } finally {
+    if (active(myEpoch)) scheduleLoading.value = false
+  }
+}
+
+function onScheduleMode(value: 'password' | 'plaintext'): void {
+  scheduleEncrypted.value = value === 'password'
+  schedulePassword.value = ''
+  schedulePlaintextAck.value = false
+  scheduleTouched.value = true
+}
+
+async function saveSchedule(): Promise<void> {
+  if (!scheduleHost || scheduleSaving.value || props.frozen) return
+  scheduleError.value = ''
+  scheduleNotice.value = ''
+  if (!/^\d{2}:\d{2}$/.test(scheduleTime.value)) {
+    scheduleError.value = '请填写本地时间（HH:MM）'
+    return
+  }
+  if (
+    !Number.isInteger(scheduleIntervalDays.value) ||
+    scheduleIntervalDays.value < 1
+  ) {
+    scheduleError.value = '增量备份间隔必须是正整数天'
+    return
+  }
+  if (scheduleEnabled.value && scheduleDestination.value === 'local'
+    && !scheduleFolderId.value && !scheduleFolderDisplay.value) {
+    scheduleError.value = '请选择本地备份文件夹'
+    return
+  }
+  if (scheduleEnabled.value && scheduleEncrypted.value
+    && !schedulePassword.value && !schedule.value?.encrypted) {
+    scheduleError.value = '首次启用加密计划需要输入密码；密码丢失后无法恢复'
+    return
+  }
+  if (scheduleEnabled.value && !scheduleEncrypted.value && !schedulePlaintextAck.value) {
+    scheduleError.value = '请确认明文备份包含可读业务和照片'
+    return
+  }
+  scheduleSaving.value = true
+  const myEpoch = epoch
+  try {
+    const value = await scheduleHost.setBackupSchedule({
+      enabled: scheduleEnabled.value,
+      destination: scheduleDestination.value,
+      local_time: scheduleTime.value,
+      interval_days: scheduleIntervalDays.value,
+      folder_id: scheduleFolderId.value || undefined,
+      password: scheduleEncrypted.value && schedulePassword.value
+        ? schedulePassword.value
+        : undefined,
+      explicit_plaintext: !scheduleEncrypted.value,
+    })
+    if (!active(myEpoch)) return
+    applySchedule(value)
+    scheduleNotice.value = value.enabled ? '自动备份计划已保存' : '自动备份计划已暂停'
+  } catch (err) {
+    if (!active(myEpoch)) return
+    scheduleError.value = webdavErrorMessage(err)
+  } finally {
+    if (active(myEpoch)) scheduleSaving.value = false
+  }
 }
 
 async function loadWebdavConfig(myEpoch: number): Promise<void> {
@@ -482,6 +618,7 @@ async function startWebdavBackup(): Promise<void> {
       requestId,
       password: secret,
       explicitPlaintext: choice === 'plaintext',
+      backupMode: backupMode.value,
     }),
   )
 }
@@ -681,6 +818,7 @@ async function startBackup(): Promise<void> {
       targetId: target.targetId,
       password: secret,
       explicitPlaintext: choice === 'plaintext',
+      backupMode: backupMode.value,
     }),
   )
 }
@@ -1174,7 +1312,7 @@ function onDialogValue(value: boolean): void {
       <div class="kgm-page-layout">
         <div class="kgm-page-main">
           <div class="kgm-sheet">
-            <div class="kgm-sheet-header">{{ kind === 'backup' ? '创建完整备份' : (props.mode === 'setup' ? '从备份恢复' : '从本地备份恢复') }}</div>
+            <div class="kgm-sheet-header">{{ kind === 'backup' ? (backupMode === 'incremental' ? '创建增量备份' : '创建完整备份') : (props.mode === 'setup' ? '从备份恢复' : '从本地备份恢复') }}</div>
             <div class="kgm-preview-wrap">
               <table class="kgm-preview-table" data-d1="backup-status-table">
                 <thead>
@@ -1182,7 +1320,7 @@ function onDialogValue(value: boolean): void {
                 </thead>
                 <tbody>
                   <tr data-d1="backup-operation-status">
-                    <td>{{ kind === 'backup' ? '完整备份' : '从本地备份恢复' }}</td>
+                    <td>{{ kind === 'backup' ? (backupMode === 'incremental' ? '增量备份' : '完整备份') : '从本地备份恢复' }}</td>
                     <td>{{ title }}</td>
                     <td>{{ progressText || '—' }}</td>
                   </tr>
@@ -1216,8 +1354,8 @@ function onDialogValue(value: boolean): void {
                 </thead>
                 <tbody>
                   <tr v-if="props.mode === 'settings'" data-d1="backup-operation-backup">
-                    <td>完整备份</td>
-                    <td>选择本地保存位置后，再明确选择密码加密或明文。</td>
+                    <td>{{ backupMode === 'incremental' ? '增量备份' : '完整备份' }}</td>
+                    <td>首次创建完整点；增量只保存相对上一成功快照的变化。选择本地保存位置后，再明确选择密码加密或明文。</td>
                     <td>可在右侧创建</td>
                   </tr>
                   <tr data-d1="backup-operation-restore">
@@ -1376,6 +1514,94 @@ function onDialogValue(value: boolean): void {
                 </el-button>
               </div>
             </div>
+
+            <template v-if="props.mode === 'settings'">
+              <div class="kgm-sheet-header" data-d1="backup-schedule-header">自动备份计划</div>
+              <p class="muted sheet-note">
+                计划默认未启用。首次自动备份创建完整点，此后默认每天增量；后续完整备份由教师手动创建。
+                应用打开时按本地时间检查，错过多个时段下次只补一次。同一目的地手动完整成功后可作为下一次增量的基线；
+                若提示增量父链缺失或损坏，请先手动创建完整备份再继续。口令沿用本机受保护存储。
+              </p>
+              <p v-if="!scheduleAvailable" class="muted" data-d1="backup-schedule-unavailable">
+                本机维护服务尚未提供自动备份计划；手动完整/增量备份仍可使用。
+              </p>
+              <div v-else class="preview" data-d1="backup-schedule">
+                <el-alert v-if="scheduleError" type="error" :closable="false" :title="scheduleError" data-d1="backup-schedule-error" />
+                <el-alert v-if="scheduleNotice" type="success" :closable="false" :title="scheduleNotice" data-d1="backup-schedule-notice" />
+                <div class="webdav-field">
+                  <span class="muted">启用自动备份</span>
+                  <el-switch v-model="scheduleEnabled" :disabled="props.frozen || scheduleLoading" data-d1="backup-schedule-enabled" />
+                </div>
+                <div class="webdav-field">
+                  <span class="muted">目标</span>
+                  <el-radio-group v-model="scheduleDestination" :disabled="props.frozen || scheduleLoading" data-d1="backup-schedule-destination">
+                    <el-radio value="local">本地文件夹</el-radio>
+                    <el-radio value="webdav">WebDAV</el-radio>
+                  </el-radio-group>
+                </div>
+                <div v-if="scheduleDestination === 'local'" class="webdav-field">
+                  <span class="muted">本地文件夹</span>
+                  <p class="muted" data-d1="backup-schedule-folder">{{ scheduleFolderDisplay || '尚未选择' }}</p>
+                  <el-button :disabled="props.frozen || scheduleLoading" data-d1="backup-schedule-choose-folder" @click="chooseScheduleFolder">
+                    选择文件夹
+                  </el-button>
+                </div>
+                <div class="webdav-field">
+                  <span class="muted">本地时间（HH:MM）</span>
+                  <el-input v-model="scheduleTime" maxlength="5" :disabled="props.frozen || scheduleLoading" data-d1="backup-schedule-time" />
+                </div>
+                <div class="webdav-field">
+                  <span class="muted">增量间隔（天）</span>
+                  <el-input v-model.number="scheduleIntervalDays" type="number" :disabled="props.frozen || scheduleLoading" data-d1="backup-schedule-interval" />
+                </div>
+                <div class="webdav-field">
+                  <span class="muted">加密方式</span>
+                  <el-radio-group
+                    :model-value="scheduleEncrypted ? 'password' : 'plaintext'"
+                    :disabled="props.frozen || scheduleLoading"
+                    data-d1="backup-schedule-encryption"
+                    @update:model-value="onScheduleMode"
+                  >
+                    <el-radio value="password">密码加密</el-radio>
+                    <el-radio value="plaintext">明文（含可读业务与照片）</el-radio>
+                  </el-radio-group>
+                </div>
+                <el-input
+                  v-if="scheduleEncrypted"
+                  v-model="schedulePassword"
+                  type="password"
+                  autocomplete="new-password"
+                  :disabled="props.frozen || scheduleLoading"
+                  data-d1="backup-schedule-password"
+                  placeholder="留空表示沿用已保存口令"
+                />
+                <el-checkbox
+                  v-if="!scheduleEncrypted"
+                  v-model="schedulePlaintextAck"
+                  :disabled="props.frozen || scheduleLoading"
+                  data-d1="backup-schedule-plaintext-ack"
+                >
+                  我了解明文备份包含可读业务和照片
+                </el-checkbox>
+                <p v-if="schedule?.last_success" class="muted" data-d1="backup-schedule-last-success">
+                  最近成功：{{ schedule.last_success }}
+                </p>
+                <p v-if="schedule?.last_error" class="muted" data-d1="backup-schedule-last-error">
+                  最近失败：{{ schedule.last_error }}
+                </p>
+                <div class="actions">
+                  <el-button
+                    type="primary"
+                    :loading="scheduleSaving"
+                    :disabled="props.frozen || scheduleLoading"
+                    data-d1="backup-schedule-save"
+                    @click="saveSchedule"
+                  >
+                    保存自动备份计划
+                  </el-button>
+                </div>
+              </div>
+            </template>
           </div>
 
           <div v-else-if="phase === 'selecting'" class="kgm-sheet">
@@ -1534,6 +1760,13 @@ function onDialogValue(value: boolean): void {
           <div class="kgm-rail-panel">
             <h3 class="kgm-rail-title">操作</h3>
             <template v-if="phase === 'idle'">
+              <div v-if="props.mode === 'settings'" class="rail-field">
+                <span class="muted">备份类型</span>
+                <el-radio-group v-model="backupMode" :disabled="props.frozen" data-d1="backup-mode">
+                  <el-radio value="full">完整备份</el-radio>
+                  <el-radio value="incremental">增量备份</el-radio>
+                </el-radio-group>
+              </div>
               <el-button
                 v-if="props.mode === 'settings'"
                 type="primary"
@@ -1542,7 +1775,7 @@ function onDialogValue(value: boolean): void {
                 data-d1="backup-create"
                 @click="chooseBackupTarget"
               >
-                创建完整备份
+                创建{{ backupMode === 'incremental' ? '增量' : '完整' }}备份
               </el-button>
               <el-button
                 :type="props.mode === 'setup' ? 'primary' : 'default'"

@@ -7811,6 +7811,9 @@ def _build_maintenance_host(args, runtime, lifecycle, bundle):
     # sits beside the credential root, away from the live data root.
     webdav_store = None
     webdav_work_root = None
+    schedule_store = None
+    schedule_secret_store = None
+    incremental_module = None
     credential_root = getattr(runtime, "credential_root", None)
     if credential_root is not None:
         try:
@@ -7821,7 +7824,28 @@ def _build_maintenance_host(args, runtime, lifecycle, bundle):
         except Exception:  # noqa: BLE001 - WebDAV degrades to unavailable
             webdav_store = None
             webdav_work_root = None
-    return maintenance_host.MaintenanceHost(
+        # The automatic-backup schedule and its DPAPI-protected password live
+        # beside (never inside) the WebDAV/credential files.  Each store is
+        # independent: a failure keeps that one feature unavailable instead of
+        # disabling manual backup/restore.
+        try:
+            import backup_chain
+            import backup_schedule_secret
+
+            schedule_store = backup_chain.ScheduleStore(credential_root)
+            schedule_secret_store = backup_schedule_secret.ScheduleSecretStore(
+                credential_root
+            )
+        except Exception:  # noqa: BLE001 - schedule degrades to unavailable
+            schedule_store = None
+            schedule_secret_store = None
+        try:
+            from app.local import backup_incremental
+
+            incremental_module = backup_incremental
+        except Exception:  # noqa: BLE001 - incremental degrades to unavailable
+            incremental_module = None
+    host = maintenance_host.MaintenanceHost(
         backup_service=backup_service,
         restore_core=restore_core,
         hooks=hooks,
@@ -7832,7 +7856,19 @@ def _build_maintenance_host(args, runtime, lifecycle, bundle):
         weekly_export_manager=weekly_export_manager,
         webdav_store=webdav_store,
         webdav_work_root=webdav_work_root,
+        schedule_store=schedule_store,
+        schedule_secret_store=schedule_secret_store,
+        incremental_module=incremental_module,
     )
+    # The scheduler thread belongs to this host and this runtime only.  A
+    # disabled or unconfigured schedule starts nothing; an enabled one wakes
+    # on its poll interval and merges a missed slot into one catch-up run.
+    if schedule_store is not None:
+        try:
+            host.start_schedule_worker()
+        except Exception:  # noqa: BLE001 - never block startup on the timer
+            pass
+    return host
 
 
 def _retire_destroy_window(bundle) -> None:
@@ -8204,6 +8240,18 @@ def _cleanup_interactive_state(state: dict) -> bool:
 
 
 def run_interactive(args) -> int:
+    # Healing our own shortcut is a start-up concern, and it must happen here
+    # (not in the updater): the previous release's updater cannot execute any
+    # of the new build's code, so an in-place update leaves the existing
+    # desktop/Start-menu shortcut pointing at a replaced file with a cached
+    # icon.  This refresh touches only shortcuts that already target this
+    # executable and preserves their arguments.
+    try:
+        import shortcut_refresh
+
+        shortcut_refresh.startup_refresh(sys.executable)
+    except Exception:  # noqa: BLE001 - startup must never fail on this
+        pass
     state = {
         "lifecycle": None,
         "service": None,
@@ -8362,8 +8410,21 @@ def main() -> int:
         default=None,
         help="w6-resources 阶段：待同源指纹的生产模块名 JSON 列表文件",
     )
+    parser.add_argument(
+        "--refresh-shortcut-only",
+        action="store_true",
+        help="安装器覆盖安装后调用：仅刷新本应用已有的快捷方式图标后退出",
+    )
     try:
         args = parser.parse_args()
+        if args.refresh_shortcut_only:
+            # The installer runs this before Windows starts the app, so an
+            # overwrite install re-points the existing shortcut immediately;
+            # only shortcuts already targeting this exe are touched.
+            import shortcut_refresh
+
+            shortcut_refresh.startup_refresh(sys.executable)
+            return 0
         if args.selftest:
             if args.phase == "w6-resources":
                 return run_w6_resources(args)

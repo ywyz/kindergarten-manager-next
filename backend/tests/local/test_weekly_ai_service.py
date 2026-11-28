@@ -927,7 +927,7 @@ class WeeklyAIServiceTests(WeeklyAIServiceFixture):
             )
         )
         self.assertEqual(
-            self.session.get(LocalAITask, task_id).status, "failed"
+            self.session.get(LocalAITask, task_id).status, "retry_wait"
         )
         self.assertEqual(
             self.session.scalars(
@@ -958,7 +958,7 @@ class WeeklyAIServiceTests(WeeklyAIServiceFixture):
             ai_task_service.finalize_failure(
                 self.session,
                 claim,
-                {"kind": "output_invalid", "reason": "output_invalid"},
+                {"kind": "policy", "reason": "endpoint_blocked", "sent": False},
                 ai_task_service._now(),
             )
         )
@@ -1718,14 +1718,15 @@ class WeeklyAIExecutorTests(WeeklyAIServiceFixture):
                     )
                 ))
                 .count(),
-                2,
+                3,
+                "the invalid sibling is retried exactly once",
             )
         finally:
             session.close()
         events = self._trace(trace)
-        self.assertEqual([event["event"] for event in events].count("send"), 2)
+        self.assertEqual([event["event"] for event in events].count("send"), 3)
         time.sleep(0.6)
-        self.assertEqual([event["event"] for event in self._trace(trace)].count("send"), 2)
+        self.assertEqual([event["event"] for event in self._trace(trace)].count("send"), 3)
 
     def _assert_terminal(
         self, task_id: str, status: str, *, reason: str, certainty: str, sends: int, task_trace
@@ -1826,17 +1827,34 @@ class WeeklyAIExecutorTests(WeeklyAIServiceFixture):
         time.sleep(0.5)
         self.assertEqual([event["event"] for event in self._trace(trace)].count("send"), 1)
 
-    def test_wai24_invalid_output_fails_without_auto_repair(self):
+    def test_wai24_invalid_output_retries_once_then_fails(self):
         executor, trace = self._start_weekly_executor("w3weekly|after_send|invalid")
         task_id = self._submit(executor)
-        self._assert_terminal(
-            task_id,
-            "failed",
-            reason="output_invalid",
-            certainty="response_received",
-            sends=1,
-            task_trace=trace,
+        self.assertEqual(
+            self._wait_task_status(task_id, {"retry_wait"}), "retry_wait"
         )
+        self.assertEqual(self._attempt_count(task_id), 1)
+        self._make_due(task_id, executor)
+        self.assertEqual(self._wait_task_status(task_id, {"failed"}), "failed")
+        session = self.runtime.session()
+        try:
+            task = session.get(LocalAITask, task_id, populate_existing=True)
+            self.assertEqual(task.reason, "output_invalid")
+            self.assertEqual(
+                (task.runtime_meta_json or {}).get("processing_certainty"),
+                "response_received",
+            )
+            self.assertEqual(self._attempt_count(task_id), 2)
+            self.assertEqual(
+                session.query(LocalAICandidate)
+                .filter(LocalAICandidate.task_id == task_id)
+                .count(),
+                0,
+            )
+        finally:
+            session.close()
+        events = self._trace(trace)
+        self.assertEqual([event["event"] for event in events].count("send"), 2)
 
     def _make_due(self, task_id: str, executor: AiExecutor) -> None:
         session = self.runtime.session()
@@ -1865,7 +1883,7 @@ class WeeklyAIExecutorTests(WeeklyAIServiceFixture):
         finally:
             session.close()
 
-    def test_wai23_pre_send_connection_failures_retry_exactly_three_times(self):
+    def test_wai23_pre_send_connection_failures_retry_exactly_once(self):
         executor, trace = self._start_weekly_executor("w3weekly|pre_send")
         task_id = self._submit(executor)
         self.assertEqual(
@@ -1881,24 +1899,6 @@ class WeeklyAIExecutorTests(WeeklyAIServiceFixture):
         finally:
             session.close()
         self.assertEqual(self._attempt_count(task_id), 1)
-        self._make_due(task_id, executor)
-        deadline = time.monotonic() + 20
-        while time.monotonic() < deadline and self._attempt_count(task_id) < 2:
-            time.sleep(0.05)
-        self.assertEqual(self._attempt_count(task_id), 2)
-        self.assertEqual(
-            self._wait_task_status(task_id, {"retry_wait", "failed"}), "retry_wait"
-        )
-        session = self.runtime.session()
-        try:
-            task = session.get(LocalAITask, task_id, populate_existing=True)
-            self.assertEqual(task.status, "retry_wait")
-            meta = task.runtime_meta_json
-            delay = datetime.fromisoformat(meta["next_attempt_at"]) - task.updated_at
-            self.assertGreaterEqual(delay.total_seconds(), 29.9)
-            self.assertLessEqual(delay.total_seconds(), 30.1)
-        finally:
-            session.close()
         self._make_due(task_id, executor)
         self.assertEqual(self._wait_task_status(task_id, {"failed"}), "failed")
         session = self.runtime.session()
@@ -1916,9 +1916,9 @@ class WeeklyAIExecutorTests(WeeklyAIServiceFixture):
             )
         finally:
             session.close()
-        self.assertEqual(self._attempt_count(task_id), 3)
+        self.assertEqual(self._attempt_count(task_id), 2)
         events = self._trace(trace)
-        self.assertEqual([item["event"] for item in events].count("pre_send"), 3)
+        self.assertEqual([item["event"] for item in events].count("pre_send"), 2)
         self.assertEqual([item["event"] for item in events].count("send"), 0)
 
     def test_wai25_retry_requires_ack_and_creates_new_generation_only(self):
