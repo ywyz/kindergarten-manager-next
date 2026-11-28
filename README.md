@@ -4,9 +4,9 @@
 
 默认分支 `main` 保存稳定源码，开发集成使用 `dev/0.1`，`docs` 用于文档维护。11 月 28 日的教师反馈与备份修复位于 `fix/desktop-feedback-20261128`。[当前任务与验收记录](docs/tasks/current.md)
 
-Windows 11 x64 测试版提供签名安装程序和在线更新。首次安装可下载 `KGNext-Win11-x64-Preview-Setup.exe`。已有预览版也可以在应用内检查更新，11 月 24 日版升级至本版已通过验证。[11 月 26 日签名预览版下载](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0-listening-test.20261126) · [修复与升级验收记录](docs/bootstrap/desktop-feedback-20261126-review.md)
+Windows 11 x64 预览版提供签名安装程序和应用内更新。已验证从 11 月 26 日版升级到 11 月 28 日版，原有日计划和待办内容均保留。[下载安装包](https://github.com/ywyz/kindergarten-manager-next/releases/download/v0.1.0-listening-test.20261128/KGNext-Win11-x64-Preview-Setup.exe) · [修复与升级验收记录](docs/bootstrap/desktop-feedback-20261128-review.md)
 
-This Windows desktop application helps kindergarten teachers prepare daily and weekly plans, record game observations, document one-to-one listening, discuss the curriculum, and collaborate with colleagues in their class. Personal records stay on the teacher’s computer. The signed Windows 11 x64 preview ships as a Setup EXE and supports in-app updates. Original code and documentation are MIT licensed. The stable source is on `main` and active development uses `dev/0.1`. [Maintainer](https://github.com/ywyz) · [November 26 preview](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0-listening-test.20261126)
+This Windows desktop application helps kindergarten teachers prepare daily and weekly plans, record game observations, document one-to-one listening, discuss the curriculum, and collaborate with colleagues in their class. Personal records stay on the teacher’s computer. The signed Windows 11 x64 preview ships as a Setup EXE and supports in-app updates. Original code and documentation are MIT licensed. The stable source is on `main` and active development uses `dev/0.1`. [Maintainer](https://github.com/ywyz) · [November 28 preview](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0-listening-test.20261128)
 
 ## 当前可以做什么
 
