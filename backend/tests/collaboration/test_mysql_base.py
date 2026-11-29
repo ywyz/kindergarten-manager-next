@@ -65,6 +65,7 @@ MYSQL_UPGRADE_MIGRATIONS = (
     BACKEND / "migrations_collaboration" / "mysql" / "0007_online_feedback.sql",
     BACKEND / "migrations_collaboration" / "mysql" / "0008_feedback_diagnostics.sql",
     BACKEND / "migrations_collaboration" / "mysql" / "0009_entity_deletion.sql",
+    BACKEND / "migrations_collaboration" / "mysql" / "0010_school_activity_library.sql",
 )
 POSTGRES_MIGRATION = (
     BACKEND / "migrations_collaboration" / "0001_initial.sql"
@@ -350,8 +351,8 @@ class CollaborationMySQLIntegrationTests(unittest.TestCase):
                 "WHERE constraint_schema = DATABASE() "
                 "AND TABLE_NAME = 'feedback_submissions'"
             ).all()
-        # 0001 (7) + 0002-0006 (13) + 0007 (1) = 21 InnoDB tables.
-        if len(upgraded_tables) != 21 or any(
+        # 0001 (7) + 0002-0006 (13) + 0007 (1) + 0010 (3) = 24 InnoDB tables.
+        if len(upgraded_tables) != 24 or any(
             row[1] != "InnoDB" for row in upgraded_tables
         ):
             raise AssertionError(

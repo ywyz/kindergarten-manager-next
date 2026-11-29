@@ -58,7 +58,13 @@ from app.local.ai_task_service import (
     _store_receipt,
 )
 from app.local.base import utc_now
-from app.local.daily_plan_service import _record_operation
+from app.local.daily_plan_service import (
+    ACTIVITY_SECTIONS,
+    _insert_activity_sources,
+    _load_activity_sources,
+    _record_operation,
+    section_has_content,
+)
 from app.local.errors import (
     LocalAiContractObsolete,
     LocalAiNotFound,
@@ -317,6 +323,23 @@ def _merge(
         for board in selected:
             base[board] = copy.deepcopy(edited[board])
     return base
+
+
+def _replaced_activity_sections(
+    task_type: str, selected: list[str]
+) -> set[str]:
+    """Library sections whose teacher-visible content this adoption replaces.
+
+    Split and process adaptation both rewrite the collective activity (the
+    latter only its process), while other-activity adoption replaces exactly
+    the selected boards.  Reflection adoption does not touch any shareable
+    library section.
+    """
+    if task_type in ("daily_lesson_split", "daily_process_adapt"):
+        return {"group_activity"}
+    if task_type == "daily_other_activities":
+        return {target for target in selected if target in ACTIVITY_SECTIONS}
+    return set()
 
 
 def _materialize(
@@ -673,6 +696,28 @@ def adopt(
                 )
             )
             session.flush()
+            # School activity-library provenance travels with the content
+            # version.  Untouched imported sections keep their source rows;
+            # a section this AI adoption replaced loses its old source.
+            replaced_sections = _replaced_activity_sections(
+                candidate.task_type, selected
+            )
+            surviving_sources = {
+                code: source
+                for code, source in _load_activity_sources(
+                    session, content.id
+                ).items()
+                if code not in replaced_sections
+                and section_has_content(merged, code)
+            }
+            _insert_activity_sources(
+                session,
+                daily_plan_id=plan.id,
+                content_id=new_content_id,
+                content_version=new_version,
+                sources=surviving_sources,
+                created_at=now,
+            )
             adopted_payload = {
                 target: _edited_value(edited, target) for target in selected
             }

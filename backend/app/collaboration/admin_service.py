@@ -43,6 +43,7 @@ from .class_promotion_models import (
     make_class_name,
 )
 from .feedback_models import FeedbackSubmission  # noqa: F401 (history tables)
+from .library_models import LibraryActivity  # noqa: F401 (history tables)
 from .weekly_plan_models import (
     WeeklyPlanConfirmation,
     WeeklyPlanOperation,
@@ -1304,6 +1305,9 @@ def school_history_counts(session: Session, school_id: UUID) -> dict[str, int]:
             session, CollaborationTerm, CollaborationTerm.school_id == school_id
         ),
         "codes": _count(session, AdminCode, AdminCode.school_id == school_id),
+        "library_activities": _count(
+            session, LibraryActivity, LibraryActivity.school_id == school_id
+        ),
     }
 
 
@@ -1347,6 +1351,11 @@ def teacher_history_counts(
             session,
             WeeklyPlanConfirmation,
             WeeklyPlanConfirmation.confirmed_by == teacher_id,
+        ),
+        "library_activities": _count(
+            session,
+            LibraryActivity,
+            LibraryActivity.author_teacher_id == teacher_id,
         ),
     }
 

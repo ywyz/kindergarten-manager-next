@@ -669,6 +669,9 @@ def create_daily_plan(
             adopted_content=_optional(
                 data, "adopted_content", daily_plan_service.UNSET
             ),
+            activity_sources=_optional(
+                data, "activity_sources", daily_plan_service.UNSET
+            ),
             expected_config_version=data.expected_config_version,
         )
     if not created:
@@ -799,6 +802,9 @@ def patch_daily_plan(    plan_id: str,
             ),
             adopted_content=_optional(
                 data, "adopted_content", daily_plan_service.UNSET
+            ),
+            activity_sources=_optional(
+                data, "activity_sources", daily_plan_service.UNSET
             ),
         )
 

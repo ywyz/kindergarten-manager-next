@@ -48,6 +48,7 @@ import {
 import { queryAiReceipt, receiptMessage, isIndeterminate } from '../operations'
 import {
   buildSavePayload,
+  buildSavePayloadWithPristineSections,
   baselineFromPlan,
   contentProjection,
   normalizeRaw,
@@ -59,11 +60,25 @@ import {
 } from '../editor'
 import {
   MORNING_EXERCISE_LABEL,
+  buildAdoptedContent,
   emptyContentForm,
   serverToForm,
   type PlanContentForm,
 } from '../../daily-plan-content'
 import type { AdoptedContent } from '../../types'
+import {
+  activitySourcesForSave,
+  applyLibrarySectionToForm,
+  isLibrarySectionCode,
+  layoutSectionToLibrarySection,
+  librarySectionHasContent,
+  librarySectionLabel,
+  projectLibrarySectionContent,
+  type ActivitySource,
+  type LibraryActivityDetail,
+  type LibraryApplyEvent,
+  type LibrarySectionCode,
+} from '../library'
 import {
   applyOtherCandidateToForm,
   otherBoardsProvided,
@@ -82,6 +97,8 @@ import ExportDialog from './ExportDialog.vue'
 import AiTaskPanel from './AiTaskPanel.vue'
 import CandidatePreview from './CandidatePreview.vue'
 import HistoryPanel from './HistoryPanel.vue'
+import LibraryBrowserDialog from './LibraryBrowserDialog.vue'
+import LibraryShareDialog from './LibraryShareDialog.vue'
 import type { HistoryRestoreResult } from '../types'
 
 const props = defineProps<{
@@ -133,6 +150,8 @@ interface DraftCreateUnknown {
   planDate: string
   /** Canonical JSON of the create payload. */
   submitted: string
+  /** Sources actually applied to the original submitted content. */
+  submittedSources: Record<string, ActivitySource>
   /** Form captured at submit time for identity backfill. */
   submittedForm: PlanContentForm
   /** Configuration version used by the original create request. */
@@ -300,6 +319,15 @@ const modifyOpen = ref(false)
 const modifySection = ref<DailyLayoutSectionKey>('group')
 const modifyInstruction = ref('')
 const tasksOpen = ref(false)
+/** 2026-11-29 school activity library: browse/import and share/update. */
+const libraryShareOpen = ref(false)
+const libraryShareMode = ref<'create' | 'update'>('create')
+const librarySharePrefill = ref<LibraryActivityDetail | null>(null)
+const libraryBrowserOpen = ref(false)
+const libraryInitialSection = ref<LibrarySectionCode | null>(null)
+const librarySources = ref<
+  Partial<Record<LibrarySectionCode, ActivitySource>>
+>({})
 /** Section elements of the continuous document, used for locate/scroll only. */
 const sectionEls = ref<Partial<Record<DailyLayoutSectionKey, HTMLElement | null>>>({})
 /** The document head: every fresh open/date switch starts reading here. */
@@ -327,7 +355,16 @@ function narrowActionsViewport(): boolean {
 let inFlight: Promise<SaveResult> | null = null
 let draftReconcileSeq = 0
 
+const librarySourcePayload = computed<Record<string, ActivitySource>>(
+  () => activitySourcesForSave(form.value, librarySources.value),
+)
+/** A provenance-only explicit replacement of identical text is still a save. */
+const libraryProvenanceDirty = computed(
+  () => Object.keys(librarySourcePayload.value).length > 0,
+)
+
 const dirty = computed(() => {
+  if (libraryProvenanceDirty.value) return true
   if (draftActive.value) {
     if (!draftBaseline.value) return false
     return (
@@ -625,6 +662,7 @@ function postContextLabel(kind: string): string {
 
 function applyPlan(next: DailyPlan, options: { preserveEditorKey?: boolean } = {}): void {
   markLayoutStale()
+  clearLibrarySources()
   plan.value = next
   form.value = serverToForm(next.content.adopted_content)
   rawLessonPlan.value = next.content.raw_lesson_plan ?? ''
@@ -643,8 +681,158 @@ function applyPlan(next: DailyPlan, options: { preserveEditorKey?: boolean } = {
   phase.value = 'ready'
 }
 
+function clearLibrarySources(): void {
+  librarySources.value = {}
+}
+
+function libraryBlockedReason(): string {
+  if (props.frozen) return '窗口正在关闭或已锁定：暂不能使用园本活动库'
+  if (locked.value || phase.value === 'saving') {
+    return '正在保存或处理写入：暂不能使用园本活动库'
+  }
+  if (indeterminate.value || draftCreateUnknown.value || draftRecoveryBusy.value) {
+    return '保存结果待核对：请先核对服务端内容后再使用园本活动库'
+  }
+  if (layoutEditing.value) return '请先确定或取消当前栏目的编辑，再使用园本活动库'
+  if (candidateOpen.value || candidateDraftActive.value) {
+    return '候选预览有未采用的编辑：请先处理当前候选'
+  }
+  if (historyOpen.value || historyRestoreBlocked.value) {
+    return '版本历史或恢复正在处理：请先关闭历史后再使用园本活动库'
+  }
+  if (aiTaskDraftActive.value) {
+    return 'AI 任务编辑尚未处理：请先完成或取消当前任务编辑'
+  }
+  return ''
+}
+
+function pendingActivitySources(): Record<string, ActivitySource> {
+  return librarySourcePayload.value
+}
+
+function withActivitySources<T extends Record<string, unknown>>(
+  payload: T,
+): T & { activity_sources?: Record<string, ActivitySource> } {
+  const sources = pendingActivitySources()
+  return Object.keys(sources).length
+    ? { ...payload, activity_sources: sources }
+    : payload
+}
+
+function openLibraryShare(): void {
+  const blocked = libraryBlockedReason()
+  if (blocked) {
+    ElMessage.warning(blocked)
+    return
+  }
+  if (draftActive.value || !plan.value) {
+    ElMessage.warning('请先保存当天计划，再从最近保存的内容分享到园本活动库')
+    return
+  }
+  libraryShareMode.value = 'create'
+  librarySharePrefill.value = null
+  libraryShareOpen.value = true
+}
+
+function openLibraryUpdate(detail: LibraryActivityDetail): void {
+  const blocked = libraryBlockedReason()
+  if (blocked) {
+    ElMessage.warning(blocked)
+    return
+  }
+  libraryShareMode.value = 'update'
+  librarySharePrefill.value = detail
+  libraryBrowserOpen.value = false
+  libraryShareOpen.value = true
+}
+
+function onLibraryShareOpen(value: boolean): void {
+  libraryShareOpen.value = value
+  if (!value) librarySharePrefill.value = null
+}
+
+function onLibraryShared(_detail: LibraryActivityDetail): void {
+  libraryShareOpen.value = false
+  librarySharePrefill.value = null
+}
+
+function onLibraryBrowserOpen(value: boolean): void {
+  libraryBrowserOpen.value = value
+  if (!value) libraryInitialSection.value = null
+}
+
+function openLibraryBrowser(section: DailyLayoutSectionKey | null = null): void {
+  const blocked = libraryBlockedReason()
+  if (blocked) {
+    ElMessage.warning(blocked)
+    return
+  }
+  libraryInitialSection.value = section ? layoutSectionToLibrarySection(section) : null
+  libraryBrowserOpen.value = true
+}
+
+function applyLibraryToDraft(event: LibraryApplyEvent): void {
+  const blocked = libraryBlockedReason()
+  if (blocked) {
+    ElMessage.warning(blocked)
+    return
+  }
+  if (editDisabled.value) {
+    ElMessage.warning('当前页面不可编辑：未带入，园本活动查找内容仍保留')
+    return
+  }
+  const live = form.value
+  const liveAdopted = buildAdoptedContent(live)
+  let next = live
+  const applied: string[] = []
+  const skipped: string[] = []
+  for (const item of event.sections) {
+    const code = item.section_code
+    if (!isLibrarySectionCode(code)) continue
+    const content = projectLibrarySectionContent(code, {
+      [code]: item.content,
+    })
+    if (!librarySectionHasContent(code, content)) continue
+    const existing = projectLibrarySectionContent(code, liveAdopted)
+    const hasExisting = librarySectionHasContent(code, existing)
+    if (hasExisting && event.replace[code] !== true) {
+      skipped.push(librarySectionLabel(code))
+      continue
+    }
+    next = applyLibrarySectionToForm(next, code, content)
+    librarySources.value = {
+      ...librarySources.value,
+      [code]: {
+        activity_id: event.activity_id,
+        version_no: event.version_no,
+      },
+    }
+    applied.push(librarySectionLabel(code))
+  }
+  if (!applied.length) {
+    ElMessage.warning(
+      skipped.length
+        ? `${skipped.join('、')}在本班已有内容，已默认保留；如需替换请逐栏勾选后重试`
+        : '所选栏目没有可带入的内容，编辑现场未改变',
+    )
+    return
+  }
+  form.value = next
+  touchEpoch()
+  markLayoutStale()
+  libraryBrowserOpen.value = false
+  ElMessage.success(`已带入：${applied.join('、')}；其余栏目与原教案保持原值；保存后记录来源版本`)
+  if (skipped.length) {
+    ElMessage.info(`${skipped.join('、')}已有内容，已默认保留`)
+  }
+  if (event.warnings.length) {
+    ElMessage.warning(event.warnings[0].message)
+  }
+}
+
 function startDraft(): void {
   markLayoutStale()
+  clearLibrarySources()
   plan.value = null
   form.value = emptyContentForm()
   rawLessonPlan.value = ''
@@ -723,7 +911,7 @@ function applyConfirmedDraft(server: DailyPlan, state: DraftCreateUnknown): void
   // The receipt rebases only the original submitted create. Later text,
   // structure and temporary-key positions stay live; only server-issued group
   // and game ids are backfilled onto the still-matching temporary objects.
-  applyServerBaselineKeepingInput(server)
+  applyServerBaselineKeepingInput(server, state.submittedSources)
   applyServerIdentity(form.value, state.submittedForm, server.content.adopted_content)
   draftActive.value = false
   draftBaseline.value = null
@@ -752,7 +940,18 @@ function enterExistingCreateConflict(existing: DailyPlan, notice: string): void 
   phase.value = 'conflict'
 }
 
-function applyServerBaselineKeepingInput(next: DailyPlan): void {
+function applyServerBaselineKeepingInput(
+  next: DailyPlan,
+  savedSources: Record<string, ActivitySource> = {},
+): void {
+  // Only sources actually included in the committed request are now on the
+  // server. A source added after the request (or otherwise not submitted)
+  // still belongs to the surviving live draft and must stay pending.
+  const remaining = { ...librarySources.value }
+  for (const code of Object.keys(savedSources)) {
+    if (isLibrarySectionCode(code)) delete remaining[code]
+  }
+  librarySources.value = remaining
   plan.value = next
   baseline.value = baselineFromPlan(next)
 }
@@ -898,16 +1097,21 @@ async function performCreate(): Promise<SaveResult> {
   const snapshotEpoch = editEpoch.value
   const submittedForm = JSON.parse(JSON.stringify(form.value)) as PlanContentForm
   const payload = buildSavePayload(form.value, rawLessonPlan.value)
+  const submittedSources = pendingActivitySources()
   const submitted = JSON.stringify(payload)
+  const body = {
+    plan_date: props.planDate,
+    raw_lesson_plan: payload.raw_lesson_plan,
+    adopted_content: payload.adopted_content,
+    expected_config_version: props.context.config_version,
+    ...(Object.keys(submittedSources).length
+      ? { activity_sources: submittedSources }
+      : {}),
+  }
   locked.value = true
   phase.value = 'saving'
   try {
-    const response = await apiPostWithStatus<DailyPlan>('/api/daily-plans', {
-      plan_date: props.planDate,
-      raw_lesson_plan: payload.raw_lesson_plan,
-      adopted_content: payload.adopted_content,
-      expected_config_version: props.context.config_version,
-    })
+    const response = await apiPostWithStatus<DailyPlan>('/api/daily-plans', body)
     if (response.status === 200) {
       // Another writer already created the same day. Keep the local form and
       // server identity for an explicit compare/discard/resubmit decision;
@@ -924,7 +1128,7 @@ async function performCreate(): Promise<SaveResult> {
     } else {
       // Late input during the create: keep the live form, adopt the server
       // baseline and backfill only submitted temporary identities.
-      applyServerBaselineKeepingInput(created)
+      applyServerBaselineKeepingInput(created, submittedSources)
       applyServerIdentity(form.value, submittedForm, created.content.adopted_content)
       draftActive.value = false
       draftBaseline.value = null
@@ -947,6 +1151,7 @@ async function performCreate(): Promise<SaveResult> {
         draftCreateUnknown.value = {
           planDate: props.planDate,
           submitted,
+          submittedSources,
           submittedForm: JSON.parse(JSON.stringify(submittedForm)) as PlanContentForm,
           expectedConfigVersion: props.context.config_version,
           configConflict: false,
@@ -964,6 +1169,7 @@ async function performCreate(): Promise<SaveResult> {
     draftCreateUnknown.value = {
       planDate: props.planDate,
       submitted,
+      submittedSources,
       submittedForm: JSON.parse(JSON.stringify(submittedForm)) as PlanContentForm,
       expectedConfigVersion: props.context.config_version,
       configConflict: false,
@@ -987,23 +1193,35 @@ async function performSave(): Promise<SaveResult> {
   phase.value = 'saving'
   const snapshotEpoch = editEpoch.value
   const submittedForm = JSON.parse(JSON.stringify(form.value)) as PlanContentForm
-  const payload = buildSavePayload(form.value, rawLessonPlan.value)
-  const submitted = JSON.stringify(payload)
+  const payload = buildSavePayloadWithPristineSections(
+    form.value,
+    rawLessonPlan.value,
+    current.content.adopted_content,
+    Object.keys(librarySources.value),
+  )
+  const submittedSources = pendingActivitySources()
+  // Unknown-result reconciliation compares the normalized form projection,
+  // not the sparse-preserving wire body.
+  const submitted = JSON.stringify(buildSavePayload(form.value, rawLessonPlan.value))
+  const body = {
+    expected_content_version: expectedVersion,
+    raw_lesson_plan: payload.raw_lesson_plan,
+    adopted_content: payload.adopted_content,
+    ...(Object.keys(submittedSources).length
+      ? { activity_sources: submittedSources }
+      : {}),
+  }
   try {
     const updated = await apiPatch<DailyPlan>(
       `/api/daily-plans/${pathSegment(current.id)}`,
-      {
-        expected_content_version: expectedVersion,
-        raw_lesson_plan: payload.raw_lesson_plan,
-        adopted_content: payload.adopted_content,
-      },
+      body,
     )
     if (editEpoch.value === snapshotEpoch) {
       applyPlan(updated)
     } else {
       // Late input: never overwrite the live form; rebase and backfill IDs
       // only for objects still carrying the submitted temporary key.
-      applyServerBaselineKeepingInput(updated)
+      applyServerBaselineKeepingInput(updated, submittedSources)
       applyServerIdentity(form.value, submittedForm, updated.content.adopted_content)
       phase.value = 'ready'
     }
@@ -1092,18 +1310,23 @@ async function resubmitWithLatest(): Promise<void> {
   locked.value = true
   phase.value = 'saving'
   try {
-    const payload = buildSavePayload(form.value, rawLessonPlan.value)
+    const payload = buildSavePayloadWithPristineSections(
+      form.value,
+      rawLessonPlan.value,
+      current.content.adopted_content,
+      Object.keys(librarySources.value),
+    )
     const stripped = stripDeadIdentities(
       payload.adopted_content,
       state.server.content.adopted_content,
     )
     const updated = await apiPatch<DailyPlan>(
       `/api/daily-plans/${pathSegment(current.id)}`,
-      {
+      withActivitySources({
         expected_content_version: state.server.current_content_version,
         raw_lesson_plan: payload.raw_lesson_plan,
         adopted_content: stripped,
-      },
+      }),
     )
     applyPlan(updated)
     ElMessage.success('已基于服务端最新版本重新提交')
@@ -1156,6 +1379,9 @@ async function resubmitDraftCreate(): Promise<void> {
       raw_lesson_plan: submitted.raw_lesson_plan,
       adopted_content: submitted.adopted_content,
       expected_config_version: sendVersion,
+      ...(Object.keys(state.submittedSources).length
+        ? { activity_sources: state.submittedSources }
+        : {}),
     })
     if (generation !== draftReconcileSeq || draftCreateUnknown.value !== state) return
     if (response.status === 200) {
@@ -1449,6 +1675,13 @@ function removeLayoutAfternoonGame(gameIndex: number): void {
 // -- AI integration (D2 W5) ----------------------------------------------------
 
 const planGrade = computed<Grade>(() => (plan.value?.grade as Grade) ?? 'middle')
+const classGrade = computed<Grade>(
+  () => (props.context.class?.grade as Grade) ?? planGrade.value,
+)
+/** Live form content (including unsaved input) for the library compare panes. */
+const libraryCurrentContent = computed<AdoptedContent>(() =>
+  buildAdoptedContent(form.value),
+)
 const hasRaw = computed(() => rawLessonPlan.value.trim() !== '')
 const hasProcess = computed(() => form.value.group_activity.process.trim() !== '')
 /**
@@ -3743,6 +3976,26 @@ onBeforeUnmount(() => {
           <header ref="docHeadEl" class="daily-doc-head" data-d1="daily-doc-head">
             <h3>一日活动计划</h3>
             <p v-if="docMetaText" class="muted">{{ docMetaText }}</p>
+            <div class="read-title-actions">
+              <el-button
+                size="small"
+                :disabled="props.frozen || editDisabled"
+                data-d1="open-library-browse"
+                @click="openLibraryBrowser()"
+              >
+                从园本活动库查找
+              </el-button>
+              <el-button
+                size="small"
+                type="primary"
+                plain
+                :disabled="props.frozen || editDisabled || !plan || draftActive"
+                data-d1="open-library-share"
+                @click="openLibraryShare"
+              >
+                分享到园本活动库
+              </el-button>
+            </div>
           </header>
 
           <section
@@ -3769,6 +4022,18 @@ onBeforeUnmount(() => {
               <div>
                 <p class="read-kicker">晨间活动</p>
                 <h3>晨间 · {{ morningExerciseLabel }}</h3>
+              </div>
+              <div class="read-title-actions">
+                <el-button
+                  size="small"
+                  text
+                  type="primary"
+                  :disabled="props.frozen || editDisabled"
+                  data-d1="library-find-morning"
+                  @click="openLibraryBrowser('morning')"
+                >
+                  从园本活动库查找
+                </el-button>
               </div>
             </div>
             <p class="fixed-label">固定栏目：<strong>{{ morningExerciseLabel }}</strong></p>
@@ -3816,6 +4081,18 @@ onBeforeUnmount(() => {
                 <p class="read-kicker">晨间谈话</p>
                 <h3>晨间谈话</h3>
               </div>
+              <div class="read-title-actions">
+                <el-button
+                  size="small"
+                  text
+                  type="primary"
+                  :disabled="props.frozen || editDisabled"
+                  data-d1="library-find-talk"
+                  @click="openLibraryBrowser('talk')"
+                >
+                  从园本活动库查找
+                </el-button>
+              </div>
             </div>
             <div class="read-field">
               <span class="read-label">话题</span>
@@ -3836,6 +4113,18 @@ onBeforeUnmount(() => {
               <div>
                 <p class="read-kicker">集体活动</p>
                 <h3>{{ form.group_activity.theme || '集体活动' }}</h3>
+              </div>
+              <div class="read-title-actions">
+                <el-button
+                  size="small"
+                  text
+                  type="primary"
+                  :disabled="props.frozen || editDisabled"
+                  data-d1="library-find-group"
+                  @click="openLibraryBrowser('group')"
+                >
+                  从园本活动库查找
+                </el-button>
               </div>
             </div>
             <div class="read-field">
@@ -3878,6 +4167,18 @@ onBeforeUnmount(() => {
               <div>
                 <p class="read-kicker">集体活动后游戏</p>
                 <h3>集体活动后游戏</h3>
+              </div>
+              <div class="read-title-actions">
+                <el-button
+                  size="small"
+                  text
+                  type="primary"
+                  :disabled="props.frozen || editDisabled"
+                  data-d1="library-find-post"
+                  @click="openLibraryBrowser('post')"
+                >
+                  从园本活动库查找
+                </el-button>
               </div>
             </div>
             <div
@@ -3926,6 +4227,18 @@ onBeforeUnmount(() => {
               <div>
                 <p class="read-kicker">下午户外</p>
                 <h3>下午户外</h3>
+              </div>
+              <div class="read-title-actions">
+                <el-button
+                  size="small"
+                  text
+                  type="primary"
+                  :disabled="props.frozen || editDisabled"
+                  data-d1="library-find-afternoon"
+                  @click="openLibraryBrowser('afternoon')"
+                >
+                  从园本活动库查找
+                </el-button>
               </div>
             </div>
             <div class="read-field">
@@ -4638,6 +4951,32 @@ onBeforeUnmount(() => {
       @restore-state="(active) => (historyBusy = active)"
       @stale="onHistoryStale"
     />
+
+    <LibraryShareDialog
+      v-if="libraryShareOpen"
+      :open="libraryShareOpen"
+      :mode="libraryShareMode"
+      :prefill="librarySharePrefill"
+      :saved-content="plan?.content.adopted_content ?? {}"
+      :plan-date="props.planDate"
+      :current-grade="classGrade"
+      :dirty="dirty"
+      :frozen="props.frozen"
+      @update:open="onLibraryShareOpen"
+      @saved="onLibraryShared"
+    />
+
+    <LibraryBrowserDialog
+      v-if="libraryBrowserOpen"
+      :open="libraryBrowserOpen"
+      :initial-section="libraryInitialSection"
+      :current-grade="classGrade"
+      :current-content="libraryCurrentContent"
+      :frozen="props.frozen"
+      @update:open="onLibraryBrowserOpen"
+      @apply="applyLibraryToDraft"
+      @request-update="openLibraryUpdate"
+    />
   </div>
 </template>
 
@@ -4816,6 +5155,15 @@ onBeforeUnmount(() => {
 }
 .daily-doc-head .muted {
   margin: 4px 0 0;
+}
+.read-title-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.daily-doc-head .read-title-actions {
+  margin-top: 8px;
 }
 .modify-section-list {
   display: flex;

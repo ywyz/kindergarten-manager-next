@@ -70,6 +70,65 @@ export function buildSavePayload(
   }
 }
 
+const PRESERVED_SECTION_KEYS = [
+  'morning_games',
+  'morning_talk',
+  'group_activity',
+  'post_group_games',
+  'afternoon_outdoor',
+] as const
+
+function normalizedServerSection(
+  section: (typeof PRESERVED_SECTION_KEYS)[number],
+  value: unknown,
+): unknown {
+  const partial = { [section]: value } as AdoptedContent
+  return (buildAdoptedContent(serverToForm(partial)) as Record<string, unknown>)[
+    section
+  ]
+}
+
+/**
+ * Build a save payload while keeping the exact stored JSON for pristine
+ * non-imported sections.
+ *
+ * ``serverToForm`` deliberately normalizes missing optional text to ``''`` so
+ * the editor fields are easy to bind.  Echoing that normalized form for an
+ * untouched old/sparse section would silently add empty keys (for example an
+ * old morning group with no ``focus_guidance`` gaining
+ * ``focus_guidance:''``).  Comparison uses the same normalized per-section
+ * projection on both sides, so only missing-vs-empty shape differences are
+ * ignored; any real teacher edit, clear or reorder keeps the live section.
+ *
+ * Sections in ``importedSections`` always keep the live form (they may be a
+ * provenance-only replacement of identical text).  For every other section
+ * that still matches the server's normalized projection, the exact server
+ * subtree and its group/game ids are copied back into the payload.
+ */
+export function buildSavePayloadWithPristineSections(
+  form: PlanContentForm,
+  raw: string,
+  serverContent: AdoptedContent | null | undefined,
+  importedSections: Iterable<string> = [],
+): { raw_lesson_plan: string; adopted_content: AdoptedContent } {
+  const normalized = buildSavePayload(form, raw)
+  const target = normalized.adopted_content as Record<string, unknown>
+  const source = (serverContent ?? {}) as Record<string, unknown>
+  const imported = new Set(importedSections)
+  for (const section of PRESERVED_SECTION_KEYS) {
+    if (imported.has(section)) continue
+    const current = target[section]
+    const expected = normalizedServerSection(section, source[section])
+    if (JSON.stringify(current) !== JSON.stringify(expected)) continue
+    if (Object.prototype.hasOwnProperty.call(source, section)) {
+      target[section] = JSON.parse(JSON.stringify(source[section]))
+    } else {
+      delete target[section]
+    }
+  }
+  return normalized
+}
+
 // ---------------------------------------------------------------------------
 // Late-input identity backfill (temporary keys, spec §11.2)
 // ---------------------------------------------------------------------------

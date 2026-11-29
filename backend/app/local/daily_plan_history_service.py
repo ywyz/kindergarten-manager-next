@@ -35,10 +35,13 @@ from app.local.ai_provenance import (
 )
 from app.local.base import utc_now
 from app.local.daily_plan_service import (
+    _insert_activity_sources,
+    _load_activity_sources,
     _load_content,
     _plan_by_id,
     _record_operation,
     _validate_stored_content,
+    section_has_content,
 )
 from app.local.prompt_bundles import PACKAGE_CONTRACT_VERSION, canonical_json
 from app.local.tx import begin_immediate, is_unique_violation, read_scope, rollback
@@ -110,6 +113,7 @@ def _content_identity(
         "split_baseline": content.split_baseline,
         "adopted_content": content.adopted_content,
         "baseline_candidate_id": baseline_id,
+        "activity_sources": _load_activity_sources(session, content.id),
     }
 
 
@@ -555,6 +559,19 @@ def restore(
         )
         session.add(new_content)
         session.flush()
+        restored_sources = {
+            code: source_value
+            for code, source_value in _load_activity_sources(session, source.id).items()
+            if section_has_content(source.adopted_content, code)
+        }
+        _insert_activity_sources(
+            session,
+            daily_plan_id=plan.id,
+            content_id=new_content_id,
+            content_version=new_version,
+            sources=restored_sources,
+            created_at=now,
+        )
         session.add(
             LocalDailyPlanAIProvenance(
                 content_id=new_content_id,

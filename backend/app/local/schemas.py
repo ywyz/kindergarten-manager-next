@@ -39,6 +39,9 @@ class LocalDailyPlanCreateIn(BaseModel):
     plan_date: date
     raw_lesson_plan: str | None = None
     adopted_content: dict[str, Any] | None = None
+    # 2026-11-29 activity library: section-code -> {activity_id, version_no}.
+    # Omitted keeps the create contract; a new plan starts with no sources.
+    activity_sources: dict[str, dict[str, Any] | None] | None = None
     # D1B §10.1: pages must send the latest read configuration version;
     # omitting keeps the D1A call contract (the server still resolves the
     # current configuration inside the write lock).
@@ -58,6 +61,11 @@ class LocalDailyPlanPatchIn(BaseModel):
     expected_content_version: int = Field(..., ge=1, strict=True)
     raw_lesson_plan: str | None = None
     adopted_content: dict[str, Any] | None = None
+    # Overlay for sections actually brought in from the garden activity
+    # library.  Omitting the whole field inherits the current version's
+    # sources; a null value removes that section's source.  Sources are never
+    # part of adopted_content, Word or AI input.
+    activity_sources: dict[str, dict[str, Any] | None] | None = None
 
 
 class LocalPlanContentOut(BaseModel):

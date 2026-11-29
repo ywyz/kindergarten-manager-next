@@ -378,6 +378,63 @@ class LocalDailyPlanContent(LocalBase):
     )
 
 
+class LocalDailyPlanActivitySource(LocalBase):
+    """Per-content-version provenance for sections brought in from the library.
+
+    The remote garden activity library is authoritative only for the copied
+    text a teacher explicitly applied.  This local row records which published
+    activity/version a section of one *local* content version came from.  It is
+    never rendered into Word, AI input or a new share; author-side updates or
+    withdrawals never rewrite a local plan.
+    """
+
+    __tablename__ = "local_daily_plan_activity_sources"
+    __table_args__ = (
+        CheckConstraint(
+            "section_code IN ('morning_games', 'morning_talk', "
+            "'group_activity', 'post_group_games', 'afternoon_outdoor')",
+            name="ck_local_daily_plan_activity_sources_section",
+        ),
+        CheckConstraint(
+            "length(activity_id) BETWEEN 1 AND 64",
+            name="ck_local_daily_plan_activity_sources_activity_id",
+        ),
+        CheckConstraint(
+            "typeof(version_no) = 'integer' AND version_no >= 1",
+            name="ck_local_daily_plan_activity_sources_version",
+        ),
+        ForeignKeyConstraint(
+            ["daily_plan_id", "content_id", "content_version"],
+            [
+                "local_daily_plan_contents.daily_plan_id",
+                "local_daily_plan_contents.id",
+                "local_daily_plan_contents.version",
+            ],
+            name="fk_local_daily_plan_activity_sources_content",
+        ),
+        PrimaryKeyConstraint(
+            "content_id",
+            "section_code",
+            name="pk_local_daily_plan_activity_sources",
+        ),
+        Index(
+            "ix_local_daily_plan_activity_sources_plan_version",
+            "daily_plan_id",
+            "content_version",
+        ),
+    )
+
+    content_id: Mapped[str] = mapped_column(String(32), primary_key=False)
+    section_code: Mapped[str] = mapped_column(String(32), primary_key=False)
+    daily_plan_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    content_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    activity_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    version_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=False), default=utc_now, nullable=False
+    )
+
+
 class LocalSettings(LocalBase):
     """Singleton local settings: school name, current class, init retry key."""
 

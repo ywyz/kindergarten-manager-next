@@ -27,6 +27,11 @@ from app.collaboration.class_promotion_models import (
     CollaborationTerm,
 )
 from app.collaboration.errors import CollaborationError
+from app.collaboration.library_models import (
+    LibraryActivity,
+    LibraryActivitySection,
+    LibraryActivityVersion,
+)
 from app.collaboration.models import (
     Classroom,
     CollaborationOperation,
@@ -78,6 +83,9 @@ class AdminDeletionTests(unittest.TestCase):
                 WeeklyPlanWeek.__table__,
                 WeeklyPlanConfirmation.__table__,
                 WeeklyPlanOperation.__table__,
+                LibraryActivity.__table__,
+                LibraryActivityVersion.__table__,
+                LibraryActivitySection.__table__,
                 AdminCode.__table__,
                 AdminUser.__table__,
             ):

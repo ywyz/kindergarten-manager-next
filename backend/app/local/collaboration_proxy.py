@@ -38,6 +38,7 @@ from pydantic import (
 )
 
 from app.local.errors import LocalError
+from app.local.library_proxy import LibraryProxyMixin, library_endpoint_allowed
 
 API_PREFIX = "/api/collaboration"
 MAX_RESPONSE_BYTES = 2_000_000
@@ -433,6 +434,8 @@ def _endpoint_allowed(method: str, path: str) -> bool:
         return True
     if _weekly_path_allowed(method, path):
         return True
+    if library_endpoint_allowed(method, path):
+        return True
     if method != "GET":
         return False
     for prefix in (_OPERATION_PATH_PREFIX, _PROMOTION_OPERATION_PATH_PREFIX):
@@ -588,6 +591,36 @@ _UPSTREAM_ERRORS: dict[str, tuple[int, str, str]] = {
         "COLLABORATION_TEACHER_INACTIVE",
         "该在线教师已停用，不能兑换",
     ),
+    "LIBRARY_ACTIVITY_INVALID": (
+        422,
+        "COLLABORATION_LIBRARY_ACTIVITY_INVALID",
+        "分享的园本活动内容不合法",
+    ),
+    "LIBRARY_ACTIVITY_NOT_FOUND": (
+        404,
+        "COLLABORATION_LIBRARY_ACTIVITY_NOT_FOUND",
+        "没有找到该园本活动",
+    ),
+    "LIBRARY_VERSION_NOT_FOUND": (
+        404,
+        "COLLABORATION_LIBRARY_VERSION_NOT_FOUND",
+        "没有找到该活动版本",
+    ),
+    "LIBRARY_VERSION_CONFLICT": (
+        409,
+        "COLLABORATION_LIBRARY_VERSION_CONFLICT",
+        "该园本活动已有新版本，请刷新后重试",
+    ),
+    "LIBRARY_NOT_AUTHOR": (
+        403,
+        "COLLABORATION_LIBRARY_NOT_AUTHOR",
+        "只有作者本人可以发布或修订该活动",
+    ),
+    "LIBRARY_ACTIVITY_WITHDRAWN": (
+        409,
+        "COLLABORATION_LIBRARY_ACTIVITY_WITHDRAWN",
+        "该活动已撤回，不能继续修订",
+    ),
 }
 
 
@@ -624,7 +657,11 @@ def _safe_upstream_error(
     status_code, local_code, message = spec
     safe_details: dict[str, Any] = {}
     if details is not None:
-        for key in ("current_source_version", "current_target_version"):
+        for key in (
+            "current_source_version",
+            "current_target_version",
+            "current_version_no",
+        ):
             value = details.get(key)
             if type(value) is int and 0 <= value <= 2_147_483_647:
                 safe_details[key] = value
@@ -651,7 +688,7 @@ _OPENER = urllib.request.build_opener(
 )
 
 
-class CollaborationProxy:
+class CollaborationProxy(LibraryProxyMixin):
     """Process-memory session plus a fixed, allowlisted HTTPS client."""
 
     def __init__(self, origin: str | None) -> None:
@@ -1138,17 +1175,17 @@ class CollaborationProxy:
             if exc.code == 401:
                 self._invalidate(generation)
                 raise _auth_failed() from None
-            if exc.code in (400, 404, 409, 422):
+            if exc.code in (400, 403, 404, 409, 422):
                 code, details = _read_upstream_error(exc)
                 if code == "AUTH_REQUIRED":
                     self._invalidate(generation)
+                if exc.code == 403 and code not in _UPSTREAM_ERRORS:
+                    raise _error(
+                        403,
+                        "COLLABORATION_FORBIDDEN",
+                        "在线协作服务拒绝了该操作",
+                    ) from None
                 raise _safe_upstream_error(code, details, exc.code) from None
-            if exc.code == 403:
-                raise _error(
-                    403,
-                    "COLLABORATION_FORBIDDEN",
-                    "在线协作服务拒绝了该操作",
-                ) from None
             raise _upstream_unavailable() from None
         finally:
             try:

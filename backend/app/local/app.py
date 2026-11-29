@@ -37,6 +37,7 @@ from app.local.listening_api import listening_router
 from app.local.listening_export_api import listening_exports_router
 from app.local.listening_export_service import ListeningExportManager
 from app.local.listening_ai_api import router as listening_ai_router
+from app.local.library_proxy import library_router
 from app.local.observation_api import observations_router
 from app.local.observation_export_api import observation_exports_router
 from app.local.runtime import LocalRuntime
@@ -253,6 +254,7 @@ def create_local_app(
     app.include_router(weekly_ai_router)
     app.include_router(weekly_exports_router)
     app.include_router(collaboration_router)
+    app.include_router(library_router)
     app.include_router(weekly_collaboration_export_router)
     # Rate-limited and disabled entirely when the build has no fixed trust
     # source.  It runs after the app is fully built and never blocks launch.
