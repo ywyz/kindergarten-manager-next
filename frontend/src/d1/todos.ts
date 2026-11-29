@@ -202,6 +202,7 @@ export function createTodoStore(api: TodoApi = createTodoApi()) {
     conflict: false,
     draftTitle: '',
     draftDueDate: '',
+    quickTitle: '',
     editingId: null as string | null,
     editingVersion: 0,
     pending: null as TodoWritePending | null,
@@ -232,6 +233,7 @@ export function createTodoStore(api: TodoApi = createTodoApi()) {
     state.conflict = false
     state.draftTitle = ''
     state.draftDueDate = ''
+    state.quickTitle = ''
     state.editingId = null
     state.editingVersion = 0
     state.pending = null
@@ -300,6 +302,7 @@ export function createTodoStore(api: TodoApi = createTodoApi()) {
   function finishDraft(): void {
     state.draftTitle = ''
     state.draftDueDate = ''
+    state.quickTitle = ''
     state.editingId = null
     state.editingVersion = 0
     state.conflict = false

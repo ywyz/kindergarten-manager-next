@@ -2,22 +2,22 @@
 
 面向幼儿园教师的本地教育工作支持应用，支持每日活动计划、游戏观察记录和周计划。项目由个人维护，原创内容采用 MIT 许可，暂无商业发行计划。
 
-默认分支 `main` 保存稳定源码，开发集成使用 `dev/0.1`，`docs` 用于文档维护。11 月 28 日的教师反馈与备份修复位于 `fix/desktop-feedback-20261128`。[当前任务与验收记录](docs/tasks/current.md)
+默认分支 `main` 保存稳定源码，开发集成使用 `dev/0.1`，`docs` 用于文档维护。11 月 29 日的教师反馈修复位于 `fix/desktop-feedback-20261129`。[当前任务](docs/tasks/current.md) · [复验记录](docs/bootstrap/desktop-feedback-20261129-review.md)
 
-Windows 11 x64 预览版提供签名安装程序和应用内更新。已验证从 11 月 26 日版升级到 11 月 28 日版，原有日计划和待办内容均保留。[下载安装包](https://github.com/ywyz/kindergarten-manager-next/releases/download/v0.1.0-listening-test.20261128/KGNext-Win11-x64-Preview-Setup.exe) · [修复与升级验收记录](docs/bootstrap/desktop-feedback-20261128-review.md)
+Windows 11 x64 预览版提供签名安装程序和应用内更新。打开对应预览版本，下载 `KGNext-Win11-x64-Preview-Setup.exe`。[GitHub 下载页](https://github.com/ywyz/kindergarten-manager-next/releases)
 
-This Windows desktop application helps kindergarten teachers prepare daily and weekly plans, record game observations, document one-to-one listening, discuss the curriculum, and collaborate with colleagues in their class. Personal records stay on the teacher’s computer. The signed Windows 11 x64 preview ships as a Setup EXE and supports in-app updates. Original code and documentation are MIT licensed. The stable source is on `main` and active development uses `dev/0.1`. [Maintainer](https://github.com/ywyz) · [November 28 preview](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0-listening-test.20261128)
+This Windows desktop application helps kindergarten teachers prepare daily and weekly plans, record game observations, document one-to-one listening, discuss the curriculum, and collaborate with colleagues in their class. Personal records stay on the teacher’s computer. The signed Windows 11 x64 preview ships as a Setup EXE and supports in-app updates. Original code and documentation are MIT licensed. The stable source is on `main` and active development uses `dev/0.1`. [Maintainer](https://github.com/ywyz) · [Windows preview downloads](https://github.com/ywyz/kindergarten-manager-next/releases)
 
 ## 当前可以做什么
 
-- 编写、保存和查阅每日活动计划，比较历史内容，导出 Word。
+- 从工作台日期打开日计划。拆分原教案后预览原过程与适龄过程的差异，选择采用或继续修改。默认每五分钟保存可保存的编辑。[日计划说明](docs/modules/daily-plans.md)
 - 使用本人的日计划和手填内容制作周计划，分别选择生成游戏、栏目或材料候选，预览后决定是否采用；保存并确认后可导出指定版本的 Word。详见[周计划规格](docs/specs/desktop-weekly-plan.md)。
 - 在日计划、一对一倾听、周计划、游戏观察和课程审议编辑页右下方查看 AI 生成进度。首次确认失败后自动再试一次，第二次失败可手动重试。教师预览候选并决定是否采用。
-- 在「设置 → 备份与恢复」选择本地文件夹或已配置的 WebDAV，手动创建完整或增量备份。开启定时备份后默认首次完整、以后每天增量，关闭期间错过的时段在下次打开时补做一次。[备份与恢复说明](docs/specs/desktop-backup-restore.md)
+- 在「设置 → 备份与更新」使用本地文件夹、WebDAV 或 Nextcloud，手动创建完整或增量备份，也可按小时间隔自动备份。创建加密备份时可选择携带供应商 AI 配置和密钥，供换机恢复。[备份与恢复说明](docs/specs/desktop-backup-restore.md)
 - 整理游戏观察记录的文字、照片、保存历史和 Word 导出；指定观察 Word 的工程页检与教师回执见[另机测试收口](docs/bootstrap/desktop-weekly-target-test-closeout.md)。
 - 使用本地教师档案、班级及学期配置，无需旧版账号注册和管理员分班。
-- 在本机或 WebDAV 上保存完整备份，恢复前可核对内容。WebDAV 备份可另设独立密码。[备份与恢复](docs/specs/desktop-webdav-and-online-feedback.md)
-- 在工作台管理个人待办。设置中可连接自己的 Nextcloud 账户并选择一个清单，双向同步新增、编辑和完成状态。[待办同步](docs/adr/0006-optional-nextcloud-tasks.md)
+- 在工作台或设置中打开问题反馈，查看本机提交的反馈、管理员答复和处理状态。[在线反馈说明](docs/specs/desktop-webdav-and-online-feedback.md)
+- 在工作台输入待办后按回车即可创建，默认隐藏已完成项。连接自己的 Nextcloud 清单后，可设置自动同步间隔或手动同步。[待办同步](docs/adr/0006-optional-nextcloud-tasks.md)
 
 首发面向 Windows 11。当前采用 Vue 3、TypeScript、Element Plus，Python/FastAPI、SQLAlchemy/Alembic、SQLite，以及 pywebview/WebView2。系统架构见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 

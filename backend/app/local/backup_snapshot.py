@@ -115,7 +115,16 @@ class SnapshotService:
         password: str | None,
         cancel: threading.Event,
         progress: Callable[[SnapshotProgress], None] | None = None,
+        ai_portable: dict[str, Any] | None = None,
     ) -> SnapshotResult:
+        """Create one backup container.
+
+        ``ai_portable`` is the optional, teacher-opted-in sealed AI-config
+        section (already encrypted under the backup password by
+        :mod:`app.local.ai_portable_backup`).  ``None`` keeps the historical
+        manifest exactly as every earlier build wrote it, so old packages and
+        old readers are unaffected.
+        """
         output = Path(output)
         if output.suffix.lower() != backup_format.EXTENSION:
             raise backup_format.BackupFormatError(
@@ -195,6 +204,7 @@ class SnapshotService:
                 parent_guard=parent_guard,
                 work=work,
                 snapshot_id=snapshot_id,
+                ai_portable=ai_portable,
             )
             committed = True
             return result
@@ -388,6 +398,7 @@ class SnapshotService:
         work: backup_fs.PrivateWorkArea,
         snapshot_id: str,
         lease_guard: Callable[[], None] | None = None,
+        ai_portable: dict[str, Any] | None = None,
     ) -> SnapshotResult:
         """Capture/verify/publish one container without touching the barrier."""
         self._check_cancel(cancel)
@@ -430,6 +441,7 @@ class SnapshotService:
                 resource_count=resource_count,
                 resource_bytes=resource_bytes,
                 database_bytes=db_path.stat().st_size,
+                ai_portable=ai_portable,
             )
             payload_path = work.path / "payload.zip"
             fd = work.create_file(payload_path)
@@ -911,6 +923,7 @@ class SnapshotService:
         resource_count: int,
         resource_bytes: int,
         database_bytes: int,
+        ai_portable: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         created_at = datetime.now(timezone.utc).isoformat()
         database = {
@@ -950,6 +963,19 @@ class SnapshotService:
                 ensure_ascii=False,
                 sort_keys=True,
                 separators=(",", ":"),
+            )
+            # Only a teacher-opted-in encrypted package carries this key; the
+            # historical manifest stays byte-identical without it.
+            + (
+                ',"ai_portable":'
+                + json.dumps(
+                    ai_portable,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+                if ai_portable is not None
+                else ""
             )
             + "}"
         )

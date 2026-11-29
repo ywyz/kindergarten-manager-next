@@ -188,6 +188,40 @@ function baseStatus(overrides = {}) {
   ok('start/verify/confirm convert camelCase input exactly once')
 }
 
+// The AI-config opt-in is the only thing that ever adds an
+// ``include_ai_config`` field: default/omitted keeps the historical payload
+// byte-for-byte, and an explicit choice sends exactly ``true`` (never false).
+{
+  const requests = []
+  installApi({
+    async start_backup(payload) {
+      requests.push(payload)
+      return { request_id: payload.request_id, operation_id: 'op-ai', generation: 1 }
+    },
+  })
+  const host = createBackupRestoreHost()
+  await host.startBackup({
+    requestId: 'req-default',
+    targetId: 'target-1',
+    password: 'secret',
+    explicitPlaintext: false,
+  })
+  await host.startBackup({
+    requestId: 'req-optin',
+    targetId: 'target-1',
+    password: 'secret',
+    explicitPlaintext: false,
+    includeAiConfig: true,
+  })
+  assert.equal(
+    'include_ai_config' in requests[0],
+    false,
+    'a default backup omits the field entirely (old bridge contract)',
+  )
+  assert.equal(requests[1].include_ai_config, true, 'an explicit opt-in sends true')
+  ok('AI-config inclusion is explicit opt-in only')
+}
+
 {
   installApi({
     async start_backup() {
@@ -412,11 +446,14 @@ function baseStatus(overrides = {}) {
   assert.match(app, /maintenanceNotice\.value = bootstrapNotice/)
   assert.match(app, /data-d1="restore-notice"/)
   // Both P06 entries are wired to the same panel.
-  assert.equal((app.match(/@open-maintenance="openMaintenance"/g) ?? []).length, 2)
+  assert.equal((app.match(/@open-maintenance="openMaintenance"/g) ?? []).length, 1)
   assert.match(app, /function openMaintenance\(\): void/)
   assert.match(app, /const draft = currentBlockingDraft\(\)/)
-  assert.match(settings, /data-d1="open-backup-restore"/)
-  assert.match(settings, /emit\('open-maintenance'\)/)
+  assert.match(settings, /data-d1="settings-backup-embedded"/)
+  assert.match(settings, /<slot name="backup-panel"/)
+  assert.match(app, /<template #backup-panel>/)
+  assert.match(app, /embedded/)
+  assert.doesNotMatch(settings, /settings-open-backup-restore/)
   assert.match(setup, /data-d1="setup-restore"/)
   assert.match(setup, /从备份恢复/)
   assert.match(setup, /WebDAV/)

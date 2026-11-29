@@ -44,6 +44,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from sqlalchemy.orm import Session
 
 from app.diagnostics_contract import (
     ERROR_CODES as _DIAGNOSTICS_ERROR_CODES,
@@ -157,6 +158,10 @@ class FeedbackSubmitIn(BaseModel):
     diagnostics: list[FeedbackDiagnosticsEvent] | None = Field(
         default=None, max_length=MAX_DIAGNOSTICS_EVENTS
     )
+    # Private per-submission receipt the desktop generates and keeps in its
+    # local history so it can read exactly this submission's reply later.
+    # The renderer never supplies it; the local API mints it.
+    receipt: str | None = Field(default=None, max_length=128)
 
     @field_validator("feedback_code")
     @classmethod
@@ -348,12 +353,17 @@ class FeedbackClient:
         return self._origin is not None
 
     def submit(self, payload: dict[str, Any]) -> dict[str, Any]:
-        if self._origin is None:
-            raise _not_configured()
         body = json.dumps(
             payload, ensure_ascii=False, separators=(",", ":")
-        ).encode("utf-8")
-        if len(body) > _CONTENT_MAX_BYTES:
+        )
+        return self.submit_json(body)
+
+    def submit_json(self, body: str) -> dict[str, Any]:
+        """Send an already-canonical JSON body verbatim (frozen retry body)."""
+        if self._origin is None:
+            raise _not_configured()
+        encoded = body.encode("utf-8")
+        if len(encoded) > _CONTENT_MAX_BYTES:
             raise _error(
                 422,
                 "FEEDBACK_INVALID",
@@ -361,7 +371,7 @@ class FeedbackClient:
             )
         request = urllib.request.Request(
             f"{self._origin}{_UPSTREAM_SUBMISSION_PATH}",
-            data=body,
+            data=encoded,
             headers={
                 "Accept": "application/json",
                 "Accept-Encoding": "identity",
@@ -529,37 +539,179 @@ def feedback_submit(
     request: Request,
     client: FeedbackClient = Depends(get_feedback_client),
 ) -> FeedbackReceiptOut:
+    """Submit one feedback, freezing its receipt and body before the send.
+
+    Order is deliberate:
+
+    1. Resolve (or mint) this request's private receipt and the exact upstream
+       body, and **commit** them as a ``pending`` intent together with the
+       teacher's content.  This is the atomic pre-send write.
+    2. Release the SQLite transaction before any network I/O.
+    3. Send the frozen body.  A 200 marks the intent ``confirmed``; a network
+       failure with an unknown outcome marks it ``result_unknown`` and keeps
+       the same receipt.
+    4. A retry or a restart reuses the stored receipt and byte-identical body,
+       so the server replays the original request and the teacher never loses
+       access to her replies.  The renderer never receives the receipt.
+
+    A disk write failure at step 1 is reported as ``FEEDBACK_HISTORY_UNAVAILABLE``
+    and nothing is sent — history is never claimed as saved when it is not.
+    """
+    from app.local import feedback_history
+
     runtime = request.app.state.runtime
     app_version = str(getattr(runtime, "app_version", "") or "")
+    request_text = str(data.request_id)
+    frozen_body, receipt = _frozen_body(data, app_version)
+    try:
+        session = runtime.session()
+    except Exception:  # noqa: BLE001 - no writable store: refuse, never guess
+        raise _history_unavailable() from None
+    try:
+        # Step 1: atomic pre-send write (receipt + frozen body + content).
+        session.rollback()
+        incoming = json.loads(frozen_body)
+        incoming_diagnostics = json.dumps(
+            incoming.get("diagnostics"),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        try:
+            with session.begin():
+                existing = feedback_history.get_intent(session, request_text)
+                if existing is not None:
+                    receipt = existing.receipt
+                    # Same request id must resend the same intent.  Compare
+                    # against the stored frozen body when present, and always
+                    # against the stored content/contact/diagnostics columns so
+                    # a row without a usable body still cannot be edited.
+                    stored_diagnostics = existing.diagnostics_json
+                    if stored_diagnostics is None:
+                        stored_diagnostics = "null"
+                    if (
+                        existing.content != data.content
+                        or existing.contact != data.contact
+                        or stored_diagnostics != incoming_diagnostics
+                    ):
+                        raise _intent_conflict()
+                    if existing.frozen_body is not None:
+                        frozen_body = existing.frozen_body
+                    else:
+                        existing.frozen_body = frozen_body
+                else:
+                    feedback_history.freeze_intent(
+                        session,
+                        request_id=request_text,
+                        receipt=receipt,
+                        frozen_body=frozen_body,
+                        diagnostics_json=incoming_diagnostics,
+                        content=data.content,
+                        contact=data.contact,
+                        app_version=app_version or None,
+                    )
+        except LocalError:
+            session.rollback()
+            raise
+        except Exception as exc:  # noqa: BLE001 - a failed intent is a refusal
+            session.rollback()
+            raise _history_unavailable() from exc
+        # Step 2: release the SQLite transaction before the network call.
+        session.rollback()
+        try:
+            receipt_out = client.submit_json(frozen_body)
+        except LocalError as exc:
+            if isinstance(getattr(exc, "code", None), str) and exc.code in (
+                "FEEDBACK_NETWORK_UNAVAILABLE",
+                "FEEDBACK_UPSTREAM_INVALID",
+                "FEEDBACK_UPSTREAM_UNAVAILABLE",
+                "FEEDBACK_UPSTREAM_REDIRECT",
+            ):
+                # Unknown outcome: keep the same receipt for a safe retry.
+                session.rollback()
+                try:
+                    with session.begin():
+                        feedback_history.mark_result_unknown(
+                            session, request_text, exc.code
+                        )
+                except Exception:  # noqa: BLE001 - state note is advisory
+                    session.rollback()
+            raise
+        submission_id = receipt_out.get("submission_id")
+        request_id = receipt_out.get("request_id")
+        received_at = receipt_out.get("received_at")
+        replayed = receipt_out.get("replayed")
+        if (
+            not isinstance(submission_id, str)
+            or not isinstance(request_id, str)
+            or not isinstance(received_at, str)
+            or not isinstance(replayed, bool)
+        ):
+            raise _upstream_invalid()
+        # Step 3: record the confirmed receipt on the same intent.
+        session.rollback()
+        try:
+            with session.begin():
+                feedback_history.mark_confirmed(
+                    session,
+                    request_text,
+                    server_submission_id=submission_id,
+                    received_at=received_at,
+                )
+        except Exception:  # noqa: BLE001 - confirmation note is advisory
+            session.rollback()
+        return FeedbackReceiptOut(
+            submission_id=submission_id,
+            request_id=request_id,
+            received_at=received_at,
+            replayed=replayed,
+        )
+    finally:
+        session.close()
+
+
+def _frozen_body(data: "FeedbackSubmitIn", app_version: str) -> tuple[str, str]:
+    """The byte-identical canonical body plus a freshly minted receipt.
+
+    The receipt is only used if no pending intent exists yet; the caller
+    overwrites it with the stored one on a retry.  The body is what gets
+    frozen, so the content-fingerprint the server computes is stable across
+    every retry of the same request.
+    """
+    from app.local import feedback_history
+
     payload: dict[str, Any] = {
         "request_id": str(data.request_id),
         "content": data.content,
         "contact": data.contact,
         "app_version": app_version or None,
+        "receipt": None,
     }
     if data.feedback_code is not None:
-        # Old-request compatibility: only sent when a released client still
-        # provides one; new submissions carry no code at all.
         payload["feedback_code"] = data.feedback_code
     if data.diagnostics:
-        payload["diagnostics"] = [
-            event.model_dump() for event in data.diagnostics
-        ]
-    receipt = client.submit(payload)
-    submission_id = receipt.get("submission_id")
-    request_id = receipt.get("request_id")
-    received_at = receipt.get("received_at")
-    replayed = receipt.get("replayed")
-    if (
-        not isinstance(submission_id, str)
-        or not isinstance(request_id, str)
-        or not isinstance(received_at, str)
-        or not isinstance(replayed, bool)
-    ):
-        raise _upstream_invalid()
-    return FeedbackReceiptOut(
-        submission_id=submission_id,
-        request_id=request_id,
-        received_at=received_at,
-        replayed=replayed,
+        payload["diagnostics"] = [event.model_dump() for event in data.diagnostics]
+    receipt = feedback_history.new_receipt()
+    payload["receipt"] = receipt
+    body = json.dumps(
+        payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+    )
+    return body, receipt
+
+
+def _history_unavailable() -> LocalError:
+    return _error(
+        503,
+        "FEEDBACK_HISTORY_UNAVAILABLE",
+        "无法在本机记录这次反馈，未发送。请稍后重试。",
+    )
+
+
+def _intent_conflict() -> LocalError:
+    # Same request id, different content: the established local code (an
+    # edited text must never be silently replaced by a frozen retry body).
+    return _error(
+        409,
+        "FEEDBACK_REQUEST_CONFLICT",
+        "同一反馈请求 ID 已用于不同内容，原反馈不会被替换",
     )

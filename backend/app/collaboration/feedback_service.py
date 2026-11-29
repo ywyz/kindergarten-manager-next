@@ -28,6 +28,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 import threading
 import time
 from collections import deque
@@ -122,6 +123,27 @@ def feedback_rate_limited(retry_after: int) -> CollaborationError:
         "提交过于频繁，请稍后再试",
         details={"retry_after_seconds": max(1, int(retry_after))},
         headers={"Retry-After": str(max(1, int(retry_after)))},
+    )
+
+
+def feedback_receipt_invalid() -> CollaborationError:
+    # Uniform for "unknown", "malformed" and "belongs to another submission":
+    # a probe can never distinguish them and nothing about another submission
+    # is disclosed.
+    return CollaborationError(
+        404,
+        "FEEDBACK_RECEIPT_INVALID",
+        "没有找到该反馈，或回执与本机保存的不一致",
+    )
+
+
+def feedback_receipt_conflict() -> CollaborationError:
+    # A *different* request reused a receipt that already addresses another
+    # submission.  Reported as a controlled conflict, never a database error.
+    return CollaborationError(
+        409,
+        "FEEDBACK_RECEIPT_CONFLICT",
+        "该回执已用于另一条反馈，请用新的反馈重新提交",
     )
 
 
@@ -301,6 +323,34 @@ def digest_feedback_code(settings: CollaborationSettings, code: str) -> str:
     ).hexdigest()
 
 
+FEEDBACK_RECEIPT_PATTERN = re.compile(r"[A-Za-z0-9_-]{20,128}")
+MAX_RECEIPT_CHARS = 128
+
+
+def validate_receipt(receipt: object) -> str | None:
+    """Bound a client-supplied private per-submission receipt.
+
+    ``None``/empty means "no receipt" (old clients).  A well-formed receipt is
+    a high-entropy URL-safe token; only its keyed digest is ever stored, so the
+    plaintext receipt exists only in the submitting desktop's local history.
+    """
+    if receipt is None or receipt == "":
+        return None
+    if not isinstance(receipt, str):
+        raise feedback_receipt_invalid()
+    if not FEEDBACK_RECEIPT_PATTERN.fullmatch(receipt):
+        raise feedback_receipt_invalid()
+    return receipt
+
+
+def digest_receipt(settings: CollaborationSettings, receipt: str) -> str:
+    return hmac.new(
+        settings.token_pepper.encode("utf-8"),
+        f"feedback-receipt:{receipt}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
 def content_fingerprint(
     settings: CollaborationSettings,
     request_id: UUID,
@@ -406,14 +456,33 @@ def _receipt(row: FeedbackSubmission, *, replayed: bool) -> FeedbackReceipt:
 
 
 def _resolve_committed_row(
-    session: Session, request_id: UUID, fingerprint: str
+    session: Session,
+    request_id: UUID,
+    fingerprint: str,
+    receipt_hash: str | None = None,
 ) -> FeedbackSubmission:
+    """Resolve a concurrent-insert race to the one committed winner.
+
+    The unique ``request_id`` guarantees a single row per request, so a retry
+    of the same request replays that row.  When the insert actually collided
+    on the unique ``receipt_hash`` instead (a *different* request reused the
+    same private receipt), no row exists for this request id and the answer is
+    a controlled 409 rather than a database error.
+    """
     row = session.scalars(
         select(FeedbackSubmission).where(
             FeedbackSubmission.request_id == request_id
         )
     ).one_or_none()
     if row is None:
+        if receipt_hash is not None:
+            holder = session.scalars(
+                select(FeedbackSubmission.id).where(
+                    FeedbackSubmission.receipt_hash == receipt_hash
+                )
+            ).one_or_none()
+            if holder is not None:
+                raise feedback_receipt_conflict()
         raise feedback_request_conflict()
     if row.content_fingerprint != fingerprint:
         raise feedback_request_conflict()
@@ -431,6 +500,7 @@ def submit_feedback(
     app_version: object,
     client_ip: str,
     diagnostics: object = None,
+    receipt: object = None,
 ) -> FeedbackReceipt:
     """Validate the bounds, then commit one idempotent submission.
 
@@ -443,12 +513,22 @@ def submit_feedback(
     preserved by the unchanged v1 content fingerprint.  The optional
     diagnostics window is validated against the shared finite vocabulary
     and stored as canonical JSON.
+
+    ``receipt`` is the private per-submission token a current desktop keeps in
+    its local history; only its keyed digest is stored, so the teacher can
+    later read exactly her own reply/processed flag.  Old clients send none.
     """
     # The rate limit runs before every other check so abuse stays slow.
     rate_limiter.check(client_ip or "unknown")
     clean_code = validate_feedback_code(code)
     supplied_hash = (
         digest_feedback_code(settings, clean_code) if clean_code else None
+    )
+    clean_receipt = validate_receipt(receipt)
+    receipt_hash = (
+        digest_receipt(settings, clean_receipt)
+        if clean_receipt is not None
+        else None
     )
     clean_content, clean_contact, clean_version = validate_submission_content(
         content, contact, app_version
@@ -471,9 +551,24 @@ def submit_feedback(
                 .with_for_update()
             ).one_or_none()
             if existing is not None:
+                # Same-request retry: replay the original receipt.  This is
+                # idempotent even when the request also carried the same
+                # private receipt, because no second row is ever inserted.
                 if existing.content_fingerprint != fingerprint:
                     raise feedback_request_conflict()
                 return _receipt(existing, replayed=True)
+            if receipt_hash is not None:
+                # A different request must not reuse another submission's
+                # private receipt.  The unique index is the hard guarantee;
+                # this read turns the common case into a clear refusal before
+                # the insert instead of a raw integrity error.
+                holder = session.scalars(
+                    select(FeedbackSubmission.id).where(
+                        FeedbackSubmission.receipt_hash == receipt_hash
+                    )
+                ).one_or_none()
+                if holder is not None:
+                    raise feedback_receipt_conflict()
             row = FeedbackSubmission(
                 id=uuid4(),
                 request_id=request_id,
@@ -484,6 +579,7 @@ def submit_feedback(
                 feedback_code_hash=supplied_hash,
                 diagnostics_events=diagnostics_json(clean_diagnostics),
                 status=FEEDBACK_STATUS_DEFAULT,
+                receipt_hash=receipt_hash,
             )
             session.add(row)
             session.flush()
@@ -494,8 +590,11 @@ def submit_feedback(
     except IntegrityError:
         # A concurrent same-request submission committed between this
         # request's read and its insert; resolve against the committed row.
+        # A receipt collision on a different request becomes a controlled 409.
         session.rollback()
-        return _resolve_committed_row(session, request_id, fingerprint)
+        return _resolve_committed_row(
+            session, request_id, fingerprint, receipt_hash
+        )
 
 
 @dataclass(frozen=True)
@@ -510,6 +609,13 @@ class FeedbackListItem:
     handled_by_admin_username: str | None
     handled_at: datetime | None
     created_at: datetime
+    admin_reply: str | None = None
+    replied_at: datetime | None = None
+
+    @property
+    def processed(self) -> bool:
+        """``resolved`` is the single processed state (no second authority)."""
+        return self.status == "resolved"
 
 
 def parse_diagnostics_events(raw: object) -> list[dict] | None:
@@ -598,6 +704,8 @@ def list_feedback(
                 handled_by_admin_username=username,
                 handled_at=_as_utc(row.handled_at),
                 created_at=_as_utc(row.created_at) or _utcnow(),
+                admin_reply=row.admin_reply,
+                replied_at=_as_utc(row.replied_at),
             )
             for row, username in rows
         ],
@@ -657,4 +765,126 @@ def update_feedback_status(
             handled_by_admin_username=username,
             handled_at=_as_utc(row.handled_at),
             created_at=_as_utc(row.created_at) or _utcnow(),
+            admin_reply=row.admin_reply,
+            replied_at=_as_utc(row.replied_at),
         )
+
+
+MAX_REPLY_CHARS = 4000
+
+
+def update_feedback_reply(
+    session: Session,
+    *,
+    admin_id: UUID,
+    submission_id: UUID,
+    reply: object,
+) -> FeedbackListItem:
+    """Set or clear the administrator reply, independent from the status.
+
+    Replying and changing the processing state are two separate actions over
+    the one existing authority: a reply never implies ``resolved`` and marking
+    ``resolved`` never writes a reply.  ``reply`` is trimmed text (1–4000
+    characters by ``CHAR_LENGTH`` semantics, so multi-byte Chinese counts per
+    character) or an empty string/None to clear both the reply and its stamp.
+    """
+    if reply is None:
+        clean_reply = ""
+    elif isinstance(reply, str):
+        clean_reply = reply.strip()
+    else:
+        raise feedback_validation("回复内容必须是字符串")
+    if "\x00" in clean_reply:
+        raise feedback_validation("回复内容不合法")
+    if len(clean_reply) > MAX_REPLY_CHARS:
+        raise feedback_validation(f"回复内容最多 {MAX_REPLY_CHARS} 个字符")
+    with session.begin():
+        row = session.scalars(
+            select(FeedbackSubmission)
+            .where(FeedbackSubmission.id == submission_id)
+            .with_for_update()
+        ).one_or_none()
+        if row is None:
+            raise feedback_not_found()
+        now = _utcnow()
+        if clean_reply:
+            row.admin_reply = clean_reply
+            row.replied_at = now
+        else:
+            row.admin_reply = None
+            row.replied_at = None
+        session.flush()
+        username = session.scalars(
+            select(AdminUser.username).where(AdminUser.id == row.handled_by_admin_id)
+        ).one_or_none()
+        return FeedbackListItem(
+            submission_id=row.id,
+            request_id=row.request_id,
+            status=row.status,
+            content=row.content,
+            contact=row.contact,
+            app_version=row.app_version,
+            diagnostics_events=parse_diagnostics_events(
+                row.diagnostics_events
+            ),
+            handled_by_admin_username=username,
+            handled_at=_as_utc(row.handled_at),
+            created_at=_as_utc(row.created_at) or _utcnow(),
+            admin_reply=row.admin_reply,
+            replied_at=_as_utc(row.replied_at),
+        )
+
+
+@dataclass(frozen=True)
+class FeedbackReceiptView:
+    """Exactly what a teacher may read back for her own submission."""
+
+    submission_id: UUID
+    request_id: UUID
+    status: str
+    admin_reply: str | None
+    replied_at: datetime | None
+    created_at: datetime
+
+    @property
+    def processed(self) -> bool:
+        return self.status == "resolved"
+
+
+def get_feedback_by_receipt(
+    session: Session,
+    settings: CollaborationSettings,
+    *,
+    receipt: object,
+) -> FeedbackReceiptView:
+    """Read back one submission addressed only by its private receipt.
+
+    The receipt is the *only* lookup key: no public submission id, request id,
+    contact value or list enumeration can look a submission up.  The presented
+    receipt is reduced to a keyed digest and matched against the stored digest,
+    so the stored value never exposes the receipt and a guessed id finds
+    nothing.  Unknown or malformed receipts share one uniform 404 so probing
+    cannot distinguish them.
+    """
+    clean_receipt = validate_receipt(receipt)
+    if clean_receipt is None:
+        raise feedback_receipt_invalid()
+    digest = digest_receipt(settings, clean_receipt)
+    # Served as a single-row lookup through the unique ``receipt_hash`` index
+    # (``uq_feedback_receipt_hash``), never a table scan and never more than
+    # one record.
+    row = session.scalars(
+        select(FeedbackSubmission)
+        .where(FeedbackSubmission.receipt_hash == digest)
+        .limit(1)
+    ).one_or_none()
+    if row is None:
+        raise feedback_receipt_invalid()
+    return FeedbackReceiptView(
+        submission_id=row.id,
+        request_id=row.request_id,
+        status=row.status,
+        admin_reply=row.admin_reply,
+        replied_at=_as_utc(row.replied_at),
+        created_at=_as_utc(row.created_at) or _utcnow(),
+    )

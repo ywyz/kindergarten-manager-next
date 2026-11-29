@@ -61,6 +61,11 @@ ONLINE_INTEGRATION_TEST_HOOK = (
     d0_paths.REPO_ROOT / "desktop" / "e14_online_integration_test_hook.py"
 )
 COLLABORATION_RELEASE_FILENAME = "collaboration_release.json"
+# Ordinary signed release packages carry the *fixed* prompt-trust configuration
+# as a declarative file beside the executable.  The runtime reads it fail-closed
+# (see app.local.prompt_package._packaged_trust_file); only a real release build
+# passes --prompt-trust, and the file never contains a private key.
+PROMPT_TRUST_FILENAME = "prompt_trust.json"
 
 TEMPLATE_DIR = d0_paths.BACKEND_ROOT / "app" / "assets" / "word_templates"
 # The application icon (2026-11-26 original artwork): embedded into the E14
@@ -1064,6 +1069,107 @@ def normalize_collaboration_origin(value: str | None) -> str | None:
     return origin
 
 
+def normalize_prompt_trust(value: str | None) -> dict | None:
+    """Parse/validate ``--prompt-trust`` and return the declarative record.
+
+    Shape: ``<https source>,<key_id>,<base64 32-byte Ed25519 public key>,
+    <channel>[,<client_version>]``.  Every field is validated by the runtime's
+    own trust model so a release build cannot freeze a trust file the app would
+    reject: a bad value fails the build here instead of shipping a package that
+    silently has no trusted source.
+    """
+    if value is None:
+        return None
+    parts = [part.strip() for part in value.split(",")]
+    if len(parts) not in (4, 5):
+        raise SystemExit(
+            "拒绝 --prompt-trust：格式必须是 "
+            "源地址,key_id,base64公钥,渠道[,客户端版本]"
+        )
+    source_url, key_id, public_key_b64, channel = parts[:4]
+    client_version = parts[4] if len(parts) == 5 else "0.1.0"
+    backend = str(d0_paths.BACKEND_ROOT)
+    if backend not in sys.path:
+        sys.path.insert(0, backend)
+    try:
+        import app.local.prompt_package as pp
+    except (ImportError, OSError) as exc:  # pragma: no cover - build env fault
+        raise SystemExit(f"拒绝：无法加载提示词信任校验器 {exc}") from exc
+    if channel not in pp.PACKAGE_CHANNELS:
+        raise SystemExit(
+            f"拒绝 --prompt-trust：渠道必须是 {', '.join(pp.PACKAGE_CHANNELS)}"
+        )
+    try:
+        key = pp._decode_key(public_key_b64)
+    except pp.PromptPackageError as exc:
+        raise SystemExit(f"拒绝 --prompt-trust：{exc.message}") from exc
+    if len(key) != 32:
+        raise SystemExit("拒绝 --prompt-trust：公钥必须是 32 字节")
+    # The frozen declaration may only restate the tuple compiled into
+    # prompt_package.RELEASE_*; a build that tried to freeze anything else would
+    # ship a package the runtime rejects, so fail here instead.
+    anchor = (
+        pp.RELEASE_SOURCE_URL,
+        pp.RELEASE_KEY_ID,
+        pp.RELEASE_PUBLIC_KEY_B64,
+        pp.RELEASE_CHANNEL,
+    )
+    if not all(anchor):
+        raise SystemExit("拒绝 --prompt-trust：代码内没有可锚定的正式信任元组")
+    if (source_url, key_id, public_key_b64, channel) != anchor:
+        raise SystemExit(
+            "拒绝 --prompt-trust：必须与代码内正式信任元组完全一致"
+            "（来源/key_id/公钥/渠道逐字节相同）"
+        )
+    if not source_url.startswith("https://") or len(source_url) > 2048:
+        raise SystemExit("拒绝 --prompt-trust：来源必须是 HTTPS 固定地址")
+    # Match the runtime's fixed-source rule exactly: a bare HTTPS origin only.
+    parsed = __import__("urllib.parse", fromlist=["urlsplit"]).urlsplit(source_url)
+    if (
+        parsed.scheme.lower() != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or parsed.path not in ("", "/")
+    ):
+        raise SystemExit(
+            "拒绝 --prompt-trust：来源只能是不带路径/账号/参数/片段的 HTTPS 站点"
+        )
+    return {
+        "source_url": source_url,
+        "key_id": key_id,
+        "public_key_b64": public_key_b64,
+        "channel": channel,
+        "client_version": client_version,
+    }
+
+
+def write_prompt_trust(package_root: Path, value: str | None) -> None:
+    """Freeze the prompt-trust file into an ordinary release package.
+
+    The file is written into the executable's ``_internal`` directory (where
+    ``sys._MEIPASS`` resolves at runtime) and read back to confirm it.  It
+    carries only a public key and the fixed HTTPS origin — never a private key,
+    a password or a test endpoint.
+    """
+    record = normalize_prompt_trust(value)
+    if record is None:
+        return
+    internal = package_root / "_internal"
+    if not internal.is_dir():
+        raise SystemExit(f"拒绝：包内缺少 _internal 目录 {package_root}")
+    target = internal / PROMPT_TRUST_FILENAME
+    target.write_text(
+        json.dumps(record, ensure_ascii=False, sort_keys=True) + chr(10),
+        encoding="utf-8",
+        newline=chr(10),
+    )
+    if json.loads(target.read_text(encoding="utf-8")) != record:
+        raise SystemExit("拒绝：写入后的 prompt_trust.json 不一致")
+
+
 def install_package_metadata(
     package_root: Path,
     build_id: str,
@@ -1078,6 +1184,7 @@ def install_package_metadata(
     migration_files: list[str] | None = None,
     migration_head: str | None = None,
     collaboration_origin: str | None = None,
+    prompt_trust: str | None = None,
 ) -> dict:
     internal = package_root / "_internal"
     if not internal.is_dir():
@@ -1095,6 +1202,7 @@ def install_package_metadata(
             "origin": normalized_origin
         }:
             raise SystemExit("拒绝：写入后的 collaboration_release.json 不一致")
+    write_prompt_trust(package_root, prompt_trust)
     try:
         version, channel = resolve_release_identity(
             release_version, release_channel
@@ -1466,6 +1574,14 @@ def main() -> int:
         ),
     )
     parser.add_argument(
+        "--prompt-trust",
+        help=(
+            "ordinary signed release only: fixed prompt-trust configuration as "
+            "'SOURCE,KEY_ID,PUBLIC_KEY_B64,CHANNEL[,CLIENT_VERSION]' written to "
+            "_internal/prompt_trust.json (public key only, no test endpoint)"
+        ),
+    )
+    parser.add_argument(
         "--collaboration-origin",
         help=(
             "ordinary release only: optional pure HTTPS collaboration origin "
@@ -1487,6 +1603,17 @@ def main() -> int:
             "联调测试包必须保持固定隔离地址",
             file=sys.stderr,
         )
+        return 2
+    if args.online_integration_test and args.prompt_trust is not None:
+        print(
+            "拒绝：联调测试包使用内置固定测试信任，不接受 --prompt-trust",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        prompt_trust = normalize_prompt_trust(args.prompt_trust)
+    except SystemExit as exc:
+        print(str(exc), file=sys.stderr)
         return 2
 
     if args.online_integration_test:
@@ -1616,6 +1743,7 @@ def main() -> int:
             migration_files=migration_files,
             migration_head=migration_head,
             collaboration_origin=collaboration_origin,
+            prompt_trust=args.prompt_trust,
         )
         portable = write_portable_archive(
             package_root,
@@ -1637,6 +1765,7 @@ def main() -> int:
             migration_files=migration_files,
             migration_head=migration_head,
             collaboration_origin=collaboration_origin,
+            prompt_trust=args.prompt_trust,
         )
 
     # The second freeze covers the entire write chain, including the portable

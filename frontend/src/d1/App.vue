@@ -11,6 +11,10 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { apiGet, ApiError, apiPatch, setSessionToken } from './client'
 import { todoStore } from './todos'
+import { createTodoSyncRunner } from './todoSyncRunner'
+import { createTodoSyncStore, rememberWorkbenchSyncStatus } from './todoSync'
+import { desktopPreferences } from './desktopPreferences'
+import { createEditorAutoSave } from './editorAutoSave'
 import {
   BRIDGE_PROTOCOL,
   completeCloseWithFallback,
@@ -134,6 +138,10 @@ const maintenanceLocked = computed(
 const maintenanceMode = computed<'setup' | 'settings'>(() =>
   bootState.value === 'uninitialized' ? 'setup' : 'settings',
 )
+/** Page-level auto-save and optional Nextcloud todo sync runners. */
+const todoSyncRunnerStore = createTodoSyncStore()
+let autoSaveRunner: ReturnType<typeof createEditorAutoSave> | null = null
+let todoSyncRunner: ReturnType<typeof createTodoSyncRunner> | null = null
 
 /**
  * Shared in-app online feedback (2026-11-22): ONE FeedbackPanel instance
@@ -894,6 +902,11 @@ function updateContext(next: LocalContext): void {
     view.value = { name: 'workbench', panel: 'home' }
   }
   initializeTheme(next)
+  if (next.status === 'ready' && next.profile?.id) {
+    void desktopPreferences.setProfile(next.profile.id)
+  } else {
+    desktopPreferences.clear()
+  }
 }
 
 async function reloadContext(): Promise<LocalContext> {
@@ -913,6 +926,9 @@ async function onMaintenanceRecovered(): Promise<void> {
     curriculumEditorRef.value?.resetForContext()
     resetTheme('restore')
     await reloadContext()
+    if (context.value?.profile?.id) {
+      await desktopPreferences.load(context.value.profile.id, true)
+    }
     maintenanceOpen.value = false
     ElMessage.success('恢复完成，已重新读取本地资料')
   } catch (err) {
@@ -922,13 +938,15 @@ async function onMaintenanceRecovered(): Promise<void> {
 
 function onMaintenanceCompleted(completion: {
   kind: string
-  target?: 'local' | 'webdav'
+  target?: 'local' | 'webdav' | 'nextcloud'
 }): void {
   if (completion.kind === 'backup') {
     ElMessage.success(
       completion.target === 'webdav'
         ? 'WebDAV 备份已创建'
-        : '完整本地备份已创建',
+        : completion.target === 'nextcloud'
+          ? 'Nextcloud 备份已创建'
+          : '完整本地备份已创建',
     )
   }
 }
@@ -1046,6 +1064,15 @@ async function goSettings(
 
 function openSettingsView(section?: 'collaboration'): void {
   void leaveForAction('settings', () => goSettings(section))
+}
+
+/** Re-open the non-modal workbench guide after an explicit settings action. */
+function openGuideFromSettings(): void {
+  void leaveForAction('settings', () => {
+    desktopPreferences.update({ firstRunGuideSeen: false })
+    view.value = { name: 'workbench', panel: 'home' }
+    return 'left'
+  })
 }
 
 async function openSettingsForPrompt(focusPrompt?: string): Promise<void> {
@@ -2253,6 +2280,10 @@ async function bootstrap(): Promise<void> {
 }
 
 onBeforeUnmount(() => {
+  autoSaveRunner?.stop()
+  autoSaveRunner = null
+  todoSyncRunner?.stop()
+  todoSyncRunner = null
   updateSeq += 1
   clearUpdatePoll()
   pageBusyAlive = false
@@ -2272,6 +2303,31 @@ onBeforeUnmount(() => {
 })
 
 onMounted(() => {
+  // The real WebView has a document/body; Node component harnesses may not.
+  // Do not keep test processes alive with background timers in that case.
+  if (typeof document !== 'undefined' && document.body) {
+    autoSaveRunner = createEditorAutoSave({
+      bridge: () => editorBridge,
+      intervalMinutes: () => desktopPreferences.state.autoSaveMinutes,
+      blocked: () =>
+        closeLocked.value
+        || pageBusy.value
+        || maintenanceLocked.value
+        || currentBlockingDraft() !== null,
+    })
+    autoSaveRunner.start()
+    todoSyncRunner = createTodoSyncRunner({
+      store: todoSyncRunnerStore,
+      intervalMinutes: () => desktopPreferences.state.todoSyncMinutes,
+      onSynced: async () => {
+        if (todoSyncRunnerStore.state.status) {
+          rememberWorkbenchSyncStatus(todoSyncRunnerStore.state.status)
+        }
+        if (context.value?.profile?.id) await todoStore.load(context.value.profile.id)
+      },
+    })
+    todoSyncRunner.start()
+  }
   // Verification hooks for the packaged selftest driver: state and view
   // introspection only (no bypass of any validation or save path).
   ;(window as unknown as { __d1App?: object }).__d1App = {
@@ -2669,16 +2725,33 @@ onMounted(() => {
         @draft-targets="(targets) => settingsDraftTargets = targets"
         @section="onSettingsSection"
         @leave="onSettingsLeave"
-        @open-maintenance="openMaintenance"
+        @open-guide="openGuideFromSettings"
         @check-update="openUpdateManual"
         @open-feedback="openFeedback"
-      />
+      >
+        <template #backup-panel>
+          <BackupRestorePanel
+            embedded
+            :open="true"
+            :mode="maintenanceMode"
+            :host="maintenanceHost"
+            :frozen="closeLocked"
+            @update:open="maintenanceOpen = $event"
+            @busy="maintenanceBusy = $event"
+            @blocking="maintenanceBlocking = $event"
+            @recovered="onMaintenanceRecovered"
+            @completed="onMaintenanceCompleted"
+          />
+        </template>
+      </SettingsView>
         </main>
       </div>
     </template>
 
+    <!-- Standalone (setup/recovery) keeps the dialog path; normal Settings
+         embeds the same controller through the slot above. -->
     <BackupRestorePanel
-      v-if="maintenanceOpen && (bootState === 'uninitialized' || view.name === 'settings')"
+      v-if="maintenanceOpen && bootState === 'uninitialized'"
       :open="maintenanceOpen"
       :mode="maintenanceMode"
       :host="maintenanceHost"

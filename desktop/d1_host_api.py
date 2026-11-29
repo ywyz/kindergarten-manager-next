@@ -110,6 +110,11 @@ BRIDGE_ALLOWED_ENDPOINTS = frozenset(
         "start_webdav_backup",
         "start_webdav_download",
         "release_webdav_selection",
+        "nextcloud_get_config",
+        "save_nextcloud_config",
+        "nextcloud_list_versions",
+        "start_nextcloud_backup",
+        "start_nextcloud_download",
         "complete_close",
         "get_close_state",
         "save_docx",
@@ -1869,6 +1874,7 @@ class D1HostApi:
                 password=body.get("password"),
                 explicit_plaintext=body.get("explicit_plaintext") is True,
                 backup_mode=str(body.get("backup_mode") or "full"),
+                include_ai_config=body.get("include_ai_config") is True,
             )
         except Exception as exc:
             return self._maintenance_error(exc)
@@ -1983,6 +1989,102 @@ class D1HostApi:
         except Exception as exc:  # noqa: BLE001 - bounded host error
             return self._maintenance_error(exc)
 
+    # -- independent Nextcloud backup target --------------------------------
+    def nextcloud_get_config(self) -> dict:
+        host = self._maintenance_host
+        if host is None:
+            return {"available": False, "config": {"configured": False}}
+        try:
+            return host.nextcloud_config()
+        except Exception:  # noqa: BLE001 - status stays a value
+            return {"available": False, "config": {"configured": False}}
+
+    def save_nextcloud_config(self, payload: object = None) -> dict:
+        guard = self._maintenance_guard()
+        if guard is not None:
+            return guard
+        host = self._maintenance_host
+        if host is None:
+            return {
+                "error": {
+                    "code": "HOST_CORE_UNAVAILABLE",
+                    "message": "维护服务尚未就绪",
+                }
+            }
+        body = payload if isinstance(payload, dict) else {}
+        try:
+            return host.save_nextcloud_config(
+                url=body.get("url"),
+                username=body.get("username"),
+                password=body.get("password"),
+            )
+        except Exception as exc:  # noqa: BLE001 - bounded host error
+            return self._maintenance_error(exc)
+
+    def nextcloud_list_versions(self) -> dict:
+        guard = self._maintenance_guard()
+        if guard is not None:
+            return guard
+        host = self._maintenance_host
+        if host is None:
+            return {
+                "error": {
+                    "code": "HOST_CORE_UNAVAILABLE",
+                    "message": "维护服务尚未就绪",
+                }
+            }
+        try:
+            return host.nextcloud_list_versions()
+        except Exception as exc:  # noqa: BLE001 - bounded host error
+            return self._maintenance_error(exc)
+
+    def start_nextcloud_backup(self, payload: object = None) -> dict:
+        guard = self._maintenance_guard()
+        if guard is not None:
+            return guard
+        host = self._maintenance_host
+        if host is None:
+            return {
+                "error": {
+                    "code": "HOST_CORE_UNAVAILABLE",
+                    "message": "维护服务尚未就绪",
+                }
+            }
+        body = payload if isinstance(payload, dict) else {}
+        try:
+            return host.start_nextcloud_backup(
+                request_id=str(body.get("request_id") or ""),
+                password=body.get("password"),
+                explicit_plaintext=body.get("explicit_plaintext") is True,
+                backup_mode=str(body.get("backup_mode") or "full"),
+                include_ai_config=body.get("include_ai_config") is True,
+            )
+        except Exception as exc:  # noqa: BLE001 - bounded host error
+            return self._maintenance_error(exc)
+
+    def start_nextcloud_download(self, payload: object = None) -> dict:
+        """Stage one Nextcloud version for restore (synchronous start)."""
+        guard = self._maintenance_guard()
+        if guard is not None:
+            return guard
+        host = self._maintenance_host
+        if host is None:
+            return {
+                "error": {
+                    "code": "HOST_CORE_UNAVAILABLE",
+                    "message": "维护服务尚未就绪",
+                }
+            }
+        body = payload if isinstance(payload, dict) else {}
+        try:
+            return host.start_nextcloud_download(
+                request_id=str(body.get("request_id") or ""),
+                version_name=str(body.get("version_name") or ""),
+                endpoint_fingerprint=str(body.get("endpoint_fingerprint") or ""),
+            )
+        except Exception as exc:  # noqa: BLE001 - bounded host error
+            return self._maintenance_error(exc)
+
     def start_webdav_backup(self, payload: object = None) -> dict:
         guard = self._maintenance_guard()
         if guard is not None:
@@ -2002,6 +2104,7 @@ class D1HostApi:
                 password=body.get("password"),
                 explicit_plaintext=body.get("explicit_plaintext") is True,
                 backup_mode=str(body.get("backup_mode") or "full"),
+                include_ai_config=body.get("include_ai_config") is True,
             )
         except Exception as exc:  # noqa: BLE001 - bounded host error
             return self._maintenance_error(exc)

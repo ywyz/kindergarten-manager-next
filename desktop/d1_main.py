@@ -7811,6 +7811,7 @@ def _build_maintenance_host(args, runtime, lifecycle, bundle):
     # sits beside the credential root, away from the live data root.
     webdav_store = None
     webdav_work_root = None
+    nextcloud_store = None
     schedule_store = None
     schedule_secret_store = None
     incremental_module = None
@@ -7824,6 +7825,17 @@ def _build_maintenance_host(args, runtime, lifecycle, bundle):
         except Exception:  # noqa: BLE001 - WebDAV degrades to unavailable
             webdav_store = None
             webdav_work_root = None
+        # The Nextcloud target is a second, independent remote store under the
+        # same credential root and transport protections; its failure only
+        # closes the Nextcloud entry, never the generic WebDAV one.
+        try:
+            from webdav_credentials import NextcloudCredentialStore
+
+            nextcloud_store = NextcloudCredentialStore(credential_root)
+            if webdav_work_root is None:
+                webdav_work_root = Path(credential_root).parent / "webdav-work"
+        except Exception:  # noqa: BLE001 - Nextcloud degrades to unavailable
+            nextcloud_store = None
         # The automatic-backup schedule and its DPAPI-protected password live
         # beside (never inside) the WebDAV/credential files.  Each store is
         # independent: a failure keeps that one feature unavailable instead of
@@ -7859,6 +7871,7 @@ def _build_maintenance_host(args, runtime, lifecycle, bundle):
         schedule_store=schedule_store,
         schedule_secret_store=schedule_secret_store,
         incremental_module=incremental_module,
+        nextcloud_store=nextcloud_store,
     )
     # The scheduler thread belongs to this host and this runtime only.  A
     # disabled or unconfigured schedule starts nothing; an enabled one wakes

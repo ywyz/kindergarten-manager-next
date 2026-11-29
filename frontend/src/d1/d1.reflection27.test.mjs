@@ -226,6 +226,17 @@ function evaluateView(client) {
       if (spec === '../daily-other-draft') return loadTs(path.join(d1Dir, 'daily-other-draft.ts'))
       if (spec === '../daily-layout-draft') return loadTs(path.join(d1Dir, 'daily-layout-draft.ts'))
       if (spec === '../library') return loadTs(path.join(d1Dir, 'library.ts'))
+      if (spec === '../ai') return loadTs(path.join(d1Dir, 'ai.ts'))
+      if (spec === '../process-compare') return loadTs(path.join(d1Dir, 'process-compare.ts'))
+      if (spec === '../desktopPreferences') {
+        return {
+          desktopPreferences: {
+            state: { dailyShareChoice: 'enabled', firstRunGuideSeen: true },
+            ready: { value: true },
+            update: () => {},
+          },
+        }
+      }
       if (spec === '../../daily-plan-content') return contentHelpers
       if (spec === '../types' || spec === '../../types') return {}
       if (spec.endsWith('.vue')) return { default: {} }

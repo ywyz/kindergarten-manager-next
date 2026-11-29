@@ -777,6 +777,181 @@ class FeedbackEndToEndTests(LocalTestCase):
         self.assertEqual(item["request_id"], str(request_id))
         self.assertIsNone(item["diagnostics_events"])
 
+    def test_refresh_reconciles_a_result_unknown_intent_to_confirmed(self):
+        """Server committed but the HTTP response was lost.
+
+        The local intent is left ``result_unknown`` (the send failed with an
+        unknown outcome).  A later authenticated receipt read proves the server
+        holds the submission, so ``refresh`` must reconcile the local intent to
+        ``confirmed`` — never leave a committed submission marked unknown.
+        """
+        from sqlalchemy import select
+
+        from app.local import feedback_history
+        from app.local.models import LocalFeedbackHistory
+
+        # 1. Submit normally so the upstream genuinely committed the row.
+        request_id = uuid4()
+        status, receipt = self.submit_feedback(request_id=request_id, code=None)
+        self.assertEqual(status, 200, receipt)
+        # 2. Force the local intent into the lost-response state.
+        session = self.runtime.session()
+        try:
+            with session.begin():
+                feedback_history.mark_result_unknown(
+                    session, str(request_id), "FEEDBACK_NETWORK_UNAVAILABLE"
+                )
+            row = feedback_history.get_intent(session, str(request_id))
+        finally:
+            session.close()
+        self.assertEqual(row.delivery_state, "result_unknown")
+        receipt_token = row.receipt
+
+        # 3. An authenticated receipt read succeeds (server has it).
+        client = feedback_history.create_receipt_client(
+            ssl_context=_client_ssl_context(self.ca_path)
+        )
+        session = self.runtime.session()
+        try:
+            item = feedback_history.refresh_reply(
+                session, receipt_token, client=client
+            )
+        finally:
+            session.close()
+        self.assertEqual(item["delivery_state"], "confirmed")
+
+        # 4. The persisted row is now confirmed with the server submission id.
+        session = self.runtime.session()
+        try:
+            rows = session.scalars(select(LocalFeedbackHistory)).all()
+        finally:
+            session.close()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].delivery_state, "confirmed")
+        self.assertIsNone(rows[0].last_error)
+        self.assertEqual(rows[0].server_submission_id, receipt["submission_id"])
+
+    def test_lost_response_keeps_the_receipt_through_reopen_and_refresh(self):
+        """A lost response must not orphan the teacher's reply.
+
+        Simulates a crash after the upstream committed: the local pending
+        intent (receipt + frozen body) already exists, the local process never
+        saw the 200.  After a reopen, a retry with the *same* request id must
+        resend the same frozen body, the upstream replays the original
+        submission, and the local receipt still reads that submission's reply.
+        """
+        from sqlalchemy import select
+
+        from app.local import feedback_history
+        from app.local.models import LocalFeedbackHistory
+
+        request_id = uuid4()
+        content = "恢复后重试的反馈"
+        # 1. Reproduce the pre-crash state: a pending intent already on disk.
+        receipt_token = "LostResponseReceipt_0123456789abcdef"
+        body = {
+            "request_id": str(request_id),
+            "content": content,
+            "contact": None,
+            "app_version": APP_VERSION,
+            "receipt": receipt_token,
+        }
+        frozen = __import__("json").dumps(
+            body, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        )
+        session = self.runtime.session()
+        try:
+            with session.begin():
+                feedback_history.freeze_intent(
+                    session,
+                    request_id=str(request_id),
+                    receipt=receipt_token,
+                    frozen_body=frozen,
+                    content=content,
+                    contact=None,
+                    app_version=APP_VERSION,
+                    diagnostics_json="null",
+                )
+        finally:
+            session.close()
+
+        # 2. A retry after "reopen" reuses the same receipt and body and is
+        #    accepted by the service as the original submission.
+        status, receipt = self.submit_feedback(
+            request_id=request_id, code=None, content=content
+        )
+        self.assertEqual(status, 200, receipt)
+        self.assertEqual(receipt["request_id"], str(request_id))
+
+        # 3. The local row is still a single confirmed one holding the same
+        #    private receipt — a second receipt was never minted.
+        session = self.runtime.session()
+        try:
+            rows = session.scalars(select(LocalFeedbackHistory)).all()
+        finally:
+            session.close()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].receipt, receipt_token)
+        self.assertEqual(rows[0].delivery_state, "confirmed")
+        self.assertEqual(rows[0].frozen_body, frozen)
+
+        # 4. The administrator replies, and the teacher reads it back through
+        #    her stored private receipt.
+        self.admin.login()
+        _s, page, _c = self.admin.request(
+            "GET", "/api/collaboration/admin/feedback?limit=10"
+        )
+        submission_id = page["items"][0]["submission_id"]
+        reply_status, _reply, _c = self.admin.request(
+            "PUT",
+            f"/api/collaboration/admin/feedback/{submission_id}/reply",
+            {"reply": "已修复，请更新后重试。"},
+            csrf=True,
+        )
+        self.assertEqual(reply_status, 200)
+        client = feedback_history.create_receipt_client(
+            ssl_context=_client_ssl_context(self.ca_path)
+        )
+        session = self.runtime.session()
+        try:
+            item = feedback_history.refresh_reply(
+                session, receipt_token, client=client
+            )
+        finally:
+            session.close()
+        self.assertEqual(item["admin_reply"], "已修复，请更新后重试。")
+        self.assertEqual(item["status"], "new")
+
+    def test_changed_content_under_same_request_id_is_refused(self):
+        request_id = uuid4()
+        first_status, first = self.submit_feedback(
+            request_id=request_id, code=None, content="原始内容"
+        )
+        self.assertEqual(first_status, 200, first)
+        changed_status, changed = self.submit_feedback(
+            request_id=request_id, code=None, content="被改动的内容"
+        )
+        self.assertEqual(changed_status, 409)
+        self.assertEqual(
+            changed["error"]["code"], "FEEDBACK_REQUEST_CONFLICT"
+        )
+        self.admin.login()
+        _s, page, _c = self.admin.request(
+            "GET", "/api/collaboration/admin/feedback"
+        )
+        self.assertEqual(page["total"], 1)
+        self.assertEqual(page["items"][0]["content"], "原始内容")
+
+    def test_feedback_works_without_collaboration_session(self):
+        # No collaboration connect calls at all: the anonymous entry works.
+        status, receipt = self.submit_feedback(code=None)
+        self.assertEqual(status, 200, receipt)
+        self.admin.login()
+        _s, page, _c = self.admin.request(
+            "GET", "/api/collaboration/admin/feedback"
+        )
+        self.assertEqual(page["total"], 1)
+
     def test_invalid_diagnostics_are_rejected_by_the_local_entry(self):
         cases = [
             [{"event_type": "guess", "time": "2026-11-24T08:30:12Z",

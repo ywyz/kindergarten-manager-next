@@ -27,20 +27,37 @@ import {
 } from '../workbench-calendar'
 import { createTodoApi, type LocalTodo, type TodoStore } from '../todos'
 
+interface SelectedPlanStatus {
+  date: string
+  loading: boolean
+  exists: boolean
+  planId?: string
+  version?: number
+  error: string
+  eligible?: boolean
+  reason?: string
+  eligibilityError?: string
+}
 const props = withDefaults(defineProps<{
   profileId: string
   disabled?: boolean
   /** Optional fixed China date for deterministic source UI checks. */
   today?: string
   store?: TodoStore | null
+  selectedPlanStatus?: SelectedPlanStatus | null
 }>(), {
   disabled: false,
   today: '',
   store: null,
+  selectedPlanStatus: null,
 })
 
 const emit = defineEmits<{
   (e: 'open-todos'): void
+  (e: 'selected-date', date: string): void
+  (e: 'date-dialog-open', date: string): void
+  (e: 'open-plan'): void
+  (e: 'refresh-plan'): void
 }>()
 
 const currentToday = ref(chinaTodayIso())
@@ -82,6 +99,8 @@ function selectDay(value: string | null): void {
   if (!value || !parseIsoDate(value)) return
   selectedDate.value = value
   dayDialogOpen.value = true
+  emit('selected-date', value)
+  emit('date-dialog-open', value)
 }
 
 function validMonth(value: string): boolean {
@@ -97,6 +116,7 @@ function setMonth(value: string): void {
     selectedDate.value = value === todayIso.value.slice(0, 7)
       ? todayIso.value
       : `${value}-01`
+    emit('selected-date', selectedDate.value)
   }
 }
 
@@ -114,6 +134,7 @@ function goToday(now: Date = new Date()): void {
   const target = todayIso.value
   month.value = target.slice(0, 7)
   selectedDate.value = target
+  emit('selected-date', target)
 }
 
 watch(() => props.today, (value) => {
@@ -330,6 +351,26 @@ function openTodos(): void {
   emit('open-todos')
 }
 
+function selectedPlanText(): string {
+  const status = props.selectedPlanStatus
+  if (!status || status.loading) return '正在读取日计划状态…'
+  if (status.error) return `读取失败：${status.error}`
+  if (status.exists) {
+    return `已有日计划${status.version ? `（内容 v${status.version}）` : ''}`
+  }
+  if (status.eligible === false) {
+    return `该日期不能创建日计划：${status.reason || '非上课日'}`
+  }
+  return '尚未创建日计划'
+}
+
+function selectedPlanActionDisabled(): boolean {
+  const status = props.selectedPlanStatus
+  if (props.disabled || !status || status.loading || status.error) return true
+  if (status.exists) return false
+  return status.eligible === false || !!status.eligibilityError
+}
+
 watch(() => props.profileId, (value, previous) => {
   if (value === previous) return
   allTodos.value = []
@@ -525,6 +566,37 @@ defineExpose({
         <p>节气：{{ selectedTermLabel }}</p>
         <p>节日：{{ selectedDetails.festivals.join('、') || '无' }}</p>
         <p>年度安排：{{ selectedDetails.annual.label }}</p>
+      </div>
+      <div class="home-dialog-plan" data-d1="home-day-plan">
+        <h4>日计划</h4>
+        <p data-d1="home-day-plan-status">{{ selectedPlanText() }}</p>
+        <el-alert
+          v-if="props.selectedPlanStatus?.eligibilityError"
+          type="warning"
+          :closable="false"
+          :title="`上课状态读取失败：${props.selectedPlanStatus.eligibilityError}`"
+          data-d1="home-day-plan-eligibility-error"
+        />
+        <div class="home-dialog-plan-actions">
+          <el-button
+            type="primary"
+            size="small"
+            :disabled="selectedPlanActionDisabled()"
+            data-d1="home-day-plan-open"
+            @click="emit('open-plan')"
+          >
+            {{ props.selectedPlanStatus?.exists ? '打开日计划' : '创建日计划' }}
+          </el-button>
+          <el-button
+            v-if="props.selectedPlanStatus?.error || props.selectedPlanStatus?.eligibilityError"
+            size="small"
+            :disabled="props.disabled"
+            data-d1="home-day-plan-refresh"
+            @click="emit('refresh-plan')"
+          >
+            重新读取
+          </el-button>
+        </div>
       </div>
       <div class="home-dialog-todos" data-d1="home-dialog-todos">
         <h4>该日待办</h4>
@@ -858,6 +930,10 @@ defineExpose({
   white-space: nowrap;
 }
 .home-dialog-detail p { margin: 4px 0; }
+.home-dialog-plan { margin-top: 14px; border-top: 1px solid var(--kgm-border); padding-top: 10px; }
+.home-dialog-plan h4 { margin: 0 0 6px; }
+.home-dialog-plan p { margin: 0 0 8px; }
+.home-dialog-plan-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .home-dialog-todos { margin-top: 14px; }
 .home-dialog-todos h4 { margin: 0 0 8px; }
 .home-dialog-todo { display: flex; align-items: center; gap: 8px; margin: 6px 0; }

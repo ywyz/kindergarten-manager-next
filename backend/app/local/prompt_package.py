@@ -32,6 +32,8 @@ import base64
 import binascii
 import hashlib
 import json
+import sys
+from urllib.parse import urlsplit
 import re
 from dataclasses import dataclass
 from datetime import datetime
@@ -67,6 +69,19 @@ PACKAGED_PUBLIC_KEY_B64 = ""
 PACKAGED_CLIENT_VERSION = "0.1.0"
 PACKAGED_CHANNEL = ""
 PACKAGE_CHANNELS = ("preview", "stable")
+
+# Approved ordinary-release trust anchor.
+#
+# These constants are compiled into the executable (PyInstaller freezes this
+# module into the PYZ), so they are the authority a frozen package uses.  The
+# shipped ``_internal/prompt_trust.json`` is only allowed to *restate* them
+# bit-for-bit: a file naming any other origin/key/channel is rejected and never
+# falls back to its own values.  Only the public verification key appears here —
+# no signing key is present in the application at any point.
+RELEASE_SOURCE_URL = "https://manager-next.ywyz.tech"
+RELEASE_KEY_ID = "kgm-it-prompt-20261108"
+RELEASE_PUBLIC_KEY_B64 = "GOOfY/r1qhE8nxlkEq0OWKuTqyLMiuOSEloTFIAm59U="
+RELEASE_CHANNEL = "stable"
 
 # First-release package allowlist.  It is deliberately narrower than every
 # registered task: reflection, listening group notes, listening goal suggestion
@@ -184,7 +199,29 @@ class PackageTrust:
 
 
 def packaged_trust() -> PackageTrust:
-    """Return the build's fixed trust configuration (unconfigured in source)."""
+    """Return the build's fixed trust configuration.
+
+    Resolution order:
+
+    1. The approved ordinary-release anchor above (``RELEASE_*``) is compiled
+       into the executable and is the authority.  A frozen package that carries
+       ``_internal/prompt_trust.json`` may only *restate* it bit-for-bit; a
+       replaced file naming any other origin/key/channel is refused and never
+       used.  Missing file is fine — the anchor alone configures trust.
+    2. A source checkout (no anchor compiled in) falls back to the
+       ``PACKAGED_*`` constants, which an explicit integration hook may set.
+       The hook is a build-time runtime hook and is never present in an ordinary
+       signed package.
+    """
+    frozen = _packaged_trust_file()
+    if frozen is not None:
+        return frozen
+    if getattr(sys, "frozen", False):
+        anchor = _release_anchor()
+        if anchor is not None:
+            return anchor
+    # A source checkout has no remote trust: the anchor only applies to a
+    # frozen package, so a developer build never reads the production source.
     keys: dict[str, bytes] = {}
     if PACKAGED_KEY_ID and PACKAGED_PUBLIC_KEY_B64:
         try:
@@ -200,18 +237,129 @@ def packaged_trust() -> PackageTrust:
     if PACKAGED_CHANNEL and PACKAGED_CHANNEL not in PACKAGE_CHANNELS:
         # A release build that names an unknown channel must fail closed
         # instead of silently reading the channel root as a direct package.
-        return PackageTrust(
-            source_url=None,
-            keys={},
-            client_version=PACKAGED_CLIENT_VERSION,
-            channel=None,
-        )
+        return _unconfigured_trust()
     channel = PACKAGED_CHANNEL or None
     return PackageTrust(
         source_url=source,
         keys=keys,
         client_version=PACKAGED_CLIENT_VERSION,
         channel=channel,
+    )
+
+
+PROMPT_TRUST_FILE_NAME = "prompt_trust.json"
+
+
+def _release_anchor() -> PackageTrust | None:
+    """Trust from the compiled-in approved tuple, or None when not a release.
+
+    Returns None only for a source checkout where the anchor is absent.  A
+    malformed anchor constant is *unconfigured* trust (fail closed), never a
+    silent fallthrough to any file-supplied value.
+    """
+    if not (RELEASE_SOURCE_URL or RELEASE_KEY_ID or RELEASE_PUBLIC_KEY_B64 or RELEASE_CHANNEL):
+        return None
+    if not all((RELEASE_SOURCE_URL, RELEASE_KEY_ID, RELEASE_PUBLIC_KEY_B64)):
+        return _unconfigured_trust()
+    normalized = _normalize_source_url(RELEASE_SOURCE_URL)
+    if normalized is None:
+        return _unconfigured_trust()
+    if RELEASE_CHANNEL not in PACKAGE_CHANNELS:
+        return _unconfigured_trust()
+    try:
+        key = _decode_key(RELEASE_PUBLIC_KEY_B64)
+    except PromptPackageError:
+        return _unconfigured_trust()
+    return PackageTrust(
+        source_url=normalized,
+        keys={RELEASE_KEY_ID: key},
+        client_version=PACKAGED_CLIENT_VERSION,
+        channel=RELEASE_CHANNEL,
+    )
+
+
+def _normalize_source_url(value: str) -> str | None:
+    """Return the plain HTTPS origin, or None when it is not a bare origin."""
+    if len(value) > MAX_SOURCE_URL_CHARS:
+        return None
+    normalized = value.strip()
+    try:
+        parsed = urlsplit(normalized)
+    except ValueError:
+        return None
+    if (
+        parsed.scheme.lower() != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or parsed.path not in ("", "/")
+    ):
+        return None
+    return normalized
+
+
+def _packaged_trust_file() -> PackageTrust | None:
+    """Read the shipped declaration file and verify it against the anchor.
+
+    Returns:
+    * None — no frozen package, or the frozen package ships no file.  The
+      compiled anchor (or the source constants) decides trust.
+    * a ``PackageTrust`` — for a valid package whose file *matches* the compiled
+      anchor bit-for-bit.
+    * an **unconfigured** trust — for a missing anchor, a malformed file, or a
+      file that disagrees with the anchor in any field.  A replaced file must
+      never grant trust for its own origin/key.
+    """
+    import sys
+    from pathlib import Path
+
+    anchor = _release_anchor()
+    if anchor is None:
+        # No compiled anchor: a frozen package cannot take a trust declaration
+        # from an editable data file.
+        return _unconfigured_trust() if getattr(sys, "frozen", False) else None
+    if not getattr(sys, "frozen", False):
+        return None
+    meipass = getattr(sys, "_MEIPASS", None)
+    if not isinstance(meipass, str) or not meipass:
+        # Frozen but without a resolvable bundle root: trust the anchor alone.
+        return anchor
+    path = Path(meipass) / PROMPT_TRUST_FILE_NAME
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return anchor
+    except (OSError, ValueError, TypeError):
+        return _unconfigured_trust()
+    try:
+        payload = json.loads(raw)
+    except (TypeError, ValueError):
+        return _unconfigured_trust()
+    expected = {"source_url", "key_id", "public_key_b64", "channel", "client_version"}
+    if not isinstance(payload, dict) or set(payload) != expected:
+        return _unconfigured_trust()
+    # Bit-for-bit equality against the compiled anchor.  Any deviation — a
+    # different origin, key id, key bytes or channel — refuses the package
+    # rather than trusting the file.
+    if (
+        payload.get("source_url") != RELEASE_SOURCE_URL
+        or payload.get("key_id") != RELEASE_KEY_ID
+        or payload.get("public_key_b64") != RELEASE_PUBLIC_KEY_B64
+        or payload.get("channel") != RELEASE_CHANNEL
+        or payload.get("client_version") != PACKAGED_CLIENT_VERSION
+    ):
+        return _unconfigured_trust()
+    return anchor
+
+
+def _unconfigured_trust() -> PackageTrust:
+    return PackageTrust(
+        source_url=None,
+        keys={},
+        client_version=PACKAGED_CLIENT_VERSION,
+        channel=None,
     )
 
 

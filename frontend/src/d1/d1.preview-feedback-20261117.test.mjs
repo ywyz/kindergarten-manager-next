@@ -57,7 +57,7 @@ for (const key of ['morning_games', 'morning_talk', 'post_group_games', 'afterno
     `${key} keeps its existing targeted AI workflow behind 修改指定内容`,
   )
 }
-assert.match(editor, /function submitModifyRequest\(\): void \{[\s\S]{0,1200}triggerOtherSection\?\.\(meta\.key, instruction\)/)
+assert.match(editor, /function submitModifyRequest\(\): void \{[\s\S]{0,3000}triggerOtherSection\?\.\(meta\.key, instruction\)/)
 assert.doesNotMatch(editor, /data-d1="section-ai-(morning_games|morning_talk|post_group_games|afternoon_outdoor)"/, 'no per-section AI buttons repeat inside the reading document')
 assert.match(editor, /data-d1="modify-dialog"/)
 assert.match(editor, /data-d1="modify-edit"/)

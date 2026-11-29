@@ -518,6 +518,11 @@ REQUIRED_FREEZE_PATHS = (
     "backend/migrations_local/versions/20261107_0010_local_listening_ai.py",
     "backend/migrations_local/versions/20261122_0022_local_record_history.py",
     "backend/migrations_local/versions/20261126_0023_local_todo_nextcloud_sync.py",
+    "backend/migrations_local/versions/20261129_0024_local_daily_activity_sources.py",
+    "backend/migrations_local/versions/20261129_0025_local_feedback_history.py",
+    "backend/migrations_local/versions/20261129_0026_local_desktop_preferences.py",
+    # Release prompt trust anchor + declarative file support.
+    "backend/app/local/ai_portable_backup.py",
     "backend/app/local/todo_sync_api.py",
     "backend/app/local/todo_sync_models.py",
     "backend/app/local/todo_sync_service.py",

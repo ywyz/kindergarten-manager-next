@@ -1058,6 +1058,9 @@ async function continueAfterSplit(
       expected_content_version: input.contentVersion,
       target_grade: input.targetGrade,
       source_candidate_id: input.sourceCandidateId,
+      ...(input.revisionInstruction?.trim()
+        ? { revision_instruction: input.revisionInstruction.trim() }
+        : {}),
     })
   } finally {
     creating.value = { ...creating.value, [taskType]: false }

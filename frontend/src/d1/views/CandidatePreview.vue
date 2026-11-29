@@ -208,14 +208,19 @@ const outputLabel = computed(() =>
 const previewLines = computed(() => (preview.value ? comparePreview(preview.value) : []))
 /** #21: align the whole process text into per-step before/after rows. */
 const adaptProcessRows = computed<ProcessCompareRow[]>(() => {
-  if (taskType.value !== 'daily_process_adapt' || !preview.value) return []
-  const before = (preview.value.before as Record<string, unknown>).process
-  const after = (preview.value.after as Record<string, unknown>).process
-  if (typeof before !== 'string' && typeof after !== 'string') return []
-  return alignProcess(
-    typeof before === 'string' ? before : '',
-    typeof after === 'string' ? after : '',
-  )
+  if (taskType.value !== 'daily_process_adapt') return []
+  const previewBefore = preview.value
+    ? (preview.value.before as Record<string, unknown>).process
+    : undefined
+  const previewAfter = preview.value
+    ? (preview.value.after as Record<string, unknown>).process
+    : undefined
+  const before = typeof previewBefore === 'string'
+    ? previewBefore
+    : sourceExcerpt.value?.value ?? ''
+  const after = adaptForm.value || (typeof previewAfter === 'string' ? previewAfter : '')
+  if (!before && !after) return []
+  return alignProcess(before, after)
 })
 /** Split review compares the generated original process with the one adapt
  * result/teacher edit that will be adopted, without a separate preview click. */
@@ -1465,7 +1470,7 @@ onBeforeUnmount(() => {
       <el-alert v-if="resultText" type="success" :closable="false" class="section" data-d1="candidate-adopted" :title="resultText" />
 
       <div
-        v-if="preview && adaptProcessRows.length"
+        v-if="adaptProcessRows.length"
         class="preview-block"
         data-d1="process-compare"
       >
@@ -1488,7 +1493,7 @@ onBeforeUnmount(() => {
             <div><span class="muted">采用后</span><pre class="block">{{ row.after ?? '（空）' }}</pre></div>
           </div>
         </div>
-        <p v-if="preview.warnings.length" class="warn">{{ preview.warnings.join('；') }}</p>
+        <p v-if="preview?.warnings.length" class="warn">{{ preview.warnings.join('；') }}</p>
       </div>
 
       <div

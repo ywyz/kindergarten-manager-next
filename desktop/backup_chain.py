@@ -60,8 +60,10 @@ SCHEDULE_FILE_NAME = "backup-schedule.json"
 STORE_DIR_NAME = "backup-schedule-store"
 MAX_SCHEDULE_BYTES = 64 * 1024
 
+DEFAULT_INTERVAL_HOURS = 24
 DEFAULT_INTERVAL_DAYS = 1
 DEFAULT_FULL_INTERVAL_DAYS = 7
+MAX_INTERVAL_HOURS = 8760
 MAX_INTERVAL_DAYS = 90
 MAX_FULL_INTERVAL_DAYS = 365
 
@@ -289,12 +291,12 @@ def _parse_utc_text(value: object) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
-@dataclass
+@dataclass(init=False)
 class BackupSchedule:
     """The teacher's persistent automatic-backup choice."""
 
     enabled: bool = False
-    destination: str = "local"  # "local" | "webdav"
+    destination: str = "local"  # "local" | "webdav" | "nextcloud"
     folder_display: str = ""
     folder_key: str = ""
     # Absolute local folder path.  Host-private: it is persisted so the
@@ -302,7 +304,11 @@ class BackupSchedule:
     # the page receives (that carries ``folder_display`` only).
     folder_path: str = ""
     local_time: str = "18:00"
-    interval_days: int = DEFAULT_INTERVAL_DAYS
+    # The interval is counted in whole hours (teacher decision 2026-11-29).
+    # A schedule record written by an earlier build only carries
+    # ``interval_days``; it is migrated to ``interval_days * 24`` on read.  The
+    # legacy ``interval_days`` name stays as a read/write compatibility view.
+    interval_hours: int = DEFAULT_INTERVAL_HOURS
     encrypted: bool = True
     last_success_at: str | None = None
     last_success_name: str | None = None
@@ -310,6 +316,17 @@ class BackupSchedule:
     # When the newest full baseline of this series was written.  A manual full
     # point on the same destination becomes the next incremental's baseline.
     last_full_at: str | None = None
+    # Opaque, non-secret identity of the current encryption policy.  It changes
+    # whenever the teacher switches plaintext <-> encrypted or saves a new
+    # scheduled password.  ``last_success_policy`` records the policy that the
+    # last successful point was written under; a mismatch means the next run
+    # cannot legitimately open that predecessor (a plaintext run cannot decrypt
+    # an encrypted package, and a new password cannot open one sealed with the
+    # old one), so the timer rebases with a fresh FULL point and keeps every
+    # earlier point untouched.  It is a random token, never derived from the
+    # password, so it can never leak key material.
+    policy_generation: str = ""
+    last_success_policy: str | None = None
     last_attempt_at: str | None = None
     # Consecutive failed automatic attempts and the earliest time the timer may
     # try again.  A failure therefore backs off instead of being retried on
@@ -333,7 +350,9 @@ class BackupSchedule:
             "enabled": bool(self.enabled),
             "destination": self.destination,
             "local_time": self.local_time,
-            "interval_days": int(self.interval_days),
+            "interval_hours": int(self.interval_hours),
+            # Legacy mirror for an older reader; the hour value is authoritative.
+            "interval_days": int(self.interval_hours) // 24 or 1,
             "folder_display": self.folder_display,
             "encrypted": bool(self.encrypted),
             "last_success": self.last_success_at,
@@ -349,12 +368,15 @@ class BackupSchedule:
             "folder_key": self.folder_key,
             "folder_path": self.folder_path,
             "local_time": self.local_time,
-            "interval_days": int(self.interval_days),
+            "interval_hours": int(self.interval_hours),
+            "interval_days": int(self.interval_hours) // 24 or 1,
             "encrypted": bool(self.encrypted),
             "last_success_at": self.last_success_at,
             "last_success_name": self.last_success_name,
             "last_success_destination": self.last_success_destination,
             "last_full_at": self.last_full_at,
+            "policy_generation": self.policy_generation,
+            "last_success_policy": self.last_success_policy,
             "last_attempt_at": self.last_attempt_at,
             "failure_count": int(self.failure_count),
             "retry_after_at": self.retry_after_at,
@@ -370,7 +392,7 @@ class BackupSchedule:
                 "BACKUP_SCHEDULE_INVALID", "备份计划记录版本不支持"
             )
         destination = data.get("destination")
-        if destination not in ("local", "webdav"):
+        if destination not in ("local", "webdav", "nextcloud"):
             destination = "local"
         schedule = cls()
         schedule.enabled = data.get("enabled") is True
@@ -383,12 +405,24 @@ class BackupSchedule:
             if candidate.is_absolute():
                 schedule.folder_path = str(candidate)
         schedule.local_time = _parse_local_time(data.get("local_time") or "18:00")
-        schedule.interval_days = _clamp_int(
-            data.get("interval_days"),
-            low=1,
-            high=MAX_INTERVAL_DAYS,
-            default=DEFAULT_INTERVAL_DAYS,
-        )
+        # Hours are the current unit.  A record from an earlier build only has
+        # ``interval_days``; migrate it (days × 24) exactly once.  The legacy
+        # day field is derived from hours for backward compatibility.
+        hours_raw = data.get("interval_hours")
+        if isinstance(hours_raw, int) and not isinstance(hours_raw, bool):
+            schedule.interval_hours = max(
+                1, min(MAX_INTERVAL_HOURS, int(hours_raw))
+            )
+        else:
+            migrated_days = _clamp_int(
+                data.get("interval_days"),
+                low=1,
+                high=MAX_INTERVAL_DAYS,
+                default=DEFAULT_INTERVAL_DAYS,
+            )
+            schedule.interval_hours = max(
+                1, min(MAX_INTERVAL_HOURS, migrated_days * 24)
+            )
         schedule.full_interval_days = _clamp_int(
             data.get("full_interval_days"),
             low=1,
@@ -416,6 +450,12 @@ class BackupSchedule:
             if isinstance(data.get("last_full_at"), str)
             else None
         )
+        schedule.policy_generation = str(data.get("policy_generation") or "")[:64]
+        schedule.last_success_policy = (
+            str(data["last_success_policy"])
+            if isinstance(data.get("last_success_policy"), str)
+            else None
+        )
         schedule.last_attempt_at = (
             str(data["last_attempt_at"])
             if isinstance(data.get("last_attempt_at"), str)
@@ -438,27 +478,115 @@ class BackupSchedule:
         return schedule
 
     # -- decisions -------------------------------------------------------
+    def __init__(
+        self,
+        *,
+        enabled: bool = False,
+        destination: str = "local",
+        folder_display: str = "",
+        folder_key: str = "",
+        folder_path: str = "",
+        local_time: str = "18:00",
+        interval_hours: int | None = None,
+        interval_days: int | None = None,
+        encrypted: bool = True,
+        last_success_at: str | None = None,
+        last_success_name: str | None = None,
+        last_success_destination: str | None = None,
+        last_full_at: str | None = None,
+        policy_generation: str = "",
+        last_success_policy: str | None = None,
+        last_attempt_at: str | None = None,
+        failure_count: int = 0,
+        retry_after_at: str | None = None,
+        last_error: str | None = None,
+        revision: int = 0,
+    ) -> None:
+        """Create a schedule; ``interval_days`` is a legacy alias for hours×24.
+
+        The authoritative unit is whole hours.  A caller (or an older test)
+        that passes ``interval_days`` gets ``interval_days * 24`` hours; when
+        ``interval_hours`` is also given, the hour value wins.
+        """
+        self.enabled = bool(enabled)
+        self.destination = destination
+        self.folder_display = folder_display
+        self.folder_key = folder_key
+        self.folder_path = folder_path
+        self.local_time = local_time
+        if isinstance(interval_hours, int) and not isinstance(
+            interval_hours, bool
+        ) and interval_hours > 0:
+            self.interval_hours = max(
+                1, min(MAX_INTERVAL_HOURS, int(interval_hours))
+            )
+        elif isinstance(interval_days, int) and not isinstance(
+            interval_days, bool
+        ):
+            self.interval_hours = max(
+                1, min(MAX_INTERVAL_HOURS, max(1, int(interval_days)) * 24)
+            )
+        else:
+            self.interval_hours = DEFAULT_INTERVAL_HOURS
+        self.encrypted = bool(encrypted)
+        self.last_success_at = last_success_at
+        self.last_success_name = last_success_name
+        self.last_success_destination = last_success_destination
+        self.last_full_at = last_full_at
+        self.policy_generation = policy_generation
+        self.last_success_policy = last_success_policy
+        self.last_attempt_at = last_attempt_at
+        self.failure_count = failure_count
+        self.retry_after_at = retry_after_at
+        self.last_error = last_error
+        self.revision = revision
+        self._lock = threading.RLock()
+
+    @property
+    def interval_days(self) -> int:
+        """Legacy view derived from hours (an older reader still understands it)."""
+        return max(1, int(self.interval_hours) // 24 or 1)
+
+    @interval_days.setter
+    def interval_days(self, value: int) -> None:
+        """Compatibility: assigning days sets hours (days × 24)."""
+        try:
+            days = int(value)
+        except (TypeError, ValueError):
+            return
+        self.interval_hours = max(
+            1, min(MAX_INTERVAL_HOURS, max(1, days) * 24)
+        )
+
     def _local_time(self) -> time:
         hour, minute = (int(part) for part in self.local_time.split(":"))
         return time(hour=hour, minute=minute)
 
     def next_due_at(self, *, now: datetime | None = None) -> datetime | None:
-        """The next configured slot after the last success (local calendar).
+        """The next configured slot after the last success.
 
-        The interval is counted in *local calendar days* from the local date
-        of the last successful point, always at the teacher's local time.  A
-        three-day interval after a successful run on the 10th at 14:00 is
-        therefore due on the 13th at 14:00, never on the 11th.
+        The interval is a whole number of hours.  Two anchors are preserved:
+
+        * a sub-day interval (e.g. 2h, 6h) is counted exactly from the last
+          successful point, so a success at 14:00 with 6h is next due at 20:00;
+        * a whole-day interval (24h, 48h, ...) stays anchored to the teacher's
+          ``local_time`` on the local calendar date ``days`` later, so a 24h
+          plan set for 02:00 still runs at 02:00 every day instead of drifting
+          with the clock time of the previous run.  A legacy ``interval_days``
+          record migrates to whole days and keeps its old calendar behaviour.
         """
         last = _parse_utc_text(self.last_success_at)
         if last is None or not self.enabled:
             return None
-        last_local = last.astimezone()
-        due_date = last_local.date() + timedelta(days=max(1, int(self.interval_days)))
-        due_local = datetime.combine(
-            due_date, self._local_time(), tzinfo=last_local.tzinfo
-        )
-        return due_local.astimezone(timezone.utc)
+        hours = max(1, int(self.interval_hours))
+        if hours % 24 == 0:
+            last_local = last.astimezone()
+            due_date = last_local.date() + timedelta(days=hours // 24)
+            due_local = datetime.combine(
+                due_date, self._local_time(), tzinfo=last_local.tzinfo
+            )
+            return due_local.astimezone(timezone.utc)
+        return last + timedelta(hours=hours)
 
     def plan_next(
         self, *, now: datetime | None = None
@@ -485,10 +613,18 @@ class BackupSchedule:
         due = self.next_due_at(now=moment)
         if due is None or moment < due:
             return None
+        # An encryption-policy change (encrypted <-> plaintext, or a new
+        # scheduled password) makes the last point unusable as an incremental
+        # parent.  Rebase with a fresh FULL point instead of failing to open
+        # the old predecessor; every earlier point is preserved.
+        if not self.incremental_compatible():
+            return {"mode": "full", "reason": "policy_rebase"}
         overdue = moment - due
+        # "Catch-up" means at least one whole interval was missed: more than
+        # one pending slot merged into this single run.
         reason = (
             "catch_up"
-            if overdue >= timedelta(days=max(1, int(self.interval_days)))
+            if overdue >= timedelta(hours=max(1, int(self.interval_hours)))
             else "due"
         )
         return {"mode": "incremental", "reason": reason}
@@ -506,11 +642,25 @@ class BackupSchedule:
             self.last_success_at = moment_text
             self.last_success_name = safe_package_name(name)
             self.last_success_destination = destination
+            self.last_success_policy = self.policy_generation or None
             if full or self.last_full_at is None:
                 self.last_full_at = moment_text
             self.last_error = None
             self.failure_count = 0
             self.retry_after_at = None
+
+    def incremental_compatible(self) -> bool:
+        """True only when the next incremental can open the last success.
+
+        A point written under a different encryption policy — a plaintext
+        switch over an encrypted predecessor, or a new password over one
+        sealed with the old key — cannot be used as an incremental parent.
+        The timer then rebases with a fresh FULL point; earlier points are
+        never touched.
+        """
+        if self.last_success_at is None:
+            return False
+        return (self.last_success_policy or "") == (self.policy_generation or "")
 
     def record_failure(
         self,

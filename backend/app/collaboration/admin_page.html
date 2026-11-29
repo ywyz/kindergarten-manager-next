@@ -2012,6 +2012,73 @@
         feedbackNotice.textContent = notice || "";
       }
 
+      /**
+       * The teacher-facing reply is edited independently from the processing
+       * status: a reply never marks the item resolved and marking resolved
+       * never writes a reply.  Existing replies render as text only.
+       */
+      function renderReplyBlock(item) {
+        var block = document.createElement("div");
+        block.setAttribute("data-d1", "feedback-reply-" + item.submission_id);
+        var label = document.createElement("label");
+        label.textContent = "给教师的答复（可选，最多 4000 字）";
+        label.htmlFor = "feedback-reply-text-" + item.submission_id;
+        var lastReply = document.createElement("p");
+        lastReply.className = "muted";
+        lastReply.textContent = item.admin_reply
+          ? "当前答复：已填写（" + (item.replied_at || "") + "）"
+          : "当前答复：未填写";
+        var textarea = document.createElement("textarea");
+        textarea.id = "feedback-reply-text-" + item.submission_id;
+        textarea.rows = 3;
+        textarea.maxLength = 4000;
+        textarea.placeholder = "写入教师可见的答复；留空并保存可清除答复";
+        textarea.value = item.admin_reply || "";
+        var save = document.createElement("button");
+        save.type = "button";
+        save.className = "secondary";
+        save.textContent = "保存答复";
+        save.addEventListener("click", function () {
+          void saveFeedbackReply(item, textarea, save);
+        });
+        block.appendChild(label);
+        block.appendChild(lastReply);
+        block.appendChild(textarea);
+        block.appendChild(save);
+        return block;
+      }
+
+      async function saveFeedbackReply(item, textarea, button) {
+        setFeedbackMessages("", "");
+        var reply = typeof textarea.value === "string" ? textarea.value.trim() : "";
+        if (reply.length > 4000) {
+          setFeedbackMessages("答复最多 4000 个字符，未保存。", "");
+          return;
+        }
+        button.disabled = true;
+        try {
+          await request(
+            "/api/collaboration/admin/feedback/" +
+              encodeURIComponent(item.submission_id) + "/reply",
+            { method: "PUT", body: { reply: reply } }
+          );
+          // The commit and the refresh are reported separately: the reply IS
+          // saved even if the list refresh afterwards fails.
+          var refreshed = await loadFeedback(true);
+          setFeedbackMessages(
+            "",
+            refreshed
+              ? "答复已保存（处理状态未改变），列表已刷新。"
+              : "答复已保存；列表刷新失败，请手动刷新查看。"
+          );
+        } catch (err) {
+          if (err && err.status === 401) showLogin();
+          setFeedbackMessages(errorText(err), "");
+        } finally {
+          button.disabled = false;
+        }
+      }
+
       function renderFeedback(data) {
         var items = Array.isArray(data.items) ? data.items : [];
         state.feedbackTotal = typeof data.total === "number"
@@ -2066,6 +2133,7 @@
           row.appendChild(content);
           row.appendChild(diagnostics);
           row.appendChild(controls);
+          row.appendChild(renderReplyBlock(item));
           feedbackList.appendChild(row);
         });
         var shownFrom = state.feedbackOffset + 1;

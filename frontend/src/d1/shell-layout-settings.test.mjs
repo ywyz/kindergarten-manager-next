@@ -245,13 +245,14 @@ async function testSettingsPageButtonsAndRailStayWired() {
     'settings-page-nav', 'settings-page-identity', 'settings-page-terms',
     'settings-page-ai', 'settings-page-games', 'settings-page-backup',
     'settings-page-about', 'settings-page-rail', 'kgm-page-layout',
-    'kgm-page-main', 'kgm-primary-action', 'settings-backup-table',
+    'kgm-page-main', 'kgm-primary-action', 'settings-backup-embedded',
     'settings-update-table',
   ]) {
     assert.ok(settingsCode.includes(marker), `Settings template keeps ${marker}`)
   }
   assert.equal(settingsCode.includes('fake-save-all'), false)
   const settingsSource = fs.readFileSync(path.join(d1Dir, 'views/SettingsView.vue'), 'utf8')
+  assert.match(settingsSource, /<slot name="backup-panel"/)
   assert.match(settingsSource, /v-show="activeSettingsPage === 'ai'"/)
   assert.match(settingsSource, /v-show="activeSettingsPage === 'games'"/)
   const setupCode = compileSfcTemplate('views/SetupView.vue')

@@ -240,6 +240,7 @@ class MaintenanceHost:
         schedule_store: Any = None,
         schedule_secret_store: Any = None,
         incremental_module: Any = None,
+        nextcloud_store: Any = None,
     ):
         self.backup_service = backup_service
         self.restore_core = restore_core
@@ -259,6 +260,10 @@ class MaintenanceHost:
         self.schedule_store = schedule_store
         self.schedule_secret_store = schedule_secret_store
         self.incremental_module = incremental_module
+        # Independent Nextcloud target: its own endpoint + credentials under the
+        # same WebDAV transport/protection, so it never shares the generic
+        # target's store.  Optional; absent keeps the Nextcloud entry closed.
+        self.nextcloud_store = nextcloud_store
         self._managed_selections: dict[str, Any] = {}
         self._managed_consumed: set[str] = set()
         # Read-only remote origin of a WebDAV-staged selection.  Kept apart
@@ -370,6 +375,90 @@ class MaintenanceHost:
         if self.webdav_store is None or self.webdav_work_root is None:
             raise MaintenanceHostError("WEBDAV_UNAVAILABLE", "本机未启用 WebDAV 备份")
 
+    def _require_nextcloud(self) -> None:
+        if self.nextcloud_store is None or self.webdav_work_root is None:
+            raise MaintenanceHostError(
+                "NEXTCLOUD_UNAVAILABLE", "本机未启用 Nextcloud 备份"
+            )
+
+    def nextcloud_config(self) -> dict:
+        """Display-safe Nextcloud target state (never the password)."""
+        if self.nextcloud_store is None:
+            return {"available": False, "config": {"configured": False}}
+        try:
+            return {
+                "available": True,
+                "config": dict(self.nextcloud_store.status()),
+            }
+        except Exception:  # noqa: BLE001 - status must stay a value
+            return {"available": False, "config": {"configured": False}}
+
+    def save_nextcloud_config(self, *, url, username, password) -> dict:
+        """Validate + connect-check + persist the independent Nextcloud target.
+
+        Reuses the exact WebDAV transport and path/credential protections; the
+        only difference from the generic target is its own storage directory,
+        so a teacher may keep both endpoints with separate credentials.
+        """
+        self._require_operable()
+        self._require_nextcloud()
+        import webdav_backup
+        import webdav_credentials
+
+        with self._lock:
+            if self._active_webdav_operations():
+                raise MaintenanceHostError(
+                    "NEXTCLOUD_BUSY", "远程备份操作正在进行，请完成后再修改配置"
+                )
+        try:
+            normalized = webdav_credentials.normalize_collection_url(url)
+            user = webdav_credentials.validate_username(username)
+            secret = webdav_credentials.validate_password(password)
+        except webdav_credentials.WebdavCredentialError as exc:
+            raise MaintenanceHostError(exc.code, exc.message) from exc
+        endpoint = webdav_credentials.WebdavEndpoint(
+            url=normalized, username=user, password=secret
+        )
+        try:
+            self._webdav_client(endpoint).ensure_collection(timeout=30.0)
+        except webdav_backup.WebdavError as exc:
+            raise MaintenanceHostError(exc.code, exc.message) from exc
+        try:
+            status = self.nextcloud_store.save(
+                url=normalized, username=user, password=secret
+            )
+        except webdav_credentials.WebdavCredentialError as exc:
+            raise MaintenanceHostError(exc.code, exc.message) from exc
+        return {"ok": True, "config": dict(status)}
+
+    def nextcloud_list_versions(self) -> dict:
+        """List recoverable versions of the independent Nextcloud target."""
+        self._require_operable()
+        self._require_nextcloud()
+        import webdav_backup
+        import webdav_credentials
+
+        try:
+            endpoint = self.nextcloud_store.load()
+        except webdav_credentials.WebdavCredentialError as exc:
+            raise MaintenanceHostError(exc.code, exc.message) from exc
+        try:
+            versions = self._webdav_client(endpoint).list_versions()
+        except webdav_backup.WebdavError as exc:
+            raise MaintenanceHostError(exc.code, exc.message) from exc
+        return {
+            "versions": [
+                {
+                    "name": item.name,
+                    "size": item.size,
+                    "modified_at": item.modified_at,
+                }
+                for item in versions
+            ],
+            "endpoint_fingerprint": self._endpoint_fingerprint(endpoint),
+            "config": dict(self.nextcloud_store.status()),
+        }
+
     @staticmethod
     def _endpoint_fingerprint(endpoint) -> str:
         """Stable non-secret identity of one configured endpoint."""
@@ -391,6 +480,15 @@ class MaintenanceHost:
         import webdav_backup
 
         return webdav_backup.WebdavClient(endpoint)
+
+    def _load_endpoint_from(self, store):
+        """Load one configured endpoint from a chosen store (WebDAV/Nextcloud)."""
+        import webdav_credentials
+
+        try:
+            return store.load()
+        except webdav_credentials.WebdavCredentialError as exc:
+            raise MaintenanceHostError(exc.code, exc.message) from exc
 
     def _load_endpoint(self):
         import webdav_credentials
@@ -499,6 +597,8 @@ class MaintenanceHost:
     def _schedule_destination_ready(self, schedule) -> bool:
         if schedule.destination == "webdav":
             return self.webdav_store is not None
+        if schedule.destination == "nextcloud":
+            return self.nextcloud_store is not None
         return bool(schedule.folder_key)
 
     def set_backup_schedule(self, payload: object) -> dict:
@@ -530,13 +630,18 @@ class MaintenanceHost:
                 )
         current = self.schedule_store.load()
         destination = body.get("destination")
-        if destination not in ("local", "webdav"):
+        if destination not in ("local", "webdav", "nextcloud"):
             raise MaintenanceHostError(
-                "BACKUP_SCHEDULE_INVALID", "请选择本地目录或 WebDAV"
+                "BACKUP_SCHEDULE_INVALID",
+                "请选择本地目录、WebDAV 或 Nextcloud",
             )
         if destination == "webdav" and self.webdav_store is None:
             raise MaintenanceHostError(
                 "BACKUP_SCHEDULE_UNAVAILABLE", "本机未启用 WebDAV 备份"
+            )
+        if destination == "nextcloud" and self.nextcloud_store is None:
+            raise MaintenanceHostError(
+                "BACKUP_SCHEDULE_UNAVAILABLE", "本机未启用 Nextcloud 备份"
             )
         folder_display = current.folder_display
         folder_key = current.folder_key
@@ -618,14 +723,43 @@ class MaintenanceHost:
         updated.folder_key = folder_key
         updated.folder_path = folder_path
         updated.local_time = local_time
-        updated.interval_days = backup_chain._clamp_int(
-            body.get("interval_days", current.interval_days),
+        # Hours are authoritative (2026-11-29).  ``interval_days`` is still
+        # accepted from an older page and converted (× 24) when hours are
+        # absent, so a mixed old/new client pair keeps a sane interval.  The
+        # legacy day field is derived from hours for an older reader.
+        hours_value = body.get("interval_hours")
+        if hours_value is None:
+            hours_value = body.get("interval_days")
+            if hours_value is not None and not isinstance(hours_value, bool):
+                try:
+                    hours_value = int(hours_value) * 24
+                except (TypeError, ValueError):
+                    hours_value = None
+        updated.interval_hours = backup_chain._clamp_int(
+            hours_value,
             low=1,
-            high=backup_chain.MAX_INTERVAL_DAYS,
-            default=current.interval_days,
+            high=backup_chain.MAX_INTERVAL_HOURS,
+            default=current.interval_hours,
         )
         if encrypted_choice is not None:
             updated.encrypted = encrypted_choice
+        # Any changed encryption policy (plaintext <-> encrypted, or a newly
+        # saved password) invalidates the previous point as an incremental
+        # parent, so the timer must rebase with a fresh FULL point.  The token
+        # is random and never derived from the password.
+        policy_changed = (
+            encrypted_choice is not None
+            and encrypted_choice != bool(current.encrypted)
+        ) or (isinstance(password, str) and bool(password))
+        if policy_changed or not updated.policy_generation:
+            updated.policy_generation = secrets.token_urlsafe(12)
+        # A teacher-confirmed save resolves any stale failure notice: the plan
+        # is now valid (the password was just supplied/validated, or the mode
+        # is plaintext).  A genuinely unreadable credential still raises above
+        # before reaching this point, so real errors stay visible.
+        updated.failure_count = 0
+        updated.retry_after_at = None
+        updated.last_error = None
         # Every accepted change invalidates results of workers that started
         # under the previous choice (they must not write into the new one).
         updated.revision = int(current.revision) + 1
@@ -752,27 +886,55 @@ class MaintenanceHost:
         import backup_chain
 
         mode = "full" if plan.get("mode") == "full" else "incremental"
+        # Defence in depth: even if a stale plan says incremental, a changed
+        # encryption policy means the recorded predecessor cannot be opened.
+        # Rebase to a full point here rather than failing on the old package.
+        try:
+            if mode == "incremental" and not schedule.incremental_compatible():
+                mode = "full"
+                plan = {**plan, "mode": "full", "reason": "policy_rebase"}
+        except Exception:  # noqa: BLE001 - compatibility check is advisory
+            pass
         request_id = f"scheduled-{secrets.token_hex(12)}"
         password: str | None = None
         explicit_plaintext = False
         if schedule.encrypted:
             if self.schedule_secret_store is None:
                 raise MaintenanceHostError(
-                    "BACKUP_SCHEDULE_PASSWORD_UNAVAILABLE",
-                    "本机未保存定时备份密码",
+                    "BACKUP_SCHEDULE_PASSWORD_REQUIRED",
+                    "未保存定时备份密码，请重新设置加密密码后再启用",
                 )
             try:
                 password = self.schedule_secret_store.load()
             except Exception as exc:  # noqa: BLE001 - never downgrade
+                stored_code = str(getattr(exc, "code", "") or "")
+                if stored_code == "BACKUP_SCHEDULE_PASSWORD_MISSING":
+                    # No password stored yet: this is an actionable "please
+                    # set one" state, not an unreadable/corrupt record.
+                    raise MaintenanceHostError(
+                        "BACKUP_SCHEDULE_PASSWORD_REQUIRED",
+                        "定时备份密码尚未设置，请在“自动备份计划”中设置加密密码",
+                    ) from exc
                 raise MaintenanceHostError(
-                    getattr(exc, "code", "BACKUP_SCHEDULE_PASSWORD_UNREADABLE"),
-                    getattr(exc, "message", "定时备份密码不可用，请重新设置"),
+                    "BACKUP_SCHEDULE_PASSWORD_UNREADABLE",
+                    "本机保存的定时备份密码不可用，请重新设置",
                 ) from exc
         else:
+            # Plaintext schedule: no password is ever needed or loaded, so a
+            # missing/cleared secret can never surface here as an error.
             explicit_plaintext = True
         revision = int(getattr(schedule, "revision", 0) or 0)
         if schedule.destination == "webdav":
             ref = self.start_webdav_backup(
+                request_id=request_id,
+                password=password,
+                explicit_plaintext=explicit_plaintext,
+                backup_mode=mode,
+            )
+            self._mark_scheduled(ref, plan, revision=revision)
+            return ref
+        if schedule.destination == "nextcloud":
+            ref = self.start_nextcloud_backup(
                 request_id=request_id,
                 password=password,
                 explicit_plaintext=explicit_plaintext,
@@ -1128,16 +1290,18 @@ class MaintenanceHost:
                 cancel=cancel,
             )
             current_path = work.path / "current-full.kgmbackup"
-            snapshot = self.backup_service.create(
-                current_path,
-                password=password,
-                cancel=cancel,
-                progress=(
+            snapshot_kwargs: dict[str, Any] = {
+                "password": password,
+                "cancel": cancel,
+                "progress": (
                     (lambda value: self._progress(op, value))
                     if op is not None
                     else None
                 ),
-            )
+            }
+            if op is not None and op.get("_ai_portable") is not None:
+                snapshot_kwargs["ai_portable"] = op["_ai_portable"]
+            snapshot = self.backup_service.create(current_path, **snapshot_kwargs)
             created = self.incremental_module.create_incremental(
                 self.backup_service,
                 baseline_path,
@@ -1298,9 +1462,7 @@ class MaintenanceHost:
             raise MaintenanceHostError(
                 "BACKUP_CHAIN_BROKEN", "远端备份来源已失效，请重新下载"
             )
-        if fingerprint and fingerprint != self._endpoint_fingerprint(
-            self._load_endpoint()
-        ):
+        if fingerprint and fingerprint != self._endpoint_fingerprint(endpoint):
             # The configured endpoint changed under us.  Stay on the original
             # endpoint for this selection instead of mixing two servers.
             pass
@@ -1499,15 +1661,19 @@ class MaintenanceHost:
             )
         return Path(base).parent / "incremental-work"
 
-    def _webdav_series_head(self) -> str:
-        """The recorded head name of this endpoint's WebDAV series.
+    def _webdav_series_head(self, store=None) -> str:
+        """The recorded head name of this endpoint's remote series.
+
+        ``store`` selects the target (generic WebDAV by default, or the
+        Nextcloud store); the series key is scoped by the endpoint fingerprint
+        so the two targets never share a head.
 
         Raises a controlled refusal when a record exists but is unusable; an
         empty series raises ``BACKUP_CHAIN_NO_BASELINE`` so callers that need
         a parent can say so, while the worker asks ``_webdav_has_head`` first.
         """
         series = self._series_store()
-        endpoint = self._load_endpoint()
+        endpoint = self._load_endpoint_from(store) if store is not None else self._load_endpoint()
         key = f"webdav:{self._endpoint_fingerprint(endpoint)}"
         try:
             head = series.load().get(key)
@@ -1532,7 +1698,7 @@ class MaintenanceHost:
             ) from exc
         return name
 
-    def _webdav_require_head(self) -> None:
+    def _webdav_require_head(self, store=None) -> None:
         """Refuse only a *recorded* head that can no longer be used.
 
         An empty series returns quietly: the operation then creates its first
@@ -1540,7 +1706,7 @@ class MaintenanceHost:
         before any upload starts.
         """
         series = self._series_store()
-        endpoint = self._load_endpoint()
+        endpoint = self._load_endpoint_from(store) if store is not None else self._load_endpoint()
         key = f"webdav:{self._endpoint_fingerprint(endpoint)}"
         try:
             head = series.load().get(key)
@@ -1561,7 +1727,7 @@ class MaintenanceHost:
                 "远端备份记录不可用；请重新创建一次完整备份",
             ) from exc
 
-    def _webdav_has_head(self, client) -> bool:
+    def _webdav_has_head(self, client, store=None) -> bool:
         """True for a usable recorded head; empty is False, broken refuses.
 
         An *empty* series (nothing ever successfully published to this
@@ -1571,7 +1737,7 @@ class MaintenanceHost:
         back.
         """
         series = self._series_store()
-        endpoint = self._load_endpoint()
+        endpoint = self._load_endpoint_from(store) if store is not None else self._load_endpoint()
         key = f"webdav:{self._endpoint_fingerprint(endpoint)}"
         try:
             head = series.load().get(key)
@@ -1606,10 +1772,12 @@ class MaintenanceHost:
             )
         return True
 
-    def _record_webdav_series(self, name: str, *, kind: str) -> None:
+    def _record_webdav_series(
+        self, name: str, *, kind: str, store=None
+    ) -> None:
         import backup_chain
 
-        endpoint = self._load_endpoint()
+        endpoint = self._load_endpoint_from(store) if store is not None else self._load_endpoint()
         key = f"webdav:{self._endpoint_fingerprint(endpoint)}"
         try:
             self._series_store().record(
@@ -1950,6 +2118,8 @@ class MaintenanceHost:
             "cancel_requested": op["cancel_requested"],
             "stale": op["stale"],
             "reopened": op["reopened"],
+            # Non-fatal notices (fixed keys; never key material or a path).
+            "warnings": list(op.get("_warnings") or []),
         }
 
     @staticmethod
@@ -2016,6 +2186,75 @@ class MaintenanceHost:
             ),
         }
 
+    # -- opt-in portable AI configuration (with key) -------------------------
+    def _prepare_ai_portable(
+        self, *, include: bool, password: str | None
+    ) -> dict[str, Any] | None:
+        """Seal the AI config + provider key for a teacher-opted-in backup.
+
+        Off by default.  Inclusion requires a real backup password: the section
+        is sealed under a password-derived key, so a plaintext package can never
+        carry the key.  The provider key is read through the local DPAPI chain
+        and re-sealed in memory; it never reaches a DTO, log or event.
+        """
+        if not include:
+            return None
+        if not isinstance(password, str) or not password:
+            raise MaintenanceHostError(
+                "AI_PORTABLE_PASSWORD_REQUIRED",
+                "包含 AI 密钥的备份必须设置备份密码",
+            )
+        runtime = getattr(self.backup_service, "runtime", None)
+        if runtime is None:
+            raise MaintenanceHostError(
+                "AI_PORTABLE_UNAVAILABLE", "备份引擎未提供本机档案"
+            )
+        try:
+            from app.local import ai_portable_backup
+
+            import sqlite3
+
+            db_path = Path(runtime.db_path)
+            connection = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
+            try:
+                row = connection.execute(
+                    "SELECT id FROM local_profile LIMIT 1"
+                ).fetchone()
+                profile_id = str(row[0]) if row is not None else None
+                state = connection.execute(
+                    "SELECT database_uuid FROM local_ai_state LIMIT 1"
+                ).fetchone()
+                database_uuid = str(state[0]) if state is not None else None
+            finally:
+                connection.close()
+            if not profile_id or not database_uuid:
+                raise MaintenanceHostError(
+                    "AI_PORTABLE_UNAVAILABLE", "本机尚未配置 AI 账户，未包含密钥"
+                )
+            section = ai_portable_backup.build_section(
+                db_path=db_path,
+                profile_id=profile_id,
+                database_uuid=database_uuid,
+                credential_root=Path(runtime.credential_root),
+                password=password,
+            )
+        except MaintenanceHostError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - never leak key material
+            code = getattr(exc, "code", None)
+            if isinstance(code, str) and code.startswith("AI_PORTABLE_"):
+                raise MaintenanceHostError(
+                    code, getattr(exc, "message", "无法包含 AI 密钥")
+                ) from exc
+            raise MaintenanceHostError(
+                "AI_PORTABLE_UNAVAILABLE", "无法读取本机 AI 密钥，未包含在备份中"
+            ) from exc
+        if section is None:
+            # No provider key configured: nothing to include, and never a silent
+            # plaintext fallback.  The backup proceeds without the section.
+            return None
+        return section
+
     def start_backup(
         self,
         *,
@@ -2024,8 +2263,12 @@ class MaintenanceHost:
         password: str | None,
         explicit_plaintext: bool,
         backup_mode: str = "full",
+        include_ai_config: bool = False,
     ) -> dict[str, Any]:
         mode = _backup_mode(backup_mode)
+        ai_portable = self._prepare_ai_portable(
+            include=include_ai_config, password=password
+        )
         with self._lock:
             fingerprint = self._fingerprint(
                 "backup",
@@ -2034,6 +2277,7 @@ class MaintenanceHost:
                     "password": password,
                     "explicit_plaintext": bool(explicit_plaintext),
                     "backup_mode": mode,
+                    "include_ai_config": bool(include_ai_config),
                 },
             )
             existing = self._check_request(request_id, "backup", {
@@ -2041,6 +2285,7 @@ class MaintenanceHost:
                 "password": password,
                 "explicit_plaintext": bool(explicit_plaintext),
                 "backup_mode": mode,
+                "include_ai_config": bool(include_ai_config),
             })
             if existing is not None:
                 return self._ref(existing)
@@ -2071,6 +2316,7 @@ class MaintenanceHost:
                 )
                 raise
             op = self._new_op(request_id, "backup", "creating", fingerprint)
+            op["_ai_portable"] = ai_portable
             self._sweep_managed_staging()
             owner = f"host:{op['operation_id']}:backup"
             try:
@@ -2107,12 +2353,14 @@ class MaintenanceHost:
                     target, password=password, cancel=op["_cancel"], op=op
                 )
             else:
-                result = self.backup_service.create(
-                    target,
-                    password=password,
-                    cancel=op["_cancel"],
-                    progress=lambda value: self._progress(op, value),
-                )
+                create_kwargs: dict[str, Any] = {
+                    "password": password,
+                    "cancel": op["_cancel"],
+                    "progress": lambda value: self._progress(op, value),
+                }
+                if op.get("_ai_portable") is not None:
+                    create_kwargs["ai_portable"] = op["_ai_portable"]
+                result = self.backup_service.create(target, **create_kwargs)
                 created = _backup_created(result, target)
                 # The package is already published at this point, so a chain
                 # bookkeeping refusal is reported without retracting it: the
@@ -2186,8 +2434,9 @@ class MaintenanceHost:
         password: str | None,
         explicit_plaintext: bool = False,
         backup_mode: str = "full",
+        include_ai_config: bool = False,
     ) -> dict[str, Any]:
-        """Create a snapshot locally, then upload it to WebDAV.
+        """Create a snapshot locally, then upload it to the generic WebDAV target.
 
         Per the 2026-11-26 teacher decision the remote package is either
         password-encrypted (the historical default) or an explicitly
@@ -2200,22 +2449,85 @@ class MaintenanceHost:
         refused with an actionable code instead of silently writing a full
         package the teacher did not ask for.
         """
+        return self._start_remote_backup(
+            store=self.webdav_store,
+            category="webdav",
+            request_kind="webdav-backup",
+            request_id=request_id,
+            password=password,
+            explicit_plaintext=explicit_plaintext,
+            backup_mode=backup_mode,
+            include_ai_config=include_ai_config,
+        )
+
+    def start_nextcloud_backup(
+        self,
+        *,
+        request_id: str,
+        password: str | None,
+        explicit_plaintext: bool = False,
+        backup_mode: str = "full",
+        include_ai_config: bool = False,
+    ) -> dict[str, Any]:
+        """Same remote backup flow, targeting the independent Nextcloud store."""
+        self._require_nextcloud()
+        return self._start_remote_backup(
+            store=self.nextcloud_store,
+            category="nextcloud",
+            request_kind="nextcloud-backup",
+            request_id=request_id,
+            password=password,
+            explicit_plaintext=explicit_plaintext,
+            backup_mode=backup_mode,
+            include_ai_config=include_ai_config,
+        )
+
+    def _start_remote_backup(
+        self,
+        *,
+        store,
+        category: str,
+        request_kind: str,
+        request_id: str,
+        password: str | None,
+        explicit_plaintext: bool,
+        backup_mode: str,
+        include_ai_config: bool = False,
+    ) -> dict[str, Any]:
+        """Shared remote backup start for both WebDAV and Nextcloud targets.
+
+        The two targets differ only in which endpoint store is read; the
+        snapshot, incremental chain, upload, TLS/path protections and receipts
+        are identical.
+        """
         mode = _backup_mode(backup_mode)
+        ai_portable = self._prepare_ai_portable(
+            include=include_ai_config, password=password
+        )
         with self._lock:
             payload = {
                 "password": password,
                 "explicit_plaintext": bool(explicit_plaintext),
                 "backup_mode": mode,
+                "include_ai_config": bool(include_ai_config),
             }
-            fingerprint = self._fingerprint("webdav-backup", payload)
-            existing = self._check_request(request_id, "webdav-backup", payload)
+            fingerprint = self._fingerprint(request_kind, payload)
+            existing = self._check_request(request_id, request_kind, payload)
             if existing is not None:
                 return self._ref(existing)
             try:
                 if self._retired:
                     raise MaintenanceHostError("HOST_RETIRED", "宿主已退休，请重新打开应用")
                 self._require_operable()
-                self._require_webdav()
+                if store is None or self.webdav_work_root is None:
+                    raise MaintenanceHostError(
+                        "WEBDAV_UNAVAILABLE"
+                        if category == "webdav"
+                        else "NEXTCLOUD_UNAVAILABLE",
+                        "本机未启用远程备份"
+                        if category == "webdav"
+                        else "本机未启用 Nextcloud 备份",
+                    )
                 if password is not None:
                     if not isinstance(password, str) or not password:
                         raise MaintenanceHostError(
@@ -2234,25 +2546,28 @@ class MaintenanceHost:
                     self._require_incremental()
                     # A *recorded but missing* remote head refuses here; an
                     # empty series is allowed and becomes its first full point.
-                    self._webdav_require_head()
-                endpoint = self._load_endpoint()
+                    self._webdav_require_head(store)
+                endpoint = self._load_endpoint_from(store)
             except MaintenanceHostError as exc:
                 self._record_rejection(
                     request_id,
-                    "webdav-backup",
+                    request_kind,
                     fingerprint,
                     exc,
                     diag_event="webdav_backup",
                 )
                 raise
             op = self._new_op(request_id, "backup", "creating", fingerprint)
-            op["category"] = "webdav"
+            op["category"] = category
             op["_backup_mode"] = mode
+            # The sealed AI section is ciphertext only; it is read by the worker
+            # and never exposed in any status DTO.
+            op["_ai_portable"] = ai_portable
             # The immutable endpoint (with its credentials) lives only in this
             # start method and the worker arguments, never in the long-lived
             # operation registry that the status DTOs expose.
             self._sweep_managed_staging()
-            owner = f"host:{op['operation_id']}:webdav-backup"
+            owner = f"host:{op['operation_id']}:{category}-backup"
             try:
                 self._pause_weekly(owner)
             except MaintenanceHostError as exc:
@@ -2262,8 +2577,8 @@ class MaintenanceHost:
                 raise
             thread = threading.Thread(
                 target=self._run_webdav_backup,
-                args=(op, password, endpoint, owner),
-                name=f"maintenance-webdav-backup-{op['operation_id'][:8]}",
+                args=(op, password, endpoint, owner, store),
+                name=f"maintenance-{category}-backup-{op['operation_id'][:8]}",
                 daemon=True,
             )
             self._start_worker(op, thread, owner)
@@ -2275,6 +2590,7 @@ class MaintenanceHost:
         password: str | None,
         endpoint,
         weekly_owner: str,
+        store=None,
     ) -> None:
         work = None
         try:
@@ -2284,9 +2600,9 @@ class MaintenanceHost:
             client = self._webdav_client(endpoint)
             package_path = work.path / f"{op['operation_id']}.kgmbackup"
             kind = "full"
-            if requested == "incremental" and self._webdav_has_head(client):
+            if requested == "incremental" and self._webdav_has_head(client, store):
                 kind = "incremental"
-                head_name = self._webdav_series_head()
+                head_name = self._webdav_series_head(store)
                 layer_index = {"count": 0}
 
                 def download_layer(name: str) -> Path:
@@ -2316,12 +2632,14 @@ class MaintenanceHost:
                     cancel=op["_cancel"],
                 )
                 current_path = work.path / "current-full.kgmbackup"
-                snapshot = self.backup_service.create(
-                    current_path,
-                    password=password,
-                    cancel=op["_cancel"],
-                    progress=lambda value: self._progress(op, value),
-                )
+                snapshot_kwargs: dict[str, Any] = {
+                    "password": password,
+                    "cancel": op["_cancel"],
+                    "progress": lambda value: self._progress(op, value),
+                }
+                if op.get("_ai_portable") is not None:
+                    snapshot_kwargs["ai_portable"] = op["_ai_portable"]
+                snapshot = self.backup_service.create(current_path, **snapshot_kwargs)
                 created = self.incremental_module.create_incremental(
                     self.backup_service,
                     baseline,
@@ -2337,12 +2655,14 @@ class MaintenanceHost:
                 # satisfies an incremental request with the contract's first
                 # full point; a *recorded* head with no remote file refuses
                 # before reaching this branch.
-                snapshot = self.backup_service.create(
-                    package_path,
-                    password=password,
-                    cancel=op["_cancel"],
-                    progress=lambda value: self._progress(op, value),
-                )
+                snapshot_kwargs = {
+                    "password": password,
+                    "cancel": op["_cancel"],
+                    "progress": lambda value: self._progress(op, value),
+                }
+                if op.get("_ai_portable") is not None:
+                    snapshot_kwargs["ai_portable"] = op["_ai_portable"]
+                snapshot = self.backup_service.create(package_path, **snapshot_kwargs)
             # Always publish the package this operation wrote: for an
             # incremental run that is the delta, never the intermediate full
             # snapshot used only to compute it.
@@ -2356,7 +2676,7 @@ class MaintenanceHost:
             # Only a verified publish advances the WebDAV series head: an
             # upload the server could not confirm never becomes a parent.
             if upload.verified:
-                self._record_webdav_series(upload.name, kind=kind)
+                self._record_webdav_series(upload.name, kind=kind, store=store)
                 if op.get("_scheduled"):
                     self._record_scheduled_success(
                         upload.name,
@@ -2432,20 +2752,65 @@ class MaintenanceHost:
         selected from; a changed endpoint invalidates that selection instead of
         silently downloading a same-named file from another service.
         """
+        return self._start_remote_download(
+            store=self.webdav_store,
+            category="webdav",
+            request_kind="webdav-download",
+            request_id=request_id,
+            version_name=version_name,
+            endpoint_fingerprint=endpoint_fingerprint,
+        )
+
+    def start_nextcloud_download(
+        self,
+        *,
+        request_id: str,
+        version_name: str,
+        endpoint_fingerprint: str,
+    ) -> dict[str, Any]:
+        """Same staged-download flow, targeting the Nextcloud store."""
+        self._require_nextcloud()
+        return self._start_remote_download(
+            store=self.nextcloud_store,
+            category="nextcloud",
+            request_kind="nextcloud-download",
+            request_id=request_id,
+            version_name=version_name,
+            endpoint_fingerprint=endpoint_fingerprint,
+        )
+
+    def _start_remote_download(
+        self,
+        *,
+        store,
+        category: str,
+        request_kind: str,
+        request_id: str,
+        version_name: str,
+        endpoint_fingerprint: str,
+    ) -> dict[str, Any]:
         with self._lock:
             payload = {
                 "version_name": version_name,
                 "endpoint_fingerprint": endpoint_fingerprint,
             }
-            fingerprint = self._fingerprint("webdav-download", payload)
-            existing = self._check_request(request_id, "webdav-download", payload)
+            fingerprint = self._fingerprint(request_kind, payload)
+            existing = self._check_request(request_id, request_kind, payload)
             if existing is not None:
                 return self._ref(existing)
             try:
                 if self._retired:
                     raise MaintenanceHostError("HOST_RETIRED", "宿主已退休，请重新打开应用")
                 self._require_operable()
-                self._require_webdav()
+                if store is None or self.webdav_work_root is None:
+                    raise MaintenanceHostError(
+                        "WEBDAV_UNAVAILABLE"
+                        if category == "webdav"
+                        else "NEXTCLOUD_UNAVAILABLE",
+                        "本机未启用远程备份"
+                        if category == "webdav"
+                        else "本机未启用 Nextcloud 备份",
+                    )
                 import webdav_backup
 
                 if not isinstance(version_name, str) or not webdav_backup.FINAL_PATTERN.fullmatch(
@@ -2454,7 +2819,7 @@ class MaintenanceHost:
                     raise MaintenanceHostError(
                         "WEBDAV_NAME_INVALID", "所选远端备份名称不合法"
                     )
-                endpoint = self._load_endpoint()
+                endpoint = self._load_endpoint_from(store)
                 if (
                     not isinstance(endpoint_fingerprint, str)
                     or not endpoint_fingerprint
@@ -2462,22 +2827,22 @@ class MaintenanceHost:
                 ):
                     raise MaintenanceHostError(
                         "WEBDAV_ENDPOINT_CHANGED",
-                        "WebDAV 配置已变更，请刷新版本列表后重新选择",
+                        "远端备份配置已变更，请刷新版本列表后重新选择",
                     )
             except MaintenanceHostError as exc:
                 self._record_rejection(
                     request_id,
-                    "webdav-download",
+                    request_kind,
                     fingerprint,
                     exc,
                     diag_event="webdav_download",
                 )
                 raise
             op = self._new_op(request_id, "restore", "downloading", fingerprint)
-            op["category"] = "webdav"
+            op["category"] = category
             # Choosing a version replaces any previous handed-out staging.
             self._sweep_managed_staging(version_change=True)
-            owner = f"host:{op['operation_id']}:webdav-download"
+            owner = f"host:{op['operation_id']}:{category}-download"
             try:
                 self._pause_weekly(owner)
             except MaintenanceHostError as exc:
@@ -2488,7 +2853,7 @@ class MaintenanceHost:
             thread = threading.Thread(
                 target=self._run_webdav_download,
                 args=(op, version_name, endpoint, owner),
-                name=f"maintenance-webdav-download-{op['operation_id'][:8]}",
+                name=f"maintenance-{category}-download-{op['operation_id'][:8]}",
                 daemon=True,
             )
             self._start_worker(op, thread, owner)
@@ -2982,6 +3347,18 @@ class MaintenanceHost:
                 progress=lambda value: self._progress(op, value),
             )
             public = _public(result)
+            # Carry the install's non-fatal warnings (e.g. an opted-in AI key
+            # that could not be re-sealed onto this machine) onto the op so the
+            # completed status surfaces them to the panel.  Fixed keys only.
+            if isinstance(public, dict):
+                install_warnings = public.get("warnings")
+                if isinstance(install_warnings, (list, tuple)):
+                    with self._lock:
+                        op["_warnings"] = [
+                            str(item)
+                            for item in install_warnings
+                            if isinstance(item, str)
+                        ]
             state = public.get("state") if isinstance(public, dict) else None
             transport_stopped = bool(self._transport_stopped)
             # The protection copy may already exist even when the install is

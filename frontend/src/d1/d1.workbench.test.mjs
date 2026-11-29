@@ -197,6 +197,15 @@ function evaluateComponent({ items = [], now = '2026-02-15T12:00:00', apiGet } =
       if (spec === 'element-plus') return { ElMessage: () => {} }
       if (spec === '../client') return client
       if (spec === '../types') return {}
+      if (spec === '../desktopPreferences') {
+        return {
+          desktopPreferences: {
+            state: { firstRunGuideSeen: true },
+            ready: { value: true },
+            update: () => {},
+          },
+        }
+      }
       if (spec === './WorkbenchTodoPanel.vue') {
         return { default: { name: 'WorkbenchTodoPanel', setup: () => () => null } }
       }
@@ -720,6 +729,80 @@ function assertMonthGrid(section, month) {
   assert.match(defaultHtml, /data-d1="workbench-home-pane"/)
   assert.doesNotMatch(defaultHtml, /data-d1="workbench-daily-pane"/)
   ok('top-level entry defaults to home and selects home/todos/daily without a second workbench nav')
+}
+
+{
+  const apiGet = async (url) => {
+    const target = String(url)
+    if (target.includes('/api/daily-plans/by-date?date=2026-02-15')) {
+      return { id: 'today-plan', current_content_version: 2 }
+    }
+    if (target.includes('/api/daily-plans/by-date?date=2026-02-10')) {
+      return { id: 'selected-plan', current_content_version: 1 }
+    }
+    if (target.includes('/api/daily-plans/by-date?date=2026-02-11')) {
+      return { items: [] }
+    }
+    if (target.includes('/api/local/calendar?from=2026-02-11')) {
+      return {
+        from_date: '2026-02-11',
+        to_date: '2026-02-11',
+        items: [{
+          date: '2026-02-11',
+          effective_state: 'non_teaching',
+          date_eligible: false,
+          reason: '停课',
+        }],
+      }
+    }
+    if (target.includes('/api/local/calendar?from=2026-02-12')) {
+      return {
+        from_date: '2026-02-12',
+        to_date: '2026-02-12',
+        items: [{
+          date: '2026-02-12',
+          effective_state: 'teaching',
+          date_eligible: true,
+          reason: null,
+        }],
+      }
+    }
+    if (target.startsWith('/api/local/calendar')) {
+      return { from_date: '', to_date: '', items: [] }
+    }
+    if (target.startsWith('/api/daily-plans')) return { items: [], next_cursor: null }
+    if (target.startsWith('/api/local/terms/')) return { items: [], next_cursor: null }
+    throw new Error(`unexpected apiGet ${target}`)
+  }
+  const { state, emitted } = createWorkbench({ panel: 'home', apiGet, now: '2026-02-15T12:00:00' })
+  await state.refreshHomePlanStatus()
+  assert.equal(state.homeTodayStatus.value.exists, true)
+  assert.match(state.homeStatusText(state.homeTodayStatus.value), /已有日计划/)
+  state.openHomePlan(state.homeTodayStatus.value)
+  assert.deepEqual(emitted.at(-1), ['open-editor', '2026-02-15', 'open', 'today-plan'])
+  state.onHomeSelectedDate('2026-02-10')
+  await settle()
+  assert.equal(state.homeSelectedStatus.value.date, '2026-02-10')
+  assert.equal(state.homeSelectedStatus.value.planId, 'selected-plan')
+  state.onHomeSelectedDate('2026-02-11')
+  await settle()
+  state.onHomeDateDialogOpen('2026-02-11')
+  await settle()
+  assert.equal(state.homeSelectedStatus.value.exists, false)
+  assert.equal(state.homeSelectedStatus.value.error, '')
+  assert.equal(state.homeSelectedStatus.value.eligible, false)
+  assert.match(state.homeSelectedStatus.value.reason, /停课/)
+  const beforeBlocked = emitted.length
+  state.openHomePlan(state.homeSelectedStatus.value)
+  assert.equal(emitted.length, beforeBlocked, 'an ineligible day does not create or open a plan')
+  state.onHomeSelectedDate('2026-02-12')
+  await settle()
+  state.onHomeDateDialogOpen('2026-02-12')
+  await settle()
+  assert.equal(state.homeSelectedStatus.value.eligible, true)
+  state.openHomePlan(state.homeSelectedStatus.value)
+  assert.deepEqual(emitted.at(-1), ['open-editor', '2026-02-12', 'create', undefined])
+  ok('home daily status: today and selected date show has/no plan and open the correct saved/draft entry')
 }
 
 console.log(`workbench: ${passed} checks passed`)

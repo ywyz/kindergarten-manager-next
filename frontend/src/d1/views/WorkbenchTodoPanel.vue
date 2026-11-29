@@ -18,6 +18,7 @@ import {
   workbenchSyncLabel,
 } from '../todoSync'
 import type { BlockingDraft } from '../leave'
+import { desktopPreferences } from '../desktopPreferences'
 
 const props = withDefaults(defineProps<{
   profileId: string
@@ -44,22 +45,67 @@ const writeDisabled = computed(
     || state.pending !== null,
 )
 const saveLabel = computed(() => (state.editingId ? '保存修改' : '新建待办'))
+const showCompleted = computed({
+  get: () => desktopPreferences.state.showCompletedTodos,
+  set: (value: boolean) => desktopPreferences.update({ showCompletedTodos: value === true }),
+})
+const visibleItems = computed(() =>
+  state.showArchived || showCompleted.value
+    ? state.items
+    : state.items.filter((item) => !item.completed),
+)
 const selectedItems = computed(() =>
-  state.items.filter((item) => state.selectedIds.includes(item.todo_id)),
+  visibleItems.value.filter((item) => state.selectedIds.includes(item.todo_id)),
 )
 const selectedCount = computed(() => selectedItems.value.length)
 const allSelected = computed(
-  () => state.items.length > 0 && state.items.every((item) => state.selectedIds.includes(item.todo_id)),
+  () => visibleItems.value.length > 0
+    && visibleItems.value.every((item) => state.selectedIds.includes(item.todo_id)),
 )
 const someSelected = computed(
-  () => state.items.some((item) => state.selectedIds.includes(item.todo_id)) && !allSelected.value,
+  () => visibleItems.value.some((item) => state.selectedIds.includes(item.todo_id))
+    && !allSelected.value,
 )
 function toggleSelectAll(value: boolean): void {
   if (writeDisabled.value) return
   if (value) {
-    for (const item of state.items) activeStore.toggleSelected(item.todo_id, true)
+    for (const item of visibleItems.value) activeStore.toggleSelected(item.todo_id, true)
   } else {
     activeStore.clearSelection()
+  }
+}
+
+/** Inline one-Enter creation; never creates a second request while waiting. */
+const quickTitle = computed({
+  get: () => state.quickTitle,
+  set: (value: string) => { state.quickTitle = value },
+})
+const quickBusy = ref(false)
+const quickComposing = ref(false)
+const quickDisabled = computed(
+  () =>
+    writeDisabled.value
+    || quickBusy.value
+    || !!state.editingId
+    || !!state.draftTitle
+    || !state.listReady,
+)
+async function quickCreate(): Promise<void> {
+  if (quickDisabled.value || quickComposing.value) return
+  const title = quickTitle.value.trim()
+  if (!title) {
+    state.error = '请输入待办标题后再按回车'
+    return
+  }
+  quickBusy.value = true
+  state.quickTitle = ''
+  state.error = ''
+  state.draftTitle = title
+  state.draftDueDate = ''
+  try {
+    await activeStore.save()
+  } finally {
+    quickBusy.value = false
   }
 }
 const viewLocked = computed(() =>
@@ -313,6 +359,20 @@ defineExpose({
       </el-radio-group>
     </template>
 
+    <div class="todo-quick" data-d1="todo-quick-create">
+      <el-input
+        v-model="quickTitle"
+        maxlength="200"
+        clearable
+        :disabled="quickDisabled"
+        placeholder="快速新建待办，按一次回车保存"
+        data-d1="todo-quick-input"
+        @compositionstart="quickComposing = true"
+        @compositionend="quickComposing = false"
+        @keyup.enter="quickCreate"
+      />
+      <span class="muted">回车只提交一次；完整编辑可点“新建待办”。</span>
+    </div>
     <div class="todo-toolbar">
       <el-button
         type="primary"
@@ -416,6 +476,13 @@ defineExpose({
       >
         {{ allSelected ? '取消全选' : '全选' }}
       </el-checkbox>
+      <el-checkbox
+        v-if="!state.showArchived"
+        v-model="showCompleted"
+        data-d1="todo-show-completed"
+      >
+        显示已完成
+      </el-checkbox>
       <span class="muted" data-d1="todo-selected-count">
         已选 {{ selectedCount }} 项
       </span>
@@ -450,8 +517,12 @@ defineExpose({
     </div>
     <div v-loading="state.loading" class="todo-list">
       <el-empty
-        v-if="!state.items.length && !state.loading"
-        :description="state.showArchived ? '暂无已归档待办' : '暂无待办'"
+        v-if="!visibleItems.length && !state.loading"
+        :description="state.showArchived
+          ? '暂无已归档待办'
+          : showCompleted
+            ? '暂无待办'
+            : '暂无未完成待办'"
       />
       <div v-else class="todo-table-wrap">
         <table class="todo-table" data-d1="todo-table">
@@ -467,7 +538,7 @@ defineExpose({
           </thead>
           <tbody>
             <tr
-              v-for="item in state.items"
+              v-for="item in visibleItems"
               :key="item.todo_id"
               class="todo-row"
               :class="{ completed: item.completed, selected: state.selectedIds.includes(item.todo_id) }"
@@ -617,6 +688,17 @@ defineExpose({
 }
 .todo-view-switch {
   margin-top: 8px;
+}
+.todo-quick {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.todo-quick :deep(.el-input) {
+  max-width: 420px;
+  flex: 1 1 280px;
 }
 .todo-toolbar {
   display: flex;

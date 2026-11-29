@@ -1,5 +1,11 @@
 # 当前任务
 
+## 2026-11-29 新装 Windows 11 教师反馈
+
+本轮在 `fix/desktop-feedback-20261129` 处理教师报告的 22 项反馈。OpenCode 与 Command Code 使用 DeepSeek V4.1 Flash max 实现，Codex 负责复验与预览发行。工作台日期跳转、个人待办、设置、自动备份、反馈回执以及日计划拆分和适龄采用的实测结果见[本轮复验](../bootstrap/desktop-feedback-20261129-review.md)。
+
+教师后续可在新预览上体验周计划、游戏观察、课程审议和一对一倾听。新安装机上的下载提示和 SAC 表现按实际版本分别记录。
+
 ## 2026-11-29 园本活动库
 
 在 `codex/school-activity-library` 实现[日计划分享、查找、逐栏带入及 MySQL 表结构](../specs/desktop-school-activity-library.md)。OpenCode 负责编辑页、本地草稿与版本来源，Command Code 负责园内服务、MySQL 迁移和本地协作代理。均使用 DeepSeek V4.1 Flash max。Codex 以两个同园不同班的合成账号独立核对已写栏目的保留及显式替换。双账号桌面复验已通过。乙老师可以填入空栏、保留未保存的文字，也可以逐栏明确替换；保存后原有游戏标识和旧栏目的字段结构均保留。验证使用独立 MySQL 8.4.11 和本地档案。[复验记录](../bootstrap/desktop-school-activity-library-review.md)

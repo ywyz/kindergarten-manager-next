@@ -46,6 +46,29 @@ export interface FeedbackReceipt {
   replayed: boolean
 }
 
+/**
+ * One entry of this desktop's own submission history.  ``delivery_state`` is
+ * ``pending`` (frozen but not confirmed), ``confirmed`` (the service answered)
+ * or ``result_unknown`` (a send whose outcome is unknown — the receipt is kept
+ * so a retry resolves the original).  ``status``/``admin_reply`` are the last
+ * known server values and survive an offline reopen.
+ */
+export interface FeedbackHistoryItem {
+  request_id: string
+  content: string
+  contact: string | null
+  app_version: string | null
+  status: 'new' | 'processing' | 'resolved' | null
+  admin_reply: string | null
+  replied_at: string | null
+  created_at: string
+  delivery_state: 'pending' | 'confirmed' | 'result_unknown'
+}
+
+export interface FeedbackHistorySnapshot {
+  items: FeedbackHistoryItem[]
+}
+
 export function getFeedbackStatus(): Promise<FeedbackStatus> {
   return apiGet<FeedbackStatus>('/api/local/feedback/status')
 }
@@ -58,4 +81,22 @@ export function submitFeedback(
   input: FeedbackSubmissionInput,
 ): Promise<FeedbackReceipt> {
   return apiPost<FeedbackReceipt>('/api/local/feedback/submissions', input)
+}
+
+/** The teacher's own submissions and last known replies (offline-safe). */
+export function getFeedbackHistory(): Promise<FeedbackHistorySnapshot> {
+  return apiGet<FeedbackHistorySnapshot>('/api/local/feedback/history')
+}
+
+/**
+ * Refresh one submission's reply by presenting its private receipt.  The
+ * receipt never leaves the local backend; this module only names the request.
+ */
+export function refreshFeedbackReply(
+  requestId: string,
+): Promise<FeedbackHistoryItem> {
+  return apiPost<FeedbackHistoryItem>(
+    `/api/local/feedback/history/${encodeURIComponent(requestId)}/refresh`,
+    {},
+  )
 }

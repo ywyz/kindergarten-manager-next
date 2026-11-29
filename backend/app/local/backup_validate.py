@@ -3616,22 +3616,39 @@ def _hex64(value: Any, label: str) -> str:
 
 
 def _validate_manifest_schema(manifest: Any) -> dict[str, Any]:
-    manifest = _exact_keys(
-        manifest,
-        {
-            "format_version",
-            "snapshot_id",
-            "created_at",
-            "app_version",
-            "database_revision",
-            "ai_contracts",
-            "database",
-            "resources",
-            "counts",
-            "source_identity",
-        },
-        "root",
-    )
+    # ``ai_portable`` is an optional additive section (2026-11-29): a package
+    # carrying the teacher-opted-in, password-sealed AI configuration + key.
+    # Old packages simply lack it; when present it is validated strictly by the
+    # portable module and the rest of the root schema stays exactly as before.
+    required = {
+        "format_version",
+        "snapshot_id",
+        "created_at",
+        "app_version",
+        "database_revision",
+        "ai_contracts",
+        "database",
+        "resources",
+        "counts",
+        "source_identity",
+    }
+    if not isinstance(manifest, dict):
+        raise BackupValidationError(
+            "BACKUP_MANIFEST_INVALID", "备份清单字段不合法：root"
+        )
+    extra = set(manifest) - required
+    if extra - {"ai_portable"}:
+        raise BackupValidationError(
+            "BACKUP_MANIFEST_INVALID", "备份清单字段不合法：root"
+        )
+    if not required.issubset(manifest):
+        raise BackupValidationError(
+            "BACKUP_MANIFEST_INVALID", "备份清单字段不合法：root"
+        )
+    if "ai_portable" in manifest:
+        from app.local import ai_portable_backup
+
+        ai_portable_backup.validate_section_shape(manifest["ai_portable"])
     if _int(
         manifest["format_version"], minimum=1, maximum=1, label="format_version"
     ) != backup_format.FORMAT_VERSION:

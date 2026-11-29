@@ -70,6 +70,11 @@ class _PreviewRecord:
     package_path: Path
     verified: VerifiedSnapshot
     package_sha256: str
+    # The verified package password, kept only for the duration of this
+    # operation so the opted-in portable AI key can be re-sealed onto the
+    # target machine after install.  It is never returned to any DTO or log and
+    # is cleared when the preview is released.
+    password: str | None = None
 
 
 @dataclass
@@ -79,6 +84,11 @@ class _PreparedRecord:
     new_group: dict[str, Any]
     operation_identity: tuple[int, int]
     snapshot_id: str
+    # Optional teacher-opted-in sealed AI section (ciphertext only) and the
+    # verified package password, carried so install() can re-seal the provider
+    # key under this machine's credential root.  Neither is ever returned.
+    ai_portable: dict[str, Any] | None = None
+    package_password: str | None = None
 
 
 def _utc_text() -> str:
@@ -590,6 +600,7 @@ class RestoreCore:
                 package_path=path,
                 verified=verified,
                 package_sha256=package_sha,
+                password=password,
             )
             self._states[operation_id] = "preview"
         return dto
@@ -780,6 +791,8 @@ class RestoreCore:
                     new_group=new_group,
                     operation_identity=operation_identity,
                     snapshot_id=str(record.verified.manifest.get("snapshot_id") or ""),
+                    ai_portable=record.verified.manifest.get("ai_portable"),
+                    package_password=record.password,
                 )
                 self._states[preview.operation_id] = "prepared"
             return dto
@@ -1109,6 +1122,14 @@ class RestoreCore:
             journal = restore_journal.terminal_journal(paths, journal)
             terminal_done = True
             self._fault("after_terminal_journal")
+            # The restore group is now the authority; only after the terminal
+            # journal may the optional portable AI key be re-sealed under this
+            # machine's credential root.  A reseal problem never rolls back an
+            # already-installed profile — it is reported as a warning so the
+            # teacher can re-enter the key if needed.
+            reseal = self._reseal_portable_ai(prepared.operation_id)
+            if reseal is not None:
+                warnings.append(reseal)
             try:
                 restore_journal.write_receipt(paths, journal)
                 restore_journal.archive_terminal(paths, journal)
@@ -1312,6 +1333,54 @@ class RestoreCore:
                 self._completed[operation_id] = (prepared.prepared_id, result)
             return result
         raise AssertionError("install returned without result")
+
+    def _reseal_portable_ai(self, operation_id: str) -> str | None:
+        """Re-seal the optional portable AI key onto this machine after install.
+
+        The package carried the provider key sealed under the *backup* password
+        (never DPAPI).  Once the restored database is live, the active AI
+        credential row points at a source-machine key this machine cannot open,
+        so we decrypt with the backup password and write a fresh DPAPI master
+        key + ciphertext under the *target* credential root.  Returns a warning
+        key on refusal; never raises, since the profile is already installed.
+        """
+        record = self._prepared.get(operation_id)
+        if record is None or record.ai_portable is None:
+            return None
+        if not record.package_password:
+            return "ai_key_needs_password"
+        db_path = Path(self.runtime.db_path)
+        try:
+            from app.local import ai_portable_backup
+
+            connection = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
+            try:
+                row = connection.execute(
+                    "SELECT s.profile_id, s.database_uuid "
+                    "FROM local_ai_state s LIMIT 1"
+                ).fetchone()
+                profile_id = str(row[0]) if row is not None else None
+                database_uuid = str(row[1]) if row is not None else None
+            finally:
+                connection.close()
+            if not profile_id or not database_uuid:
+                return "ai_key_no_target_profile"
+            ai_portable_backup.restore_section(
+                db_path=db_path,
+                profile_id=profile_id,
+                database_uuid=database_uuid,
+                credential_root=Path(self.runtime.credential_root),
+                section=record.ai_portable,
+                password=record.package_password,
+            )
+        except Exception as exc:  # noqa: BLE001 - installed profile is final
+            code = getattr(exc, "code", None)
+            if code == "AI_PORTABLE_PASSWORD_INVALID":
+                return "ai_key_password_mismatch"
+            if code == "AI_PORTABLE_NO_TARGET":
+                return "ai_key_no_target_profile"
+            return "ai_key_reseal_failed"
+        return None
 
     def reopen(self) -> ReopenResult:
         operation_id = self._active_operation or ""

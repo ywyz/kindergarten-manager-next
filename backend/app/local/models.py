@@ -536,6 +536,91 @@ class LocalConfigOperation(LocalBase):
     )
 
 
+class LocalFeedbackHistory(LocalBase):
+    """The teacher's own online-feedback history (receipt-safe, offline-safe).
+
+    One row per submission this desktop made.  It stores the private receipt
+    that addresses exactly that submission on the collaboration service, the
+    teacher-typed content/contact and the current known admin reply and
+    processing status, so the panel shows known history after an offline
+    reopen.  The table never stores a provider key, backup password or any
+    other credential, and the receipt is local-only (never displayed).
+    """
+
+    __tablename__ = "local_feedback_history"
+    __table_args__ = (
+        CheckConstraint(
+            "length(request_id) = 36", name="ck_local_feedback_request_id"
+        ),
+        CheckConstraint(
+            "length(receipt) BETWEEN 20 AND 128",
+            name="ck_local_feedback_receipt",
+        ),
+        CheckConstraint(
+            "length(content) BETWEEN 1 AND 4000",
+            name="ck_local_feedback_content",
+        ),
+        CheckConstraint(
+            "contact IS NULL OR length(contact) BETWEEN 1 AND 200",
+            name="ck_local_feedback_contact",
+        ),
+        CheckConstraint(
+            "status IS NULL OR status IN ('new', 'processing', 'resolved')",
+            name="ck_local_feedback_status",
+        ),
+        CheckConstraint(
+            "admin_reply IS NULL OR length(admin_reply) BETWEEN 1 AND 4000",
+            name="ck_local_feedback_admin_reply",
+        ),
+        CheckConstraint(
+            "delivery_state IN ('pending', 'confirmed', 'result_unknown')",
+            name="ck_local_feedback_delivery_state",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    # Client-generated submission request id (also the idempotency key).
+    request_id: Mapped[str] = mapped_column(String(36), nullable=False, unique=True)
+    # Private per-submission receipt kept only on this machine.  It is minted
+    # and persisted *before* the network call, so a lost response can never
+    # orphan the teacher's replies.
+    receipt: Mapped[str] = mapped_column(String(128), nullable=False)
+    # The exact canonical upstream body frozen with the pending intent.  A
+    # retry (including after a restart) resends this byte-identical body, so
+    # the server's content fingerprint always matches and the same receipt
+    # keeps addressing the same submission.
+    frozen_body: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Canonical JSON of the diagnostics window actually attached (NULL when
+    # none).  Stored separately from the frozen body so the idempotency check
+    # can compare the attachment even for a row whose body is unavailable.
+    diagnostics_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # pending -> confirmed (200 receipt) or result_unknown (send failed with an
+    # unknown outcome).  Distinct states, never inferred.
+    delivery_state: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="pending"
+    )
+    last_error: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    server_submission_id: Mapped[str | None] = mapped_column(
+        String(64), nullable=True
+    )
+    # Server-received time (ISO) once confirmed.
+    received_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    contact: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    app_version: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    status: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    admin_reply: Mapped[str | None] = mapped_column(Text, nullable=True)
+    replied_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=False), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=False), default=utc_now, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=False), default=utc_now, onupdate=utc_now, nullable=False
+    )
+
+
 class LocalOperationRecord(LocalBase):
     """Local audit record; committed in the same transaction as its change."""
 

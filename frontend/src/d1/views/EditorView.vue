@@ -66,6 +66,7 @@ import {
   type PlanContentForm,
 } from '../../daily-plan-content'
 import type { AdoptedContent } from '../../types'
+import { desktopPreferences } from '../desktopPreferences'
 import {
   activitySourcesForSave,
   applyLibrarySectionToForm,
@@ -91,7 +92,7 @@ import {
   type DailyLayoutDraft,
   type DailyLayoutSectionKey,
 } from '../daily-layout-draft'
-import type { AdoptionResult, AiTask, CandidateAdoptionOrigin, CandidateDetail, DailyPlan, Grade, LocalContext, OtherSection, SplitAdaptContinuation, TaskType } from '../types'
+import type { AdoptionPreview, AdoptionResult, AiTask, CandidateAdoptionOrigin, CandidateDetail, DailyPlan, Grade, LocalContext, OtherSection, SplitAdaptContinuation, TaskType } from '../types'
 import type { SaveOutcome, BlockingDraft } from '../leave'
 import ExportDialog from './ExportDialog.vue'
 import AiTaskPanel from './AiTaskPanel.vue'
@@ -99,6 +100,8 @@ import CandidatePreview from './CandidatePreview.vue'
 import HistoryPanel from './HistoryPanel.vue'
 import LibraryBrowserDialog from './LibraryBrowserDialog.vue'
 import LibraryShareDialog from './LibraryShareDialog.vue'
+import { splitEditFromRaw } from '../ai'
+import { inlineDiff } from '../process-compare'
 import type { HistoryRestoreResult } from '../types'
 
 const props = defineProps<{
@@ -257,8 +260,41 @@ const splitFlow = ref<{
   adaptTaskId?: string
   status: 'pending' | 'ready' | 'failed' | 'unknown'
   process?: string
+  originalProcess?: string
+  sourceGroup?: {
+    theme: string
+    objectives: string
+    preparation: string
+    key_points: string
+    difficult_points: string
+    process: string
+  }
+  sourceRawLesson?: string
   message?: string
   historical?: boolean
+  autoFilled?: boolean
+  applied?: boolean
+  appliedVersion?: number
+  cancelled?: boolean
+} | null>(null)
+interface SplitAdoptPending {
+  requestId: string
+  planId: string
+  candidateId: string
+  expectedVersion: number
+  token: string
+  edited: Record<string, unknown>
+  epochAtAdopt: number
+}
+const splitAdoptPending = ref<SplitAdoptPending | null>(null)
+const splitAdoptBusy = ref(false)
+const splitAdoptError = ref('')
+let splitAdoptInFlight: Promise<void> | null = null
+const splitStartGuard = ref<{
+  planId: string
+  version: number
+  epoch: number
+  content: string
 } | null>(null)
 /** The four independent other-activity generation entries. */
 const SECTION_AI: Array<{
@@ -328,6 +364,23 @@ const libraryInitialSection = ref<LibrarySectionCode | null>(null)
 const librarySources = ref<
   Partial<Record<LibrarySectionCode, ActivitySource>>
 >({})
+const dailyShareChoice = computed(
+  () => desktopPreferences.state.dailyShareChoice,
+)
+const dailyShareReady = computed(() => desktopPreferences.ready.value)
+const dailyShareEnabled = computed(
+  () => dailyShareReady.value && dailyShareChoice.value === 'enabled',
+)
+/** Blocking first interaction on every daily route; saved choices never ask again. */
+const dailyShareConsentVisible = computed(
+  () => !props.frozen
+    && (!!plan.value || draftActive.value)
+    && dailyShareReady.value
+    && dailyShareChoice.value === 'unset',
+)
+function chooseDailyShare(value: 'enabled' | 'disabled'): void {
+  void desktopPreferences.update({ dailyShareChoice: value })
+}
 /** Section elements of the continuous document, used for locate/scroll only. */
 const sectionEls = ref<Partial<Record<DailyLayoutSectionKey, HTMLElement | null>>>({})
 /** The document head: every fresh open/date switch starts reading here. */
@@ -1059,6 +1112,9 @@ async function saveCurrent(): Promise<SaveOutcome> {
     // resolution; never race a PATCH against it.
     return 'indeterminate'
   }
+  // A save clicked immediately after 同意修改 must wait for the accepted text
+  // to be committed, then save any other live edits on top of that version.
+  if (splitAdoptInFlight) await splitAdoptInFlight
   if (inFlight) {
     const result = await inFlight
     return result.status
@@ -1781,6 +1837,116 @@ const morningExerciseLabel = computed(
 const splitBaselineProcess = computed(() => {
   const baseline = plan.value?.content.split_baseline?.group_activity_process
   return typeof baseline === 'string' ? baseline : ''
+})
+
+const splitAdaptDiff = computed(() => {
+  const flow = splitFlow.value
+  if (!flow || flow.status !== 'ready' || flow.cancelled) return null
+  const before = flow.originalProcess ?? ''
+  const after = flow.process ?? ''
+  if (!before && !after) return null
+  return inlineDiff(before, after)
+})
+
+const SPLIT_GROUP_KEYS = [
+  'theme',
+  'objectives',
+  'preparation',
+  'key_points',
+  'difficult_points',
+  'process',
+] as const
+type SplitGroupFields = Record<(typeof SPLIT_GROUP_KEYS)[number], string>
+
+/** Compare the six business fields, not JSON key order or absent empties. */
+function normalizeSplitGroup(value: unknown): SplitGroupFields | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  const source = value as Record<string, unknown>
+  const result = {} as SplitGroupFields
+  for (const key of SPLIT_GROUP_KEYS) {
+    const field = source[key]
+    if (field !== undefined && typeof field !== 'string') return null
+    result[key] = field ?? ''
+  }
+  return result
+}
+function sameSplitGroup(left: unknown, right: unknown): boolean {
+  const a = normalizeSplitGroup(left)
+  const b = normalizeSplitGroup(right)
+  return !!a && !!b && SPLIT_GROUP_KEYS.every((key) => a[key] === b[key])
+}
+
+/**
+ * The review may only act on the exact plan and source group it originated
+ * from. The original server version is accepted even when its group is blank:
+ * the auto-fill only exists in the local draft until the teacher saves. A
+ * genuinely newer saved version is safe only when the server group is still
+ * the same auto-fill (ordinary autosave/unrelated edit), never a real target
+ * change.
+ */
+const splitReviewServerGroup = computed(() => {
+  const content = plan.value?.content.adopted_content as
+    | { group_activity?: Record<string, unknown> }
+    | undefined
+  return content?.group_activity ?? null
+})
+
+const splitReviewStale = computed(() => {
+  const flow = splitFlow.value
+  if (!flow || flow.status !== 'ready') return false
+  if (!flow.autoFilled || flow.cancelled) return true
+  if (!plan.value || plan.value.id !== flow.planId || !flow.sourceGroup) return true
+  if (
+    flow.sourceRawLesson !== undefined
+    && (plan.value.content.raw_lesson_plan ?? '') !== flow.sourceRawLesson
+  ) return true
+  const expected = flow.applied
+    ? { ...flow.sourceGroup, process: flow.process ?? flow.sourceGroup.process }
+    : flow.sourceGroup
+  if (!sameSplitGroup(form.value.group_activity, expected)) return true
+  const version = plan.value.current_content_version
+  // The untouched v1 server body may legitimately have no group at all; the
+  // split draft is local-only until adoption/save.
+  if (version === flow.contentVersion) return false
+  if (version < flow.contentVersion) return true
+  return !sameSplitGroup(splitReviewServerGroup.value, expected)
+})
+
+/**
+ * A pending/ready split response still belongs to this plan when either the
+ * business version is unchanged, or a newer saved version kept the exact split
+ * auto-fill group and raw lesson (ordinary autosave, unrelated edits).
+ */
+function splitFlowSourceSafe(flow: NonNullable<typeof splitFlow.value>): boolean {
+  if (!plan.value || plan.value.id !== flow.planId) return false
+  if (
+    flow.sourceRawLesson !== undefined
+    && (plan.value.content.raw_lesson_plan ?? '') !== flow.sourceRawLesson
+  ) return false
+  if (
+    flow.historical
+    || plan.value.current_content_version === flow.contentVersion
+    || plan.value.current_content_version < flow.contentVersion
+  ) {
+    return flow.historical || plan.value.current_content_version >= flow.contentVersion
+  }
+  return !!flow.sourceGroup
+    && sameSplitGroup(splitReviewServerGroup.value, flow.sourceGroup)
+}
+
+/** Cancel rewrites only the process, so unrelated group edits stay safe. */
+const splitCancelStale = computed(() => {
+  const flow = splitFlow.value
+  if (!flow || flow.status !== 'ready' || !flow.autoFilled || flow.cancelled) return true
+  if (!plan.value || plan.value.id !== flow.planId || !flow.sourceGroup) return true
+  if (
+    flow.sourceRawLesson !== undefined
+    && (plan.value.content.raw_lesson_plan ?? '') !== flow.sourceRawLesson
+  ) return true
+  const expectedProcess = flow.applied
+    ? (flow.process ?? '')
+    : flow.sourceGroup.process
+  return form.value.group_activity.process !== expectedProcess
 })
 
 /** Document head line: class/grade from the plan (or the local context for a draft). */
@@ -2760,6 +2926,81 @@ function openGuidance(taskType?: TaskType): void {
   goSettings()
 }
 
+/** Fill the split candidate into the live draft without saving a version. */
+async function autoFillSplitCandidate(
+  task: AiTask,
+  version: number,
+): Promise<boolean> {
+  const guard = splitStartGuard.value
+  if (
+    !plan.value
+    || !guard
+    || guard.planId !== plan.value.id
+    || guard.version !== version
+    || plan.value.id !== task.plan_id
+    || props.frozen
+    || locked.value
+    || layoutEditing.value
+    || candidateOpen.value
+    || candidateDraftActive.value
+    || historyOpen.value
+    || historyRestoreBlocked.value
+    || indeterminate.value
+    || conflict.value
+    || editEpoch.value !== guard.epoch
+    || contentProjection(form.value) !== guard.content
+  ) return false
+  const planAtStart = plan.value
+  try {
+    const detail = await apiGet<CandidateDetail>(
+      `/api/daily-plans/${pathSegment(task.plan_id)}/ai-candidates/${pathSegment(task.candidate_id!)}`,
+    )
+    if (
+      !editorAlive
+      || !plan.value
+      || plan.value.id !== planAtStart.id
+      || plan.value.current_content_version !== version
+      || editEpoch.value !== guard.epoch
+      || contentProjection(form.value) !== guard.content
+      || detail.id !== task.candidate_id
+      || detail.task_id !== task.id
+      || detail.plan_id !== task.plan_id
+      || detail.task_type !== 'daily_lesson_split'
+      || (detail.source.content_version !== null
+        && detail.source.content_version !== version)
+    ) return false
+    const split = splitEditFromRaw(detail.raw_candidate)
+    const sourceGroup = {
+      theme: split.theme,
+      objectives: split.objectives,
+      preparation: split.preparation,
+      key_points: split.key_points,
+      difficult_points: split.difficult_points,
+      process: split.process,
+    }
+    form.value = {
+      ...form.value,
+      group_activity: { ...sourceGroup },
+    }
+    editEpoch.value += 1
+    if (splitFlow.value?.splitCandidateId === task.candidate_id) {
+      splitFlow.value = {
+        ...splitFlow.value,
+        autoFilled: true,
+        originalProcess: split.process,
+        sourceGroup,
+        message: '拆分结果已自动填入集体活动草稿；正在生成适龄修改对照…',
+      }
+    }
+    await nextTick()
+    focusLayoutSection('group')
+    ElMessage.success('拆分结果已自动填入集体活动；尚未保存业务版本')
+    return true
+  } catch {
+    return false
+  }
+}
+
 /** New live split: open its candidate and start one pre-adoption adapt task. */
 async function onSplitGenerated(task: AiTask): Promise<void> {
   if (
@@ -2795,11 +3036,21 @@ async function onSplitGenerated(task: AiTask): Promise<void> {
     planId: currentPlan.id,
     contentVersion: version,
     targetGrade: grade,
+    sourceRawLesson: currentPlan.content.raw_lesson_plan ?? '',
     status: 'pending',
     message: '正在按拆分原过程自动生成适龄过程…',
   }
-  // The split candidate is never written to the plan and its preview opened
-  // only by the teacher's explicit "查看候选" click in the inline card.
+  const autoFilled = await autoFillSplitCandidate(task, version)
+  if (!splitFlow.value || splitFlow.value.splitTaskId !== task.id) return
+  if (!autoFilled) {
+    splitFlow.value = {
+      ...splitFlow.value,
+      message: '拆分结果已生成；当前已有新编辑或页面状态变化，未自动覆盖，可在候选预览中核对。',
+    }
+    focusLayoutSection('group')
+  }
+  // The split candidate is never written to the plan; the inline review only
+  // fills the live draft and the normal save/version guards stay in charge.
   const isCurrent = (): boolean =>
     editorAlive
     && !!plan.value
@@ -2840,6 +3091,7 @@ async function onSplitGenerated(task: AiTask): Promise<void> {
 
 let splitAdaptLoadSeq = 0
 let splitFlowReconstructSeq = 0
+let splitReviseBusy = false
 
 /** Rebuild the split review from the persisted task relationship, not a live ref. */
 async function reconstructSplitFlow(
@@ -2903,18 +3155,11 @@ async function onAdaptUpdated(task: AiTask): Promise<void> {
       && task.input_summary.source_split_candidate_id !== flow.splitCandidateId)
     || (flow.adaptTaskId === undefined && task.status === 'succeeded' && !task.candidate_id)
   ) return
-  if (
-    !flow.historical
-    && (
-      !plan.value
-      || plan.value.id !== flow.planId
-      || plan.value.current_content_version !== flow.contentVersion
-    )
-  ) {
+  if (!flow.historical && !splitFlowSourceSafe(flow)) {
     splitFlow.value = {
       ...flow,
       status: 'failed',
-      message: '计划已保存新版本：未把旧拆分候选的适龄结果填入，请重新拆分。',
+      message: '计划内容已保存新版本或原教案已变化：未把旧拆分候选的适龄结果填入，请重新拆分。',
     }
     return
   }
@@ -3112,6 +3357,295 @@ async function retrySplitAdapt(): Promise<void> {
 }
 
 /**
+ * 修改指定内容 in the pre-acceptance split workflow starts a genuinely linked
+ * adapt task from the same unsaved split candidate plus the teacher's typed
+ * instruction.  It never edits the draft or starts a generic duplicate task;
+ * the resulting candidate replaces only the right-hand comparison.
+ */
+async function reviseSplitAdaptInline(instruction: string): Promise<void> {
+  const flow = splitFlow.value
+  if (
+    !flow
+    || flow.status !== 'ready'
+    || !flow.autoFilled
+    || flow.cancelled
+    || flow.applied
+    || splitReviseBusy
+    || !plan.value
+    || plan.value.id !== flow.planId
+    || plan.value.current_content_version !== flow.contentVersion
+  ) {
+    ElMessage.warning('当前拆分适龄对照不可修改：请等待原任务或先采用/取消本次对照')
+    return
+  }
+  if (!instruction.trim()) {
+    ElMessage.warning('请填写具体修改要求')
+    return
+  }
+  splitReviseBusy = true
+  try {
+    const isCurrent = (): boolean =>
+      editorAlive
+      && !!plan.value
+      && plan.value.id === flow.planId
+      && plan.value.current_content_version === flow.contentVersion
+      && splitFlow.value?.splitCandidateId === flow.splitCandidateId
+      && !props.frozen
+      && !locked.value
+      && !layoutEditing.value
+      && !candidateDraftActive.value
+      && !historyOpen.value
+      && !historyRestoreBlocked.value
+    const accepted = await aiTaskPanelRef.value?.continueAfterSplit?.(
+      {
+        planId: flow.planId,
+        contentVersion: flow.contentVersion,
+        targetGrade: flow.targetGrade,
+        sourceCandidateId: flow.splitCandidateId,
+        revisionInstruction: instruction.trim(),
+      },
+      isCurrent,
+    )
+    if (!accepted) {
+      ElMessage.warning('修改任务未发起：请处理已有任务或检查 AI 配置后重试')
+      return
+    }
+    const current = splitFlow.value
+    if (!current || current.splitCandidateId !== flow.splitCandidateId) return
+    splitFlow.value = {
+      ...current,
+      adaptTaskId: accepted.id,
+      status: 'pending',
+      message: '正在按原拆分基准应用修改要求…',
+    }
+    await onAdaptUpdated(accepted)
+  } finally {
+    splitReviseBusy = false
+  }
+}
+
+function splitEditedCandidate(flow: NonNullable<typeof splitFlow.value>): Record<string, unknown> | null {
+  if (!flow.sourceGroup || !flow.process) return null
+  return {
+    group_activity: { ...flow.sourceGroup, process: flow.process },
+  }
+}
+
+async function applySplitAdoptionResult(
+  result: AdoptionResult,
+  pending: SplitAdoptPending,
+): Promise<void> {
+  if (
+    result.request_id !== pending.requestId
+    || result.plan_id !== pending.planId
+    || result.candidate_id !== pending.candidateId
+  ) {
+    splitAdoptError.value = '采用回执与当前拆分适龄请求不一致：请查询原提交结果'
+    return
+  }
+  const targetPlan = plan.value
+  if (!targetPlan || targetPlan.id !== pending.planId) {
+    splitAdoptError.value = '采用已保存，但当前已切换计划；请回到原计划核对'
+    return
+  }
+  try {
+    const server = await apiGet<DailyPlan>(
+      `/api/daily-plans/${pathSegment(pending.planId)}`,
+    )
+    if (!editorAlive || !plan.value || plan.value.id !== pending.planId) return
+    if (
+      server.current_content_version !== result.content_version
+      || editEpoch.value !== pending.epochAtAdopt
+    ) {
+      conflict.value = {
+        attemptedVersion: pending.expectedVersion,
+        server,
+      }
+      conflictNotice.value = editEpoch.value !== pending.epochAtAdopt
+        ? '适龄采用已保存到服务端，但提交后编辑区又有新输入：未自动改写，请比较后处理。'
+        : '适龄采用已保存到服务端，但当前编辑区已有更新：未自动改写，请比较后处理。'
+      phase.value = 'conflict'
+      splitAdoptPending.value = null
+      return
+    }
+    const live = form.value
+    const serverGroup = serverToForm(server.content.adopted_content).group_activity
+    applyServerBaselineKeepingInput(server)
+    form.value = { ...live, group_activity: serverGroup }
+    touchEpoch()
+    const flow = splitFlow.value
+    if (flow && flow.splitCandidateId === pending.candidateId) {
+      flow.applied = true
+      flow.cancelled = false
+      flow.appliedVersion = result.content_version
+      flow.sourceGroup = { ...serverGroup }
+      flow.process = serverGroup.process
+      flow.message = `已采用并保存适龄结果（内容版本 v${result.content_version}）`
+    }
+    focusLayoutSection('group')
+    splitAdoptPending.value = null
+    splitAdoptError.value = ''
+    ElMessage.success(`已采用并保存适龄结果（内容版本 v${result.content_version}）`)
+  } catch (err) {
+    splitAdoptError.value = err instanceof ApiError
+      ? `采用已保存，但读取新版本失败：${err.message}`
+      : '采用已保存，但读取新版本失败；当前输入已保留'
+  }
+}
+
+async function querySplitAdoptPending(): Promise<void> {
+  const pending = splitAdoptPending.value
+  if (!pending || splitAdoptBusy.value) return
+  splitAdoptBusy.value = true
+  splitAdoptError.value = ''
+  try {
+    const query = await queryAiReceipt(pending.requestId)
+    if (splitAdoptPending.value?.requestId !== pending.requestId) return
+    if (query.state === 'found' && query.result) {
+      await applySplitAdoptionResult(
+        query.result as unknown as AdoptionResult,
+        pending,
+      )
+      return
+    }
+    splitAdoptError.value = receiptMessage(query)
+  } finally {
+    splitAdoptBusy.value = false
+  }
+}
+
+async function adoptSplitAdaptInline(): Promise<void> {
+  if (splitAdoptInFlight) {
+    await splitAdoptInFlight
+    return
+  }
+  const run = performSplitAdaptAdoption()
+  splitAdoptInFlight = run
+  try {
+    await run
+  } finally {
+    if (splitAdoptInFlight === run) splitAdoptInFlight = null
+  }
+}
+
+async function performSplitAdaptAdoption(): Promise<void> {
+  // If a normal save was clicked first, let it finish so adoption binds to the
+  // new version instead of conflicting with an already accepted draft.
+  if (inFlight) await inFlight
+  const flow = splitFlow.value
+  if (
+    !flow
+    || flow.status !== 'ready'
+    || !flow.process
+    || flow.cancelled
+    || flow.applied
+    || splitReviewStale.value
+    || splitAdoptPending.value
+    || splitAdoptBusy.value
+  ) return
+  if (editDisabled.value || !plan.value) return
+  const edited = splitEditedCandidate(flow)
+  if (!edited) return
+  const planId = flow.planId
+  const candidateId = flow.splitCandidateId
+  // Bind to the live business version; the source snapshot guard above has
+  // already proved it is either unchanged or the same auto-filled group.
+  const expectedVersion = plan.value.current_content_version
+  splitAdoptBusy.value = true
+  splitAdoptError.value = ''
+  try {
+    const preview = await apiPost<AdoptionPreview>(
+      `/api/daily-plans/${pathSegment(planId)}/ai-candidates/${pathSegment(candidateId)}/preview-adoption`,
+      {
+        expected_content_version: expectedVersion,
+        selected_targets: ['group_activity'],
+        edited_candidate: edited,
+      },
+    )
+    if (
+      !editorAlive
+      || !plan.value
+      || plan.value.id !== planId
+      || plan.value.current_content_version !== expectedVersion
+      || splitReviewStale.value
+    ) {
+      splitAdoptError.value = '采用前页面或过程已变化：未提交采用，当前输入已保留'
+      return
+    }
+    const pending: SplitAdoptPending = {
+      requestId: crypto.randomUUID(),
+      planId,
+      candidateId,
+      expectedVersion,
+      token: preview.preview_token,
+      edited,
+      epochAtAdopt: captureEpoch(),
+    }
+    splitAdoptPending.value = pending
+    const result = await apiPost<AdoptionResult>(
+      `/api/daily-plans/${pathSegment(planId)}/ai-candidates/${pathSegment(candidateId)}/adopt`,
+      {
+        request_id: pending.requestId,
+        expected_content_version: expectedVersion,
+        preview_token: pending.token,
+      },
+    )
+    await applySplitAdoptionResult(result, pending)
+  } catch (err) {
+    if (isIndeterminate(err)) {
+      splitAdoptError.value =
+        '适龄采用结果未确认：已保留原请求，不会自动重试；请查询原回执'
+      return
+    }
+    splitAdoptPending.value = null
+    if (err instanceof ApiError) {
+      if (err.code === 'AI_SOURCE_CHANGED') {
+        splitAdoptError.value = '生成输入已变化：该拆分候选不能采用，请重新拆分'
+      } else if (err.code === 'AI_TARGET_CHANGED') {
+        splitAdoptError.value = '待替换字段已变化：未提交采用，请核对后重新拆分'
+      } else if (err.code === 'AI_PREVIEW_EXPIRED') {
+        splitAdoptError.value = '采用比较已失效：未提交采用，请重新确认'
+      } else if (err.code === 'VERSION_CONFLICT') {
+        splitAdoptError.value = '计划版本已变化：未提交采用，请重新打开当前版本'
+      } else {
+        splitAdoptError.value = err.message
+      }
+    } else {
+      splitAdoptError.value = `适龄采用失败：${String(err)}`
+    }
+  } finally {
+    splitAdoptBusy.value = false
+  }
+}
+
+function modifySplitAdaptInline(): void {
+  if (editDisabled.value) return
+  modifySection.value = 'group'
+  modifyInstruction.value = ''
+  modifyOpen.value = true
+}
+
+function cancelSplitAdaptInline(): void {
+  const flow = splitFlow.value
+  if (!flow || flow.applied || splitCancelStale.value) return
+  if (flow.originalProcess !== undefined) {
+    form.value = {
+      ...form.value,
+      group_activity: {
+        ...form.value.group_activity,
+        process: flow.originalProcess,
+      },
+    }
+    touchEpoch()
+  }
+  flow.cancelled = true
+  flow.applied = false
+  flow.process = undefined
+  focusLayoutSection('group')
+  ElMessage.info('已取消适龄修改，保留拆分原过程')
+}
+
+/**
  * Apply an adopt result only when the editor is still on the adopted plan and
  * the edit epoch still matches; any external-plan or late response never
  * touches the current plan/form/baseline (R11).
@@ -3131,7 +3665,13 @@ async function onCandidateAdopted(
     if (!plan.value || plan.value.id !== targetPlan || server.id !== targetPlan) return
     if (editEpoch.value === epochAtAdopt) {
       applyPlan(server)
-      if (origin?.taskType === 'daily_lesson_split') splitFlow.value = null
+      if (origin?.taskType === 'daily_lesson_split') {
+        splitFlow.value = null
+        // Adoption has already written and reloaded the plan; move the
+        // continuous document to the collective-activity section.
+        await nextTick()
+        focusLayoutSection('group')
+      }
       ElMessage.success(`已采用并保存（内容版本 v${result.content_version}）`)
     } else {
       // R11: the body changed after the adopt was submitted. Never advance the
@@ -3186,6 +3726,14 @@ const AI_ACTION_SECTIONS: Partial<Record<TaskType, DailyLayoutSectionKey>> = {
  */
 function onAiActionStart(taskType: TaskType): void {
   if (layoutEditing.value) return
+  if (taskType === 'daily_lesson_split' && plan.value) {
+    splitStartGuard.value = {
+      planId: plan.value.id,
+      version: plan.value.current_content_version,
+      epoch: editEpoch.value,
+      content: contentProjection(form.value),
+    }
+  }
   // Generation progress is a page-level inline card; it must never pop a modal
   // over the teacher's current column.
   const section = AI_ACTION_SECTIONS[taskType]
@@ -3399,6 +3947,38 @@ function submitModifyRequest(): void {
     ElMessage.warning('请先填写活动实施材料；没有材料时不生成，避免编造已发生的课堂')
     return
   }
+  if (meta.kind === 'adapt') {
+    const flow = splitFlow.value
+    if (
+      flow
+      && flow.autoFilled
+      && !flow.cancelled
+      && !flow.applied
+      && flow.planId === plan.value.id
+      && plan.value.current_content_version === flow.contentVersion
+      && (
+        flow.sourceRawLesson === undefined
+        || (plan.value.content.raw_lesson_plan ?? '') === flow.sourceRawLesson
+      )
+    ) {
+      if (flow.status === 'pending' || flow.status === 'unknown') {
+        ElMessage.warning('适龄修改正在生成：请等待当前任务结果或先查询原任务')
+        return
+      }
+      if (flow.status !== 'ready') {
+        ElMessage.warning('当前拆分适龄结果未就绪：请先重试或重新拆分')
+        return
+      }
+      if (!instruction) {
+        ElMessage.warning('请填写具体修改要求')
+        return
+      }
+      modifyOpen.value = false
+      focusLayoutSection('group')
+      void reviseSplitAdaptInline(instruction)
+      return
+    }
+  }
   modifyOpen.value = false
   if (meta.kind === 'section') {
     const section = SECTION_AI.find((item) => item.key === meta.key)
@@ -3469,6 +4049,12 @@ async function startSplitFromRail(): Promise<void> {
     }
     await nextTick()
     if (!editorAlive || props.frozen || !plan.value) return
+    splitStartGuard.value = {
+      planId: plan.value.id,
+      version: plan.value.current_content_version,
+      epoch: editEpoch.value,
+      content: contentProjection(form.value),
+    }
     // A new plan mounts the single task panel only after the create response
     // is applied; wait for its ref before triggering the same explicit action.
     let panel = aiTaskPanelRef.value
@@ -3771,6 +4357,34 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <el-dialog
+      :model-value="dailyShareConsentVisible"
+      title="首次使用：日计划园内分享"
+      width="min(560px, 92vw)"
+      :show-close="false"
+      :close-on-click-modal="false"
+      :close-on-press-escape="false"
+      data-d1="daily-share-consent"
+    >
+      <p class="muted">
+        是否愿意把本人日计划分享到本园园本活动库？分享入口只在你明确愿意后出现；每次仍会逐栏预览、去名并确认，绝不自动发布，也不会上传班级、日期、原始教案、反思、儿童资料或本机标识。之后可在设置中修改。
+      </p>
+      <el-alert
+        v-if="desktopPreferences.error.value"
+        type="error"
+        :closable="false"
+        :title="`偏好保存失败：${desktopPreferences.error.value}`"
+      />
+      <template #footer>
+        <el-button data-d1="daily-share-consent-no" @click="chooseDailyShare('disabled')">
+          暂不分享
+        </el-button>
+        <el-button type="primary" data-d1="daily-share-consent-yes" @click="chooseDailyShare('enabled')">
+          愿意，按需手动分享
+        </el-button>
+      </template>
+    </el-dialog>
+
     <div class="editor-layout">
       <div class="editor-main">
     <el-card v-if="phase === 'loading'" class="section">
@@ -3986,6 +4600,7 @@ onBeforeUnmount(() => {
                 从园本活动库查找
               </el-button>
               <el-button
+                v-if="dailyShareEnabled"
                 size="small"
                 type="primary"
                 plain
@@ -4155,6 +4770,93 @@ onBeforeUnmount(() => {
             <div v-if="splitBaselineProcess.trim()" class="read-field" data-d1="read-split-baseline">
               <span class="read-label">拆分基准过程（Word 标红对照，只读）</span>
               <pre class="read-pre">{{ splitBaselineProcess }}</pre>
+            </div>
+            <div
+              v-if="splitFlow?.autoFilled && !splitFlow.cancelled && (splitFlow.status === 'pending' || splitFlow.status === 'ready')"
+              class="split-adapt-inline"
+              data-d1="split-adapt-inline"
+            >
+              <h4>适龄修改对照</h4>
+              <p v-if="splitFlow.status === 'pending'" class="muted" data-d1="split-adapt-pending">
+                {{ splitFlow.message || '正在生成适龄修改…' }}
+              </p>
+              <el-alert
+                v-if="splitReviewStale"
+                type="warning"
+                :closable="false"
+                class="section"
+                data-d1="split-adapt-stale"
+                title="当前集体活动已在拆分自动填入后修改，或原教案／计划内容已变化：此次适龄对照仅供只读查看，同意不会覆盖你的文字。"
+              />
+              <el-alert
+                v-if="splitAdoptError"
+                type="error"
+                :closable="false"
+                class="section"
+                data-d1="split-adapt-adopt-error"
+                :title="splitAdoptError"
+              >
+                <el-button
+                  v-if="splitAdoptPending"
+                  size="small"
+                  :loading="splitAdoptBusy"
+                  data-d1="split-adapt-query-adopt"
+                  @click="querySplitAdoptPending"
+                >
+                  查询原采用回执
+                </el-button>
+              </el-alert>
+              <template v-else-if="splitAdaptDiff">
+                <div class="split-adapt-columns">
+                  <div data-d1="split-adapt-original">
+                    <span class="read-label">拆分原过程（保留原样）</span>
+                    <pre class="read-pre"><span
+                      v-for="(segment, index) in splitAdaptDiff.before"
+                      :key="`sb-${index}`"
+                      :class="{ 'diff-changed': segment.changed }"
+                    >{{ segment.text }}</span></pre>
+                  </div>
+                  <div data-d1="split-adapt-modified">
+                    <span class="read-label">适龄后过程（红色为变化）</span>
+                    <pre class="read-pre"><span
+                      v-for="(segment, index) in splitAdaptDiff.after"
+                      :key="`sa-${index}`"
+                      :class="{ 'diff-changed': segment.changed }"
+                    >{{ segment.text }}</span></pre>
+                    <div class="row split-adapt-actions">
+                      <el-button
+                        type="primary"
+                        size="small"
+                        :loading="splitAdoptBusy"
+                        :disabled="editDisabled || splitFlow.applied || splitReviewStale || splitAdoptBusy || !!splitAdoptPending"
+                        data-d1="split-adapt-accept"
+                        @click="adoptSplitAdaptInline"
+                      >
+                        同意修改
+                      </el-button>
+                      <el-button
+                        size="small"
+                        :disabled="editDisabled"
+                        data-d1="split-adapt-modify"
+                        @click="modifySplitAdaptInline"
+                      >
+                        修改指定内容
+                      </el-button>
+                      <el-button
+                        size="small"
+                        :disabled="editDisabled || splitFlow.applied || splitCancelStale"
+                        data-d1="split-adapt-cancel"
+                        @click="cancelSplitAdaptInline"
+                      >
+                        取消修改
+                      </el-button>
+                    </div>
+                    <p v-if="splitFlow.applied" class="muted" data-d1="split-adapt-applied">
+                      已采用并保存为内容版本 v{{ splitFlow.appliedVersion }}；拆分来源已记录，后续手动保存会继续保留。
+                    </p>
+                  </div>
+                </div>
+              </template>
             </div>
           </section>
 
@@ -4406,6 +5108,7 @@ onBeforeUnmount(() => {
           生成其他活动内容
         </el-button>
         <el-button
+          class="reflection-entry-button"
           :disabled="props.frozen || !!layoutEditing"
           title="打开今日活动状况填写；填写实施材料后，在编辑器中点击“生成一日活动反思”"
           data-d1="open-generate-reflection"
@@ -5017,6 +5720,43 @@ onBeforeUnmount(() => {
 .editor-actions-rail .el-button {
   width: 100%;
   margin-left: 0;
+}
+.split-adapt-inline {
+  margin-top: 14px;
+  padding: 12px;
+  border: 1px solid var(--kgm-border);
+  border-radius: 8px;
+  background: var(--kgm-bg);
+}
+.split-adapt-inline h4 {
+  margin: 0 0 8px;
+}
+.split-adapt-columns {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 12px;
+}
+.split-adapt-columns pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+/* Scoped owner for the inline split/adapt review (CandidatePreview's scoped
+   rule cannot reach this component). Uses the theme token so dark mode keeps
+   readable contrast instead of inheriting the ordinary body colour. */
+.diff-changed {
+  color: var(--kgm-danger);
+  font-weight: 600;
+}
+.split-adapt-actions {
+  margin-top: 8px;
+}
+.reflection-entry-button {
+  height: auto;
+  min-height: 32px;
+  white-space: normal;
+  line-height: 1.3;
+  padding-top: 6px;
+  padding-bottom: 6px;
 }
 .rail-label {
   color: var(--kgm-muted);

@@ -22,11 +22,14 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { ApiError } from '../client'
 import {
   getFeedbackDiagnosticsEvents,
+  getFeedbackHistory,
   getFeedbackStatus,
+  refreshFeedbackReply,
   submitFeedback,
 } from '../feedback'
 import type {
   FeedbackDiagnosticsEvent,
+  FeedbackHistoryItem,
   FeedbackReceipt,
   FeedbackStatus,
 } from '../feedback'
@@ -93,6 +96,68 @@ const diagUnavailable = ref(false)
 const diagLoading = ref(false)
 const attachDiagnostics = ref(true)
 const diagPreviewOpen = ref(false)
+
+// The teacher's own submission history (offline-safe).  It is read from the
+// local backend, so known replies and processing status survive a reopen even
+// when the service is unreachable.
+const history = ref<FeedbackHistoryItem[]>([])
+const historyError = ref('')
+const historyLoading = ref(false)
+const refreshingRequestId = ref('')
+
+const STATUS_LABELS: Record<string, string> = {
+  new: '未处理',
+  processing: '处理中',
+  resolved: '已处理',
+}
+const DELIVERY_LABELS: Record<string, string> = {
+  pending: '等待发送确认',
+  confirmed: '服务端已收到',
+  result_unknown: '发送结果未知，可稍后刷新答复核对',
+}
+
+function statusLabel(status: string | null): string {
+  return status ? STATUS_LABELS[status] || status : '尚无状态'
+}
+
+function deliveryLabel(state: string): string {
+  return DELIVERY_LABELS[state] || state
+}
+
+async function loadHistory(): Promise<void> {
+  historyLoading.value = true
+  historyError.value = ''
+  try {
+    const snapshot = await getFeedbackHistory()
+    history.value = Array.isArray(snapshot?.items) ? snapshot.items : []
+  } catch {
+    // Offline or unreadable history keeps the last known list and shows a
+    // readable notice instead of clearing it.
+    historyError.value = '暂时无法读取本机反馈记录，已有记录保留显示'
+  } finally {
+    historyLoading.value = false
+  }
+}
+
+async function refreshReply(requestId: string): Promise<void> {
+  if (refreshingRequestId.value) return
+  refreshingRequestId.value = requestId
+  historyError.value = ''
+  try {
+    const item = await refreshFeedbackReply(requestId)
+    const index = history.value.findIndex(
+      (entry) => entry.request_id === item.request_id,
+    )
+    if (index >= 0) history.value.splice(index, 1, item)
+    else history.value.unshift(item)
+  } catch (err) {
+    historyError.value = err instanceof ApiError
+      ? err.message
+      : '暂时无法刷新答复，请稍后重试'
+  } finally {
+    refreshingRequestId.value = ''
+  }
+}
 
 const configured = computed(() => status.value?.configured === true)
 const unconfiguredMessage = computed(
@@ -199,15 +264,20 @@ onMounted(async () => {
       : '反馈服务状态读取失败，请稍后重试'
   }
   void loadDiagnostics()
+  void loadHistory()
 })
 
-// Each dialog open refreshes the attachable window (the panel instance
-// itself survives close/reopen).  A pending unknown-outcome intent is never
-// touched here: its frozen snapshot belongs to its fixed request id.
+// Each dialog open refreshes the attachable window and the local history (the
+// panel instance itself survives close/reopen).  A pending unknown-outcome
+// intent is never touched here: its frozen snapshot belongs to its fixed
+// request id.
 watch(
   () => props.open,
   (value) => {
-    if (value) void loadDiagnostics()
+    if (value) {
+      void loadDiagnostics()
+      void loadHistory()
+    }
   },
 )
 
@@ -284,8 +354,13 @@ async function submit(): Promise<void> {
     pendingIntentActive = false
     unknownOutcome.value = false
     // The next feedback starts from a fresh attachable window (recent
-    // events recorded while this one was being written are picked up).
+    // events recorded while this one was being written are picked up) and
+    // the local history now includes the just-confirmed submission.
     void loadDiagnostics()
+    await loadHistory()
+    // The submission is confirmed, so read the initial server processing
+    // state right away instead of showing "尚无状态" until a manual refresh.
+    void refreshReply(requestId)
   } catch (err) {
     if (err instanceof ApiError && (err.status === 0 || err.status >= 500)) {
       // The outcome is unknown (network failure or upstream trouble): the
@@ -356,6 +431,57 @@ function dismissReceipt(): void {
       data-d1="feedback-unknown-outcome"
       title="上次提交结果未知：表单已保留，可用同一请求再次提交核对或重试。"
     />
+
+    <div class="history-block" data-d1="feedback-history">
+      <div class="history-head">
+        <h4>我提交过的反馈</h4>
+        <el-button
+          size="small"
+          text
+          :loading="historyLoading"
+          :disabled="frozen"
+          data-d1="feedback-history-refresh"
+          @click="loadHistory"
+        >
+          刷新记录
+        </el-button>
+      </div>
+      <p v-if="historyError" class="muted history-error" data-d1="feedback-history-error">
+        {{ historyError }}
+      </p>
+      <p v-if="!history.length" class="muted" data-d1="feedback-history-empty">
+        还没有在本机提交记录。
+      </p>
+      <div
+        v-for="item in history"
+        :key="item.request_id"
+        class="history-item"
+        :data-d1="`feedback-history-item-${item.request_id}`"
+      >
+        <p class="history-line">
+          {{ item.created_at }}
+          · {{ deliveryLabel(item.delivery_state) }}
+          · {{ statusLabel(item.status) }}
+        </p>
+        <p class="history-content">{{ item.content }}</p>
+        <div v-if="item.admin_reply" class="history-reply" data-d1="feedback-history-reply">
+          <span class="muted">管理员答复（{{ item.replied_at || '时间未知' }}）：</span>
+          <span class="history-reply-text">{{ item.admin_reply }}</span>
+        </div>
+        <div class="history-actions">
+          <el-button
+            size="small"
+            text
+            :loading="refreshingRequestId === item.request_id"
+            :disabled="frozen || refreshingRequestId !== ''"
+            data-d1="feedback-history-refresh-item"
+            @click="refreshReply(item.request_id)"
+          >
+            刷新答复
+          </el-button>
+        </div>
+      </div>
+    </div>
 
     <div class="fields">
       <div class="field">
@@ -512,5 +638,49 @@ function dismissReceipt(): void {
 }
 .section {
   margin-top: 0;
+}
+.history-block {
+  border: 1px solid var(--kgm-border);
+  border-radius: 8px;
+  padding: 12px 16px;
+}
+.history-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.history-head h4 {
+  margin: 0;
+  font-size: 0.9rem;
+}
+.history-error {
+  color: var(--el-color-danger, #c45656);
+}
+.history-item {
+  border-top: 1px solid var(--kgm-border);
+  padding: 8px 0;
+}
+.history-line {
+  margin: 0 0 4px;
+  font-size: 0.82rem;
+  color: var(--kgm-muted);
+}
+.history-content {
+  margin: 0 0 4px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.history-reply {
+  font-size: 0.85rem;
+  margin: 4px 0;
+}
+.history-reply-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.history-actions {
+  display: flex;
+  justify-content: flex-end;
 }
 </style>

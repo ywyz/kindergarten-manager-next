@@ -333,10 +333,18 @@ async function testBackupPasswordChoiceNeverDowngrades() {
   assert.equal(fake.calls.filter((c) => c.name === 'startBackup').length, 0)
 
   state.plaintextAcknowledged.value = true
+  // A plaintext backup never carries the AI key, even if the checkbox state
+  // were somehow left on: the panel only offers it for password packages.
+  state.includeAiConfig.value = true
   await state.submitCredentials()
   const start = lastStart(fake.calls, 'startBackup')
   assert.equal(start.password, null)
   assert.equal(start.explicitPlaintext, true)
+  assert.equal(
+    'includeAiConfig' in start ? start.includeAiConfig : false,
+    false,
+    'plaintext backup carries no AI key',
+  )
   assert.equal(state.phase.value, 'creating')
   assert.match(state.progressText.value, /创建完整备份/)
   assert.equal(state.password.value, '')
@@ -1272,6 +1280,7 @@ async function testBackupModeAndAutomaticScheduleBridge() {
       enabled: false,
       destination: 'local',
       local_time: '02:00',
+      interval_hours: 24,
       interval_days: 1,
       encrypted: true,
       last_success: null,
@@ -1283,7 +1292,8 @@ async function testBackupModeAndAutomaticScheduleBridge() {
         enabled: input.enabled,
         destination: input.destination,
         local_time: input.local_time,
-        interval_days: input.interval_days,
+        interval_hours: input.interval_hours,
+        interval_days: Math.max(1, Math.floor(input.interval_hours / 24) || 1),
         folder_display: 'D:\\合成的备份文件夹',
         encrypted: input.explicit_plaintext !== true,
         last_success: '2026-11-28T02:00:00Z',
@@ -1301,7 +1311,7 @@ async function testBackupModeAndAutomaticScheduleBridge() {
   await state.chooseScheduleFolder()
   state.scheduleEnabled.value = true
   state.scheduleTime.value = '03:30'
-  state.scheduleIntervalDays.value = 1
+  state.scheduleIntervalHours.value = 6
   state.schedulePassword.value = 'schedule-pw'
   await state.saveSchedule()
   const saved = scheduleCalls.find((call) => call.name === 'set')?.input
@@ -1309,7 +1319,7 @@ async function testBackupModeAndAutomaticScheduleBridge() {
   assert.equal(saved.destination, 'local')
   assert.equal(saved.folder_id, 'folder-1')
   assert.equal(saved.local_time, '03:30')
-  assert.equal(saved.interval_days, 1)
+  assert.equal(saved.interval_hours, 6, 'the interval is sent in hours')
   assert.equal('full_interval_days' in saved, false, 'the UI never sends an automatic full cycle')
   assert.equal(saved.password, 'schedule-pw')
   assert.equal(saved.explicit_plaintext, false)

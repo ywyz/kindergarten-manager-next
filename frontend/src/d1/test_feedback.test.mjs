@@ -38,6 +38,12 @@ const adminPageFile = path.join(
 )
 const panel = fs.readFileSync(panelFile, 'utf8')
 const settings = fs.readFileSync(settingsFile, 'utf8')
+// The shared backup/restore panel Settings embeds; its copy is what teachers
+// actually read now that the Settings wrapper only hosts it.
+const panelBundle = fs.readFileSync(
+  path.join(d1Dir, 'views', 'BackupRestorePanel.vue'),
+  'utf8',
+)
 const workbench = fs.readFileSync(workbenchFile, 'utf8')
 const app = fs.readFileSync(appFile, 'utf8')
 const api = fs.readFileSync(apiFile, 'utf8')
@@ -318,7 +324,7 @@ assert.match(
 )
 assert.match(
   app,
-  /@check-update="openUpdateManual"\s*\n\s*@open-feedback="openFeedback"\s*\n\s*\/>/,
+  /@check-update="openUpdateManual"\s*\n\s*@open-feedback="openFeedback"/,
   'the settings wiring opens the shared dialog',
 )
 assert.doesNotMatch(
@@ -357,25 +363,38 @@ assert.match(
   'the workbench emits open-feedback',
 )
 ok('one shared feedback panel reachable from workbench home and settings')
+// The backup/restore copy now lives in the shared embedded BackupRestorePanel
+// (which Settings hosts), so the guarantees are asserted on the panel source
+// that is actually rendered rather than on the Settings wrapper text.
 assert.match(
-  settings,
+  panelBundle,
   /可备份到本机或已配置的 WebDAV 远端/,
   'backup copy covers WebDAV remote backups',
 )
 assert.match(
-  settings,
+  panelBundle,
   /从本机或 WebDAV 备份恢复/,
   'restore entry copy covers WebDAV',
 )
 assert.match(
-  settings,
-  /data-d1="settings-backup-create-row"/,
-  'backup row locator unchanged',
+  panelBundle,
+  /data-d1="backup-nextcloud-summary"/,
+  'the embedded panel exposes the independent Nextcloud target',
+)
+assert.match(
+  panelBundle,
+  /data-d1="backup-create"/,
+  'backup create row lives in the shared embedded panel',
+)
+assert.match(
+  panelBundle,
+  /data-d1="backup-restore"/,
+  'backup restore row lives in the shared embedded panel',
 )
 assert.match(
   settings,
-  /data-d1="settings-backup-restore-row"/,
-  'restore row locator unchanged',
+  /data-d1="settings-page-backup-content"/,
+  'settings hosts the backup page that embeds the shared panel',
 )
 ok('settings WebDAV copy')
 
@@ -830,10 +849,16 @@ const SAMPLE_EVENTS = [
       if (url === '/api/local/feedback/diagnostics-events') {
         return { events: SAMPLE_EVENTS.map((event) => ({ ...event })) }
       }
+      if (url === '/api/local/feedback/history') {
+        return { items: [] }
+      }
       throw new ApiError(404, 'unexpected path')
     },
     apiPost: async (url, body) => {
-      posts.push({ url, body })
+      if (url === '/api/local/feedback/submissions') {
+        posts.push({ url, body })
+      }
+      // An unknown outcome never confirms, so no receipt refresh is issued.
       throw new ApiError(0, 'network lost')
     },
   }
@@ -969,6 +994,7 @@ const SAMPLE_EVENTS = [
     },
   ]
   const posts = []
+  const receiptReads = []
   class ApiError extends Error {
     constructor(status, message) {
       super(message)
@@ -984,16 +1010,39 @@ const SAMPLE_EVENTS = [
       if (url === '/api/local/feedback/diagnostics-events') {
         return { events: DESKTOP_EVENTS.map((event) => ({ ...event })) }
       }
+      if (url === '/api/local/feedback/history') {
+        return { items: [] }
+      }
       throw new ApiError(404, 'unexpected path')
     },
     apiPost: async (url, body) => {
-      posts.push({ url, body })
-      return {
-        submission_id: 'aaaabbbb-cccc-4ddd-8eee-ffff00001111',
-        request_id: body.request_id,
-        received_at: '2026-11-26T09:00:00Z',
-        replayed: false,
+      // The panel now performs two distinct POSTs after a submit: the
+      // submission itself and a receipt-scoped reply refresh.  Route them
+      // separately so a single logical submission is still asserted as one.
+      if (url === '/api/local/feedback/submissions') {
+        posts.push({ url, body })
+        return {
+          submission_id: 'aaaabbbb-cccc-4ddd-8eee-ffff00001111',
+          request_id: body.request_id,
+          received_at: '2026-11-26T09:00:00Z',
+          replayed: false,
+        }
       }
+      if (url.startsWith('/api/local/feedback/history/')) {
+        receiptReads.push({ url })
+        return {
+          request_id: url.split('/history/')[1].split('/')[0],
+          content: 'WebDAV 恢复一直失败，请看日志',
+          contact: null,
+          app_version: '0.1.0-test',
+          status: 'new',
+          admin_reply: null,
+          replied_at: null,
+          created_at: '2026-11-26T09:00:00Z',
+          delivery_state: 'confirmed',
+        }
+      }
+      throw new ApiError(404, 'unexpected path')
     },
   }
   const harness = new Harness({
@@ -1021,11 +1070,26 @@ const SAMPLE_EVENTS = [
 
   byD1(mountEl, 'feedback-submit').props.onClick({})
   await settle()
-  assert.equal(posts.length, 1, 'one submission carries the desktop events')
+  assert.equal(posts.length, 1, 'exactly one submission is sent (receipt refresh is a separate route)')
+  assert.equal(
+    posts[0].url,
+    '/api/local/feedback/submissions',
+    'the counted POST is the submission itself',
+  )
   assert.equal(
     JSON.stringify(posts[0].body.diagnostics),
     JSON.stringify(DESKTOP_EVENTS),
     'the submission sends the previewed desktop events verbatim, none filtered',
+  )
+  assert.equal(
+    receiptReads.length,
+    1,
+    'the confirmed submission performs exactly one receipt-scoped reply refresh',
+  )
+  assert.match(
+    receiptReads[0].url,
+    /^\/api\/local\/feedback\/history\/.+\/refresh$/,
+    'the refresh uses the receipt route, not the submission route',
   )
   ok('desktop webdav_download/webdav_restore/local_restore events survive preview and submission')
 }
@@ -1049,16 +1113,37 @@ const SAMPLE_EVENTS = [
       if (url === '/api/local/feedback/diagnostics-events') {
         throw new ApiError(0, 'log unavailable')
       }
+      if (url === '/api/local/feedback/history') {
+        return { items: [] }
+      }
       throw new ApiError(404, 'unexpected path')
     },
     apiPost: async (url, body) => {
-      posts.push({ url, body })
-      return {
-        submission_id: '11111111-2222-4333-8444-555566667777',
-        request_id: body.request_id,
-        received_at: '2026-11-24T09:00:00Z',
-        replayed: false,
+      // A confirmed submit now also performs one receipt-scoped reply refresh;
+      // count only the submission itself.
+      if (url === '/api/local/feedback/submissions') {
+        posts.push({ url, body })
+        return {
+          submission_id: '11111111-2222-4333-8444-555566667777',
+          request_id: body.request_id,
+          received_at: '2026-11-24T09:00:00Z',
+          replayed: false,
+        }
       }
+      if (url.startsWith('/api/local/feedback/history/')) {
+        return {
+          request_id: decodeURIComponent(url.split('/history/')[1].split('/')[0]),
+          content: '表单建议',
+          contact: null,
+          app_version: '0.1.0-test',
+          status: 'new',
+          admin_reply: null,
+          replied_at: null,
+          created_at: '2026-11-24T09:00:00Z',
+          delivery_state: 'confirmed',
+        }
+      }
+      throw new ApiError(404, 'unexpected path')
     },
   }
   const harness = new Harness({
@@ -1113,19 +1198,40 @@ const SAMPLE_EVENTS = [
         diagGets.push(url)
         return { events: currentEvents.map((event) => ({ ...event })) }
       }
+      if (url === '/api/local/feedback/history') {
+        return { items: [] }
+      }
       throw new ApiError(404, 'unexpected path')
     },
     apiPost: async (url, body) => {
-      posts.push({ url, body })
-      // New events recorded while the submission is in flight land before
-      // the receipt-time refresh reads the window again.
-      currentEvents = refreshedEvents
-      return {
-        submission_id: '12345678-1234-4333-8444-555566667777',
-        request_id: body.request_id,
-        received_at: '2026-11-24T10:00:00Z',
-        replayed: false,
+      // The submission is a distinct route from the receipt-scoped reply
+      // refresh the panel performs once the submission is confirmed.
+      if (url === '/api/local/feedback/submissions') {
+        posts.push({ url, body })
+        // New events recorded while the submission is in flight land before
+        // the receipt-time refresh reads the window again.
+        currentEvents = refreshedEvents
+        return {
+          submission_id: '12345678-1234-4333-8444-555566667777',
+          request_id: body.request_id,
+          received_at: '2026-11-24T10:00:00Z',
+          replayed: false,
+        }
       }
+      if (url.startsWith('/api/local/feedback/history/')) {
+        return {
+          request_id: decodeURIComponent(url.split('/history/')[1].split('/')[0]),
+          content: '保存后没反应',
+          contact: null,
+          app_version: '0.1.0-test',
+          status: 'new',
+          admin_reply: null,
+          replied_at: null,
+          created_at: '2026-11-24T10:00:00Z',
+          delivery_state: 'confirmed',
+        }
+      }
+      throw new ApiError(404, 'unexpected path')
     },
   }
   const harness = new Harness({
@@ -1208,16 +1314,35 @@ const SAMPLE_EVENTS = [
         await gate
         return { events: SAMPLE_EVENTS.map((event) => ({ ...event })) }
       }
+      if (url === '/api/local/feedback/history') {
+        return { items: [] }
+      }
       throw new ApiError(404, 'unexpected path')
     },
     apiPost: async (url, body) => {
-      posts.push({ url, body })
-      return {
-        submission_id: '23456789-1234-4333-8444-555566667777',
-        request_id: body.request_id,
-        received_at: '2026-11-24T11:00:00Z',
-        replayed: false,
+      if (url === '/api/local/feedback/submissions') {
+        posts.push({ url, body })
+        return {
+          submission_id: '23456789-1234-4333-8444-555566667777',
+          request_id: body.request_id,
+          received_at: '2026-11-24T11:00:00Z',
+          replayed: false,
+        }
       }
+      if (url.startsWith('/api/local/feedback/history/')) {
+        return {
+          request_id: decodeURIComponent(url.split('/history/')[1].split('/')[0]),
+          content: '加载慢也要能发',
+          contact: null,
+          app_version: '0.1.0-test',
+          status: 'new',
+          admin_reply: null,
+          replied_at: null,
+          created_at: '2026-11-24T11:00:00Z',
+          delivery_state: 'confirmed',
+        }
+      }
+      throw new ApiError(404, 'unexpected path')
     },
   }
   const harness = new Harness({
@@ -1265,6 +1390,9 @@ const SAMPLE_EVENTS = [
       }
       if (url === '/api/local/feedback/diagnostics-events') {
         return { events: [] }
+      }
+      if (url === '/api/local/feedback/history') {
+        return { items: [] }
       }
       throw new ApiError(404, 'unexpected path')
     },

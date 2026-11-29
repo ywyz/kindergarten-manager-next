@@ -520,6 +520,8 @@ export interface SplitAdaptContinuation {
   targetGrade: Grade
   /** The unsaved split candidate whose generated process is adapted once. */
   sourceCandidateId: string
+  /** Explicit 修改指定内容 requirement for a revised linked adapt task. */
+  revisionInstruction?: string
 }
 
 /** GET /api/local/ai/operations/{request_id} (receipt read-back). */

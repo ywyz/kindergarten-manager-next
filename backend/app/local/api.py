@@ -1332,5 +1332,9 @@ def export_daily_plans(
 # ---------------------------------------------------------------------------
 
 from app.local.feedback import feedback_router as _feedback_router  # noqa: E402
+from app.local.feedback_history import (  # noqa: E402
+    feedback_history_router as _feedback_history_router,
+)
 
 local_router.include_router(_feedback_router)
+local_router.include_router(_feedback_history_router)

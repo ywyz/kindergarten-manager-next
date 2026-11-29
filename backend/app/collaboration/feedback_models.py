@@ -77,8 +77,29 @@ class FeedbackSubmission(CollaborationBase):
             " between 2 and 65536)",
             name="ck_feedback_diagnostics_length",
         ),
+        CheckConstraint(
+            "admin_reply is null or (length(admin_reply) between 1 and 4000)",
+            name="ck_feedback_admin_reply_length",
+        ),
+        CheckConstraint(
+            "(admin_reply is null) = (replied_at is null)",
+            name="ck_feedback_reply_stamp",
+        ),
+        CheckConstraint(
+            "receipt_hash is null or (length(receipt_hash) = 64)",
+            name="ck_feedback_receipt_hash",
+        ),
         Index("ix_feedback_status_created", "status", "created_at"),
         Index("ix_feedback_created", "created_at"),
+        # A private receipt addresses at most one submission.  MySQL UNIQUE
+        # allows any number of NULLs, so historical rows and old clients that
+        # send no receipt are unaffected; a duplicate non-NULL value is a
+        # controlled refusal in the service, never a 500.
+        Index(
+            "uq_feedback_receipt_hash",
+            "receipt_hash",
+            unique=True,
+        ),
         _table_options(),
     )
 
@@ -124,6 +145,20 @@ class FeedbackSubmission(CollaborationBase):
     )
     handled_at: Mapped[datetime | None] = mapped_column(
         UTCDateTime(), nullable=True
+    )
+    # 2026-11-29 (0011): administrator reply.  It stays NULL for every row
+    # written before this migration, so old feedback reads exactly as before.
+    # Replying is independent from the processing status; ``resolved`` in the
+    # single existing ``status`` column is the processed state — there is no
+    # second processed boolean.
+    admin_reply: Mapped[str | None] = mapped_column(Text, nullable=True)
+    replied_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime(), nullable=True
+    )
+    # Keyed digest of the private per-submission receipt the submitting desktop
+    # keeps.  Never the receipt itself, never returned by a list.
+    receipt_hash: Mapped[str | None] = mapped_column(
+        _ascii_string(64), nullable=True
     )
     # Python-side UTC defaults keep ORM inserts portable across backends; the
     # MySQL migration additionally declares CURRENT_TIMESTAMP(6) so direct

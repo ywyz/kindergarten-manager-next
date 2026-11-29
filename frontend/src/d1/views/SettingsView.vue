@@ -23,6 +23,13 @@ import TodoSyncPanel from './TodoSyncPanel.vue'
 import GameConfigPanel from './GameConfigPanel.vue'
 import CollaborationPanel from './CollaborationPanel.vue'
 import { createCollaborationApi } from '../collaboration'
+import {
+  AUTO_SAVE_OPTIONS,
+  TODO_SYNC_OPTIONS,
+  autoSaveLabel,
+  desktopPreferences,
+  type DailyShareChoice,
+} from '../desktopPreferences'
 import type { CollaborationPromotionTerm } from '../collaboration'
 
 const props = defineProps<{
@@ -38,16 +45,36 @@ const emit = defineEmits<{
   (e: 'draft-targets', targets: SettingsDraftTarget[]): void
   (e: 'draft-active', active: boolean): void
   (e: 'leave', run: () => Promise<'left' | 'stayed'> | 'left' | 'stayed'): void
-  (e: 'open-maintenance'): void
   (e: 'section', section: 'collaboration' | null): void
   (e: 'check-update'): void
   (e: 'open-feedback'): void
+  (e: 'open-guide'): void
 }>()
 
 type SettingsSection = 'main' | 'collaboration'
 type SettingsGroup = 'backup' | 'terms' | 'calendar' | 'games'
 type SettingsPage = 'identity' | 'terms' | 'ai' | 'games' | 'backup' | 'about'
 type SettingsEditor = 'profile' | 'class' | 'term' | 'new-term' | 'override'
+
+const prefs = desktopPreferences.state
+const prefsReady = desktopPreferences.ready
+const prefsError = desktopPreferences.error
+function setAutoSaveMinutes(value: number | string): void {
+  desktopPreferences.update({ autoSaveMinutes: Number(value) })
+}
+function setTodoSyncMinutes(value: number | string): void {
+  desktopPreferences.update({ todoSyncMinutes: Number(value) })
+}
+function setDailyShareChoice(value: DailyShareChoice | string): void {
+  if (value === 'enabled' || value === 'disabled' || value === 'unset') {
+    desktopPreferences.update({ dailyShareChoice: value })
+  }
+}
+const DAILY_SHARE_OPTIONS: Array<{ label: string; value: DailyShareChoice }> = [
+  { label: '愿意，保存后由我按需预览分享', value: 'enabled' },
+  { label: '不分享', value: 'disabled' },
+  { label: '再次询问', value: 'unset' },
+]
 
 const activeSettingsPage = ref<SettingsPage>('identity')
 
@@ -2114,6 +2141,19 @@ defineExpose({
           </el-button>
           <el-button
             size="small"
+            data-d1="settings-page-collaboration"
+            @click="openCollaborationSection"
+          >
+            在线协作
+          </el-button>
+          <el-button
+            data-d1="settings-open-feedback" :disabled="frozen" @click="emit('open-feedback')"
+            size="small"
+          >
+            问题反馈
+          </el-button>
+          <el-button
+            size="small"
             data-d1="settings-page-about"
             :type="activeSettingsPage === 'about' ? 'primary' : ''"
             :class="{ 'kgm-page-nav-active': activeSettingsPage === 'about' }"
@@ -2160,7 +2200,6 @@ defineExpose({
                 </div>
               </div>
 
-              <TodoSyncPanel :frozen="frozen" />
             </section>
 
             <section v-show="activeSettingsPage === 'terms'" data-d1="settings-page-terms-content">
@@ -2243,31 +2282,46 @@ defineExpose({
             </section>
 
             <section v-show="activeSettingsPage === 'backup'" data-d1="settings-page-backup-content">
-              <div class="kgm-sheet" data-d1="settings-group-backup">
-                <div class="kgm-sheet-header">备份与恢复</div>
-                <div class="kgm-preview-wrap">
-                  <table class="kgm-preview-table" data-d1="settings-backup-table">
-                    <thead>
-                      <tr><th>操作</th><th>说明</th><th>状态</th></tr>
-                    </thead>
-                    <tbody>
-                      <tr data-d1="settings-backup-create-row">
-                        <td>完整备份</td>
-                        <td>包含全部受管业务、设置、历史与照片；可备份到本机或已配置的 WebDAV 远端，密码或明文由维护面板确认。</td>
-                        <td>在维护面板创建</td>
-                      </tr>
-                      <tr data-d1="settings-backup-restore-row">
-                        <td>从本机或 WebDAV 备份恢复</td>
-                        <td>先校验、预览并明确确认后才替换；恢复前保留完整保护副本。</td>
-                        <td>在维护面板校验</td>
-                      </tr>
-                    </tbody>
-                  </table>
+              <div class="kgm-sheet" data-d1="settings-todo-sync-group">
+                <div class="kgm-sheet-header">Nextcloud 待办同步</div>
+                <div class="kgm-sheet-row">
+                  <div class="kgm-sheet-label">自动同步间隔</div>
+                  <div class="kgm-sheet-value">
+                    <el-select
+                      :model-value="prefs.todoSyncMinutes"
+                      size="small"
+                      :disabled="frozen || !prefsReady"
+                      data-d1="settings-todo-sync-interval"
+                      @change="setTodoSyncMinutes"
+                    >
+                      <el-option
+                        v-for="minutes in TODO_SYNC_OPTIONS"
+                        :key="minutes"
+                        :label="minutes === 0 ? '关闭自动同步' : `每 ${minutes} 分钟`"
+                        :value="minutes"
+                      />
+                    </el-select>
+                    <p class="muted">应用打开期间按此间隔运行；关闭后仍可手动同步。</p>
+                  </div>
                 </div>
+                <TodoSyncPanel :frozen="frozen" />
+              </div>
+
+              <div class="kgm-sheet" data-d1="settings-backup-embedded">
+                <div class="kgm-sheet-header">完整备份与恢复</div>
+                <p class="muted">
+                  直接在本页创建、查看和恢复备份；WebDAV/Nextcloud 版本链、恢复预览、保护副本和重开均沿用现有维护能力。
+                </p>
+                <slot name="backup-panel" />
               </div>
 
               <div class="kgm-sheet" data-d1="settings-update">
                 <div class="kgm-sheet-header">应用更新</div>
+                <div class="row-inline">
+                  <el-button data-d1="settings-open-update" :disabled="frozen" @click="emit('check-update')">
+                    检查更新
+                  </el-button>
+                </div>
                 <div class="kgm-preview-wrap">
                   <table class="kgm-preview-table" data-d1="settings-update-table">
                     <thead>
@@ -2287,25 +2341,59 @@ defineExpose({
             </section>
 
             <section v-show="activeSettingsPage === 'about'" data-d1="settings-page-about-content">
+              <el-card class="section" shadow="never" data-d1="settings-desktop-preferences">
+                <template #header>使用偏好</template>
+                <el-alert
+                  v-if="prefsError"
+                  type="error"
+                  :closable="false"
+                  class="section"
+                  data-d1="settings-preferences-error"
+                  :title="`使用偏好保存失败：${prefsError}`"
+                />
+                <div class="field">
+                  <label>编辑自动保存</label>
+                  <el-select
+                    :model-value="prefs.autoSaveMinutes"
+                    :disabled="frozen || !prefsReady"
+                    data-d1="settings-auto-save-interval"
+                    @change="setAutoSaveMinutes"
+                  >
+                    <el-option
+                      v-for="minutes in AUTO_SAVE_OPTIONS"
+                      :key="minutes"
+                      :label="autoSaveLabel(minutes)"
+                      :value="minutes"
+                    />
+                  </el-select>
+                  <p class="muted">默认每 5 分钟；仅在有未保存修改、且没有未确认候选或冲突时保存，不自动确认或发布。</p>
+                </div>
+                <div class="field">
+                  <label>日计划园内分享</label>
+                  <el-select
+                    :model-value="prefs.dailyShareChoice"
+                    :disabled="frozen || !prefsReady"
+                    data-d1="settings-daily-share-choice"
+                    @change="setDailyShareChoice"
+                  >
+                    <el-option
+                      v-for="option in DAILY_SHARE_OPTIONS"
+                      :key="option.value"
+                      :label="option.label"
+                      :value="option.value"
+                    />
+                  </el-select>
+                  <p class="muted">只有选择“愿意”才会在日计划中提供手动分享入口；分享前仍需逐栏预览和确认。</p>
+                </div>
+                <el-button data-d1="settings-open-guide" :disabled="frozen" @click="emit('open-guide')">
+                  再次查看首次使用引导
+                </el-button>
+              </el-card>
               <el-card class="section" shadow="never" data-d1="settings-data-boundary">
                 <template #header>本机与在线数据边界</template>
                 <p class="muted">本机 SQLite：个人档案、学期与日历、日计划、观察、周计划和本地班级游戏配置只保存在本机。</p>
                 <p class="muted">在线 MySQL：只保存园所／教师、班级关系、同班在线游戏配置和在线共享周。</p>
                 <p class="muted">日计划共享与 AI 在线设置当前不同步；密钥和本机档案不会上传。</p>
-              </el-card>
-              <el-card class="section" shadow="never" data-d1="settings-open-collaboration-card">
-                <template #header>在线协作</template>
-                <p class="muted">在线发布、加入/恢复、选班和升班与本地设置相互独立，不会自动上传本机配置。</p>
-                <el-button data-d1="settings-open-collaboration" :disabled="frozen" @click="openCollaborationSection">
-                  打开在线协作
-                </el-button>
-              </el-card>
-              <el-card class="section" shadow="never" data-d1="settings-feedback-card">
-                <template #header>问题反馈</template>
-                <p class="muted">向内部测试组织者发送使用问题或建议。提交前显示实际发送的应用版本和所填内容；不自动收集教师档案、幼儿记录、图片、数据库、凭据或日志。</p>
-                <el-button data-d1="settings-open-feedback" :disabled="frozen" @click="emit('open-feedback')">
-                  打开反馈表单
-                </el-button>
               </el-card>
               <div class="kgm-sheet" data-d1="settings-group-about">
                 <div class="kgm-sheet-header">版本与说明</div>
@@ -2368,17 +2456,6 @@ defineExpose({
                 预览修改
               </el-button>
               <p class="muted">仅在已连接在线班级时读取园所学期名称；只填入起止日期唯一匹配的名称，不提交修改。</p>
-            </div>
-
-            <div v-if="activeSettingsPage === 'backup'" class="kgm-rail-panel">
-              <h3 class="kgm-rail-title">操作</h3>
-              <el-button data-d1="open-backup-restore" type="primary" class="kgm-primary-action" :disabled="frozen" @click="emit('open-maintenance')">
-                打开备份与恢复
-              </el-button>
-              <el-button data-d1="settings-check-update" :disabled="frozen" @click="emit('check-update')">
-                检查更新
-              </el-button>
-              <p class="muted">备份、恢复和更新均使用原有独立面板与明确确认；不会因打开本页而联网或替换数据。</p>
             </div>
 
             <div class="kgm-rail-panel">

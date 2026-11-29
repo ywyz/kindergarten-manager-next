@@ -1375,7 +1375,14 @@ class DesktopStartupOrderTests(unittest.TestCase):
 
 class ApiSurfaceTests(unittest.TestCase):
     def test_status_and_manual_check_routes_exist(self) -> None:
-        paths = {route.path for route in api.local_router.routes}
+        # ``include_router`` may defer expansion into ``_IncludedRouter``
+        # containers on newer FastAPI versions, so only routes that carry a
+        # concrete ``path`` are inspected.
+        paths = {
+            route.path
+            for route in api.local_router.routes
+            if getattr(route, "path", None)
+        }
         self.assertIn("/api/local/ai/prompt-package", paths)
         self.assertIn("/api/local/ai/prompt-package/check", paths)
         self.assertIn(

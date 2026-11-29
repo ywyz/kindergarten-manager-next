@@ -22,6 +22,7 @@ import {
   progressPercent,
   REOPEN_FAILED_MESSAGE,
   resolveBackupScheduleHost,
+  resolveNextcloudHost,
   resolveWebdavHost,
   statusMatchesRef,
   type BackupMode,
@@ -47,6 +48,13 @@ const props = defineProps<{
   mode: 'setup' | 'settings'
   host: BackupRestoreHost
   frozen?: boolean
+  /**
+   * When true the panel is rendered inside another page (e.g. Settings) and
+   * must not draw its own dialog chrome/backdrop; layout and page placement
+   * stay with the embedding view.  This is purely presentational — no behavior
+   * or host contract changes.
+   */
+  embedded?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -61,6 +69,9 @@ const POLL_MS = 350
 
 const webdav = resolveWebdavHost(props.host)
 const scheduleHost: BackupScheduleHost | null = resolveBackupScheduleHost(props.host)
+// The Nextcloud target is optional: absent keeps its section hidden and never
+// changes the generic WebDAV flow.
+const nextcloud = resolveNextcloudHost(props.host)
 
 let disposed = false
 let epoch = 0
@@ -104,9 +115,15 @@ const webdavSelected = ref<WebdavVersionView | null>(null)
 const webdavSelectionId = ref('')
 /** Clear hint shown when the downloaded remote package is not encrypted. */
 const webdavPlaintextNotice = ref('')
-const backupTargetKind = ref<'local' | 'webdav'>('local')
+const backupTargetKind = ref<'local' | 'webdav' | 'nextcloud'>('local')
 const webdavBackupChoiceOpen = ref(false)
 const backupMode = ref<BackupMode>('full')
+/**
+ * Opt-in: carry the AI configuration and provider key inside this encrypted
+ * backup so another machine can use them.  Defaults off; only meaningful for a
+ * password-encrypted package (a plaintext package can never carry the key).
+ */
+const includeAiConfig = ref(false)
 
 // Automatic backup schedule (settings only).  The bridge/host owns the folder
 // id, DPAPI-protected password and native timer; the panel never sees a path.
@@ -117,15 +134,30 @@ const scheduleSaving = ref(false)
 const scheduleError = ref('')
 const scheduleNotice = ref('')
 const scheduleEnabled = ref(false)
-const scheduleDestination = ref<'local' | 'webdav'>('local')
+const scheduleDestination = ref<'local' | 'webdav' | 'nextcloud'>('local')
 const scheduleTime = ref('02:00')
-const scheduleIntervalDays = ref(1)
+const scheduleIntervalHours = ref(24)
 const scheduleFolderId = ref('')
 const scheduleFolderDisplay = ref('')
 const scheduleEncrypted = ref(true)
 const schedulePassword = ref('')
 const schedulePlaintextAck = ref(false)
 const scheduleTouched = ref(false)
+
+// Nextcloud target (independent endpoint + credentials).  Passwords stay in
+// these local refs until the host stores them under machine protection; they
+// never enter a DTO, log or URL.
+const nextcloudAvailable = computed(() => nextcloud !== null)
+const nextcloudConfig = ref<WebdavConfigView | null>(null)
+const nextcloudUrl = ref('')
+const nextcloudUsername = ref('')
+const nextcloudPassword = ref('')
+const nextcloudLoading = ref(false)
+const nextcloudError = ref('')
+const nextcloudNotice = ref('')
+const nextcloudVersions = ref<WebdavVersionView[]>([])
+const nextcloudFingerprint = ref('')
+const nextcloudSelected = ref<WebdavVersionView | null>(null)
 
 const webdavConfigured = computed(
   () =>
@@ -367,6 +399,7 @@ async function initialize(): Promise<void> {
     return
   }
   void loadWebdavConfig(myEpoch)
+  void loadNextcloudConfig(myEpoch)
   if (props.mode === 'settings') void loadSchedule(myEpoch)
 }
 
@@ -375,7 +408,7 @@ function applySchedule(value: BackupScheduleView): void {
   scheduleEnabled.value = value.enabled
   scheduleDestination.value = value.destination
   scheduleTime.value = value.local_time
-  scheduleIntervalDays.value = value.interval_days
+  scheduleIntervalHours.value = value.interval_hours
   scheduleFolderDisplay.value = value.folder_display ?? ''
   scheduleEncrypted.value = value.encrypted
   schedulePassword.value = ''
@@ -435,10 +468,10 @@ async function saveSchedule(): Promise<void> {
     return
   }
   if (
-    !Number.isInteger(scheduleIntervalDays.value) ||
-    scheduleIntervalDays.value < 1
+    !Number.isInteger(scheduleIntervalHours.value) ||
+    scheduleIntervalHours.value < 1
   ) {
-    scheduleError.value = '增量备份间隔必须是正整数天'
+    scheduleError.value = '备份间隔必须是正整数小时'
     return
   }
   if (scheduleEnabled.value && scheduleDestination.value === 'local'
@@ -462,7 +495,7 @@ async function saveSchedule(): Promise<void> {
       enabled: scheduleEnabled.value,
       destination: scheduleDestination.value,
       local_time: scheduleTime.value,
-      interval_days: scheduleIntervalDays.value,
+      interval_hours: scheduleIntervalHours.value,
       folder_id: scheduleFolderId.value || undefined,
       password: scheduleEncrypted.value && schedulePassword.value
         ? schedulePassword.value
@@ -619,6 +652,7 @@ async function startWebdavBackup(): Promise<void> {
       password: secret,
       explicitPlaintext: choice === 'plaintext',
       backupMode: backupMode.value,
+      includeAiConfig: aiIncluded(),
     }),
   )
 }
@@ -636,6 +670,134 @@ function webdavErrorMessage(err: unknown): string {
   }
   return 'WebDAV 操作失败，请稍后重试'
 }
+
+// -- Nextcloud target handlers ------------------------------------------
+async function loadNextcloudConfig(myEpoch: number): Promise<void> {
+  if (!nextcloud) return
+  try {
+    const result = await nextcloud.getNextcloudConfig()
+    if (!active(myEpoch)) return
+    nextcloudConfig.value = result.config
+    if (result.config.url) nextcloudUrl.value = result.config.url
+    if (result.config.username) nextcloudUsername.value = result.config.username
+  } catch {
+    if (!active(myEpoch)) return
+    nextcloudConfig.value = null
+  }
+}
+
+async function saveNextcloudConfigAction(): Promise<void> {
+  if (!nextcloud || nextcloudLoading.value || props.frozen) return
+  if (
+    !nextcloudUrl.value.trim() ||
+    !nextcloudUsername.value.trim() ||
+    !nextcloudPassword.value
+  ) {
+    nextcloudError.value = '请填写 Nextcloud 的 HTTPS 地址、用户名和应用密码'
+    return
+  }
+  nextcloudError.value = ''
+  nextcloudNotice.value = ''
+  nextcloudLoading.value = true
+  const myEpoch = epoch
+  try {
+    const result = await nextcloud.saveNextcloudConfig({
+      url: nextcloudUrl.value.trim(),
+      username: nextcloudUsername.value.trim(),
+      password: nextcloudPassword.value,
+    })
+    if (!active(myEpoch)) return
+    nextcloudConfig.value = result.config
+    nextcloudPassword.value = ''
+    nextcloudNotice.value = 'Nextcloud 已连接并保存到本机（独立凭据）'
+  } catch (err) {
+    if (!active(myEpoch)) return
+    nextcloudError.value = webdavErrorMessage(err)
+  } finally {
+    if (active(myEpoch)) nextcloudLoading.value = false
+  }
+}
+
+async function startNextcloudBackup(): Promise<void> {
+  const choice = passwordChoice.value
+  if (choice !== 'password' && choice !== 'plaintext') return
+  if (choice === 'password' && !password.value) return
+  if (choice === 'plaintext' && !plaintextAcknowledged.value) return
+  const secret = choice === 'password' ? password.value : null
+  password.value = ''
+  backupTargetKind.value = 'nextcloud'
+  await beginStart('creating', (requestId) =>
+    nextcloud!.startNextcloudBackup({
+      requestId,
+      password: secret,
+      explicitPlaintext: choice === 'plaintext',
+      backupMode: backupMode.value,
+      includeAiConfig: aiIncluded(),
+    }),
+  )
+}
+
+async function openNextcloudBackupChoice(): Promise<void> {
+  if (!nextcloud || !nextcloudConfigured.value || nextcloudLoading.value) return
+  nextcloudError.value = ''
+  nextcloudNotice.value = ''
+  kind.value = 'backup'
+  backupTargetKind.value = 'nextcloud'
+  webdavBackupChoiceOpen.value = true
+  passwordChoice.value = null
+  password.value = ''
+  plaintextAcknowledged.value = false
+  phase.value = 'password'
+}
+
+async function openNextcloudVersions(): Promise<void> {
+  if (!nextcloud || !nextcloudConfigured.value) return
+  nextcloudError.value = ''
+  nextcloudNotice.value = ''
+  nextcloudLoading.value = true
+  const myEpoch = epoch
+  try {
+    const result = await nextcloud.listNextcloudVersions()
+    if (!active(myEpoch)) return
+    nextcloudVersions.value = result.versions
+    nextcloudFingerprint.value = result.endpointFingerprint
+  } catch (err) {
+    if (!active(myEpoch)) return
+    nextcloudError.value = webdavErrorMessage(err)
+  } finally {
+    if (active(myEpoch)) nextcloudLoading.value = false
+  }
+}
+
+async function downloadNextcloudVersion(version: WebdavVersionView): Promise<void> {
+  if (!nextcloud || nextcloudLoading.value || props.frozen) return
+  nextcloudSelected.value = version
+  nextcloudError.value = ''
+  nextcloudLoading.value = true
+  const myEpoch = epoch
+  try {
+    await nextcloud.startNextcloudDownload({
+      requestId: newRequestId(),
+      versionName: version.name,
+      endpointFingerprint: nextcloudFingerprint.value,
+    })
+    if (!active(myEpoch)) return
+    nextcloudNotice.value = '已开始下载所选 Nextcloud 版本，完成后可继续核对'
+  } catch (err) {
+    if (!active(myEpoch)) return
+    nextcloudError.value = webdavErrorMessage(err)
+  } finally {
+    if (active(myEpoch)) nextcloudLoading.value = false
+  }
+}
+
+const nextcloudConfigured = computed(
+  () =>
+    nextcloudAvailable.value &&
+    (nextcloudConfig.value?.configured === true
+      ? nextcloudConfig.value?.passwordAvailable === true
+      : false),
+)
 
 function formatSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '—'
@@ -750,6 +912,15 @@ function onPasswordMode(value: unknown): void {
   }
 }
 
+/**
+ * The AI inclusion flag is only ever honoured for a password-encrypted package.
+ * A plaintext package can never carry the provider key, so this returns false
+ * for a plaintext choice regardless of any stale checkbox state.
+ */
+function aiIncluded(): boolean {
+  return includeAiConfig.value && passwordChoice.value === 'password'
+}
+
 async function submitCredentials(): Promise<void> {
   if (phase.value !== 'password' || props.frozen) return
   if (kind.value === 'backup') {
@@ -787,6 +958,10 @@ async function submitCredentials(): Promise<void> {
       await startWebdavBackup()
       return
     }
+    if (backupTargetKind.value === 'nextcloud') {
+      await startNextcloudBackup()
+      return
+    }
     await startBackup()
     return
   }
@@ -819,6 +994,7 @@ async function startBackup(): Promise<void> {
       password: secret,
       explicitPlaintext: choice === 'plaintext',
       backupMode: backupMode.value,
+      includeAiConfig: aiIncluded(),
     }),
   )
 }
@@ -1057,6 +1233,33 @@ function adoptStatus(status: MaintenanceStatus): void {
   }
 }
 
+/**
+ * Teacher-facing text for the host's non-fatal restore/backup warnings.  Only
+ * fixed, known keys are mapped; the AI ones matter because an opted-in key that
+ * could not be re-sealed onto this machine must be re-entered by hand.
+ */
+function aiWarningText(warnings: string[], kind: 'backup' | 'restore'): string {
+  const labels: Record<string, string> = {
+    ai_key_password_mismatch:
+      '备份中的 AI 密钥无法用本次密码解开，未恢复 AI 密钥；请在设置中重新填写密钥',
+    ai_key_needs_password:
+      '该备份含 AI 密钥，但本次没有可用密码，未恢复 AI 密钥；请重新填写密钥',
+    ai_key_no_target_profile:
+      '恢复后的档案没有 AI 配置，未写入 AI 密钥；请在设置中重新填写',
+    ai_key_reseal_failed:
+      '恢复后的 AI 密钥无法在本机重新保存，请到设置中重新填写密钥',
+    credential_unavailable:
+      '本机保存的 AI 密钥不可用，请在设置中重新填写',
+  }
+  const known = warnings
+    .map((key) => labels[key])
+    .filter((text): text is string => typeof text === 'string')
+  if (known.length) return known.join('；')
+  return kind === 'restore'
+    ? '恢复已完成，但部分附加项目未恢复，请在设置中核对'
+    : '备份已完成，但部分附加项目未包含，请在设置中核对'
+}
+
 function complete(status: MaintenanceStatus): void {
   clearPoll()
   password.value = ''
@@ -1081,6 +1284,17 @@ function complete(status: MaintenanceStatus): void {
   }
   if (kind.value === 'backup') {
     completion.target = backupTargetKind.value
+  }
+  // Non-fatal host notices (e.g. an opted-in AI key that could not be re-sealed
+  // onto this machine) are surfaced, never silently dropped.
+  const hostWarnings = (status as { warnings?: unknown }).warnings
+  if (Array.isArray(hostWarnings) && hostWarnings.length) {
+    completion.warnings = hostWarnings.filter(
+      (item): item is string => typeof item === 'string',
+    )
+  }
+  if (completion.warnings && completion.warnings.length) {
+    scheduleNotice.value = aiWarningText(completion.warnings, kind.value)
   }
   emit('completed', completion)
   if (completion.kind === 'restore' && completion.reopened) {
@@ -1288,7 +1502,25 @@ function close(): void {
   resetLocal()
 }
 
+/**
+ * Shell props for the wrapper element.  In embedded mode the wrapper is a plain
+ * ``div`` and none of the dialog-only props apply; in dialog mode the original
+ * ElDialog props are passed through unchanged.
+ */
+const shellProps = computed(() => {
+  if (props.embedded) return {}
+  return {
+    'model-value': props.open,
+    title: title.value,
+    width: '900px',
+    'close-on-click-modal': false,
+    'close-on-press-escape': false,
+    'show-close': canClose.value,
+  }
+})
+
 function onDialogValue(value: boolean): void {
+  if (props.embedded) return
   if (value) {
     emit('update:open', true)
     return
@@ -1298,13 +1530,14 @@ function onDialogValue(value: boolean): void {
 </script>
 
 <template>
-  <el-dialog
-    :model-value="props.open"
-    :title="title"
-    width="900px"
-    :close-on-click-modal="false"
-    :close-on-press-escape="false"
-    :show-close="canClose"
+  <!--
+    Embedded mode renders the identical content in a plain container instead of
+    a dialog, so a host page (Settings) controls page placement and chrome.  The
+    component's behavior, host contract and emits are unchanged either way.
+  -->
+  <component
+    :is="props.embedded ? 'div' : 'el-dialog'"
+    v-bind="shellProps"
     data-d1="backup-restore-panel"
     @update:model-value="onDialogValue"
   >
@@ -1515,6 +1748,95 @@ function onDialogValue(value: boolean): void {
               </div>
             </div>
 
+            <div
+              v-if="nextcloudAvailable"
+              class="preview"
+              data-d1="backup-nextcloud-summary"
+            >
+              <p class="kgm-sheet-header" style="margin-top: 0">Nextcloud 备份</p>
+              <p class="muted">
+                使用独立的 Nextcloud 账号与地址，和上面的 WebDAV 目标互不影响。
+                服务器地址填 Nextcloud 的 WebDAV 目录，例如
+                https://你的域名/remote.php/dav/files/用户名/。
+              </p>
+              <div class="webdav-field">
+                <span class="muted">HTTPS 地址</span>
+                <el-input
+                  v-model="nextcloudUrl"
+                  :disabled="props.frozen || nextcloudLoading"
+                  data-d1="backup-nextcloud-url"
+                />
+              </div>
+              <div class="webdav-field">
+                <span class="muted">用户名</span>
+                <el-input
+                  v-model="nextcloudUsername"
+                  :disabled="props.frozen || nextcloudLoading"
+                  data-d1="backup-nextcloud-username"
+                />
+              </div>
+              <div class="webdav-field">
+                <span class="muted">应用密码</span>
+                <el-input
+                  v-model="nextcloudPassword"
+                  type="password"
+                  show-password
+                  :disabled="props.frozen || nextcloudLoading"
+                  data-d1="backup-nextcloud-password"
+                />
+              </div>
+              <p v-if="nextcloudConfigured" class="muted" data-d1="backup-nextcloud-configured">
+                已连接 Nextcloud：{{ nextcloudConfig?.url }}（用户 {{ nextcloudConfig?.username }}）
+              </p>
+              <p v-if="nextcloudError" class="error" data-d1="backup-nextcloud-error">
+                {{ nextcloudError }}
+              </p>
+              <p v-if="nextcloudNotice" class="muted" data-d1="backup-nextcloud-notice">
+                {{ nextcloudNotice }}
+              </p>
+              <div class="actions">
+                <el-button
+                  :disabled="props.frozen || nextcloudLoading"
+                  data-d1="backup-nextcloud-save"
+                  @click="saveNextcloudConfigAction"
+                >
+                  保存 Nextcloud 连接
+                </el-button>
+                <el-button
+                  :disabled="!nextcloudConfigured || nextcloudLoading || props.frozen"
+                  data-d1="backup-nextcloud-backup"
+                  @click="openNextcloudBackupChoice"
+                >
+                  备份到 Nextcloud
+                </el-button>
+                <el-button
+                  :disabled="!nextcloudConfigured || nextcloudLoading || props.frozen"
+                  data-d1="backup-nextcloud-list"
+                  @click="openNextcloudVersions"
+                >
+                  从 Nextcloud 恢复
+                </el-button>
+              </div>
+              <div v-if="nextcloudVersions.length" class="preview" data-d1="backup-nextcloud-versions">
+                <p class="muted">远端版本（先下载到独立暂存再校验）：</p>
+                <div
+                  v-for="version in nextcloudVersions"
+                  :key="version.name"
+                  class="actions"
+                >
+                  <span class="muted">{{ version.name }} · {{ formatSize(version.size) }}</span>
+                  <el-button
+                    size="small"
+                    :disabled="nextcloudLoading || props.frozen"
+                    data-d1="backup-nextcloud-download"
+                    @click="downloadNextcloudVersion(version)"
+                  >
+                    下载并校验
+                  </el-button>
+                </div>
+              </div>
+            </div>
+
             <template v-if="props.mode === 'settings'">
               <div class="kgm-sheet-header" data-d1="backup-schedule-header">自动备份计划</div>
               <p class="muted sheet-note">
@@ -1537,6 +1859,7 @@ function onDialogValue(value: boolean): void {
                   <el-radio-group v-model="scheduleDestination" :disabled="props.frozen || scheduleLoading" data-d1="backup-schedule-destination">
                     <el-radio value="local">本地文件夹</el-radio>
                     <el-radio value="webdav">WebDAV</el-radio>
+                    <el-radio v-if="nextcloudAvailable" value="nextcloud">Nextcloud</el-radio>
                   </el-radio-group>
                 </div>
                 <div v-if="scheduleDestination === 'local'" class="webdav-field">
@@ -1551,8 +1874,8 @@ function onDialogValue(value: boolean): void {
                   <el-input v-model="scheduleTime" maxlength="5" :disabled="props.frozen || scheduleLoading" data-d1="backup-schedule-time" />
                 </div>
                 <div class="webdav-field">
-                  <span class="muted">增量间隔（天）</span>
-                  <el-input v-model.number="scheduleIntervalDays" type="number" :disabled="props.frozen || scheduleLoading" data-d1="backup-schedule-interval" />
+                  <span class="muted">间隔（小时）</span>
+                  <el-input v-model.number="scheduleIntervalHours" type="number" :disabled="props.frozen || scheduleLoading" data-d1="backup-schedule-interval" />
                 </div>
                 <div class="webdav-field">
                   <span class="muted">加密方式</span>
@@ -1819,6 +2142,9 @@ function onDialogValue(value: boolean): void {
               <p v-if="kind === 'backup' && backupTargetKind === 'webdav'" class="muted" data-d1="backup-webdav-target">
                 将上传到 WebDAV；远端已有的版本不会被覆盖。
               </p>
+              <p v-if="kind === 'backup' && backupTargetKind === 'nextcloud'" class="muted" data-d1="backup-nextcloud-target">
+                将上传到独立的 Nextcloud 目标；远端已有的版本不会被覆盖。
+              </p>
               <el-input
                 v-if="passwordRequired"
                 v-model="password"
@@ -1835,6 +2161,14 @@ function onDialogValue(value: boolean): void {
                 data-d1="backup-plaintext-ack"
               >
                 我了解明文备份包含可读业务和照片
+              </el-checkbox>
+              <el-checkbox
+                v-if="kind === 'backup' && passwordChoice === 'password'"
+                v-model="includeAiConfig"
+                :disabled="props.frozen"
+                data-d1="backup-include-ai"
+              >
+                同时备份 AI 配置和密钥（仅加密包，可用同一密码在新电脑恢复）
               </el-checkbox>
               <el-button
                 type="primary"
@@ -1901,11 +2235,12 @@ function onDialogValue(value: boolean): void {
             </template>
 
             <p class="muted">备份位置、密码、恢复预览和替换确认均按原流程；WebDAV 版本先下载到独立暂存再校验，本面板不会自动猜测未确认结果。</p>
+            <p class="muted" data-d1="backup-target-summary">可备份到本机或已配置的 WebDAV 远端；配置 Nextcloud 后还可使用独立的 Nextcloud 目标。从本机或 WebDAV 备份恢复时先校验再替换。</p>
           </div>
         </aside>
       </div>
     </div>
-  </el-dialog>
+  </component>
 </template>
 
 

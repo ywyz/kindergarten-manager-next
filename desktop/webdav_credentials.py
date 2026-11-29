@@ -36,6 +36,11 @@ from app.local import credentials
 
 STORE_DIR_NAME = "webdav-store"
 CONFIG_FILE_NAME = "webdav.json"
+# The Nextcloud target keeps a fully separate endpoint + credentials so it can
+# coexist with a generic WebDAV target under the same runtime root.
+NEXTCLOUD_STORE_DIR_NAME = "nextcloud-store"
+NEXTCLOUD_CONFIG_FILE_NAME = "nextcloud.json"
+NEXTCLOUD_DPAPI_DESCRIPTION = "KindergartenManager Nextcloud credential"
 CONFIG_VERSION = 1
 MAX_URL_LENGTH = 2048
 MAX_USERNAME_LENGTH = 256
@@ -207,6 +212,12 @@ class WebdavCredentialStore:
     whole instead of replacing it.
     """
 
+    # Subclasses (e.g. the Nextcloud preset) override these so each target
+    # keeps its own independent credentials under the same protection.
+    store_dir_name = STORE_DIR_NAME
+    config_file_name = CONFIG_FILE_NAME
+    dpapi_description = DPAPI_DESCRIPTION
+
     def __init__(self, credential_root: str | Path):
         root = Path(credential_root)
         if not root.is_absolute():
@@ -214,8 +225,8 @@ class WebdavCredentialStore:
                 "WEBDAV_STORE_INVALID", "WebDAV 凭据根必须是绝对路径"
             )
         self.credential_root = root
-        self.store_dir = root / STORE_DIR_NAME
-        self.config_path = self.store_dir / CONFIG_FILE_NAME
+        self.store_dir = root / self.store_dir_name
+        self.config_path = self.store_dir / self.config_file_name
 
     # -- reading ---------------------------------------------------------
     def status(self) -> dict:
@@ -353,7 +364,7 @@ class WebdavCredentialStore:
         user = _validate_username(username)
         secret = _validate_password(password)
         protected = credentials._dpapi_protect(  # noqa: SLF001
-            secret.encode("utf-8"), DPAPI_DESCRIPTION
+            secret.encode("utf-8"), self.dpapi_description
         )
         payload = json.dumps(
             {
@@ -497,3 +508,29 @@ class WebdavCredentialStore:
                     tmp_path.unlink()
                 except OSError:
                     pass
+
+
+class NextcloudCredentialStore(WebdavCredentialStore):
+    """Independent Nextcloud backup target under the same DPAPI protection.
+
+    Nextcloud exposes a plain WebDAV collection (``/remote.php/dav/files/
+    <user>/``); the transport, path validation, DPAPI protection and atomic
+    write are identical to the generic WebDAV store.  Only the storage
+    location differs, so a teacher may keep a generic WebDAV target and a
+    Nextcloud target with separate endpoints and separate credentials.
+    """
+
+    store_dir_name = NEXTCLOUD_STORE_DIR_NAME
+    config_file_name = NEXTCLOUD_CONFIG_FILE_NAME
+    dpapi_description = NEXTCLOUD_DPAPI_DESCRIPTION
+
+
+__all__ = [
+    "NEXTCLOUD_CONFIG_FILE_NAME",
+    "NEXTCLOUD_STORE_DIR_NAME",
+    "NextcloudCredentialStore",
+    "WebdavCredentialError",
+    "WebdavCredentialStore",
+    "WebdavEndpoint",
+    "normalize_collection_url",
+]

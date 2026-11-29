@@ -113,6 +113,7 @@ class Harness {
       fetch: (...args) => harness.fetchImpl(...args),
       encodeURIComponent,
       decodeURIComponent,
+      crypto: { randomUUID: () => '00000000-0000-4000-8000-000000000011' },
     }
   }
 
@@ -257,6 +258,214 @@ function setupShare({ dirty = false, mode = 'create', prefill = null, currentGra
     emit: (...args) => emitted.push(args),
   })
   return { harness, props, state, emitted, calls: fetchImpl.calls }
+}
+
+async function testSplitModifyRevision() {
+  const initialProcess = '拆分原过程第一段\n拆分原过程第二段'
+  const revisedProcess = '拆分原过程第一段\n按老师要求：先观察再记录第二段'
+  const splitDetail = {
+    id: 'split-cand',
+    task_id: 'split-task',
+    plan_id: 'p1',
+    task_type: 'daily_lesson_split',
+    available_targets: ['group_activity'],
+    adoption_state: 'eligible',
+    source: {
+      content_version: 1,
+      target_grade: 'middle',
+      dependency_hash: 'd',
+      dependencies: {},
+      source_excerpt: { raw_lesson_plan: '原教案保持原值' },
+    },
+    raw_candidate: {
+      group_activity: {
+        theme: '自动填入主题',
+        objectives: '拆分目标',
+        preparation: '拆分准备',
+        key_points: '拆分重点',
+        difficult_points: '拆分难点',
+        process: initialProcess,
+      },
+    },
+    latest_content_version: 1,
+  }
+  const adaptDetail = {
+    id: 'adapt-cand',
+    task_id: 'adapt-task',
+    plan_id: 'p1',
+    task_type: 'daily_process_adapt',
+    available_targets: ['process'],
+    adoption_state: 'eligible',
+    execution_id: 'e-adapt',
+    source: {
+      content_version: 1,
+      target_grade: 'middle',
+      dependency_hash: 'd',
+      dependencies: { source_split_candidate_id: 'split-cand' },
+      source_excerpt: {
+        process: initialProcess,
+        source_split_candidate_id: 'split-cand',
+      },
+    },
+    raw_candidate: { process: '拆分原过程第一段\n适龄调整后的第二段' },
+    latest_content_version: 1,
+  }
+  const revisedDetail = {
+    ...adaptDetail,
+    id: 'revised-cand',
+    task_id: 'revised-task',
+    execution_id: 'e-revised',
+    raw_candidate: { process: revisedProcess },
+  }
+  const captured = []
+  const previews = []
+  const adoptedGroup = {
+    ...splitDetail.raw_candidate.group_activity,
+    process: revisedProcess,
+  }
+  const blankGroup = {
+    theme: '', objectives: '', preparation: '', key_points: '',
+    difficult_points: '', process: '',
+  }
+  let serverPlan = planFixture(1, { ...EDITOR_CONTENT, group_activity: blankGroup })
+  const fetchImpl = router({
+    'GET /api/daily-plans/p1/ai-candidates/split-cand': () => jsonResponse(200, splitDetail),
+    'GET /api/daily-plans/p1/ai-candidates/adapt-cand': () => jsonResponse(200, adaptDetail),
+    'GET /api/daily-plans/p1/ai-candidates/revised-cand': () => jsonResponse(200, revisedDetail),
+    'POST /api/daily-plans/p1/ai-candidates/split-cand/preview-adoption': ({ body }) => {
+      previews.push(body)
+      return jsonResponse(200, {
+        preview_token: 'revised-token',
+        expires_at: 'x',
+        content_version: serverPlan.current_content_version,
+        candidate_id: 'split-cand',
+        selected_targets: ['group_activity'],
+        before: { group_activity: blankGroup },
+        after: { group_activity: adoptedGroup },
+        warnings: [],
+      })
+    },
+    'POST /api/daily-plans/p1/ai-candidates/split-cand/adopt': ({ body }) => {
+      serverPlan = planFixture(2, {
+        ...EDITOR_CONTENT,
+        group_activity: adoptedGroup,
+      })
+      serverPlan.content.split_baseline = {
+        group_activity_process: splitDetail.raw_candidate.group_activity.process,
+      }
+      return jsonResponse(200, {
+        changed: true,
+        plan_id: 'p1',
+        content_id: 'cc2',
+        content_version: 2,
+        candidate_id: 'split-cand',
+        selected_targets: ['group_activity'],
+        request_id: body.request_id,
+      })
+    },
+    'GET /api/daily-plans/p1': () => jsonResponse(200, serverPlan),
+  })
+  const { state } = setupEditor(fetchImpl)
+  state.applyPlan(serverPlan)
+  await settle()
+  state.onAiActionStart('daily_lesson_split')
+  await state.onSplitGenerated({
+    id: 'split-task',
+    plan_id: 'p1',
+    task_type: 'daily_lesson_split',
+    status: 'succeeded',
+    candidate_id: 'split-cand',
+    input_summary: { content_version: 1, target_grade: 'middle' },
+  })
+  await state.onAdaptUpdated({
+    id: 'adapt-task',
+    plan_id: 'p1',
+    task_type: 'daily_process_adapt',
+    status: 'succeeded',
+    candidate_id: 'adapt-cand',
+    input_summary: {
+      content_version: 1,
+      source_split_candidate_id: 'split-cand',
+      source_split_content_version: 1,
+    },
+    execution: { id: 'e-adapt' },
+  })
+  await settle()
+  assert.equal(state.splitFlow.value.process, '拆分原过程第一段\n适龄调整后的第二段')
+
+  state.aiTaskPanelRef.value = {
+    continueAfterSplit: async (input, isCurrent) => {
+      captured.push(input)
+      assert.equal(isCurrent(), true, 'the revised task is still bound to the live split')
+      return {
+        id: 'revised-task',
+        plan_id: 'p1',
+        task_type: 'daily_process_adapt',
+        status: 'succeeded',
+        candidate_id: 'revised-cand',
+        input_summary: {
+          content_version: 1,
+          source_split_candidate_id: 'split-cand',
+          source_split_content_version: 1,
+        },
+        execution: { id: 'e-revised' },
+      }
+    },
+  }
+  state.modifySection.value = 'group'
+  state.modifyInstruction.value = '先把观察步骤写清楚，再写记录'
+  state.submitModifyRequest()
+  await settle()
+
+  assert.equal(captured.length, 1, 'one linked revision task is requested')
+  assert.equal(captured[0].sourceCandidateId, 'split-cand')
+  assert.equal(captured[0].contentVersion, 1)
+  assert.equal(captured[0].targetGrade, 'middle')
+  assert.equal(
+    captured[0].revisionInstruction,
+    '先把观察步骤写清楚，再写记录',
+  )
+  assert.equal(
+    fetchImpl.calls.some(
+      (call) => call.method === 'POST' && call.path === '/api/local/ai/tasks',
+    ),
+    false,
+    'the Editor delegates task creation to the single AI panel, not a second request',
+  )
+  assert.equal(state.splitFlow.value.originalProcess, initialProcess)
+  assert.equal(state.splitFlow.value.process, revisedProcess)
+  assert.equal(state.splitFlow.value.status, 'ready')
+  assert.equal(state.splitReviewStale.value, false)
+  assert.ok(state.splitAdaptDiff.value?.after.some((segment) => segment.changed))
+
+  await state.adoptSplitAdaptInline()
+  await settle()
+  assert.equal(previews.length, 1)
+  assert.equal(
+    previews[0].edited_candidate.group_activity.process,
+    revisedProcess,
+    'acceptance uses the newly revised right-hand result',
+  )
+  assert.equal(state.splitFlow.value.applied, true)
+
+  // The ordinary generic targeted modify remains available once no unsaved
+  // split review is active.
+  const generic = []
+  state.aiTaskPanelRef.value = {
+    trigger: async (type, options) => {
+      generic.push({ type, options })
+    },
+  }
+  state.splitFlow.value = { ...state.splitFlow.value, applied: false, cancelled: true }
+  state.modifySection.value = 'group'
+  state.modifyInstruction.value = '泛化修改'
+  state.submitModifyRequest()
+  await settle()
+  assert.equal(generic.length, 1)
+  assert.equal(generic[0].type, 'daily_process_adapt')
+  assert.equal(generic[0].options.instruction, '泛化修改')
+
+  ok('split modify: linked revision carries the exact instruction, replaces only the right result, accepts, and keeps generic modify')
 }
 
 async function testShareCreate() {
@@ -1193,6 +1402,333 @@ async function testShareTitlePrivacy() {
   ok('share title: no local date/private unchecked column; selected-only suggestion; manual and published titles retained')
 }
 
+async function testSplitAutofillAndAdaptComparison() {
+  const splitDetail = {
+    id: 'split-cand',
+    task_id: 'split-task',
+    plan_id: 'p1',
+    task_type: 'daily_lesson_split',
+    available_targets: ['group_activity'],
+    adoption_state: 'eligible',
+    source: {
+      content_version: 1,
+      target_grade: 'middle',
+      dependency_hash: 'd',
+      dependencies: {},
+      source_excerpt: { raw_lesson_plan: '原教案' },
+    },
+    raw_candidate: {
+      group_activity: {
+        theme: '自动填入主题',
+        objectives: '拆分目标',
+        preparation: '拆分准备',
+        key_points: '拆分重点',
+        difficult_points: '拆分难点',
+        process: '拆分原过程第一段\n拆分原过程第二段',
+      },
+    },
+    latest_content_version: 1,
+  }
+  const adaptDetail = {
+    id: 'adapt-cand',
+    task_id: 'adapt-task',
+    plan_id: 'p1',
+    task_type: 'daily_process_adapt',
+    available_targets: ['process'],
+    adoption_state: 'eligible',
+    execution_id: 'e-adapt',
+    source: {
+      content_version: 1,
+      target_grade: 'middle',
+      dependency_hash: 'd',
+      dependencies: { source_split_candidate_id: 'split-cand' },
+      source_excerpt: {
+        process: '拆分原过程第一段\n拆分原过程第二段',
+        source_split_candidate_id: 'split-cand',
+      },
+    },
+    raw_candidate: { process: '拆分原过程第一段\n适龄调整后的第二段' },
+    latest_content_version: 1,
+  }
+  const patches = []
+  const previews = []
+  const adoptions = []
+  const adoptedGroup = {
+    ...splitDetail.raw_candidate.group_activity,
+    process: '拆分原过程第一段\n适龄调整后的第二段',
+  }
+  const blankGroup = {
+    theme: '',
+    objectives: '',
+    preparation: '',
+    key_points: '',
+    difficult_points: '',
+    process: '',
+  }
+  const originalBlankPlan = planFixture(1, {
+    ...EDITOR_CONTENT,
+    group_activity: blankGroup,
+  })
+  let serverPlan = originalBlankPlan
+  const fetchImpl = router({
+    'GET /api/daily-plans/p1/ai-candidates/split-cand': () => jsonResponse(200, splitDetail),
+    'GET /api/daily-plans/p1/ai-candidates/adapt-cand': () => jsonResponse(200, adaptDetail),
+    'POST /api/daily-plans/p1/ai-candidates/split-cand/preview-adoption': ({ body }) => {
+      previews.push(body)
+      return jsonResponse(200, {
+        preview_token: 'preview-token',
+        expires_at: 'x',
+        content_version: serverPlan.current_content_version,
+        candidate_id: 'split-cand',
+        selected_targets: ['group_activity'],
+        before: { group_activity: EDITOR_CONTENT.group_activity },
+        after: { group_activity: adoptedGroup },
+        warnings: [],
+      })
+    },
+    'POST /api/daily-plans/p1/ai-candidates/split-cand/adopt': ({ body }) => {
+      adoptions.push(body)
+      serverPlan = planFixture(2, {
+        ...EDITOR_CONTENT,
+        group_activity: adoptedGroup,
+      })
+      serverPlan.content.split_baseline = {
+        group_activity_process: splitDetail.raw_candidate.group_activity.process,
+      }
+      return jsonResponse(200, {
+        changed: true,
+        plan_id: 'p1',
+        content_id: 'cc2',
+        content_version: 2,
+        candidate_id: 'split-cand',
+        selected_targets: ['group_activity'],
+        request_id: body.request_id,
+      })
+    },
+    'GET /api/daily-plans/p1': () => jsonResponse(200, serverPlan),
+    'PATCH /api/daily-plans/p1': ({ body }) => {
+      patches.push(body)
+      return jsonResponse(200, planFixture(2, body.adopted_content))
+    },
+  })
+  const { state } = setupEditor(fetchImpl)
+  state.applyPlan(originalBlankPlan)
+  await settle()
+  state.onAiActionStart('daily_lesson_split')
+  await state.onSplitGenerated({
+    id: 'split-task',
+    plan_id: 'p1',
+    task_type: 'daily_lesson_split',
+    status: 'succeeded',
+    candidate_id: 'split-cand',
+    input_summary: { content_version: 1, target_grade: 'middle' },
+  })
+  await settle()
+  assert.equal(state.form.value.group_activity.theme, '自动填入主题')
+  assert.equal(state.layoutSection.value, 'group')
+  assert.equal(state.splitFlow.value.autoFilled, true)
+  assert.equal(state.splitFlow.value.originalProcess, '拆分原过程第一段\n拆分原过程第二段')
+  assert.equal(
+    state.splitAdaptDiff.value,
+    null,
+    'no adapted comparison before the child task result',
+  )
+
+  await state.onAdaptUpdated({
+    id: 'adapt-task',
+    plan_id: 'p1',
+    task_type: 'daily_process_adapt',
+    status: 'succeeded',
+    candidate_id: 'adapt-cand',
+    input_summary: {
+      content_version: 1,
+      source_split_candidate_id: 'split-cand',
+      source_split_content_version: 1,
+    },
+    execution: { id: 'e-adapt' },
+  })
+  await settle()
+  assert.equal(state.splitFlow.value.status, 'ready')
+  assert.ok(state.splitAdaptDiff.value)
+  assert.ok(state.splitAdaptDiff.value.after.some((segment) => segment.changed))
+
+  // A teacher edit made after the response but before acceptance must win.
+  state.form.value.group_activity.process = '教师回复后新过程'
+  await settle()
+  assert.equal(state.splitReviewStale.value, true)
+  await state.adoptSplitAdaptInline()
+  state.cancelSplitAdaptInline()
+  assert.equal(
+    state.form.value.group_activity.process,
+    '教师回复后新过程',
+    'stale accept/cancel never discards a newer process edit',
+  )
+  assert.equal(previews.length, 0, 'stale review never requests adoption')
+
+  // An unrelated group edit blocks whole-group adoption (tested below in the
+  // cancel flow); here the process is restored so the clean review can adopt.
+  state.form.value.group_activity.process = '拆分原过程第一段\n拆分原过程第二段'
+  await settle()
+
+  // The untouched original version may legitimately have a blank group: the
+  // auto-fill is local-only and must still be adoptable.
+  assert.equal(state.plan.value.content.adopted_content.group_activity.process, '')
+  assert.equal(state.splitReviewStale.value, false)
+
+  // A newer saved version with the same source group (ordinary autosave) is
+  // still safe; a genuine saved target change is stale.
+  state.plan.value = planFixture(2, {
+    ...EDITOR_CONTENT,
+    group_activity: {
+      ...splitDetail.raw_candidate.group_activity,
+    },
+  })
+  await settle()
+  assert.equal(
+    state.splitReviewStale.value,
+    false,
+    'unrelated saved field with the untouched split group stays adoptable',
+  )
+  state.plan.value = planFixture(2, {
+    ...EDITOR_CONTENT,
+    group_activity: {
+      ...splitDetail.raw_candidate.group_activity,
+      process: '教师手工保存的新过程',
+    },
+  })
+  await settle()
+  assert.equal(
+    state.splitReviewStale.value,
+    true,
+    'a genuinely newer saved target change is read-only',
+  )
+  state.plan.value = originalBlankPlan
+  await settle()
+
+  // Clean v1 review: the server-owned split adoption writes the real baseline
+  // and candidate provenance; it is not a fake manual-save provenance.  A
+  // normal save clicked immediately after accepting must wait for adoption and
+  // must never write the old process back over the accepted text.
+  assert.equal(state.splitReviewStale.value, false)
+  const adoption = state.adoptSplitAdaptInline()
+  const concurrentSave = state.saveCurrent()
+  const [saveResult] = await Promise.all([concurrentSave, adoption])
+  await settle()
+  assert.equal(saveResult, 'unchanged')
+  assert.equal(previews.length, 1)
+  assert.equal(adoptions.length, 1)
+  assert.equal(
+    fetchImpl.calls.some(
+      (call) => call.method === 'POST' && call.path === '/api/local/ai/tasks',
+    ),
+    false,
+    'accepting the comparison never starts a duplicate AI task',
+  )
+  assert.deepEqual(previews[0].selected_targets, ['group_activity'])
+  assert.equal(
+    previews[0].edited_candidate.group_activity.process,
+    '拆分原过程第一段\n适龄调整后的第二段',
+  )
+  assert.equal(
+    previews[0].edited_candidate.group_activity.theme,
+    '自动填入主题',
+  )
+  assert.equal(state.splitFlow.value.applied, true)
+  assert.equal(state.splitFlow.value.appliedVersion, 2)
+  assert.equal(state.plan.value.current_content_version, 2)
+  assert.equal(
+    state.form.value.group_activity.process,
+    '拆分原过程第一段\n适龄调整后的第二段',
+  )
+  assert.equal(await state.saveCurrent(), 'unchanged')
+  assert.equal(patches.length, 0, 'adoption already saved; no duplicate manual write')
+
+  const reopened = setupEditor(router({}))
+  reopened.state.applyPlan(serverPlan)
+  await settle()
+  assert.equal(
+    reopened.state.form.value.group_activity.process,
+    '拆分原过程第一段\n适龄调整后的第二段',
+    'the adopted process is present after reopening',
+  )
+  assert.equal(
+    reopened.state.splitBaselineProcess.value,
+    '拆分原过程第一段\n拆分原过程第二段',
+    'the real split baseline survives reopen instead of staying null',
+  )
+
+  // A genuine edit started before the async split result must not be replaced.
+  const lateEdit = setupEditor(router({
+    'GET /api/daily-plans/p1/ai-candidates/split-cand': () => jsonResponse(200, splitDetail),
+  }))
+  lateEdit.state.applyPlan(planFixture(1, EDITOR_CONTENT))
+  await settle()
+  lateEdit.state.onAiActionStart('daily_lesson_split')
+  lateEdit.state.form.value.group_activity.theme = '教师 waited 编辑'
+  lateEdit.state.touchEpoch()
+  await lateEdit.state.onSplitGenerated({
+    id: 'split-task',
+    plan_id: 'p1',
+    task_type: 'daily_lesson_split',
+    status: 'succeeded',
+    candidate_id: 'split-cand',
+    input_summary: { content_version: 1, target_grade: 'middle' },
+  })
+  await settle()
+  assert.equal(
+    lateEdit.state.form.value.group_activity.theme,
+    '教师 waited 编辑',
+    'a genuine edit made before the async split response stays live',
+  )
+
+  // Explicit cancel on a clean review restores the original split process.
+  const cancelState = setupEditor(router({
+    'GET /api/daily-plans/p1/ai-candidates/split-cand': () => jsonResponse(200, splitDetail),
+    'GET /api/daily-plans/p1/ai-candidates/adapt-cand': () => jsonResponse(200, adaptDetail),
+  }))
+  cancelState.state.applyPlan(planFixture(1, EDITOR_CONTENT))
+  await settle()
+  cancelState.state.onAiActionStart('daily_lesson_split')
+  await cancelState.state.onSplitGenerated({
+    id: 'split-task',
+    plan_id: 'p1',
+    task_type: 'daily_lesson_split',
+    status: 'succeeded',
+    candidate_id: 'split-cand',
+    input_summary: { content_version: 1, target_grade: 'middle' },
+  })
+  await cancelState.state.onAdaptUpdated({
+    id: 'adapt-task',
+    plan_id: 'p1',
+    task_type: 'daily_process_adapt',
+    status: 'succeeded',
+    candidate_id: 'adapt-cand',
+    input_summary: {
+      content_version: 1,
+      source_split_candidate_id: 'split-cand',
+      source_split_content_version: 1,
+    },
+    execution: { id: 'e-adapt' },
+  })
+  await settle()
+  // Cancel may restore only the process; a newer unrelated theme edit stays.
+  cancelState.state.form.value.group_activity.theme = '取消时保留的新主题'
+  await settle()
+  assert.equal(cancelState.state.splitCancelStale.value, false)
+  cancelState.state.cancelSplitAdaptInline()
+  assert.equal(
+    cancelState.state.form.value.group_activity.process,
+    '拆分原过程第一段\n拆分原过程第二段',
+  )
+  assert.equal(
+    cancelState.state.form.value.group_activity.theme,
+    '取消时保留的新主题',
+    'cancel never discards an unrelated newer edit',
+  )
+  assert.equal(cancelState.state.splitFlow.value.cancelled, true)
+  ok('split: auto-fills group and focuses immediately; stale edits protected; accept/modify/cancel; save/reopen')
+}
+
 await testShareCreate()
 await testShareDirtyAndUpdate()
 await testBrowserSearchDetailApply()
@@ -1205,4 +1741,6 @@ await testConflictKeepsPendingSources()
 await testSparseUntouchedSectionsSurviveLibrarySave()
 await testPredatedEditsAndClearsSurviveLibrarySave()
 await testShareTitlePrivacy()
+await testSplitAutofillAndAdaptComparison()
+await testSplitModifyRevision()
 console.log(`school-activity-library-ui: ${passed} checks passed`)

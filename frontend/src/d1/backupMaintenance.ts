@@ -13,8 +13,11 @@ export type BackupMode = 'full' | 'incremental'
 
 export interface BackupScheduleView {
   enabled: boolean
-  destination: 'local' | 'webdav'
+  destination: 'local' | 'webdav' | 'nextcloud'
   local_time: string
+  /** Authoritative interval in whole hours (2026-11-29). */
+  interval_hours: number
+  /** Legacy mirror derived from hours; kept for an older host. */
   interval_days: number
   folder_display?: string
   encrypted: boolean
@@ -24,9 +27,9 @@ export interface BackupScheduleView {
 
 export interface BackupScheduleSaveInput {
   enabled: boolean
-  destination: 'local' | 'webdav'
+  destination: 'local' | 'webdav' | 'nextcloud'
   local_time: string
-  interval_days: number
+  interval_hours: number
   folder_id?: string | null
   password?: string | null
   explicit_plaintext?: boolean
@@ -92,6 +95,12 @@ export interface BackupStartInput extends MaintenanceRequestRef {
   password: string | null
   explicitPlaintext: boolean
   backupMode?: BackupMode
+  /**
+   * Opt-in: carry the AI configuration **and** the provider key into this
+   * (password-encrypted) backup.  Defaults off; the host refuses it for a
+   * plaintext package and never returns the key.
+   */
+  includeAiConfig?: boolean
 }
 
 export interface RestoreVerifyInput extends MaintenanceRequestRef {
@@ -172,7 +181,13 @@ export interface MaintenanceCompletion {
   reopened: boolean
   protectionDisplay?: string
   /** Backup only: where the published package actually lives. */
-  target?: 'local' | 'webdav'
+  target?: 'local' | 'webdav' | 'nextcloud'
+  /**
+   * Non-fatal notices from the host (e.g. an opted-in AI key that could not be
+   * re-sealed onto this machine and must be re-entered).  Never contains key
+   * material or a path.
+   */
+  warnings?: string[]
 }
 
 export type MaintenanceQuery =
@@ -400,6 +415,8 @@ export interface WebdavBackupStartInput extends MaintenanceRequestRef {
   password: string | null
   explicitPlaintext: boolean
   backupMode?: BackupMode
+  /** Opt-in AI config + provider key inside the encrypted package. */
+  includeAiConfig?: boolean
 }
 
 export interface WebdavDownloadInput extends MaintenanceRequestRef {
@@ -552,6 +569,7 @@ export function createWebdavHost(): WebdavHostMethods {
           password: input.password,
           explicit_plaintext: input.explicitPlaintext === true,
           ...(input.backupMode ? { backup_mode: input.backupMode } : {}),
+          ...(input.includeAiConfig === true ? { include_ai_config: true } : {}),
         }),
       )
     },
@@ -604,21 +622,200 @@ export function resolveWebdavHost(host: BackupRestoreHost): WebdavHostMethods {
   return createWebdavHost()
 }
 
+/**
+ * Independent Nextcloud backup target.  It is the same WebDAV protocol and the
+ * same protections, with its own endpoint and credentials, so the panel can
+ * offer it beside the generic WebDAV target.  The adapter only forwards
+ * display-safe fields; credentials stay in the host process.
+ */
+export interface NextcloudHostMethods {
+  getNextcloudConfig(): Promise<{
+    available: boolean
+    config: WebdavConfigView
+  }>
+  saveNextcloudConfig(
+    input: WebdavConfigSaveInput,
+  ): Promise<{ ok: boolean; config: WebdavConfigView }>
+  listNextcloudVersions(): Promise<{
+    versions: WebdavVersionView[]
+    endpointFingerprint: string
+  }>
+  startNextcloudBackup(
+    input: WebdavBackupStartInput,
+  ): Promise<MaintenanceOperationRef>
+  startNextcloudDownload(
+    input: WebdavDownloadInput,
+  ): Promise<MaintenanceOperationRef>
+}
+
+export function createNextcloudHost(): NextcloudHostMethods {
+  return {
+    async getNextcloudConfig() {
+      const api = webdavBridgeApi()
+      if (!api || typeof api.nextcloud_get_config !== 'function') {
+        return {
+          available: false,
+          config: { configured: false, passwordAvailable: false },
+        }
+      }
+      const raw =
+        (await (
+          api.nextcloud_get_config as () => Promise<Record<string, unknown>>
+        )()) ?? {}
+      return {
+        available: raw.available === true,
+        config: webdavRawConfig(raw.config),
+      }
+    },
+    async saveNextcloudConfig(input) {
+      const api = webdavBridgeApi()
+      if (!api || typeof api.save_nextcloud_config !== 'function') {
+        throw new WebdavHostError(
+          'NEXTCLOUD_UNAVAILABLE',
+          '本机未启用 Nextcloud 备份',
+        )
+      }
+      const raw =
+        (await (
+          api.save_nextcloud_config as (
+            payload: unknown,
+          ) => Promise<Record<string, unknown>>
+        )({
+          url: input.url,
+          username: input.username,
+          password: input.password,
+        })) ?? {}
+      if (raw.error) webdavRawError(raw)
+      return { ok: raw.ok === true, config: webdavRawConfig(raw.config) }
+    },
+    async listNextcloudVersions() {
+      const api = webdavBridgeApi()
+      if (!api || typeof api.nextcloud_list_versions !== 'function') {
+        throw new WebdavHostError(
+          'NEXTCLOUD_UNAVAILABLE',
+          '本机未启用 Nextcloud 备份',
+        )
+      }
+      const raw =
+        (await (
+          api.nextcloud_list_versions as () => Promise<Record<string, unknown>>
+        )()) ?? {}
+      if (raw.error) webdavRawError(raw)
+      const versions = Array.isArray(raw.versions) ? raw.versions : []
+      return {
+        versions: versions.map((item) => {
+          const value = (item ?? {}) as Record<string, unknown>
+          return {
+            name: String(value.name ?? ''),
+            size: Number(value.size ?? 0),
+            modifiedAt:
+              typeof value.modified_at === 'string'
+                ? value.modified_at
+                : undefined,
+          }
+        }),
+        endpointFingerprint: String(raw.endpoint_fingerprint ?? ''),
+      }
+    },
+    async startNextcloudBackup(input) {
+      const api = webdavBridgeApi()
+      if (!api || typeof api.start_nextcloud_backup !== 'function') {
+        throw new WebdavHostError(
+          'NEXTCLOUD_UNAVAILABLE',
+          '本机未启用 Nextcloud 备份',
+        )
+      }
+      return webdavOperationRef(
+        await (
+          api.start_nextcloud_backup as (
+            payload: unknown,
+          ) => Promise<unknown>
+        )({
+          request_id: input.requestId,
+          password: input.password,
+          explicit_plaintext: input.explicitPlaintext === true,
+          ...(input.backupMode ? { backup_mode: input.backupMode } : {}),
+          ...(input.includeAiConfig === true ? { include_ai_config: true } : {}),
+        }),
+      )
+    },
+    async startNextcloudDownload(input) {
+      const api = webdavBridgeApi()
+      if (!api || typeof api.start_nextcloud_download !== 'function') {
+        throw new WebdavHostError(
+          'NEXTCLOUD_UNAVAILABLE',
+          '本机未启用 Nextcloud 备份',
+        )
+      }
+      return webdavOperationRef(
+        await (
+          api.start_nextcloud_download as (
+            payload: unknown,
+          ) => Promise<unknown>
+        )({
+          request_id: input.requestId,
+          version_name: input.versionName,
+          endpoint_fingerprint: input.endpointFingerprint,
+        }),
+      )
+    },
+  }
+}
+
+/** Resolve the Nextcloud methods: host object first, bridge fallback. */
+export function resolveNextcloudHost(
+  host: BackupRestoreHost,
+): NextcloudHostMethods | null {
+  const candidate = host as unknown as Partial<NextcloudHostMethods>
+  if (
+    typeof candidate.getNextcloudConfig === 'function' &&
+    typeof candidate.saveNextcloudConfig === 'function' &&
+    typeof candidate.listNextcloudVersions === 'function' &&
+    typeof candidate.startNextcloudBackup === 'function' &&
+    typeof candidate.startNextcloudDownload === 'function'
+  ) {
+    return candidate as NextcloudHostMethods
+  }
+  const api = webdavBridgeApi()
+  if (
+    api &&
+    typeof api.nextcloud_get_config === 'function' &&
+    typeof api.save_nextcloud_config === 'function' &&
+    typeof api.nextcloud_list_versions === 'function' &&
+    typeof api.start_nextcloud_backup === 'function' &&
+    typeof api.start_nextcloud_download === 'function'
+  ) {
+    return createNextcloudHost()
+  }
+  return null
+}
+
 function scheduleView(raw: unknown): BackupScheduleView {
   const value = (raw ?? {}) as Record<string, unknown>
-  const destination = value.destination === 'webdav' ? 'webdav' : 'local'
+  const destination: 'local' | 'webdav' | 'nextcloud' =
+    value.destination === 'webdav'
+      ? 'webdav'
+      : value.destination === 'nextcloud'
+        ? 'nextcloud'
+        : 'local'
   const localTime =
     typeof value.local_time === 'string' && /^\d{2}:\d{2}$/.test(value.local_time)
       ? value.local_time
       : '02:00'
+  // Hours are authoritative; a host that only reported days is treated as
+  // days × 24 so an older build still yields a sensible interval.
+  const hours =
+    Number.isInteger(value.interval_hours) && Number(value.interval_hours) >= 1
+      ? Number(value.interval_hours)
+      : Number.isInteger(value.interval_days) && Number(value.interval_days) >= 1
+        ? Number(value.interval_days) * 24
+        : 24
   return {
     enabled: value.enabled === true,
     destination,
     local_time: localTime,
-    interval_days:
-      Number.isInteger(value.interval_days) && Number(value.interval_days) >= 1
-        ? Number(value.interval_days)
-        : 1,
+    interval_hours: hours,
+    interval_days: Math.max(1, Math.floor(hours / 24)),
     folder_display:
       typeof value.folder_display === 'string' ? value.folder_display : undefined,
     encrypted: value.encrypted === true,
@@ -667,7 +864,9 @@ export function createBackupScheduleHost(): BackupScheduleHost {
           enabled: input.enabled,
           destination: input.destination,
           local_time: input.local_time,
-          interval_days: input.interval_days,
+          interval_hours: input.interval_hours,
+          // Legacy mirror so an older host that only knows days still works.
+          interval_days: Math.max(1, Math.floor(input.interval_hours / 24) || 1),
           ...(input.folder_id ? { folder_id: input.folder_id } : {}),
           ...(input.password ? { password: input.password } : {}),
           explicit_plaintext: input.explicit_plaintext === true,

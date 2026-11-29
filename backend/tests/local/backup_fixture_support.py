@@ -25,7 +25,8 @@ Ownership and scope (2026-10-30 parallel session):
 Coverage produced by one default seeding:
 
 - profile, class, term, two calendar revisions, class game revisions,
-  settings and committed configuration receipts;
+  settings, one desktop-preferences row (guide/share/autosave/sync/visibility)
+  and committed configuration receipts;
 - one daily plan with four business versions, AI adoption/baseline/provenance
   and a whole-plan restore receipt;
 - public/indoor/outdoor observations, each with at least two retained history
@@ -69,7 +70,20 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from PIL import Image, ImageDraw
-from sqlalchemy import Date, DateTime, JSON, func, select
+from sqlalchemy import (
+    Boolean,
+    Column,
+    Date,
+    DateTime,
+    Integer,
+    JSON,
+    MetaData,
+    String,
+    Table,
+    func,
+    select,
+    text,
+)
 from sqlalchemy.orm import Session
 
 from app.local import (
@@ -90,6 +104,10 @@ from app.local import (
 )
 from app.local.weekly_plan_tokens import scope_hash
 from app.local.base import LocalBase, utc_now
+from app.local.desktop_preferences_api import (
+    DesktopPreferencesOut,
+    write_preferences,
+)
 from app.local.models import (
     LocalAIAttempt,
     LocalAICandidate,
@@ -561,6 +579,25 @@ RUNTIME_FIELD_EXCLUSIONS: dict[tuple[str, str], str] = {
     ),
     ("local_observation_export_snapshots", "session_scope_hash"): (
         "page-session binding digest; a restore must establish a new session"
+    ),
+}
+
+# The desktop preferences API deliberately uses SQL rather than an ORM model,
+# so this table is enumerated explicitly for fingerprint coverage instead of
+# being inferred from ``LocalBase.metadata``.  The spec must match the 0026
+# migration exactly; a column drift becomes db_only/metadata_only and changes
+# the fingerprint rather than being silently ignored.
+FINGERPRINT_EXTRA_TABLES: dict[str, Table] = {
+    "local_desktop_preferences": Table(
+        "local_desktop_preferences",
+        MetaData(),
+        Column("profile_id", String(32), primary_key=True),
+        Column("auto_save_minutes", Integer(), nullable=False),
+        Column("todo_sync_minutes", Integer(), nullable=False),
+        Column("first_run_guide_seen", Boolean(), nullable=False),
+        Column("daily_share_choice", String(8), nullable=False),
+        Column("show_completed_todos", Boolean(), nullable=False),
+        Column("updated_at", DateTime(), nullable=False),
     ),
 }
 
@@ -1923,6 +1960,23 @@ def seed_existing_runtime(
                 ],
             )
 
+        # Desktop UI preferences are business/archive state too (guide/share
+        # choices, autosave/sync intervals, completed-todo visibility).  Seed a
+        # non-default row so every fingerprint and restore comparison exercises
+        # the real 0026 table rather than an empty migration artefact.
+        write_preferences(
+            session,
+            profile_id,
+            DesktopPreferencesOut(
+                autoSaveMinutes=10,
+                todoSyncMinutes=30,
+                firstRunGuideSeen=True,
+                dailyShareChoice="enabled",
+                showCompletedTodos=True,
+            ),
+        )
+        session.commit()
+
         evidence = _build_evidence(
             session,
             runtime,
@@ -2338,7 +2392,9 @@ def _credential_evidence(session: Session, runtime: Any) -> dict[str, Any]:
 
 
 def _business_table_names() -> tuple[str, ...]:
-    return tuple(sorted(LocalBase.metadata.tables))
+    return tuple(
+        sorted(set(LocalBase.metadata.tables) | set(FINGERPRINT_EXTRA_TABLES))
+    )
 
 
 def database_fingerprint(
@@ -2436,7 +2492,13 @@ def _table_fingerprint(
     quoted = '"' + table_name.replace('"', '""') + '"'
     info = connection.execute(f"PRAGMA table_info({quoted})").fetchall()
     db_columns = [str(row[1]) for row in info]
-    metadata_table = LocalBase.metadata.tables[table_name]
+    metadata_table = LocalBase.metadata.tables.get(table_name)
+    if metadata_table is None:
+        metadata_table = FINGERPRINT_EXTRA_TABLES.get(table_name)
+    if metadata_table is None:
+        raise FixtureFingerprintError(
+            f"no metadata declared for business table {table_name}"
+        )
     metadata_columns = [str(column.name) for column in metadata_table.columns]
     type_map = {
         str(column.name): column.type for column in metadata_table.columns
@@ -2672,6 +2734,18 @@ def _semantic_counts(connection: sqlite3.Connection) -> dict[str, int]:
         ).fetchone()[0]
     )
     counts["local_ai_candidates.total"] = counts["local_ai_candidates"]
+    counts["local_desktop_preferences.daily_share_choice.enabled"] = int(
+        connection.execute(
+            "SELECT COUNT(*) FROM local_desktop_preferences "
+            "WHERE daily_share_choice = 'enabled'"
+        ).fetchone()[0]
+    )
+    counts["local_desktop_preferences.auto_save_minutes.10"] = int(
+        connection.execute(
+            "SELECT COUNT(*) FROM local_desktop_preferences "
+            "WHERE auto_save_minutes = 10"
+        ).fetchone()[0]
+    )
     return counts
 
 
@@ -2863,6 +2937,35 @@ def _validate_business_reads(session: Session, evidence: FixtureEvidence) -> Non
         )
         if not history["content"]:
             raise FixtureError("daily plan history content is empty")
+    preference_rows = session.execute(
+        text(
+            "SELECT profile_id, auto_save_minutes, todo_sync_minutes, "
+            "first_run_guide_seen, daily_share_choice, show_completed_todos "
+            "FROM local_desktop_preferences ORDER BY profile_id"
+        )
+    ).mappings().all()
+    if len(preference_rows) != 1:
+        raise FixtureError(
+            "desktop preferences must contain exactly one seeded profile"
+        )
+    preference = preference_rows[0]
+    if preference["profile_id"] != evidence.profile_id:
+        raise FixtureError("desktop preferences belong to another profile")
+    if preference["auto_save_minutes"] not in (0, 1, 5, 10, 15, 30):
+        raise FixtureError("desktop autosave interval is not allowed")
+    if preference["todo_sync_minutes"] not in (0, 5, 15, 30, 60):
+        raise FixtureError("desktop todo sync interval is not allowed")
+    if preference["daily_share_choice"] not in (
+        "unset",
+        "enabled",
+        "disabled",
+    ):
+        raise FixtureError("desktop share choice is not allowed")
+    if preference["first_run_guide_seen"] not in (0, 1):
+        raise FixtureError("desktop guide flag is not boolean")
+    if preference["show_completed_todos"] not in (0, 1):
+        raise FixtureError("desktop completed-todo flag is not boolean")
+
     plan_restore = session.scalars(select(LocalDailyPlanRestore)).one()
     if (
         plan_restore.source_content_version,

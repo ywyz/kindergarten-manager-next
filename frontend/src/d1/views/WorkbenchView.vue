@@ -28,6 +28,7 @@ import type {
 } from '../types'
 import type { BlockingDraft } from '../leave'
 import type { TodoStore } from '../todos'
+import { desktopPreferences } from '../desktopPreferences'
 
 const props = defineProps<{
   context: LocalContext
@@ -71,16 +72,179 @@ const activePanel = computed<'home' | 'todos' | 'daily'>(() => {
   if (props.panel === 'todos') return 'todos'
   return 'home'
 })
+const termFilter = ref<string | null>(null)
+const month = ref<string>(currentMonth())
+const todayIso = ref(toIso(new Date()))
 const homePanelRef = ref<{ loadTodos?: () => Promise<void> } | null>(null)
 const todoPanelRef = ref<{ blockingDraft?: () => BlockingDraft | null } | null>(null)
+interface HomePlanStatus {
+  date: string
+  loading: boolean
+  exists: boolean
+  planId?: string
+  version?: number
+  error: string
+  eligible?: boolean
+  reason?: string
+  eligibilityError?: string
+}
+const homeSelectedDate = ref(todayIso.value)
+const homeTodayStatus = ref<HomePlanStatus>({
+  date: todayIso.value,
+  loading: false,
+  exists: false,
+  error: '',
+})
+const homeSelectedStatus = ref<HomePlanStatus>({
+  date: todayIso.value,
+  loading: false,
+  exists: false,
+  error: '',
+})
+const guideVisible = computed(
+  () => desktopPreferences.ready.value
+    && !desktopPreferences.state.firstRunGuideSeen,
+)
+function finishGuide(): void {
+  desktopPreferences.update({ firstRunGuideSeen: true })
+}
+let homeStatusSeq = 0
+async function fetchHomePlanStatus(date: string): Promise<HomePlanStatus> {
+  try {
+    const plan = await apiGet<{ id?: string; current_content_version?: number }>(
+      `/api/daily-plans/by-date?date=${encodeURIComponent(date)}`,
+    )
+    return {
+      date,
+      loading: false,
+      exists: typeof plan.id === 'string' && plan.id !== '',
+      planId: plan.id,
+      version: plan.current_content_version,
+      error: '',
+    }
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) {
+      return { date, loading: false, exists: false, error: '' }
+    }
+    return {
+      date,
+      loading: false,
+      exists: false,
+      error: err instanceof ApiError ? err.message : '日计划状态读取失败',
+    }
+  }
+}
+async function refreshHomePlanStatus(): Promise<void> {
+  if (activePanel.value !== 'home') return
+  const seq = ++homeStatusSeq
+  const today = todayIso.value
+  const selected = homeSelectedDate.value
+  homeTodayStatus.value = { ...homeTodayStatus.value, date: today, loading: true, error: '' }
+  homeSelectedStatus.value = {
+    ...homeSelectedStatus.value,
+    date: selected,
+    loading: true,
+    error: '',
+  }
+  const [todayStatus, selectedStatus] = await Promise.all([
+    fetchHomePlanStatus(today),
+    selected === today ? null : fetchHomePlanStatus(selected),
+  ])
+  if (seq !== homeStatusSeq || activePanel.value !== 'home') return
+  const previousSelected = homeSelectedStatus.value
+  const nextSelected = selectedStatus ?? todayStatus
+  homeTodayStatus.value = todayStatus
+  homeSelectedStatus.value = previousSelected.date === nextSelected.date
+    ? {
+        ...nextSelected,
+        eligible: previousSelected.eligible,
+        reason: previousSelected.reason,
+        eligibilityError: previousSelected.eligibilityError,
+      }
+    : nextSelected
+}
+function onHomeSelectedDate(date: string): void {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return
+  homeSelectedDate.value = date
+  void refreshHomePlanStatus()
+}
+async function loadHomeEligibility(date: string): Promise<void> {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return
+  const targets = [homeTodayStatus, homeSelectedStatus].filter(
+    (target) => target.value.date === date,
+  )
+  if (!targets.length) return
+  const apply = (patch: Partial<HomePlanStatus>) => {
+    for (const target of targets) {
+      target.value = { ...target.value, ...patch }
+    }
+  }
+  try {
+    const calendar = await apiGet<CalendarPayload>(
+      `/api/local/calendar?from=${date}&to=${date}`,
+    )
+    const item = calendar.items.find((row) => row.date === date)
+    if (!item) {
+      apply({
+        eligible: false,
+        reason: '日期不在当前日历快照中',
+        eligibilityError: '',
+      })
+      return
+    }
+    const stateLabel =
+      item.effective_state === 'non_teaching'
+        ? '非上课日'
+        : item.effective_state === 'outside_term'
+          ? '学期外'
+          : item.effective_state === 'unknown'
+            ? '年份未备'
+            : ''
+    apply({
+      eligible: item.date_eligible,
+      reason: item.reason || stateLabel,
+      eligibilityError: '',
+    })
+  } catch (err) {
+    apply({
+      eligible: undefined,
+      reason: '',
+      eligibilityError: err instanceof ApiError ? err.message : '日期状态读取失败',
+    })
+  }
+}
+function onHomeDateDialogOpen(date: string): void {
+  void loadHomeEligibility(date)
+}
+function refreshHomePlanAndEligibility(): void {
+  void refreshHomePlanStatus().then(() => loadHomeEligibility(homeSelectedDate.value))
+}
+function homeStatusText(status: HomePlanStatus): string {
+  if (status.loading) return '读取中…'
+  if (status.error) return `读取失败：${status.error}`
+  return status.exists
+    ? `已有日计划${status.version ? `（内容 v${status.version}）` : ''}`
+    : '尚未创建日计划'
+}
+function openHomePlan(status: HomePlanStatus): void {
+  if (frozenNow() || status.loading) return
+  if (status.error) {
+    void refreshHomePlanStatus()
+    return
+  }
+  if (!status.exists && (status.eligible === false || status.eligibilityError)) return
+  emit(
+    'open-editor',
+    status.date,
+    status.exists ? 'open' : 'create',
+    status.planId,
+  )
+}
 
 /** A hidden todo edit modal joins the shell leave/close guard. */
 function blockingDraft(): BlockingDraft | null {
   return todoPanelRef.value?.blockingDraft?.() ?? null
 }
-const termFilter = ref<string | null>(null)
-const month = ref<string>(currentMonth())
-const todayIso = ref(toIso(new Date()))
 const monthDays = ref<CalendarDayItem[]>([])
 const monthPlans = ref<PlanListItem[]>([])
 const termPlans = ref<TermPlanListItem[] | null>(null)
@@ -370,11 +534,16 @@ watch([termFilter, month], () => {
 
 watch([termFilter, month], () => {
   if (activePanel.value === 'daily') void load()
+  if (activePanel.value === 'home') void refreshHomePlanStatus()
 })
 
 watch(activePanel, (panel, previous) => {
   if (panel === 'daily') {
     void load()
+    return
+  }
+  if (panel === 'home') {
+    void refreshHomePlanStatus()
     return
   }
   if (previous === 'daily') {
@@ -400,6 +569,7 @@ onMounted(() => {
     openDate: (date: string) => emit('open-editor', date, 'open'),
   }
   if (activePanel.value === 'daily') void load()
+  if (activePanel.value === 'home') void refreshHomePlanStatus()
 })
 
 onBeforeUnmount(() => {
@@ -449,13 +619,69 @@ defineExpose({ reload, blockingDraft, dailyView, captureDailyCalendarState, rest
     </el-alert>
 
     <div v-if="activePanel === 'home'" class="workbench-home-pane" data-d1="workbench-home-pane">
+      <section v-if="guideVisible" class="kgm-sheet first-run-guide" data-d1="first-run-guide">
+        <header class="first-run-guide-head">
+          <div>
+            <h3>首次使用提示</h3>
+            <p class="muted">这里放常用入口；随时可跳过，不影响已经保存的内容。</p>
+          </div>
+          <el-button size="small" data-d1="first-run-guide-skip" :disabled="frozen" @click="finishGuide">
+            跳过引导
+          </el-button>
+        </header>
+        <ol class="first-run-guide-steps">
+          <li><strong>工作台</strong>：今天或任选日期可直接查看/打开日计划，未建计划时从当天进入。</li>
+          <li><strong>个人待办</strong>：未完成项默认显示；输入标题按一次回车即可新建，已完成项可切换显示。</li>
+          <li><strong>设置 · 备份与更新</strong>：完整备份、恢复、WebDAV 和待办同步都在实际面板中操作。</li>
+          <li><strong>设置</strong>：在线协作、问题反馈、备份与更新均为独立导航；日计划分享是否愿意在“使用偏好”中修改。</li>
+        </ol>
+        <el-button type="primary" data-d1="first-run-guide-finish" :disabled="frozen" @click="finishGuide">
+          知道了
+        </el-button>
+      </section>
       <WorkbenchHomePanel
         ref="homePanelRef"
         :profile-id="props.context.profile?.id ?? ''"
         :disabled="frozen"
         :store="props.todoStore ?? null"
         @open-todos="emit('open-todos')"
+        @selected-date="onHomeSelectedDate"
+        @date-dialog-open="onHomeDateDialogOpen"
+        @open-plan="openHomePlan(homeSelectedStatus)"
+        @refresh-plan="refreshHomePlanAndEligibility"
+        :selected-plan-status="homeSelectedStatus"
       />
+      <div class="home-plan-status kgm-sheet" data-d1="workbench-home-plan-status">
+        <div class="home-plan-status-main">
+          <strong>今天 {{ homeTodayStatus.date }}</strong>
+          <span data-d1="home-plan-today">{{ homeStatusText(homeTodayStatus) }}</span>
+          <el-button
+            size="small"
+            type="primary"
+            :disabled="frozen || homeTodayStatus.loading"
+            data-d1="open-home-today-plan"
+            @click="openHomePlan(homeTodayStatus)"
+          >
+            {{ homeTodayStatus.exists ? '打开今天日计划' : '创建今天日计划' }}
+          </el-button>
+        </div>
+        <div
+          v-if="homeSelectedStatus.date !== homeTodayStatus.date"
+          class="home-plan-status-main"
+          data-d1="home-plan-selected-row"
+        >
+          <strong>所选 {{ homeSelectedStatus.date }}</strong>
+          <span data-d1="home-plan-selected">{{ homeStatusText(homeSelectedStatus) }}</span>
+          <el-button
+            size="small"
+            :disabled="frozen || homeSelectedStatus.loading"
+            data-d1="open-home-selected-plan"
+            @click="openHomePlan(homeSelectedStatus)"
+          >
+            {{ homeSelectedStatus.exists ? '打开所选日计划' : '创建所选日计划' }}
+          </el-button>
+        </div>
+      </div>
     </div>
 
     <div v-else-if="activePanel === 'todos'" class="workbench-todos" data-d1="workbench-todos-pane">
@@ -595,6 +821,45 @@ defineExpose({ reload, blockingDraft, dailyView, captureDailyCalendarState, rest
 }
 .workbench-home-pane {
   min-width: 0;
+}
+.first-run-guide {
+  margin-bottom: 12px;
+  padding: 12px 16px;
+}
+.first-run-guide-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.first-run-guide-head h3 {
+  margin: 0 0 2px;
+}
+.first-run-guide-head p {
+  margin: 0;
+}
+.first-run-guide-steps {
+  margin: 10px 0;
+  padding-left: 20px;
+  display: grid;
+  gap: 4px;
+}
+.home-plan-status {
+  margin-bottom: 12px;
+  padding: 10px 14px;
+  display: grid;
+  gap: 8px;
+}
+.home-plan-status-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 0.9rem;
+}
+.home-plan-status-main > span {
+  color: var(--kgm-muted);
 }
 .workbench-daily {
   display: flex;

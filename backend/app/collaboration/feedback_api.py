@@ -45,8 +45,10 @@ from .config import CollaborationSettings
 from .feedback_service import (
     MAX_BODY_BYTES,
     FeedbackListItem,
+    get_feedback_by_receipt,
     list_feedback,
     submit_feedback,
+    update_feedback_reply,
     update_feedback_status,
 )
 
@@ -64,6 +66,9 @@ class FeedbackSubmitIn(_StrictModel):
     contact: str | None = Field(default=None, max_length=200)
     app_version: str | None = Field(default=None, max_length=100)
     diagnostics: list[dict[str, Any]] | None = Field(default=None)
+    # Private per-submission receipt kept only in the submitting desktop's
+    # local history (never shown publicly).  Old clients omit it.
+    receipt: str | None = Field(default=None, max_length=128)
 
     @field_validator("feedback_code", "content", "contact", "app_version")
     @classmethod
@@ -106,6 +111,11 @@ class FeedbackItemOut(_StrictModel):
     handled_by_admin_username: str | None
     handled_at: str | None
     created_at: str
+    admin_reply: str | None = None
+    replied_at: str | None = None
+    # Derived from the single existing authority: ``resolved`` is processed.
+    # It is never stored separately, so it cannot conflict with ``status``.
+    processed: bool = False
 
 
 class FeedbackListOut(_StrictModel):
@@ -118,6 +128,27 @@ class FeedbackListOut(_StrictModel):
 class FeedbackStatusUpdateIn(_StrictModel):
     expected_status: str = Field(..., min_length=1, max_length=16)
     new_status: str = Field(..., min_length=1, max_length=16)
+
+
+class FeedbackReplyIn(_StrictModel):
+    # Independent action from the status: setting a reply never changes the
+    # processing state and marking ``resolved`` never writes a reply.
+    reply: str = Field(..., max_length=4000)
+
+
+class FeedbackReceiptLookupIn(_StrictModel):
+    # The private per-submission receipt the submitting desktop kept.  It is
+    # the only lookup key; no public id, request id or contact is accepted.
+    receipt: str = Field(..., min_length=1, max_length=128)
+
+
+class FeedbackReceiptLookupOut(_StrictModel):
+    submission_id: UUID
+    request_id: UUID
+    status: str
+    admin_reply: str | None
+    replied_at: str | None
+    created_at: str
 
 
 def _iso(value) -> str:
@@ -136,6 +167,9 @@ def _item_out(item: FeedbackListItem) -> FeedbackItemOut:
         handled_by_admin_username=item.handled_by_admin_username,
         handled_at=_iso(item.handled_at) if item.handled_at else None,
         created_at=_iso(item.created_at),
+        admin_reply=item.admin_reply,
+        replied_at=_iso(item.replied_at) if item.replied_at else None,
+        processed=item.status == "resolved",
     )
 
 
@@ -292,12 +326,36 @@ def submit(
         app_version=data.app_version,
         client_ip=client_ip,
         diagnostics=data.diagnostics,
+        receipt=data.receipt,
     )
     return FeedbackReceiptOut(
         submission_id=receipt.submission_id,
         request_id=receipt.request_id,
         received_at=_iso(receipt.received_at),
         replayed=receipt.replayed,
+    )
+
+
+@feedback_router.post("/receipt", response_model=FeedbackReceiptLookupOut)
+def read_by_receipt(
+    data: FeedbackReceiptLookupIn,
+    session: Session = Depends(get_session),
+    settings: CollaborationSettings = Depends(get_settings),
+) -> FeedbackReceiptLookupOut:
+    """Read back this submission's reply and processing status.
+
+    The POST body carries the private per-submission receipt, never a public
+    identifier, so nothing about another submission can be enumerated; the
+    uniform 404 is identical for a malformed and an unknown receipt.
+    """
+    value = get_feedback_by_receipt(session, settings, receipt=data.receipt)
+    return FeedbackReceiptLookupOut(
+        submission_id=value.submission_id,
+        request_id=value.request_id,
+        status=value.status,
+        admin_reply=value.admin_reply,
+        replied_at=_iso(value.replied_at) if value.replied_at else None,
+        created_at=_iso(value.created_at),
     )
 
 
@@ -344,6 +402,32 @@ def admin_update_feedback_status(
         submission_id=submission_id,
         expected_status=data.expected_status,
         new_status=data.new_status,
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return _item_out(item)
+
+
+@admin_feedback_router.put(
+    "/{submission_id}/reply", response_model=FeedbackItemOut
+)
+def admin_update_feedback_reply(
+    submission_id: UUID,
+    data: FeedbackReplyIn,
+    response: Response,
+    session: Session = Depends(get_session),
+    principal: AdminPrincipal = Depends(get_admin_csrf_principal),
+) -> FeedbackItemOut:
+    """Set or clear the teacher-facing reply, independent from the status.
+
+    ``status`` remains the only processing authority (``resolved`` =
+    processed); this route never changes it, and the status route never
+    writes a reply, so the two actions cannot disagree.
+    """
+    item = update_feedback_reply(
+        session,
+        admin_id=principal.admin_id,
+        submission_id=submission_id,
+        reply=data.reply,
     )
     response.headers["Cache-Control"] = "no-store"
     return _item_out(item)

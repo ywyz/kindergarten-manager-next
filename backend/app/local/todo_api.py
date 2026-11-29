@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 
 from app.local import todo_domain as domain
 from app.local import todo_repository, todo_service
+from app.local.desktop_preferences_api import desktop_preferences_router
 from app.local.api import get_session
 from app.local.profile_service import require_context
 from app.local.todo_sync_api import nextcloud_router
@@ -27,6 +28,8 @@ todos_router = APIRouter(prefix="/api/local/todos", tags=["todos"])
 # the local API entry module stays untouched.  The sub-router keeps its own
 # ``/nextcloud`` prefix; every endpoint is idempotent by request id.
 todos_router.include_router(nextcloud_router)
+# Per-profile desktop UI preferences (guide/autosave/share/sync interval).
+todos_router.include_router(desktop_preferences_router)
 
 
 class TodoOut(BaseModel):

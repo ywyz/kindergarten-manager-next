@@ -7,6 +7,7 @@
  * corner so a teacher can keep reading/editing the record while generation
  * runs. The owning page keeps the task state, polling and business guards.
  */
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
   progressRetryMessage,
   progressToneFor,
@@ -33,9 +34,85 @@ export interface AiInlineItem {
   dismissible?: boolean
 }
 
-defineProps<{
+const props = defineProps<{
   items: AiInlineItem[]
 }>()
+
+const HIDE_AFTER_MS = 10_000
+const hiddenKeys = ref<Record<string, boolean>>({})
+const hideTimers = new Map<string, ReturnType<typeof setTimeout>>()
+
+function itemSignature(item: AiInlineItem): string {
+  // elapsedSeconds intentionally excluded: a ticking clock is not progress.
+  return JSON.stringify({
+    key: item.key,
+    title: item.title,
+    phase: item.phase,
+    status: item.status,
+    summary: item.summary ?? '',
+    detail: item.detail ?? '',
+    attemptNo: item.attemptNo ?? null,
+    actions: item.actions ?? [],
+    dismissible: item.dismissible === true,
+  })
+}
+
+function clearHideTimer(key: string): void {
+  const timer = hideTimers.get(key)
+  if (timer !== undefined) {
+    clearTimeout(timer)
+    hideTimers.delete(key)
+  }
+}
+
+function startHideTimer(key: string): void {
+  clearHideTimer(key)
+  const timer = setTimeout(() => {
+    hideTimers.delete(key)
+    hiddenKeys.value = { ...hiddenKeys.value, [key]: true }
+  }, HIDE_AFTER_MS)
+  // Node-based component/source harnesses must not stay alive for 10s just
+  // because a synthetic progress card was rendered.
+  ;(timer as unknown as { unref?: () => void }).unref?.()
+  hideTimers.set(key, timer)
+}
+
+const signatures = new Map<string, string>()
+
+watch(
+  () => props.items,
+  (items) => {
+    const present = new Set(items.map((item) => item.key))
+    for (const key of [...hideTimers.keys()]) {
+      if (!present.has(key)) clearHideTimer(key)
+    }
+    for (const key of [...signatures.keys()]) {
+      if (!present.has(key)) signatures.delete(key)
+    }
+    const nextHidden = { ...hiddenKeys.value }
+    for (const key of Object.keys(nextHidden)) {
+      if (!present.has(key)) delete nextHidden[key]
+    }
+    for (const item of items) {
+      const signature = itemSignature(item)
+      if (signatures.get(item.key) === signature) continue
+      signatures.set(item.key, signature)
+      delete nextHidden[item.key]
+      startHideTimer(item.key)
+    }
+    hiddenKeys.value = nextHidden
+  },
+  { deep: true, immediate: true },
+)
+
+const visibleItems = computed(() =>
+  props.items.filter((item) => hiddenKeys.value[item.key] !== true),
+)
+
+onBeforeUnmount(() => {
+  for (const timer of hideTimers.values()) clearTimeout(timer)
+  hideTimers.clear()
+})
 
 /**
  * The real desktop WebView always has a body, so the fixed stack escapes a
@@ -67,13 +144,13 @@ function statusText(item: AiInlineItem): string {
 <template>
   <Teleport :to="teleportTarget ?? 'body'" :disabled="!teleportTarget">
     <div
-      v-if="items.length"
+      v-if="visibleItems.length"
       class="ai-inline-stack"
       data-d1="ai-inline-progress"
       aria-live="polite"
     >
       <section
-        v-for="item in items"
+        v-for="item in visibleItems"
         :key="item.key"
         class="ai-inline-card"
         :class="`ai-inline-${toneFor(item)}`"
