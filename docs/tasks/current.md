@@ -4,6 +4,8 @@
 
 在 `codex/school-activity-library` 实现[日计划分享、查找、逐栏带入及 MySQL 表结构](../specs/desktop-school-activity-library.md)。OpenCode 负责编辑页、本地草稿与版本来源，Command Code 负责园内服务、MySQL 迁移和本地协作代理。均使用 DeepSeek V4.1 Flash max。Codex 以两个同园不同班的合成账号独立核对已写栏目的保留及显式替换。双账号桌面复验已通过。乙老师可以填入空栏、保留未保存的文字，也可以逐栏明确替换；保存后原有游戏标识和旧栏目的字段结构均保留。验证使用独立 MySQL 8.4.11 和本地档案。[复验记录](../bootstrap/desktop-school-activity-library-review.md)
 
+阿里云 MySQL 迁移 0010 已完成。同园不同班的两位线上测试教师从日计划页面复验了空栏带入、默认保留已有文字、逐栏替换和保存重开。11 月 28 日版已用自带更新器升级到 11 月 29 日版，档案数据通过核对。Windows 11 x64 签名安装包已发布并通过公开回下载核验。[GitHub Release](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0-listening-test.20261129)
+
 ## 2026-11-28 本机恢复、桌面图标与教师生成流程
 
 本轮从 11 月 26 日已发布预览所在分支的 `ee10463` 建立 `fix/desktop-feedback-20261128`。OpenCode 和 Command Code 均使用 DeepSeek V4.1 Flash、max。OpenCode 负责教师生成流程、设置界面及增量容器，Command Code 负责恢复、备份计划、WebDAV 版本链及快捷方式。Codex 使用教师授权的隔离副本和独立合成档案复验。[本轮核查记录](../bootstrap/desktop-feedback-20261128-review.md)
