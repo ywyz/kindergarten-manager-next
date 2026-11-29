@@ -4,7 +4,7 @@
 
 本轮在 `fix/desktop-feedback-20261129` 处理教师报告的 22 项反馈。OpenCode 与 Command Code 使用 DeepSeek V4.1 Flash max 实现，Codex 负责复验与预览发行。工作台日期跳转、个人待办、设置、自动备份、反馈回执以及日计划拆分和适龄采用的实测结果见[本轮复验](../bootstrap/desktop-feedback-20261129-review.md)。
 
-教师后续可在新预览上体验周计划、游戏观察、课程审议和一对一倾听。新安装机上的下载提示和 SAC 表现按实际版本分别记录。
+签名预览 [v0.1.0-listening-test.20261130](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0-listening-test.20261130) 已发布，阿里云反馈表已部署。教师后续可在新预览上体验周计划、游戏观察、课程审议和一对一倾听。新安装机上的下载提示和 SAC 表现按实际版本分别记录。
 
 ## 2026-11-29 园本活动库
 
