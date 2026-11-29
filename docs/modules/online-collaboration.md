@@ -70,7 +70,7 @@
 - 静态签名包路径为 `/prompt-packages/{channel}/v{release_sequence}-{sha256}.json`，清单为同目录 `latest.json`；`preview` 和 `stable` 是唯一渠道。清单签名为 Ed25519，签名域为 `b"kgm-prompt-manifest-v1\n"` 加不含 `signature` 的规范 UTF-8 JSON，签名为标准 base64；字段严格为 `format_version,channel,release_sequence,package_sha256,key_id,signature`，包按原始字节 SHA-256 和签名验证。
 - 版本包是不可变文件，缓存策略为 `public, max-age=31536000, immutable`；清单和管理响应为 `no-store`，成功发布后才更新清单。客户端只从固定受信任 HTTPS 来源读取一个渠道，禁止重定向；渠道、序号、key id、包摘要或签名不符均拒绝。
 - 历史待发草稿覆盖 7 项任务、19 个字段，已通过线上允许列表校验；模块目录不止该草稿，测试渠道现存预览 v9 和正式 v11，草稿尚未发布。普通签名 `20261114` 构建尚未嵌入提示词包来源及验签公钥，后续自动接收前必须配置发行信任；现有 v9/v11 的签名与包摘要已在真实 HTTPS 上核对。
-- 11 月 29 日修复分支将桌面普通发行的提示词来源固定到 `https://manager-next.ywyz.tech` 的 stable 渠道。程序内固定 Ed25519 公钥，随包声明须与其匹配。源码与独立冻结环境分别复核了来源、渠道、公钥、清单、包摘要和默认修订。当前公开 v11 的五类任务落后于该桌面内置修订，客户端保留内置文字。
+- 11 月 29 日修复分支将桌面普通发行的提示词来源固定到 `https://manager-next.ywyz.tech` 的 stable 渠道。程序内固定 Ed25519 公钥，随包声明须与其匹配。源码与独立冻结环境分别复核了来源、渠道、公钥、清单、包摘要和默认修订。11 月 30 日正式 v13 将五类任务的指导文字同步到签名版内置修订。该版 EXE 可从 stable 渠道获取并启用新包，重开后沿用。[签名版实测](../bootstrap/desktop-feedback-20261129-review.md#11-月-30-日正式提示词-v13)
 
 ## 数据、失败与验证边界
 
