@@ -938,6 +938,59 @@ async function testBusyDoesNotDisableOwnCancel() {
   ok('own busy does not disable cancel or fabricate a percentage')
 }
 
+async function testEmbeddedIdleUnblocksShellWhileOperationsAndStandaloneStillBlock() {
+  // Production shell shape: Settings embeds the panel with open=true for the
+  // whole visit.  Idle must not emit blocking=true, or Settings → AI settings
+  // and every shell close/leave guard is refused.
+  const embeddedHarness = new Harness()
+  const embedded = embeddedHarness.mount({
+    embedded: true,
+    host: makeHost().host,
+  })
+  await vue.nextTick()
+  assert.equal(embedded.state.busy.value, false)
+  assert.equal(embedded.state.blocking.value, false)
+  assert.equal(embeddedHarness.events('busy').at(-1), false)
+  assert.equal(embeddedHarness.events('blocking').at(-1), false)
+  const shellLockedFromIdle = embeddedHarness.events('blocking').at(-1) === true
+  assert.equal(shellLockedFromIdle, false, 'idle entry keeps settings/AI reachable')
+  await flush()
+  assert.equal(embedded.state.blocking.value, false)
+
+  // A real unknown pending start and an active preview still lock the shell.
+  embedded.state.pendingRequestId.value = 'unknown-request'
+  await vue.nextTick()
+  assert.equal(embedded.state.busy.value, true)
+  assert.equal(embedded.state.blocking.value, true)
+  assert.equal(embeddedHarness.events('blocking').at(-1), true)
+  embedded.state.pendingRequestId.value = ''
+  embedded.state.phase.value = 'preview'
+  await vue.nextTick()
+  assert.equal(embedded.state.busy.value, true)
+  assert.equal(embedded.state.blocking.value, true)
+
+  // Terminal states unlock again; no permanent embedded lock remains.
+  embedded.state.phase.value = 'completed'
+  await vue.nextTick()
+  assert.equal(embedded.state.busy.value, false)
+  assert.equal(embedded.state.blocking.value, false)
+  assert.equal(embeddedHarness.events('blocking').at(-1), false)
+  embedded.unmount()
+
+  // The standalone dialog keeps its old idle-blocking behavior.
+  const standaloneHarness = new Harness()
+  const standalone = standaloneHarness.mount({
+    embedded: false,
+    host: makeHost().host,
+  })
+  await vue.nextTick()
+  assert.equal(standalone.state.busy.value, false)
+  assert.equal(standalone.state.blocking.value, true)
+  assert.equal(standaloneHarness.events('blocking').at(-1), true)
+  standalone.unmount()
+  ok('embedded idle leaves shell/AI reachable; pending/active and standalone still block')
+}
+
 async function testUnmountIgnoresLateStartReply() {
   const fake = makeHost()
   const pending = deferred()
@@ -1371,6 +1424,7 @@ async function main() {
     testSwitchingCancelWaitsForTerminalState,
     testReopenFailIsCommittedNotUnchanged,
     testBusyDoesNotDisableOwnCancel,
+    testEmbeddedIdleUnblocksShellWhileOperationsAndStandaloneStillBlock,
     testUnmountIgnoresLateStartReply,
     testProtectionTextIsPlainAndNoVHtml,
     testNativeSelectionCancelIsNotFailure,

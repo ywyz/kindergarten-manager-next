@@ -176,9 +176,17 @@ const busy = computed(
     props.open &&
     (pendingRequestId.value !== '' || isActivePhase(phase.value)),
 )
-const blocking = computed(
-  () => props.open && (pendingRequestId.value !== '' || !isTerminalPhase(phase.value)),
-)
+const blocking = computed(() => {
+  if (!props.open) return false
+  // An embedded panel stays mounted while idle on the Settings page.  Idle is
+  // not an active maintenance operation and must not lock shell navigation
+  // (Settings → AI settings → prompts etc.).  The standalone dialog keeps the
+  // old behavior because merely having that modal open is already a shell
+  // interaction that must finish before leaving.
+  if (pendingRequestId.value !== '') return true
+  if (phase.value === 'idle') return !props.embedded
+  return !isTerminalPhase(phase.value)
+})
 const canStartBackup = computed(
   () => props.mode === 'settings' && phase.value === 'idle' && !props.frozen,
 )
