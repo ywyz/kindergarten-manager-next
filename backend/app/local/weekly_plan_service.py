@@ -394,22 +394,32 @@ def _selector_matches(snapshot: dict, selector: dict, *, section: str) -> bool:
 
 
 def _validate_selectors(patch: dict, snapshot: dict) -> None:
-    """Reject an explicit reselect whose exact source is not in the snapshot."""
+    """Reject an explicit *reselect* whose exact source is not in the snapshot.
+
+    A ``teacher_override`` body is not a reselect: it keeps the already-stored
+    source identity and only replaces editable text, so it must never be checked
+    against the current day snapshot (a changed daily plan is exactly when a
+    teacher retypes the words).  Only a genuine ``daily_plan`` selector — i.e. a
+    new choice of day content — is subject to the stale-source refusal.
+    """
     slots = patch.get("outdoor_game_slots")
     if isinstance(slots, dict):
         for value in slots.values():
             if not isinstance(value, dict):
                 continue
             kind = value.get("source_kind")
-            if kind == "manual":
+            if kind in ("manual", "teacher_override"):
                 continue
             if kind != "daily_plan" or not _selector_matches(
                 snapshot, value, section="morning_games"
             ):
                 raise LocalWeeklySourceChanged()
     focus = patch.get("focus_area")
-    if isinstance(focus, dict) and focus.get("source_kind") != "manual":
-        if focus.get("source_kind") != "daily_plan" or not _selector_matches(
+    if isinstance(focus, dict):
+        kind = focus.get("source_kind")
+        if kind in ("manual", "teacher_override"):
+            return
+        if kind != "daily_plan" or not _selector_matches(
             snapshot, focus, section="post_group_games"
         ):
             raise LocalWeeklySourceChanged()

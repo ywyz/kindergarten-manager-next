@@ -9,6 +9,7 @@ import {
   formatWeeklyFact,
   weeklyFrozenSourceDates,
   projectWeeklyError,
+  weeklyErrorFieldLabel,
   type ConfirmationSnapshotV1,
   type WeeklyApi,
   type WeeklyConfirmationPreview,
@@ -97,6 +98,17 @@ const content = ref<WeeklyDraftContent | null>(null)
 const loading = ref(false)
 const loadError = ref('')
 const notice = ref('')
+let draftAutoSaveTimer: ReturnType<typeof setTimeout> | null = null
+let draftAutoSavePending = false
+const weeklyUndoStack: WeeklyDraftContent[] = []
+let weeklyUndoApplying = false
+const DRAFT_AUTO_SAVE_MS = 2500
+interface WeeklyFailureLocation {
+  path: string
+  label: string
+  section: WeeklySectionKey | null
+}
+const failureLocation = ref<WeeklyFailureLocation | null>(null)
 const dirty = ref(false)
 const unknown = ref(false)
 const busy = ref(false)
@@ -454,10 +466,10 @@ function openSectionModal(key: WeeklySectionKey, event?: MouseEvent): void {
       slot: gameSlot,
       mode: currentGame?.source_kind === 'manual' ? 'manual' : 'keep',
       manual: {
-        name: currentGame?.source_kind === 'manual' ? currentGame.name ?? '' : '',
-        shared_objectives: currentGame?.source_kind === 'manual' ? currentGame.shared_objectives ?? '' : '',
-        guidance_points: currentGame?.source_kind === 'manual' ? currentGame.guidance_points ?? '' : '',
-        focus_guidance: currentGame?.source_kind === 'manual' ? currentGame.focus_guidance ?? '' : '',
+        name: currentGame?.name ?? '',
+        shared_objectives: currentGame?.shared_objectives ?? '',
+        guidance_points: currentGame?.guidance_points ?? '',
+        focus_guidance: currentGame?.focus_guidance ?? '',
       },
       choice: null,
       manualItemId: currentGame?.source_kind === 'manual' ? currentGame.manual_item_id : null,
@@ -642,7 +654,7 @@ function commitSectionModal(): void {
     })
   } else if (modal.key === 'collective_1' || modal.key === 'collective_2' || modal.key === 'free_choice_1') {
     edit((draft) => {
-      if (modal.game.mode === 'clear') draft.outdoor_game_slots[modal.game.slot] = null
+      if (modal.game.mode === 'clear') draft.outdoor_game_slots[modal.game.slot] = emptyManualGame(modal.game.slot)
       else if (modal.game.mode === 'manual') draft.outdoor_game_slots[modal.game.slot] = manualChoiceFromDraft(modal.game)
       else if (modal.game.mode === 'choice' && modal.game.choice) draft.outdoor_game_slots[modal.game.slot] = modal.game.choice
     })
@@ -678,6 +690,15 @@ function dailyCellOverridden(row: WeeklyDay, field: 'morning_talk_topic' | 'grou
 function dailyCellStateLabel(row: WeeklyDay, field: 'morning_talk_topic' | 'group_activity_theme'): string {
   if (!dailyCellOverridden(row, field)) return '跟随日计划'
   return row.override[field] === '' ? '已明确清空' : '已明确覆盖'
+}
+function updateThemeValue(value: string): void {
+  updateTheme(value)
+}
+function updateDayValue(index: number, field: 'morning_talk_topic' | 'group_activity_theme', value: string): void {
+  updateOverride(index, field, value)
+}
+function followDayValue(index: number, field: 'morning_talk_topic' | 'group_activity_theme'): void {
+  followDay(index, field)
 }
 
 function overviewMissingLabel(count: number | undefined): string {
@@ -734,6 +755,10 @@ function syncState(): void {
     ?? sharedBlocking.value
     ?? (exportBusy.value ? { kind: 'weekly', message: '周计划导出仍在进行，请等待结果后再离开' } : null)
   if (bridge) emit('busy', { identity: bridge.identity(), busy: busy.value })
+  if (draftAutoSavePending && !draftAutoSaveBlocked()) {
+    draftAutoSavePending = false
+    scheduleDraftAutoSave()
+  }
 }
 function makeBridge(): LeaveEditor {
   return {
@@ -758,6 +783,109 @@ function viewContentFor(next: WeeklyDetail): WeeklyDraftContent | undefined {
   }
 }
 
+/** Deterministic, source-ordered distinct candidates (names deduped). */
+function distinctSourceCandidates(
+  candidates: WeeklySourceCandidate[],
+  category: 'collective' | 'free_choice' | 'focus',
+): WeeklySourceCandidate[] {
+  const sorted = [...candidates]
+    .filter((item) => item.category === category)
+    .sort((left, right) =>
+      left.date.localeCompare(right.date)
+      || left.group_id.localeCompare(right.group_id)
+      || left.game_id.localeCompare(right.game_id))
+  const seen = new Set<string>()
+  const result: WeeklySourceCandidate[] = []
+  for (const candidate of sorted) {
+    const name = (candidate.name ?? '').trim().toLocaleLowerCase()
+    if (!name || seen.has(name)) continue
+    seen.add(name)
+    result.push(candidate)
+  }
+  return result
+}
+
+/**
+ * A whole-document clear is represented by business content itself: every
+ * teaching-day override is an explicit empty string, theme/columns/materials
+ * are blank and no game/focus is selected.  In that state auto-import must not
+ * silently recreate selections on reopen.  This is server-persisted content,
+ * not browser origin storage (desktop ports change every launch).
+ */
+function isFullyClearedWeeklyDraft(draft: WeeklyDraftContent): boolean {
+  const teaching = draft.deterministic.filter((day) => day.day_state === 'teaching')
+  return teaching.length > 0
+    && draft.theme.trim() === ''
+    && teaching.every((day) =>
+      day.override.morning_talk_topic === ''
+      && day.override.group_activity_theme === '')
+    && WEEKLY_GAME_SLOTS.every((slot) => draft.outdoor_game_slots[slot] === null)
+    && draft.focus_area === null
+    && WEEKLY_COLUMN_KEYS.every((key) => draft.weekly_columns[key].trim() === '')
+    && (draft.materials === null || draft.materials.trim() === '')
+}
+
+/**
+ * Fill only empty, not-explicitly-cleared weekly selections from saved daily
+ * plans.  This runs for any draft version (including a previously saved v2+)
+ * so a draft whose fields were empty when daily sources appeared can still be
+ * imported.  Manual/AI/selected text is never overwritten; two collective
+ * games are filled in date order with duplicate names removed.
+ */
+function autoFillUniqueSources(next: WeeklyDetail, current: WeeklyEditorController): boolean {
+  const candidates = next.source_candidates ?? []
+  const draft = current.getContent()
+  if (isFullyClearedWeeklyDraft(draft)) return false
+  let changed = false
+  const normalizedName = (value: string | null | undefined): string =>
+    (value ?? '').trim().toLocaleLowerCase()
+  const usedNames = new Set<string>()
+  for (const slot of WEEKLY_GAME_SLOTS) {
+    const game = draft.outdoor_game_slots[slot]
+    const name = normalizedName(game?.name)
+    if (name) usedNames.add(name)
+  }
+  const fillSlot = (slot: WeeklySlot, source: WeeklySourceCandidate | undefined): void => {
+    if (!source || draft.outdoor_game_slots[slot]) return
+    const game = candidateGame(source)
+    if (!game || usedNames.has(normalizedName(game.name))) return
+    draft.outdoor_game_slots[slot] = game
+    usedNames.add(normalizedName(game.name))
+    changed = true
+  }
+  const collectives = distinctSourceCandidates(candidates, 'collective')
+  for (const slot of ['collective_1', 'collective_2'] as const) {
+    if (draft.outdoor_game_slots[slot]) continue
+    const source = collectives.find(
+      (candidate) => !usedNames.has(normalizedName(candidate.name)),
+    )
+    fillSlot(slot, source)
+  }
+  const freeChoices = distinctSourceCandidates(candidates, 'free_choice')
+  if (freeChoices.length === 1) fillSlot('free_choice_1', freeChoices[0])
+
+  if (!draft.focus_area) {
+    const focuses = candidates
+      .filter((item) => item.section === 'post_group_games'
+        && item.category === 'focus'
+        && item.context_kind !== null)
+      .sort((left, right) => left.date.localeCompare(right.date)
+        || left.group_id.localeCompare(right.group_id)
+        || left.game_id.localeCompare(right.game_id))
+    const signatures = new Set(focuses.map((item) =>
+      `${item.context_kind ?? ''}\u0000${item.area ?? ''}\u0000${item.name.trim()}`))
+    if (focuses.length > 0 && signatures.size === 1) {
+      const focus = candidateFocus(focuses[0])
+      if (focus) {
+        draft.focus_area = focus
+        changed = true
+      }
+    }
+  }
+  if (changed) current.replaceContent(draft)
+  return changed
+}
+
 async function load(): Promise<void> {
   if (!alive) return
   const epoch = ++loadEpoch
@@ -777,7 +905,13 @@ async function load(): Promise<void> {
       viewContent: viewContentFor(next),
     })
     unsubscribe = controller.subscribe(syncState)
+    const autoFilled = autoFillUniqueSources(next, controller)
     registerBridge()
+    if (autoFilled) {
+      syncState()
+      scheduleDraftAutoSave()
+      notice.value = '已自动带入可识别的本人日来源，正在自动保存；可核对或修改文本。'
+    }
   } catch (error) {
     if (alive && epoch === loadEpoch) loadError.value = projectWeeklyError(error).message
   } finally {
@@ -786,6 +920,9 @@ async function load(): Promise<void> {
 }
 
 function resetForContext(): void {
+  weeklyUndoStack.length = 0
+  clearDraftAutoSaveTimer()
+  draftAutoSavePending = false
   loadEpoch += 1
   editorEpoch += 1
   unsubscribe?.()
@@ -840,6 +977,9 @@ function resetForContext(): void {
 watch(() => [props.planId, props.profileEpoch], () => { resetForContext(); void load() })
 onMounted(() => {
   if (typeof window !== 'undefined') {
+    if (typeof window.addEventListener === 'function') {
+      window.addEventListener('kgm-request-undo', onWeeklyUndoShortcut)
+    }
     ;(window as unknown as { __d1WeeklyEditor?: object }).__d1WeeklyEditor = {
       activeSection: () => activeSection.value,
       sections: () => WEEKLY_SECTIONS.map((section) => ({ ...section })),
@@ -859,12 +999,16 @@ onMounted(() => {
       blockingMessage: () => blocking.value?.message ?? null,
       content: () => content.value,
       columns: () => (content.value ? { ...content.value.weekly_columns } : null),
+      autoSaveDraft: () => autoSaveDraft(),
+      clearCurrentWeekly: () => clearCurrentWeekly(),
+      undoLastEdit: () => undoWeeklyEdit(),
     }
   }
   void load()
 })
 onBeforeUnmount(() => {
   alive = false
+  clearDraftAutoSaveTimer()
   if (controller) controller.resetForContext('retire', ++editorEpoch)
   controller = null
   unsubscribe?.()
@@ -876,16 +1020,75 @@ onBeforeUnmount(() => {
   releaseModalComposition()
   sectionModalSeq += 1
   if (typeof window !== 'undefined') {
+    if (typeof window.removeEventListener === 'function') {
+      window.removeEventListener('kgm-request-undo', onWeeklyUndoShortcut)
+    }
     delete (window as unknown as { __d1WeeklyEditor?: object }).__d1WeeklyEditor
   }
   releaseComposition()
   emit('register-editor', null)
 })
 
+function clearDraftAutoSaveTimer(): void {
+  if (draftAutoSaveTimer !== null) {
+    clearTimeout(draftAutoSaveTimer)
+    draftAutoSaveTimer = null
+  }
+}
+function draftAutoSaveBlocked(): boolean {
+  return props.disabled
+    || !controller
+    || !dirty.value
+    || busy.value
+    || unknown.value
+    || sectionDialogOpen.value
+    || confirmOpen.value
+    || historyOpen.value
+    || exportOpen.value
+    || historyExportOpen.value
+    || sharedOpen.value
+    || currentDirectionalOpen.value
+    || reissuePending.value
+}
+function scheduleDraftAutoSave(): void {
+  if (props.disabled || !controller) return
+  clearDraftAutoSaveTimer()
+  draftAutoSaveTimer = setTimeout(() => {
+    draftAutoSaveTimer = null
+    void autoSaveDraft()
+  }, DRAFT_AUTO_SAVE_MS)
+}
+async function autoSaveDraft(): Promise<void> {
+  const current = controller
+  if (!current || !dirty.value) return
+  if (draftAutoSaveBlocked()) {
+    if (!props.disabled && !unknown.value) draftAutoSavePending = true
+    return
+  }
+  draftAutoSavePending = false
+  const identity = current.identity()
+  const outcome = await current.saveCurrent()
+  if (!alive || controller !== current || current.identity() !== identity) return
+  syncState()
+  detail.value = current.getDetail()
+  const failure = current.getLastFailure()
+  if (outcome === 'saved' || outcome === 'unchanged') {
+    notice.value = '已自动保存草稿'
+    setFailureLocation(null)
+  } else {
+    notice.value = weeklySaveNotice(outcome, failure)
+    setFailureLocation(failure)
+  }
+}
 function edit(mutator: (draft: WeeklyDraftContent) => void): void {
   if (!controller || props.disabled) return
+  if (!weeklyUndoApplying) {
+    weeklyUndoStack.push(controller.getContent())
+    if (weeklyUndoStack.length > 30) weeklyUndoStack.shift()
+  }
   controller.updateContent(mutator)
   syncState()
+  scheduleDraftAutoSave()
 }
 function updateColumn(key: keyof WeeklyDraftContent['weekly_columns'], value: string): void {
   edit((draft) => { draft.weekly_columns[key] = value })
@@ -903,18 +1106,21 @@ function setSlot(slot: WeeklySlot, source: WeeklyGameChoice): void {
   edit((draft) => { draft.outdoor_game_slots[slot] = source })
 }
 function clearSlot(slot: WeeklySlot): void {
-  edit((draft) => { draft.outdoor_game_slots[slot] = null })
+  // Keep an explicit, server-persisted blank item so auto-import cannot refill
+  // a game the teacher cleared when the app reopens on a new localhost port.
+  edit((draft) => { draft.outdoor_game_slots[slot] = emptyManualGame(slot) })
+}
+function emptyManualGame(slot: WeeklySlot): WeeklyGameChoice {
+  return {
+    source_kind: 'manual', manual_item_id: null,
+    client_key: `manual-${slot}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+    daily_plan_id: null, content_id: null, content_version: null, content_hash: null,
+    section: null, group_id: null, game_id: null, name: '', shared_objectives: '',
+    guidance_points: '', focus_guidance: '',
+  }
 }
 function newManual(slot: WeeklySlot): void {
-  edit((draft) => {
-    draft.outdoor_game_slots[slot] = {
-      source_kind: 'manual', manual_item_id: null,
-      client_key: `manual-${slot}-${Date.now().toString(36)}`,
-      daily_plan_id: null, content_id: null, content_version: null, content_hash: null,
-      section: null, group_id: null, game_id: null, name: '', shared_objectives: '',
-      guidance_points: '', focus_guidance: '',
-    }
-  })
+  edit((draft) => { draft.outdoor_game_slots[slot] = emptyManualGame(slot) })
 }
 function updateManual(slot: WeeklySlot, field: 'name' | 'shared_objectives' | 'guidance_points' | 'focus_guidance', value: string): void {
   edit((draft) => {
@@ -1103,11 +1309,79 @@ function candidateFocus(candidate: WeeklySourceCandidate): WeeklyFocusArea | nul
     support_strategy: candidate.support_strategy,
   }
 }
-function setFocus(focus: WeeklyFocusArea): void { edit((draft) => { draft.focus_area = focus }) }
-function clearFocus(): void { edit((draft) => { draft.focus_area = null }) }
+function setFocus(focus: WeeklyFocusArea): void {
+  edit((draft) => { draft.focus_area = focus })
+}
+function clearFocus(): void {
+  edit((draft) => { draft.focus_area = null })
+}
 function applyFocusCandidate(candidate: WeeklySourceCandidate): void {
   const focus = candidateFocus(candidate)
   if (focus) setFocus(focus)
+}
+
+function updateGameText(
+  slot: WeeklySlot,
+  field: 'name' | 'shared_objectives' | 'guidance_points' | 'focus_guidance',
+  value: string,
+): void {
+  edit((draft) => {
+    const game = draft.outdoor_game_slots[slot]
+    if (!game) return
+    ;(game as unknown as Record<string, string | null>)[field] = value
+  })
+}
+function updateFocusValue(
+  field: 'context_kind' | 'area' | 'name' | 'objectives' | 'guidance' | 'support_strategy',
+  value: string,
+): void {
+  edit((draft) => {
+    const focus = draft.focus_area
+    if (!focus) return
+    if (field === 'context_kind') {
+      focus.context_kind = value as 'area' | 'outdoor' | 'special_room'
+    } else {
+      ;(focus as unknown as Record<string, string | null>)[field] = value
+    }
+  })
+}
+function inlineGameCandidates(slot: WeeklySlot): WeeklySourceCandidate[] {
+  const otherNames = new Set(
+    WEEKLY_GAME_SLOTS
+      .filter((key) => key !== slot)
+      .map((key) => (content.value?.outdoor_game_slots[key]?.name ?? '').trim().toLocaleLowerCase())
+      .filter(Boolean),
+  )
+  const seen = new Set<string>()
+  return candidatesFor(slot).filter((candidate) => {
+    const name = candidate.name.trim().toLocaleLowerCase()
+    if (!name || otherNames.has(name) || seen.has(name)) return false
+    seen.add(name)
+    return true
+  })
+}
+function importGameCandidate(slot: WeeklySlot, candidate: WeeklySourceCandidate): void {
+  const game = candidateGame(candidate)
+  if (!game) return
+  setSlot(slot, game)
+  notice.value = '已带入该日本来源；修改文字会保留来源并自动保存。'
+}
+function importFocusCandidate(candidate: WeeklySourceCandidate): void {
+  const focus = candidateFocus(candidate)
+  if (!focus) return
+  setFocus(focus)
+  notice.value = '已带入该重点区域来源；修改文字会保留来源并自动保存。'
+}
+function startManualGameInline(slot: WeeklySlot): void {
+  newManual(slot)
+  notice.value = '已新建手工游戏；填写文字会自动保存。'
+}
+function updateMaterialsInline(value: string): void {
+  if (!materialEditable.value) return
+  edit((draft) => { draft.materials = value })
+}
+function updateGameField(slot: WeeklySlot, field: string, value: string): void {
+  updateGameText(slot, field as 'name' | 'shared_objectives' | 'guidance_points' | 'focus_guidance', value)
 }
 
 const GAME_DIRECTION_FIELDS = [
@@ -1198,7 +1472,7 @@ function contentLines(content: WeeklyDraftContent): string[] {
   for (const day of content.deterministic) lines.push(`${day.date} [${dayStateLabel(day.day_state)}/${sourceStateLabel(day.source_state)}] ${day.effective.morning_talk_topic || '—'} / ${day.effective.group_activity_theme || '—'}`)
   for (const key of outdoorSlots) lines.push(`${WEEKLY_SLOT_LABELS[key]}：${gameText(content.outdoor_game_slots[key])}`)
   lines.push(`重点区域：${content.focus_area ? focusText(content.focus_area) : '未选择'}`)
-  for (const [label, value] of [['本周重点', content.weekly_columns.key_week_focus], ['环境创设', content.weekly_columns.environment_setup], ['习惯与文化', content.weekly_columns.habit_culture], ['家园合作', content.weekly_columns.home_cooperation]] as const) lines.push(`${label}：${value || '—'}`)
+  for (const [label, value] of [['本周重点', content.weekly_columns.key_week_focus], ['环境创设', content.weekly_columns.environment_setup], ['生活习惯培养', content.weekly_columns.habit_culture], ['家园共育', content.weekly_columns.home_cooperation]] as const) lines.push(`${label}：${value || '—'}`)
   if (content.materials === null) lines.push('材料：未选择材料')
   else if (content.materials === '') lines.push('材料：材料为空')
   else {
@@ -1241,17 +1515,187 @@ function differenceText(item: Record<string, unknown>): string {
   return formatWeeklyFact({ code: String(item.code ?? ''), field_path: String(item.field_path ?? '') })
 }
 
+function weeklyFailureSection(path: string): WeeklySectionKey | null {
+  const clean = path.startsWith('content.') ? path.slice('content.'.length) : path
+  if (clean === 'theme' || clean.startsWith('deterministic[')) return 'overview'
+  if (clean.startsWith('weekly_columns.')) return 'columns'
+  if (clean.startsWith('materials')) return 'materials'
+  if (clean.startsWith('focus_area')) return 'focus'
+  const slot = clean.match(/^outdoor_game_slots\.(collective_1|collective_2|free_choice_1)(?:\.|$)/)
+  if (slot) return slot[1] as WeeklySectionKey
+  if (clean.startsWith('source_manifest') || clean.startsWith('calendar_basis')) return 'sources'
+  return null
+}
+/** Keep the exact backend rule and its field path together with the notice. */
+function setFailureLocation(failure: { details?: Record<string, unknown> } | null): void {
+  const path = typeof failure?.details?.field_path === 'string'
+    ? failure.details.field_path
+    : ''
+  const label = weeklyErrorFieldLabel(path)
+  failureLocation.value = path && label
+    ? { path, label, section: weeklyFailureSection(path) }
+    : null
+}
+function locateExportFailure(path: string): void {
+  exportOpen.value = false
+  setFailureLocation({ details: { field_path: path } })
+  notice.value = '导出前的保存未通过：请修正标出的字段后再导出。'
+  void nextTick().then(() => locateFailure())
+}
+function focusWeeklyElement(name: string): void {
+  const host = document.querySelector(`[data-d1="${name}"]`) as HTMLElement | null
+  if (!host) return
+  if (typeof host.scrollIntoView === 'function') host.scrollIntoView({ block: 'center' })
+  const input = host.matches('input,textarea')
+    ? host
+    : host.querySelector('input,textarea') as HTMLElement | null
+  if (input && typeof input.focus === 'function') input.focus()
+}
+/**
+ * Explicitly move to the exact field named by a failed save/export.  This never
+ * edits or discards anything: it only changes the visible section, opens the
+ * existing per-section editor when the field is read-only in the overview, and
+ * focuses the matching input.
+ */
+async function locateFailure(): Promise<void> {
+  const info = failureLocation.value
+  if (!info || !info.section) return
+  const clean = info.path.startsWith('content.') ? info.path.slice('content.'.length) : info.path
+  if (info.section === 'overview') {
+    activeSection.value = 'overview'
+    await nextTick()
+    if (clean === 'theme') { focusWeeklyElement('weekly-theme-input'); return }
+    const day = clean.match(/^deterministic\[([^\]]+)\]\.(?:effective|override)\.(morning_talk_topic|group_activity_theme)$/)
+    if (day) {
+      focusWeeklyElement(day[2] === 'morning_talk_topic'
+        ? `weekly-day-morning-${day[1]}`
+        : `weekly-day-group-${day[1]}`)
+      return
+    }
+    document.querySelector('[data-d1="weekly-overview"]')?.scrollIntoView({ block: 'start' })
+    return
+  }
+  activeSection.value = info.section
+  await nextTick()
+  if (['collective_1', 'collective_2', 'free_choice_1'].includes(info.section)) {
+    // Game names are edited in the existing independent-copy section modal.
+    openSectionModal(info.section)
+    return
+  }
+  if (info.section === 'columns') {
+    focusWeeklyElement('weekly-columns')
+    return
+  }
+  if (info.section === 'focus') {
+    if (clean.startsWith('materials')) {
+      focusWeeklyElement('weekly-focus-materials')
+      return
+    }
+    openSectionModal('focus')
+    return
+  }
+  if (info.section === 'materials') {
+    activeSection.value = 'focus'
+    await nextTick()
+    focusWeeklyElement('weekly-focus-materials')
+    return
+  }
+  if (info.section === 'sources') {
+    focusWeeklyElement('weekly-sources')
+  }
+}
+
 async function saveForLeave(): Promise<SaveOutcome> {
   if (!controller) return 'unchanged'
+  if (sectionDialogOpen.value) {
+    notice.value = '栏目编辑弹窗尚未填回：请先确定或取消后再保存'
+    return 'failed'
+  }
   const current = controller
   const identity = current.identity()
   const outcome = await current.saveCurrent()
   if (controller === current && current.identity() === identity) {
     syncState()
     detail.value = current.getDetail()
-    notice.value = weeklySaveNotice(outcome, current.getLastFailure())
+    const failure = current.getLastFailure()
+    notice.value = weeklySaveNotice(outcome, failure)
+    setFailureLocation(outcome === 'saved' || outcome === 'unchanged' ? null : failure)
+    if (!current.isDirty()) {
+      clearDraftAutoSaveTimer()
+      draftAutoSavePending = false
+    }
   }
   return outcome
+}
+
+async function undoWeeklyEdit(): Promise<void> {
+  if (!controller || props.disabled || busy.value) return
+  const previous = weeklyUndoStack.pop()
+  if (!previous) return
+  weeklyUndoApplying = true
+  try {
+    controller.replaceContent(previous)
+  } finally {
+    weeklyUndoApplying = false
+  }
+  for (const slot of WEEKLY_GAME_SLOTS) {
+  }
+  syncState()
+  scheduleDraftAutoSave()
+  notice.value = '已撤销最近一次周计划编辑；继续输入或保存仍按正常版本处理'
+}
+function onWeeklyUndoShortcut(): void {
+  void undoWeeklyEdit()
+}
+
+/**
+ * Clear only the opened week's content and persist a normal new draft version./**
+ * Clear only the opened week's content and persist a normal new draft version.
+ * Confirmed snapshots, source history and other weeks are never deleted.
+ */
+async function clearCurrentWeekly(): Promise<void> {
+  if (props.disabled || !controller || busy.value || unknown.value) return
+  if (sectionDialogOpen.value || confirmOpen.value || historyOpen.value || exportOpen.value) return
+  clearDraftAutoSaveTimer()
+  edit((draft) => {
+    draft.theme = ''
+    for (const day of draft.deterministic) {
+      // null means "follow the daily source"; an empty override is the existing
+      // contract for "teacher explicitly cleared this cell".
+      const cleared = day.day_state === 'teaching' ? '' : null
+      day.override.morning_talk_topic = cleared
+      day.override.group_activity_theme = cleared
+    }
+    draft.outdoor_game_slots = {
+      collective_1: null,
+      collective_2: null,
+      free_choice_1: null,
+    }
+    draft.focus_area = null
+    draft.weekly_columns = {
+      key_week_focus: '',
+      environment_setup: '',
+      habit_culture: '',
+      home_cooperation: '',
+    }
+    draft.materials = null
+  })
+  clearDraftAutoSaveTimer()
+  await autoSaveDraft()
+  if (!dirty.value) {
+    notice.value = '已清空当前周计划并保存为新草稿版本；已确认版本、来源历史与其它周不变'
+    setFailureLocation(null)
+  }
+}
+
+/** Explicit safe exit: discard only this unsaved weekly draft, then leave. *//** Explicit safe exit: discard only this unsaved weekly draft, then leave. */
+function discardAndLeave(): void {
+  if (!controller || !detail.value || unknown.value || busy.value) return
+  controller.replaceContent(detail.value.draft.content)
+  syncState()
+  notice.value = '已放弃未保存的周计划修改'
+  failureLocation.value = null
+  emit('back')
 }
 
 async function save(): Promise<SaveOutcome | null> {
@@ -1427,6 +1871,17 @@ defineExpose({ resetForContext })
       </div>
       <div class="actions">
         <el-button data-d1="weekly-save" :disabled="disabled || busy" @click="save">保存</el-button>
+        <el-popconfirm
+          title="清空当前这份周计划的全部正文并保存为新草稿版本？已确认版本、来源历史与其它周不会删除。"
+          confirm-button-text="清空并保存"
+          cancel-button-text="取消"
+          width="320"
+          @confirm="clearCurrentWeekly"
+        >
+          <template #reference>
+            <el-button type="danger" plain :disabled="disabled || busy" data-d1="weekly-clear-current">清空当前周计划</el-button>
+          </template>
+        </el-popconfirm>
         <el-button data-d1="weekly-back" :disabled="disabled" @click="emit('back')">返回</el-button>
         <el-button
           data-d1="weekly-shared-open"
@@ -1440,12 +1895,40 @@ defineExpose({ resetForContext })
     </header>
     <el-alert v-if="loading" title="正在读取周计划" type="info" :closable="false" />
     <el-alert v-if="loadError" :title="loadError" type="error" :closable="false" />
-    <el-alert v-if="notice" :title="notice" type="warning" :closable="false" />
+    <el-alert
+      v-if="notice"
+      :title="notice"
+      :type="failureLocation && notice.startsWith('保存失败') ? 'error' : 'warning'"
+      :closable="false"
+    >
+      <el-button
+        v-if="failureLocation && (notice.startsWith('保存失败') || notice.startsWith('导出前的保存未通过'))"
+        size="small"
+        text
+        type="primary"
+        data-d1="weekly-locate-failure"
+        @click="locateFailure"
+      >
+        定位到{{ failureLocation.label }}
+      </el-button>
+    </el-alert>
     <el-alert v-if="blocking" :title="blocking.message" type="warning" :closable="false" />
     <el-alert v-if="unknown" title="提交结果未确认。原始请求已保留；请先只读核对，或明确再次提交同一请求。" type="warning" :closable="false" />
     <div v-if="unknown" class="actions">
       <el-button :disabled="disabled" @click="queryOperation">核对原提交</el-button>
       <el-button :disabled="disabled" @click="retryOriginal">明确再次提交原请求</el-button>
+    </div>
+    <div v-if="dirty && !busy && !unknown" class="actions">
+      <el-popconfirm
+        title="放弃尚未保存的周计划修改并返回？已保存草稿、确认历史和来源不会被删除。"
+        confirm-button-text="放弃并返回"
+        cancel-button-text="留在本页"
+        @confirm="discardAndLeave"
+      >
+        <template #reference>
+          <el-button size="small" plain data-d1="weekly-discard-leave">安全离开（放弃未保存修改）</el-button>
+        </template>
+      </el-popconfirm>
     </div>
     <el-alert v-if="factsPending" title="事实/来源候选待只读核对；当前稿版本已保存，但旧事实不再显示为实时" type="warning" :closable="false" />
     <el-alert v-if="factsStale" title="服务器最新版本已变化；保留当前回执与输入，请另行核对，不自动替换" type="warning" :closable="false" />
@@ -1504,7 +1987,7 @@ defineExpose({ resetForContext })
                 返回总览
               </el-button>
               <el-button
-                v-if="activeSectionEditable"
+                v-if="activeSectionEditable && activeSection !== 'overview'"
                 type="primary"
                 plain
                 size="small"
@@ -1520,21 +2003,59 @@ defineExpose({ resetForContext })
           <div v-if="activeSection === 'overview'" class="pane-body" data-d1="weekly-overview">
             <div class="read-block">
               <h4>主题</h4>
-              <p class="read-text" data-d1="weekly-theme">{{ weeklyDisplay(content.theme) }}</p>
+              <el-input
+                v-if="!disabled"
+                :model-value="content.theme"
+                data-d1="weekly-theme-input"
+                placeholder="填写本周主题"
+                @input="updateThemeValue"
+              />
+              <p v-else class="read-text" data-d1="weekly-theme">{{ weeklyDisplay(content.theme) }}</p>
             </div>
 
             <div class="read-block">
               <h4>每日活动</h4>
+              <p class="muted">教学日可直接修改晨间谈话和集体活动；修改保留为本周覆盖，未修改项继续跟随本人日计划。</p>
               <div class="day-table" data-d1="weekly-daily-table">
-                <div v-for="day in content.deterministic" :key="day.date" class="day-table-row">
+                <div v-for="(day, index) in content.deterministic" :key="day.date" class="day-table-row">
                   <span class="day-table-date">{{ day.date }} · {{ dayStateLabel(day.day_state) }}</span>
                   <span class="day-table-cell">
-                    <span class="read-text" :title="dailyCellValue(day, 'morning_talk_topic')">{{ weeklySummary(dailyCellValue(day, 'morning_talk_topic'), 30) }}</span>
-                    <span v-if="dailyCellOverridden(day, 'morning_talk_topic')" class="state">{{ dailyCellStateLabel(day, 'morning_talk_topic') }}</span>
+                    <template v-if="!disabled && day.day_state === 'teaching'">
+                      <el-input
+                        :model-value="dailyCellValue(day, 'morning_talk_topic')"
+                        size="small"
+                        :data-d1="`weekly-day-morning-${day.date}`"
+                        placeholder="晨间谈话"
+                        @input="(value: string) => updateDayValue(index, 'morning_talk_topic', value)"
+                      />
+                      <span v-if="dailyCellOverridden(day, 'morning_talk_topic')" class="state">
+                        {{ dailyCellStateLabel(day, 'morning_talk_topic') }}
+                        <el-button text size="small" :data-d1="`weekly-day-morning-follow-${day.date}`" @click="followDayValue(index, 'morning_talk_topic')">跟随日计划</el-button>
+                      </span>
+                    </template>
+                    <template v-else>
+                      <span class="read-text" :title="dailyCellValue(day, 'morning_talk_topic')">{{ weeklySummary(dailyCellValue(day, 'morning_talk_topic'), 30) }}</span>
+                      <span v-if="dailyCellOverridden(day, 'morning_talk_topic')" class="state">{{ dailyCellStateLabel(day, 'morning_talk_topic') }}</span>
+                    </template>
                   </span>
                   <span class="day-table-cell">
-                    <span class="read-text" :title="dailyCellValue(day, 'group_activity_theme')">{{ weeklySummary(dailyCellValue(day, 'group_activity_theme'), 30) }}</span>
-                    <span v-if="dailyCellOverridden(day, 'group_activity_theme')" class="state">{{ dailyCellStateLabel(day, 'group_activity_theme') }}</span>
+                    <template v-if="!disabled && day.day_state === 'teaching'">
+                      <el-input
+                        :model-value="dailyCellValue(day, 'group_activity_theme')"
+                        size="small"
+                        :data-d1="`weekly-day-group-${day.date}`"
+                        placeholder="集体活动"
+                        @input="(value: string) => updateDayValue(index, 'group_activity_theme', value)"
+                      />
+                      <span v-if="dailyCellOverridden(day, 'group_activity_theme')" class="state">
+                        {{ dailyCellStateLabel(day, 'group_activity_theme') }}
+                        <el-button text size="small" :data-d1="`weekly-day-group-follow-${day.date}`" @click="followDayValue(index, 'group_activity_theme')">跟随日计划</el-button>
+                      </span>
+                    </template>
+                    <template v-else>
+                      <span class="read-text" :title="dailyCellValue(day, 'group_activity_theme')">{{ weeklySummary(dailyCellValue(day, 'group_activity_theme'), 30) }}</span>
+                      <span v-if="dailyCellOverridden(day, 'group_activity_theme')" class="state">{{ dailyCellStateLabel(day, 'group_activity_theme') }}</span>
+                    </template>
                   </span>
                   <span v-if="day.source" class="day-table-source">
                     <span class="source-line" data-d1="weekly-daily-source" :title="dailySourceDetail(day)">{{ dailySourceLabel(day) }}</span>
@@ -1563,7 +2084,18 @@ defineExpose({ resetForContext })
                 <section class="framework-materials" data-d1="weekly-framework-materials">
                   <div class="card-head">
                     <h4>材料准备</h4>
-                    <el-button text size="small" :disabled="disabled" @click="requestFocusArea">在重点区域查看</el-button>
+                    <div class="actions">
+                      <el-button
+                        type="primary"
+                        size="small"
+                        data-d1="weekly-ai-materials-overview"
+                        :disabled="disabled || busy || !aiPanel"
+                        @click="startAi('materials')"
+                      >
+                        AI 生成
+                      </el-button>
+                      <el-button text size="small" :disabled="disabled" @click="requestFocusArea">在重点区域查看</el-button>
+                    </div>
                   </div>
                   <p class="framework-value" :title="materialsSummary()">{{ materialsSummary() }}</p>
                 </section>
@@ -1601,20 +2133,58 @@ defineExpose({ resetForContext })
             </p>
             <div class="card-head">
               <h4>本栏游戏</h4>
-              <el-button
-                type="primary"
-                size="small"
-                :data-d1="`weekly-ai-game-${activeGameSlot}`"
-                :disabled="disabled || busy || !aiPanel"
-                @click="startScopedGame(activeGameSlot)"
-              >
-                AI 生成
-              </el-button>
+              <div class="actions">
+                <el-button
+                  type="primary"
+                  size="small"
+                  :data-d1="`weekly-ai-game-${activeGameSlot}`"
+                  :disabled="disabled || busy || !aiPanel"
+                  @click="startScopedGame(activeGameSlot)"
+                >
+                  AI 生成
+                </el-button>
+                <el-button
+                  v-if="!activeGame"
+                  size="small"
+                  :disabled="disabled || busy"
+                  :data-d1="`weekly-manual-game-${activeGameSlot}`"
+                  @click="startManualGameInline(activeGameSlot)"
+                >
+                  手工填写
+                </el-button>
+                <el-button
+                  v-if="activeGame"
+                  size="small"
+                  type="danger"
+                  plain
+                  :disabled="disabled || busy"
+                  :data-d1="`weekly-clear-game-${activeGameSlot}`"
+                  @click="clearSlot(activeGameSlot)"
+                >
+                  清空本栏
+                </el-button>
+              </div>
             </div>
-            <dl v-if="activeGame" class="read-grid read-grid-wide">
-              <div v-for="field in GAME_DIRECTION_FIELDS" :key="field.key">
-                <dt>{{ field.label }}</dt>
-                <dd class="read-text">{{ weeklyDisplay(String((activeGame as unknown as Record<string, unknown>)[field.key] ?? '')) }}</dd>
+            <p v-if="activeGame" class="muted">直接修改下列文字会保留原来源，自动保存为新草稿版本；来源历史不变。</p>
+            <div v-if="activeGame" class="inline-weekly-fields" :data-d1="`weekly-game-fields-${activeGameSlot}`">
+              <div v-for="field in GAME_DIRECTION_FIELDS" :key="field.key" class="field">
+                <label>{{ field.label }}</label>
+                <el-input
+                  v-if="field.key === 'name'"
+                  :model-value="String((activeGame as unknown as Record<string, unknown>)[field.key] ?? '')"
+                  :disabled="disabled || busy"
+                  :data-d1="`weekly-game-input-${field.key}`"
+                  @input="(value: string) => updateGameField(activeGameSlot!, field.key, value)"
+                />
+                <el-input
+                  v-else
+                  type="textarea"
+                  :rows="3"
+                  :model-value="String((activeGame as unknown as Record<string, unknown>)[field.key] ?? '')"
+                  :disabled="disabled || busy"
+                  :data-d1="`weekly-game-input-${field.key}`"
+                  @input="(value: string) => updateGameField(activeGameSlot!, field.key, value)"
+                />
                 <el-button
                   v-if="activeGame.source_kind !== 'daily_plan' && String((activeGame as unknown as Record<string, unknown>)[field.key] ?? '').trim()"
                   text
@@ -1626,21 +2196,57 @@ defineExpose({ resetForContext })
                   定向修改
                 </el-button>
               </div>
-            </dl>
-            <p v-else class="muted">未选择本栏游戏。</p>
+            </div>
+            <p v-else class="muted">未选择本栏游戏。可从下列日来源带入，或手工填写。</p>
+            <div v-if="inlineGameCandidates(activeGameSlot).length" class="candidate-list" data-d1="weekly-inline-game-candidates">
+              <p class="muted">本周本人日计划中的可带入来源（按日期排序，已排除重名）：</p>
+              <div v-for="candidate in inlineGameCandidates(activeGameSlot)" :key="candidateKey(candidate)" class="candidate">
+                <span>{{ candidateText(candidate) }}</span>
+                <el-button size="small" :disabled="disabled || busy" @click="importGameCandidate(activeGameSlot!, candidate)">带入本栏</el-button>
+              </div>
+            </div>
+            <p v-else class="muted">本周本人日计划暂无该栏可带入来源。</p>
           </div>
 
           <div v-else-if="activeSection === 'focus'" ref="focusCard" class="pane-body focus-anchor" data-d1="weekly-focus" tabindex="-1">
-            <p v-if="!content.focus_area" class="muted">未选择重点区域。</p>
+            <p v-if="!content.focus_area" class="muted">未选择重点区域。可从下列日来源带入，或使用 AI 生成。</p>
             <template v-else>
               <p class="source-line" data-d1="weekly-focus-source" :title="focusSourceDetail(content.focus_area)">
                 来源：{{ focusSourceLabel(content.focus_area) }}
                 <el-button v-if="focusHasDailySource()" data-d1="weekly-focus-source-check" text size="small" :disabled="disabled || busy" @click="openSources">核对来源</el-button>
               </p>
-              <dl class="read-grid read-grid-wide">
-                <div v-for="field in FOCUS_DIRECTION_FIELDS" :key="field.key">
-                  <dt>{{ field.label }}</dt>
-                  <dd class="read-text">{{ weeklyDisplay(String((content.focus_area as unknown as Record<string, unknown>)[field.key] ?? '')) }}</dd>
+              <p class="muted">直接修改下列文字会保留原来源，自动保存为新草稿版本；来源历史不变。</p>
+              <div class="inline-weekly-fields" data-d1="weekly-focus-fields">
+                <div class="field">
+                  <label>场景</label>
+                  <el-select
+                    :model-value="content.focus_area.context_kind"
+                    :disabled="disabled || busy"
+                    data-d1="weekly-focus-input-context"
+                    @change="(value: string) => updateFocusValue('context_kind', value)"
+                  >
+                    <el-option label="室内区域" value="area" />
+                    <el-option label="户外" value="outdoor" />
+                    <el-option label="专用室" value="special_room" />
+                  </el-select>
+                </div>
+                <div class="field">
+                  <label>区域名称</label>
+                  <el-input
+                    :model-value="content.focus_area.area ?? ''"
+                    :disabled="disabled || busy"
+                    data-d1="weekly-focus-input-area"
+                    @input="(value: string) => updateFocusValue('area', value)"
+                  />
+                </div>
+                <div v-for="field in FOCUS_DIRECTION_FIELDS" :key="field.key" class="field">
+                  <label>{{ field.label }}</label>
+                  <el-input
+                    :model-value="String((content.focus_area as unknown as Record<string, unknown>)[field.key] ?? '')"
+                    :disabled="disabled || busy"
+                    :data-d1="`weekly-focus-input-${field.key}`"
+                    @input="(value: string) => updateFocusValue(field.key as 'name' | 'objectives' | 'guidance' | 'support_strategy', value)"
+                  />
                   <el-button
                     v-if="content.focus_area.source_kind !== 'daily_plan' && String((content.focus_area as unknown as Record<string, unknown>)[field.key] ?? '').trim()"
                     text
@@ -1652,8 +2258,18 @@ defineExpose({ resetForContext })
                     定向修改
                   </el-button>
                 </div>
-              </dl>
+              </div>
+              <div class="actions">
+                <el-button size="small" type="danger" plain :disabled="disabled || busy" data-d1="weekly-clear-focus" @click="clearFocus">清空重点区域</el-button>
+              </div>
             </template>
+            <div v-if="focusCandidates().length" class="candidate-list" data-d1="weekly-inline-focus-candidates">
+              <p class="muted">本周本人日计划中的可带入重点区域来源（按日期排序）：</p>
+              <div v-for="candidate in focusCandidates()" :key="candidateKey(candidate)" class="candidate">
+                <span>{{ candidateText(candidate) }}</span>
+                <el-button size="small" :disabled="disabled || busy" @click="importFocusCandidate(candidate)">带入重点区域</el-button>
+              </div>
+            </div>
             <div class="card-head">
               <h4>重点区域</h4>
               <el-button
@@ -1693,11 +2309,22 @@ defineExpose({ resetForContext })
                 </div>
               </div>
               <p v-if="!materialEditable" class="muted">尚无已采用材料候选；生成并采用后可编辑或清空。</p>
-              <p v-else-if="content.materials === null" class="muted">未选择材料。</p>
-              <p v-else-if="content.materials === ''" class="muted">材料为空（已明确采用空材料）。</p>
-              <pre v-else class="read-text read-pre" data-d1="weekly-materials-text">{{ content.materials }}</pre>
-              <p v-if="materialEditable" class="muted">填回后点击“保存材料正文”或页首“保存”。</p>
-              <el-button v-if="materialEditable" size="small" :disabled="disabled || busy" @click="saveMaterials">保存材料正文</el-button>
+              <template v-else>
+                <p v-if="content.materials === null" class="muted">未选择材料；填写文字后自动保存。</p>
+                <p v-else-if="content.materials === ''" class="muted">材料为空（已明确采用空材料）；填写文字后自动保存。</p>
+                <el-input
+                  type="textarea"
+                  :rows="8"
+                  :model-value="content.materials ?? ''"
+                  :disabled="disabled || busy"
+                  data-d1="weekly-materials-input"
+                  @input="updateMaterialsInline"
+                />
+                <div class="actions">
+                  <el-button size="small" :disabled="disabled || busy" @click="saveMaterials">立即保存材料</el-button>
+                </div>
+              </template>
+              <pre v-if="!materialEditable && content.materials" class="read-text read-pre" data-d1="weekly-materials-text">{{ content.materials }}</pre>
               <el-button
                 v-if="materialEditable && (content.materials ?? '').trim()"
                 text
@@ -1713,6 +2340,15 @@ defineExpose({ resetForContext })
           </div>
 
           <div v-else-if="activeSection === 'columns'" class="pane-body" data-d1="weekly-columns">
+            <p class="muted" data-d1="weekly-columns-unconfirmed">
+              <template v-if="detail?.plan.current_confirmed_version">
+                当前草稿 v{{ detail.plan.current_draft_version }} 尚未确认；已确认 v{{ detail.plan.current_confirmed_version }} 可导出，保存只更新草稿，不改动已确认版本。
+              </template>
+              <template v-else>
+                当前草稿尚未确认：保存只更新本周草稿；确认后才生成可导出的确认版本。
+              </template>
+              「尚未确认」不等于 AI 候选未采用，四个栏目仍可直接修改和保存。
+            </p>
             <div v-for="key in WEEKLY_COLUMN_KEYS" :key="key" class="column-block" :data-d1="`weekly-column-${key}`">
               <div class="card-head">
                 <h4>{{ WEEKLY_COLUMN_LABELS[key] }}</h4>
@@ -1729,7 +2365,14 @@ defineExpose({ resetForContext })
                   <el-button text size="small" :disabled="disabled || busy" @click="openSectionModal('columns', $event)">编辑</el-button>
                 </div>
               </div>
-              <p class="read-text">{{ weeklyDisplay(content.weekly_columns[key]) }}</p>
+              <el-input
+                type="textarea"
+                :rows="3"
+                :model-value="content.weekly_columns[key]"
+                :disabled="disabled || busy"
+                :data-d1="`weekly-column-input-${key}`"
+                @input="(value: string) => updateColumn(key, value)"
+              />
               <el-button
                 v-if="content.weekly_columns[key].trim()"
                 text
@@ -1768,6 +2411,9 @@ defineExpose({ resetForContext })
           </div>
 
           <div v-show="activeSection === 'ai'" class="pane-body" data-d1="weekly-ai-pane">
+            <p class="muted" data-d1="weekly-confirmation-meaning">
+              「尚未确认」指本周草稿还没有生成可导出的确认版本；AI 候选是否采用，以候选预览和任务状态为准。
+            </p>
             <section class="tasks-history" data-d1="weekly-tasks-history">
               <div class="card-head">
                 <h4>版本历史（已确认快照）</h4>
@@ -2033,6 +2679,7 @@ defineExpose({ resetForContext })
       :disabled="disabled"
       :host="weeklyHost"
       @busy="onExportBusy"
+      @locate-field="locateExportFailure"
     />
 
     <WeeklyExportDialog v-if="detail" v-model:open="historyExportOpen" :plan-id="detail.plan.id" mode="single" :confirmation="exportConfirmation" :disabled="disabled" :host="weeklyHost" @busy="onExportBusy" />
@@ -2259,6 +2906,15 @@ defineExpose({ resetForContext })
 .source-line, .muted { color: var(--kgm-muted); margin-bottom: 0.25rem; }
 .candidate { display: flex; align-items: flex-start; gap: 0.5rem; margin: 0.35rem 0; flex-wrap: wrap; }
 .manual-fields { display: grid; gap: 0.35rem; margin-top: 0.4rem; }
+.inline-weekly-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 0.55rem;
+  margin: 0.5rem 0 0.75rem;
+}
+.inline-weekly-fields .field { display: flex; flex-direction: column; gap: 0.25rem; }
+.inline-weekly-fields .field label { font-size: 0.78rem; color: var(--kgm-muted); }
+.candidate-list { border-top: 1px dashed var(--kgm-border); margin-top: 0.5rem; padding-top: 0.4rem; }
 .ai-inline { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; margin-top: 0.5rem; }
 .ai-inline :deep(.el-checkbox-group) { display: flex; gap: 0.35rem; flex-wrap: wrap; }
 .slot { margin-top: 0.5rem; }

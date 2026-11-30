@@ -58,8 +58,8 @@ export const WEEKLY_COLUMN_KEYS: WeeklyColumnKey[] = [
 export const WEEKLY_COLUMN_LABELS: Record<WeeklyColumnKey, string> = {
   key_week_focus: '本周重点',
   environment_setup: '环境创设',
-  habit_culture: '习惯与文化',
-  home_cooperation: '家园合作',
+  habit_culture: '生活习惯培养',
+  home_cooperation: '家园共育',
 }
 
 export const WEEKLY_CONTEXT_LABELS: Record<'area' | 'outdoor' | 'special_room', string> = {

@@ -162,6 +162,16 @@ export interface LibraryShareInput {
 export interface LibraryUpdateInput extends LibraryShareInput {
   expected_version_no: number
 }
+/**
+ * Idempotent daily-plan auto-share.  ``plan_id`` is the local plan id; the
+ * collaboration service derives the stable share identity from the
+ * authenticated teacher plus this id, so a retry/restart cannot create a
+ * second activity.  ``share_rev`` is the saved content version.
+ */
+export interface LibraryAutoShareInput extends LibraryShareInput {
+  plan_id: string
+  share_rev: number
+}
 
 export interface ActivitySource {
   activity_id: string
@@ -211,6 +221,7 @@ export interface LibraryApi {
   detail(id: string, versionNo?: number): Promise<LibraryActivityDetail>
   create(input: LibraryShareInput): Promise<LibraryActivityDetail>
   update(id: string, input: LibraryUpdateInput): Promise<LibraryActivityDetail>
+  autoShare(input: LibraryAutoShareInput): Promise<LibraryActivityDetail>
   withdraw(id: string): Promise<unknown>
 }
 
@@ -837,6 +848,8 @@ export function createLibraryApi(): LibraryApi {
       apiPost<LibraryActivityDetail>(LIBRARY_BASE, input),
     update: (id, input) =>
       apiPut<LibraryActivityDetail>(`${LIBRARY_BASE}/${pathSegment(id)}`, input),
+    autoShare: (input) =>
+      apiPost<LibraryActivityDetail>(`${LIBRARY_BASE}/auto-share`, input),
     withdraw: (id) =>
       apiPost<unknown>(`${LIBRARY_BASE}/${pathSegment(id)}/withdraw`, {}),
   }

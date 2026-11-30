@@ -66,6 +66,10 @@ MYSQL_UPGRADE_MIGRATIONS = (
     BACKEND / "migrations_collaboration" / "mysql" / "0008_feedback_diagnostics.sql",
     BACKEND / "migrations_collaboration" / "mysql" / "0009_entity_deletion.sql",
     BACKEND / "migrations_collaboration" / "mysql" / "0010_school_activity_library.sql",
+    BACKEND / "migrations_collaboration" / "mysql" / "0011_feedback_replies.sql",
+    BACKEND / "migrations_collaboration" / "mysql" / "0012_daily_plan_auto_share.sql",
+    BACKEND / "migrations_collaboration" / "mysql" / "0013_detach_teacher_authorship.sql",
+    BACKEND / "migrations_collaboration" / "mysql" / "0014_start_over_receipts.sql",
 )
 POSTGRES_MIGRATION = (
     BACKEND / "migrations_collaboration" / "0001_initial.sql"
@@ -351,12 +355,19 @@ class CollaborationMySQLIntegrationTests(unittest.TestCase):
                 "WHERE constraint_schema = DATABASE() "
                 "AND TABLE_NAME = 'feedback_submissions'"
             ).all()
-        # 0001 (7) + 0002-0006 (13) + 0007 (1) + 0010 (3) = 24 InnoDB tables.
-        if len(upgraded_tables) != 24 or any(
+        # 0001 (7) + 0002-0006 (13) + 0007 (1) + 0010 (3) + 0014 (1) = 25
+        # InnoDB tables.  The 0014 receipt table is part of the migrated shape.
+        if len(upgraded_tables) != 25 or any(
             row[1] != "InnoDB" for row in upgraded_tables
         ):
             raise AssertionError(
                 f"unexpected upgraded tables/engines: {upgraded_tables!r}"
+            )
+        if "teacher_start_over_receipts" not in {
+            row[0] for row in upgraded_tables
+        }:
+            raise AssertionError(
+                f"0014 start-over receipt table missing: {upgraded_tables!r}"
             )
         # feedback_columns rows are (COLUMN_NAME, DATA_TYPE,
         # CHARACTER_MAXIMUM_LENGTH, DATETIME_PRECISION) — no TABLE_NAME
@@ -367,6 +378,8 @@ class CollaborationMySQLIntegrationTests(unittest.TestCase):
             "app_version", "feedback_code_hash", "diagnostics_events",
             "status",
             "handled_by_admin_id", "handled_at", "created_at", "updated_at",
+            # 0011: the admin reply and the private-receipt digest.
+            "admin_reply", "replied_at", "receipt_hash",
         }
         if feedback_names != expected_feedback_columns:
             raise AssertionError(
@@ -376,7 +389,7 @@ class CollaborationMySQLIntegrationTests(unittest.TestCase):
             row for row in feedback_columns
             if row[0] in {
                 "id", "request_id", "content_fingerprint",
-                "feedback_code_hash", "handled_by_admin_id",
+                "feedback_code_hash", "handled_by_admin_id", "receipt_hash",
             }
         ]
         # row[2] is CHARACTER_MAXIMUM_LENGTH for the selected columns.

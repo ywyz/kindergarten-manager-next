@@ -143,6 +143,26 @@ class LibraryActivityUpdateIn(LibraryActivityIn):
     expected_version_no: int = Field(..., ge=1, strict=True)
 
 
+class AutoShareIn(_StrictModel):
+    """Idempotent auto-share body for one teacher's own daily plan.
+
+    ``plan_id`` is the teacher's local plan id (opaque to the server); the share
+    identity is derived server-side from the authenticated principal plus this
+    id, so the client never supplies an author, school or share uid.
+    ``share_rev`` is the local plan content version; re-sending the same
+    revision or identical content adds no activity and no version.
+    """
+
+    plan_id: str = Field(..., min_length=1, max_length=64)
+    share_rev: int = Field(..., ge=1, strict=True)
+    title: str = Field(..., min_length=1, max_length=MAX_TITLE)
+    age_band: Grade
+    summary: str | None = Field(default=None, max_length=MAX_SUMMARY)
+    tags: list[str] = Field(default_factory=list, max_length=MAX_TAGS)
+    teaching_tip: str | None = Field(default=None, max_length=MAX_TEACHING_TIP)
+    sections: list[dict] = Field(..., min_length=1, max_length=5)
+
+
 class LibraryQueryIn(_StrictModel):
     q: str | None = Field(default=None, max_length=MAX_QUERY)
     age_band: Grade | None = None
@@ -160,7 +180,7 @@ class LibraryActivitySummaryOut(_StrictModel):
     age_band: Grade
     summary: str | None = None
     tags: list[str] = Field(default_factory=list)
-    author_teacher_id: UUID
+    author_teacher_id: UUID | None = None
     author_name: str
     section_codes: list[SectionCode]
     updated_at: datetime

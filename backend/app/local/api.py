@@ -28,6 +28,7 @@ from fastapi import (
     Response,
     status,
 )
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.local import (
@@ -58,6 +59,8 @@ from app.local.errors import (
     LocalValidationError,
 )
 from app.local.normalize import normalize_initialization
+from app.local import reset_service
+from app.local.models import LocalProfile
 from app.local.prompt_service import (
     accept_default,
     adapt_prompt,
@@ -109,6 +112,7 @@ from app.local.schemas import (
     LocalHistoryRestorePreviewIn,
     LocalHistoryRestorePreviewOut,
     LocalInitializeIn,
+    LocalResetSelfIn,
     LocalPromptAcceptDefaultIn,
     LocalPromptAdaptIn,
     LocalPromptDefaultOut,
@@ -143,6 +147,18 @@ def get_session(request: Request) -> Iterator[Session]:
 def _optional(data, field: str, sentinel):
     """Distinguish an omitted optional field from an explicit null."""
     return getattr(data, field) if field in data.model_fields_set else sentinel
+
+
+def _optional_profile_id(session: Session) -> str | None:
+    """The current local profile id, or None before the first setup.
+
+    A reset must also succeed on a half-set-up or already-reset machine, so this
+    is a plain read with no profile-required guard: a missing profile is a normal
+    state here, not an error.
+    """
+    with read_scope(session):
+        row = session.scalars(select(LocalProfile).limit(1)).first()
+    return str(row.id) if row is not None else None
 
 
 def _reject_ownership_fields(**fields) -> None:
@@ -198,6 +214,41 @@ def initialize(
         # configuration back (later maintenance is never rolled back).
         response.status_code = status.HTTP_200_OK
     return payload
+
+
+@local_router.post("/reset-self", response_model=dict)
+def reset_self(
+    request: Request,
+    data: LocalResetSelfIn,
+    session: Session = Depends(get_session),
+):
+    """Delete this machine's own teacher data and require a fresh setup.
+
+    Keeps exports, backup packages, remote backup versions and the teacher's own
+    Nextcloud tasks; forgets this machine's managed credentials (WebDAV,
+    Nextcloud, backup schedule password, AI key and the collaboration session) so
+    no old connection survives the reset.  Published school library activities on
+    the collaboration service are not deleted here.
+    """
+    if data.confirm is not True:
+        raise LocalValidationError("必须明确确认删除本人数据")
+    forget = getattr(request.app.state, "forget_credentials", None)
+    runtime = getattr(request.app.state, "runtime", None)
+    with storage_errors():
+        summary = reset_service.reset_teacher_data(
+            session,
+            profile_id=_optional_profile_id(session),
+            request_id=data.request_id,
+            forget_credentials=forget,
+            data_dir=getattr(runtime, "data_dir", None),
+            start_over_online=getattr(
+                request.app.state, "start_over_online", None
+            ),
+            clear_diagnostics=getattr(
+                request.app.state, "clear_diagnostics", None
+            ),
+        )
+    return {"ok": True, "summary": summary, "restart_required": True}
 
 
 @local_router.get("/calendar", response_model=LocalCalendarOut)

@@ -1177,6 +1177,107 @@ class WeeklyPlanServiceTests(LocalTestCase):
             )
 
 
+class WeeklySelectorValidationTests(unittest.TestCase):
+    """A teacher override is never treated as a reselect of day content."""
+
+    @staticmethod
+    def _snapshot(source: dict | None) -> dict:
+        groups = []
+        if source is not None:
+            groups = [
+                {
+                    "group_id": source["group_id"],
+                    "group_kind": "collective",
+                    "games": [
+                        {"game_id": source["game_id"], "name": source["name"]}
+                    ],
+                    "shared_objectives": None,
+                    "guidance_points": None,
+                    "focus_guidance": None,
+                }
+            ]
+        return {"days": [{"source": source, "morning_groups": groups}]}
+
+    def _source(self, **overrides) -> dict:
+        source = {
+            "daily_plan_id": "plan-1",
+            "content_id": "content-1",
+            "content_version": 1,
+            "content_hash": "a" * 64,
+            "group_id": "group-1",
+            "game_id": "game-1",
+            "name": "跳圈圈",
+        }
+        source.update(overrides)
+        return source
+
+    def test_teacher_override_is_accepted_even_when_the_day_source_changed(self):
+        # The saved source is an *older* version than the current day snapshot.
+        snapshot = self._snapshot(self._source(content_version=2))
+        stored_selector = {
+            "source_kind": "daily_plan",
+            "daily_plan_id": "plan-1",
+            "content_id": "content-1",
+            "content_version": 1,
+            "content_hash": "a" * 64,
+            "section": "morning_games",
+            "group_id": "group-1",
+            "game_id": "game-1",
+        }
+        # A plain reselect of that stale version is still refused.
+        with self.assertRaises(LocalWeeklySourceChanged):
+            weekly_plan_service._validate_selectors(
+                {"outdoor_game_slots": {"collective_1": dict(stored_selector)}},
+                snapshot,
+            )
+        # A teacher override of the same stored item is accepted: it keeps the
+        # stored identity and only replaces text.
+        weekly_plan_service._validate_selectors(
+            {
+                "outdoor_game_slots": {
+                    "collective_1": {
+                        "source_kind": "teacher_override",
+                        "name": "改名的集体游戏",
+                    }
+                }
+            },
+            snapshot,
+        )
+
+    def test_teacher_override_focus_is_not_a_reselect(self):
+        snapshot = {"days": []}
+        weekly_plan_service._validate_selectors(
+            {
+                "focus_area": {
+                    "source_kind": "teacher_override",
+                    "guidance": "只改指导",
+                }
+            },
+            snapshot,
+        )
+
+    def test_a_genuine_selector_without_a_matching_source_is_still_refused(self):
+        snapshot = self._snapshot(self._source(content_version=1))
+        with self.assertRaises(LocalWeeklySourceChanged):
+            weekly_plan_service._validate_selectors(
+                {
+                    "outdoor_game_slots": {
+                        "collective_1": {
+                            "source_kind": "daily_plan",
+                            "daily_plan_id": "plan-1",
+                            "content_id": "content-1",
+                            "content_version": 1,
+                            "content_hash": "a" * 64,
+                            "section": "morning_games",
+                            "group_id": "group-1",
+                            "game_id": "other-game",
+                        }
+                    }
+                },
+                snapshot,
+            )
+
+
 class WeeklyMetadataSchemaTests(unittest.TestCase):
     """Pure receipt metadata schema tests; no Runtime, DB or service setup."""
 

@@ -168,7 +168,7 @@ export function groupStatus(tasks: WeeklyAiTask[]): string {
   if (statuses.some((status) => status === 'paused')) return 'paused'
   return 'failed'
 }
-export function targetLabel(target: string): string { return ({ games: '周游戏', key_week_focus: '本周重点', environment_setup: '环境创设', habit_culture: '习惯与文化', home_cooperation: '家园合作', materials: '材料' } as Record<string, string>)[target] ?? '待核对字段' }
+export function targetLabel(target: string): string { return ({ games: '周游戏', key_week_focus: '本周重点', environment_setup: '环境创设', habit_culture: '生活习惯培养', home_cooperation: '家园共育', materials: '材料' } as Record<string, string>)[target] ?? '待核对字段' }
 export function gameScopeLabel(scope: string | null | undefined): string { return ({ collective_1: '集体游戏一', collective_2: '集体游戏二', free_choice_1: '自选游戏', focus_area: '重点区域' } as Record<string, string>)[scope ?? ''] ?? (scope ? '待核对范围' : '') }
 export function eligibilityLabel(value: string): string { return ({ eligible: '可用', source_changed: '来源已变化', contract_obsolete: '旧规则候选' } as Record<string, string>)[value] ?? '待核对' }
 export function taskStatusLabel(value: string): string { return ({ pending: '等待', claimed: '已领取', dispatching: '发送中', retry_wait: '等待重试', succeeded: '已完成', failed: '失败', cancelled: '已取消', paused: '已暂停', outcome_unknown: '结果待核对' } as Record<string, string>)[value] ?? '待核对' }

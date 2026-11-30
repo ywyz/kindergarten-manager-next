@@ -419,6 +419,35 @@ function returnToToday(): void {
   month.value = targetMonth
 }
 
+/**
+ * Step the visible month by one, keeping the selected term.
+ *
+ * The month can move independently of the term (a term spans several months,
+ * and the teacher may look further back or ahead inside it), so this does not
+ * change the term filter.  It cancels the in-flight read synchronously via the
+ * existing month watcher and drops the previous month's plan/status state before
+ * the new read starts, so a slow older response can never paint the new grid.
+ */
+function stepMonth(delta: number): void {
+  if (frozenNow()) return
+  const [year, monthNum] = month.value.split('-').map(Number)
+  const shifted = new Date(Date.UTC(year, monthNum - 1 + delta, 1))
+  const next = `${shifted.getUTCFullYear()}-${String(
+    shifted.getUTCMonth() + 1,
+  ).padStart(2, '0')}`
+  if (next === month.value) return
+  clearPlanState()
+  month.value = next
+}
+
+function previousMonth(): void {
+  stepMonth(-1)
+}
+
+function nextMonth(): void {
+  stepMonth(1)
+}
+
 function selectTerm(termId: string): void {
   if (frozenNow()) return
   // Only configured system terms are selectable; an unknown id is inert.
@@ -687,15 +716,40 @@ defineExpose({ reload, blockingDraft, dailyView, captureDailyCalendarState, rest
                 {{ term.name }}
               </el-radio-button>
             </el-radio-group>
-            <el-date-picker
-              v-model="month"
-              type="month"
-              value-format="YYYY-MM"
-              :clearable="false"
-              :disabled="frozen"
-              data-d1="month-picker"
-            />
-
+            <div class="daily-month-nav" data-d1="daily-month-nav">
+              <el-button
+                size="small"
+                :disabled="frozen"
+                data-d1="month-previous"
+                @click="previousMonth"
+              >
+                上一月
+              </el-button>
+              <el-date-picker
+                v-model="month"
+                type="month"
+                value-format="YYYY-MM"
+                :clearable="false"
+                :disabled="frozen"
+                data-d1="month-picker"
+              />
+              <el-button
+                size="small"
+                :disabled="frozen"
+                data-d1="month-next"
+                @click="nextMonth"
+              >
+                下一月
+              </el-button>
+              <el-button
+                size="small"
+                :disabled="frozen"
+                data-d1="month-today"
+                @click="returnToToday"
+              >
+                今天
+              </el-button>
+            </div>
           </div>
 
         <div class="daily-view-bar" data-d1="daily-view-bar">
@@ -831,6 +885,16 @@ defineExpose({ reload, blockingDraft, dailyView, captureDailyCalendarState, rest
   gap: 12px;
   flex-wrap: wrap;
   padding: 14px 18px 0;
+}
+/* Visible month stepping next to the picker: previous / next / today. */
+.daily-month-nav {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.daily-month-nav :deep(.el-date-editor.el-input) {
+  width: 150px;
 }
 .daily-hint {
   margin: 8px 0 12px;

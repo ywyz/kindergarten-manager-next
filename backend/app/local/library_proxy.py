@@ -290,6 +290,19 @@ class LibraryPublishIn(_StrictModel):
         return self
 
 
+class LibraryAutoShareIn(LibraryPublishIn):
+    """Idempotent auto-share body for the teacher's own daily plan.
+
+    Only the share key (``plan_id`` + ``share_rev``) is added to the existing
+    publish fields; the server derives the author, school and share identity from
+    the authenticated session, so no author/school/id field is accepted here.  The
+    same section allowlist and size bounds as a normal publish apply.
+    """
+
+    plan_id: str = Field(..., min_length=1, max_length=64)
+    share_rev: int = Field(..., ge=1, strict=True)
+
+
 class LibraryUpdateIn(LibraryPublishIn):
     expected_version_no: int = Field(..., ge=1, strict=True)
 
@@ -317,7 +330,7 @@ class LibraryQueryIn(_StrictModel):
 # -- allowlist ---------------------------------------------------------------
 
 def library_endpoint_allowed(method: str, path: str) -> bool:
-    """Return True only for the five fixed library endpoints.
+    """Return True only for the fixed library endpoints.
 
     The caller passes the path below ``/api/collaboration``; a query string is
     permitted on the collection and detail GETs only and is ignored for the
@@ -332,6 +345,12 @@ def library_endpoint_allowed(method: str, path: str) -> bool:
     rest = parts[2:]
     if not rest:
         return method in ("GET", "POST")
+    # The literal auto-share segment must be matched before the UUID branch,
+    # otherwise it falls through to "not an activity id" and the idempotent
+    # share is refused (which is what made the client fall back to a duplicate
+    # plain publish).
+    if rest == ["auto-share"]:
+        return method == "POST"
     try:
         UUID(rest[0])
     except (ValueError, TypeError):
@@ -406,6 +425,28 @@ class LibraryProxyMixin:
             token,
             "POST",
             LIBRARY_BASE,
+            data.model_dump(mode="json", exclude_none=True),
+        )
+        return self._validate(  # type: ignore[attr-defined]
+            generation, LibraryActivityDetail, payload
+        )
+
+    def library_auto_share(
+        self, data: LibraryAutoShareIn
+    ) -> LibraryActivityDetail:
+        """Relay the idempotent auto-share to the authenticated server route.
+
+        The local proxy forwards only the already-validated publish fields plus
+        the share key; it never adds an author, school or share id.  The server
+        derives those from the teacher session, so the same stable identity is
+        used on every retry and after a restart.
+        """
+        generation, token = self._require_session()  # type: ignore[attr-defined]
+        payload = self._send(  # type: ignore[attr-defined]
+            generation,
+            token,
+            "POST",
+            f"{LIBRARY_BASE}/auto-share",
             data.model_dump(mode="json", exclude_none=True),
         )
         return self._validate(  # type: ignore[attr-defined]
@@ -499,6 +540,25 @@ def local_library_publish(
     proxy: Any = Depends(_proxy),
 ) -> LibraryActivityDetail:
     return proxy.library_publish(data)
+
+
+# Registered before the dynamic ``/activities/{activity_id}`` routes so the
+# literal segment is never captured as an activity id.
+@library_router.post(
+    "/activities/auto-share", response_model=LibraryActivityDetail
+)
+def local_library_auto_share(
+    data: LibraryAutoShareIn,
+    proxy: Any = Depends(_proxy),
+) -> LibraryActivityDetail:
+    """Idempotent auto-share of the teacher's own daily plan.
+
+    Same teacher + same plan is one stable library activity on the server: a
+    repeated revision or identical content adds nothing, an older revision never
+    rolls the order back, and a real change appends one version.  The author and
+    school come from the authenticated session only.
+    """
+    return proxy.library_auto_share(data)
 
 
 @library_router.put(

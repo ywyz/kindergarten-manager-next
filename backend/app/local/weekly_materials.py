@@ -599,13 +599,15 @@ def _normalize_basis(value: Any) -> dict:
         _fail("basis grade 非法", "basis.grade")
     if data.get("theme") is not None or data.get("manual_text") is not None:
         _fail("materials basis 不使用 theme/manual_text", "basis")
-    if data.get("daily_sources") != []:
-        _fail("materials basis 不使用 daily_sources", "basis.daily_sources")
     if data.get("calendar") is not None:
         _fail("materials basis 不使用 calendar", "basis.calendar")
     selected = data.get("selected")
     if not isinstance(selected, Mapping):
         _fail("materials basis 必须有 selected", "basis.selected")
+    # ``daily_sources`` is a legitimate part of a materials basis (a changed week
+    # activity must stale an older material candidate).  It is not accepted
+    # blindly: the strict content-level normalizer validates every entry, its
+    # ordering and its own exact key set, and any deviation still fails here.
     normalized = content_mod._normalize_basis(
         data, "basis", expected_target="materials", grade=grade
     )

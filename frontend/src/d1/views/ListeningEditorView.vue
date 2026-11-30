@@ -154,6 +154,7 @@ interface ListeningModalDraft extends ListeningModalSnapshot {
 
 const canEditRecord = computed(() => !props.frozen && !props.disabled)
 const listeningModal = ref<ListeningModalDraft | null>(null)
+const inlineListeningField = ref<string | null>(null)
 const listeningModalOpen = computed({
   get: () => listeningModal.value !== null,
   set: (value: boolean) => {
@@ -1474,6 +1475,126 @@ function clearDirectionalNoticeAfterSave(outcome: SaveOutcome): void {
   }
 }
 
+let listeningAutoTimer: ReturnType<typeof setTimeout> | null = null
+function clearListeningAutoTimer(): void {
+  if (listeningAutoTimer !== null) {
+    clearTimeout(listeningAutoTimer)
+    listeningAutoTimer = null
+  }
+}
+function listeningAutoSaveBlocked(): boolean {
+  return props.frozen
+    || props.disabled === true
+    || !state.loaded
+    || listeningModal.value !== null
+    || aiDraft.value
+    || directionalBusy.value
+    || dateBlocking.value
+    || exportBusy.value
+    || actionCount.value > 0
+    || state.error.length > 0
+    || !session.isDirty()
+}
+function scheduleListeningAutoSave(): void {
+  clearListeningAutoTimer()
+  if (listeningAutoSaveBlocked()) return
+  listeningAutoTimer = setTimeout(() => {
+    listeningAutoTimer = null
+    if (listeningAutoSaveBlocked()) return
+    void runMutating(() => session.saveCurrent()).then((outcome) => {
+      if (outcome === 'saved' || outcome === 'unchanged') {
+        syncPhotoUrls()
+        clearDirectionalNoticeAfterSave(outcome)
+      }
+    })
+  }, 2500)
+}
+watch(
+  () => session.isDirty(),
+  (dirty) => {
+    if (dirty) scheduleListeningAutoSave()
+    else clearListeningAutoTimer()
+  },
+)
+
+function inlineListeningMarker(field: string): string {
+  if (field === 'goal') return 'listening-goal-inline'
+  if (field === 'overall_evaluation') return 'listening-overall-inline'
+  if (field === 'support_strategy') return 'listening-support-inline'
+  return `listening-group-inline-${field.slice('group:'.length)}`
+}
+function editInlineListening(field: string): void {
+  if (!canEdit.value || props.frozen) return
+  inlineListeningField.value = field
+  void nextTick().then(() => {
+    const host = globalThis.document?.querySelector(
+      `[data-d1="${inlineListeningMarker(field)}"]`,
+    ) as HTMLElement | null
+    const input = host?.matches('textarea,input')
+      ? host
+      : host?.querySelector('textarea,input') as HTMLElement | null
+    input?.focus()
+  })
+}
+function finishInlineListening(): void {
+  if (inlineListeningField.value === null) return
+  inlineListeningField.value = null
+  scheduleListeningAutoSave()
+  if (!listeningAutoSaveBlocked()) {
+    void runMutating(() => session.saveCurrent()).then((outcome) => {
+      if (outcome === 'saved' || outcome === 'unchanged') {
+        syncPhotoUrls()
+        clearDirectionalNoticeAfterSave(outcome)
+      }
+    })
+  }
+}
+function setInlineGroupText(groupId: string, value: string): void {
+  session.setGroupField(groupId, 'listening_text', value)
+}
+
+async function clearCurrentListening(): Promise<void> {
+  if (!canEdit.value || dateBlocking.value || state.unknown) return
+  try {
+    await ElMessageBox.confirm(
+      '清空当前这份倾听记录的领域正文并解除本稿照片引用，保存为新版本？幼儿姓名、日期、原始照片文件、其它记录和历史版本不会被删除。',
+      '清空当前倾听正文',
+      { confirmButtonText: '清空并保存', cancelButtonText: '取消', type: 'warning' },
+    )
+  } catch {
+    return
+  }
+  const photoGroups: Array<{ domain: ListeningDomain; groupId: string }> = []
+  for (const domain of LISTENING_DOMAINS) {
+    const form = session.form(domain)
+    if (!form) continue
+    form.goal = ''
+    form.observation_area = ''
+    form.overall_evaluation = ''
+    form.support_strategy = ''
+    for (const group of form.groups) {
+      group.listening_text = ''
+      if (group.asset_id) photoGroups.push({ domain, groupId: group.group_id })
+    }
+    for (const item of form.evaluation) item.stars = null
+  }
+  clearListeningAutoTimer()
+  const outcome = await runMutating(() => session.saveCurrent())
+  if (outcome !== 'saved' && outcome !== 'unchanged') {
+    if (outcome) ElMessage.warning(outcomeMessage(outcome))
+    return
+  }
+  for (const item of photoGroups) {
+    const removed = await runMutating(() => session.removePhoto(item.groupId, item.domain))
+    if (removed !== 'saved' && removed !== 'unchanged') {
+      if (removed) ElMessage.warning(outcomeMessage(removed))
+      return
+    }
+  }
+  syncPhotoUrls()
+  ElMessage.success('已清空当前倾听正文并解除本稿照片引用；原始照片文件、幼儿资料和历史保留')
+}
+
 async function manualSave(): Promise<void> {
   if (!canEdit.value) return
   if (dateBlocking.value) {
@@ -2354,6 +2475,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  clearListeningAutoTimer()
   actionGeneration += 1
   actionCount.value = 0
   listeningModal.value = null
@@ -2450,6 +2572,15 @@ defineExpose({
           @click="manualSave"
         >
           保存
+        </el-button>
+        <el-button
+          type="danger"
+          plain
+          :disabled="!canMutate || !!state.unknown"
+          data-d1="listening-clear-content"
+          @click="clearCurrentListening"
+        >
+          清空当前倾听正文
         </el-button>
       </div>
     </div>
@@ -2772,7 +2903,7 @@ defineExpose({
               <div>
                 <h3>记录信息</h3>
                 <p class="muted">
-                  五领域共用一条记录与一个姓名；正文以只读表格展示，编辑需打开对应弹窗。
+                  五领域共用一条记录与一个姓名；正文可直接点击修改，失焦自动保存，也可用编辑按钮打开独立副本。
                 </p>
               </div>
               <el-button
@@ -2910,7 +3041,28 @@ defineExpose({
               @request="(whole) => openDirectionalSaved('goal', '', whole)"
             />
           </div>
-          <div class="read-text" data-d1="listening-read-goal">
+          <el-input
+            v-if="inlineListeningField === 'goal'"
+            :model-value="form.goal ?? ''"
+            type="textarea"
+            :rows="3"
+            :disabled="!canEditRecord"
+            data-d1="listening-goal-inline"
+            @input="(value: string) => setField('goal', value)"
+            @blur="finishInlineListening"
+            @keydown.esc.prevent="inlineListeningField = null"
+          />
+          <div
+            v-else
+            class="read-text read-click-edit"
+            data-d1="listening-read-goal"
+            role="button"
+            tabindex="0"
+            title="点击直接编辑观察目标"
+            @click="editInlineListening('goal')"
+            @keydown.enter.prevent="editInlineListening('goal')"
+            @keydown.space.prevent="editInlineListening('goal')"
+          >
             {{ readText(form.goal) }}
           </div>
         </div>
@@ -3093,10 +3245,28 @@ defineExpose({
                       </div>
                       <div class="group-text-panel">
                         <div class="group-field-label">倾听记录</div>
+                        <el-input
+                          v-if="inlineListeningField === `group:${group.group_id}`"
+                          :model-value="group.listening_text ?? ''"
+                          type="textarea"
+                          :rows="4"
+                          :disabled="!canEditRecord"
+                          :data-d1="`listening-group-inline-${group.group_id}`"
+                          @input="(value: string) => setInlineGroupText(group.group_id, value)"
+                          @blur="finishInlineListening"
+                          @keydown.esc.prevent="inlineListeningField = null"
+                        />
                         <div
-                          class="read-text"
+                          v-else
+                          class="read-text read-click-edit"
                           data-d1="listening-read-group-text"
                           :data-group-id="group.group_id"
+                          role="button"
+                          tabindex="0"
+                          title="点击直接编辑倾听记录"
+                          @click="editInlineListening(`group:${group.group_id}`)"
+                          @keydown.enter.prevent="editInlineListening(`group:${group.group_id}`)"
+                          @keydown.space.prevent="editInlineListening(`group:${group.group_id}`)"
                         >
                           {{ readText(group.listening_text) }}
                         </div>
@@ -3195,7 +3365,7 @@ defineExpose({
         <div class="reading-head">
           <div>
             <h3>综合评价</h3>
-            <p class="muted">正文只读；点击编辑按钮在独立副本中修改。</p>
+            <p class="muted">正文可直接点击修改，失焦后自动保存；也可用编辑按钮打开独立副本。</p>
           </div>
           <el-button
             size="small"
@@ -3206,7 +3376,18 @@ defineExpose({
             编辑综合评价
           </el-button>
         </div>
-        <div class="read-text">
+        <el-input
+          v-if="inlineListeningField === 'overall_evaluation'"
+          :model-value="form.overall_evaluation ?? ''"
+          type="textarea"
+          :rows="5"
+          :disabled="!canEditRecord"
+          data-d1="listening-overall-inline"
+          @input="(value: string) => setField('overall_evaluation', value)"
+          @blur="finishInlineListening"
+          @keydown.esc.prevent="inlineListeningField = null"
+        />
+        <div v-else class="read-text read-click-edit" role="button" tabindex="0" title="点击直接编辑综合评价" @click="editInlineListening('overall_evaluation')" @keydown.enter.prevent="editInlineListening('overall_evaluation')" @keydown.space.prevent="editInlineListening('overall_evaluation')">
           {{ readText(form.overall_evaluation) }}
         </div>
         <DirectionalRevisionTrigger
@@ -3229,7 +3410,7 @@ defineExpose({
         <div class="reading-head">
           <div>
             <h3>支持策略</h3>
-            <p class="muted">正文只读；点击编辑按钮在独立副本中修改。</p>
+            <p class="muted">正文可直接点击修改，失焦后自动保存；也可用编辑按钮打开独立副本。</p>
           </div>
           <el-button
             size="small"
@@ -3240,7 +3421,18 @@ defineExpose({
             编辑支持策略
           </el-button>
         </div>
-        <div class="read-text">
+        <el-input
+          v-if="inlineListeningField === 'support_strategy'"
+          :model-value="form.support_strategy ?? ''"
+          type="textarea"
+          :rows="5"
+          :disabled="!canEditRecord"
+          data-d1="listening-support-inline"
+          @input="(value: string) => setField('support_strategy', value)"
+          @blur="finishInlineListening"
+          @keydown.esc.prevent="inlineListeningField = null"
+        />
+        <div v-else class="read-text read-click-edit" role="button" tabindex="0" title="点击直接编辑支持策略" @click="editInlineListening('support_strategy')" @keydown.enter.prevent="editInlineListening('support_strategy')" @keydown.space.prevent="editInlineListening('support_strategy')">
           {{ readText(form.support_strategy) }}
         </div>
         <DirectionalRevisionTrigger
@@ -4300,6 +4492,9 @@ defineExpose({
   white-space: pre-wrap;
   word-break: break-word;
 }
+.read-click-edit { cursor: text; border-radius: 4px; }
+.read-click-edit:hover,
+.read-click-edit:focus-visible { outline: 1px solid var(--kgm-accent); outline-offset: 2px; }
 .read-block {
   margin-top: 14px;
   display: flex;

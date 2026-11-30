@@ -153,6 +153,18 @@ def create_local_app(
     from app.local import diagnostics
 
     diagnostics.configure(runtime.data_dir)
+
+    def _clear_diagnostics() -> None:
+        """Empty the diagnostics store bound to this archive (reset only)."""
+        # The module-level store is shared by the desktop host; clearing it under
+        # its own lock also stops any stale in-memory queue from being rewritten.
+        store = getattr(diagnostics, "store", None) or getattr(
+            diagnostics, "_store", None
+        )
+        if store is not None and hasattr(store, "clear"):
+            store.clear()
+
+    app.state.clear_diagnostics = _clear_diagnostics
     # Prompt-package cache verification is local-only.  It re-applies a cached
     # package after a database restore before any AI request can run; an
     # unconfigured source performs no network and leaves built-in guidance.
@@ -164,6 +176,71 @@ def create_local_app(
     # No network at startup: this only reads the deployment-configured HTTPS
     # origin and creates the process-memory collaboration session holder.
     app.state.collaboration_proxy = create_collaboration_proxy()
+
+    def _start_over_online(request_id: str, verify_token: str) -> dict:
+        """End this teacher's online session and release her service links.
+
+        Three distinct situations must not be conflated:
+
+        1. No collaboration origin is configured for this build/profile: there
+           is nothing online to release, so the local reset proceeds and reports
+           zero.
+        2. An origin exists but no session is connected *in this process*.  The
+           teacher may simply not have re-connected since reopening the app, so
+           silently skipping would leave her service data behind.  This raises a
+           controlled, actionable refusal: her local data stays, and she is told
+           to reconnect the same account and confirm again.  No long-lived
+           account token is stored to work around it.
+        3. A session is connected: the start-over runs (and proves completion via
+           the persisted receipt if the response is lost).
+        """
+        proxy = app.state.collaboration_proxy
+        if proxy is None:
+            return {"online_start_over": 0}
+        status = proxy.status()
+        from app.local import collaboration_hint
+
+        hint = collaboration_hint.read_hint(runtime.db_path)
+        # A configured release origin only means the build *can* reach a server;
+        # it says nothing about whether this teacher ever linked an account.  A
+        # teacher who only ever used in-app feedback must reset normally, so the
+        # durable hint (written on a real connect/redeem) is the only evidence of
+        # a prior online link.
+        if hint is None:
+            if status.connected:
+                # Connected but never linked is unexpected; releasing nothing is
+                # still correct and the local reset may proceed.
+                proxy.start_over(request_id, verify_token)
+                return {"online_start_over": 1}
+            return {"online_start_over": 0}
+        if not status.connected:
+            # A previous attempt of this same archive may already have committed
+            # on the service while both its responses were lost.  The persisted
+            # pending marker carries the request id and the single-purpose token,
+            # and that receipt read needs no ordinary session (the reset revoked
+            # it).  Prove completion first; only if that fails do we ask the
+            # teacher to reconnect.
+            from app.local import collaboration_proxy as proxy_module
+
+            proven = proxy_module.CollaborationProxy.read_start_over_receipt(
+                request_id, verify_token
+            )
+            if proven is not None:
+                return {"online_start_over": 1}
+            # This archive did link online but has no session in this process: the
+            # service may still hold her data, so refuse rather than pretend it
+            # was cleared.  Only the non-secret hint is consulted; no token is
+            # persisted to work around it.
+            error = LocalValidationError(
+                "本机曾使用在线协作但当前未连接：请先在设置中重新连接原账号，"
+                "再确认重新开始；本机数据未删除"
+            )
+            error.code = "COLLABORATION_RECONNECT_REQUIRED"
+            raise error
+        proxy.start_over(request_id, verify_token)
+        return {"online_start_over": 1}
+
+    app.state.start_over_online = _start_over_online
     # An internal, never-returned random scope for this app instance. Adoption
     # preview tokens are bound to it (plus the launch id) so a token minted for
     # one app session is refused by another, even on the same runtime; it is

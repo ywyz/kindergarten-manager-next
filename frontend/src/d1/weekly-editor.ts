@@ -129,6 +129,73 @@ function selectorFromGame(game: WeeklyGameChoice): WeeklyGamePatch {
   }
 }
 
+function sameDailyIdentity(
+  left: { daily_plan_id: string; content_id: string; content_version: number; content_hash: string; section: string; group_id: string; game_id: string },
+  right: { daily_plan_id: string; content_id: string; content_version: number; content_hash: string; section: string; group_id: string; game_id: string },
+): boolean {
+  return left.daily_plan_id === right.daily_plan_id
+    && left.content_id === right.content_id
+    && left.content_version === right.content_version
+    && left.content_hash === right.content_hash
+    && left.section === right.section
+    && left.group_id === right.group_id
+    && left.game_id === right.game_id
+}
+
+function sameGameSource(before: WeeklyGameChoice, after: WeeklyGameChoice): boolean {
+  if (before.source_kind !== after.source_kind) return false
+  if (before.source_kind === 'daily_plan' && after.source_kind === 'daily_plan') {
+    return sameDailyIdentity(before, after)
+  }
+  if (before.source_kind === 'ai_supplement' && after.source_kind === 'ai_supplement') {
+    return before.ai_item_id === after.ai_item_id
+      && before.candidate_id === after.candidate_id
+      && before.input_id === after.input_id
+      && sameValue(before.basis_keys, after.basis_keys)
+  }
+  if (before.source_kind === 'manual' && after.source_kind === 'manual') {
+    return before.manual_item_id === after.manual_item_id
+      && (before.manual_item_id !== null || before.client_key === after.client_key)
+  }
+  return false
+}
+
+function sameFocusSource(before: WeeklyFocusChoice, after: WeeklyFocusChoice): boolean {
+  if (before.source_kind !== after.source_kind) return false
+  if (before.source_kind === 'daily_plan' && after.source_kind === 'daily_plan') {
+    return sameDailyIdentity(before, after)
+  }
+  if (before.source_kind === 'ai_supplement' && after.source_kind === 'ai_supplement') {
+    return before.ai_item_id === after.ai_item_id
+      && before.candidate_id === after.candidate_id
+      && before.input_id === after.input_id
+      && sameValue(before.basis_keys, after.basis_keys)
+  }
+  return false
+}
+
+function slotOverride(game: WeeklyGameChoice) {
+  return {
+    source_kind: 'teacher_override' as const,
+    name: game.name ?? '',
+    shared_objectives: game.shared_objectives,
+    guidance_points: game.guidance_points,
+    focus_guidance: game.focus_guidance,
+  }
+}
+
+function focusOverride(focus: WeeklyFocusChoice) {
+  return {
+    source_kind: 'teacher_override' as const,
+    context_kind: focus.context_kind,
+    area: focus.area,
+    name: focus.name,
+    objectives: focus.objectives,
+    guidance: focus.guidance,
+    support_strategy: focus.support_strategy,
+  }
+}
+
 function selectorFromFocus(focus: WeeklyFocusChoice): WeeklyDailySelector {
   if (focus.source_kind === 'ai_supplement') throw new Error('AI 补充重点必须保留原值或整体替换')
   return {
@@ -170,13 +237,23 @@ export function weeklyPatchFrom(
     const before = baseline.outdoor_game_slots[key]
     const after = current.outdoor_game_slots[key]
     if (!sameValue(before, after)) {
-      slots[key] = after === null ? null : selectorFromGame(after)
+      slots[key] = after === null
+        ? null
+        : before
+          && after.source_kind !== 'manual'
+          && sameGameSource(before, after)
+          ? slotOverride(after)
+          : selectorFromGame(after)
     }
   }
   if (Object.keys(slots).length) patch.outdoor_game_slots = slots
 
   if (!sameValue(baseline.focus_area, current.focus_area)) {
-    patch.focus_area = current.focus_area === null ? null : selectorFromFocus(current.focus_area)
+    patch.focus_area = current.focus_area === null
+      ? null
+      : baseline.focus_area && sameFocusSource(baseline.focus_area, current.focus_area)
+        ? focusOverride(current.focus_area)
+        : selectorFromFocus(current.focus_area)
   }
 
   const columns: Partial<WeeklyDraftContent['weekly_columns']> = {}

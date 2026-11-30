@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import json
 import threading
 import uuid
 from unittest import mock
@@ -37,7 +38,10 @@ from app.local.models import (
     LocalWeeklyPlanAIAdoption,
     LocalWeeklyPlanContent,
 )
-from tests.local.test_weekly_ai_service import WeeklyAIServiceFixture
+from tests.local.test_weekly_ai_service import (
+    WeeklyAIServiceFixture,
+    column_sample as _column_sample,
+)
 
 
 class WeeklyAIAdoptionTests(WeeklyAIServiceFixture):
@@ -59,7 +63,14 @@ class WeeklyAIAdoptionTests(WeeklyAIServiceFixture):
                     self.session, claim, ai_task_service._now()
                 )
             )
-            text = '{"text":"' + claim.task_type + '候选"}'
+            text = json.dumps(
+                {
+                    "text": _column_sample(
+                        claim.task_type, claim.task_type + "候选"
+                    )
+                },
+                ensure_ascii=False,
+            )
             self.assertTrue(
                 ai_task_service.finalize_success(
                     self.session,
@@ -702,13 +713,16 @@ class WeeklyAIAdoptionTests(WeeklyAIServiceFixture):
         )
         content = self.session.get(LocalWeeklyPlanContent, adopted["draft"]["id"])
         self.assertEqual(content.schema_version, 2)
+        # The adopted text is the generated fixed-count body, verbatim.
         self.assertEqual(
             content.content_json["weekly_columns"]["key_week_focus"],
-            "weekly_key_week_focus候选",
+            _column_sample("weekly_key_week_focus", "weekly_key_week_focus候选"),
         )
         self.assertEqual(
             content.content_json["weekly_columns"]["environment_setup"],
-            "weekly_environment_setup候选",
+            _column_sample(
+                "weekly_environment_setup", "weekly_environment_setup候选"
+            ),
         )
 
     def _preview(self, candidates, version=None):

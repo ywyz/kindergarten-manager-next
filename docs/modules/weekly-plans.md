@@ -4,6 +4,10 @@ Q1–Q6 已实施。手工周计划的指定验收见[另机收口](../bootstrap
 
 状态：Architecture v2 有效 Contract，依据[ADR 0004](../adr/0004-local-desktop-architecture-proposal.md)。2026-11-01 用户已确认 Q1–Q6，[产品规格](../specs/desktop-weekly-plan.md)已定稿，[首片工程](../specs/desktop-weekly-plan-engineering.md)已落实Q1–Q4。历史准备轮（2026-11-02）只准备[Q5/Q6工程合同](../specs/desktop-weekly-ai-engineering.md)、[假供应商矩阵](../specs/desktop-weekly-ai-validation.md)和分工，当时未实现或调用真实AI；后续实施与验证见上段。[另机收口](../bootstrap/desktop-weekly-target-test-closeout.md)的限定目标／指定Word及教师整体接受保持原范围。
 
+## 桌面填写与导出
+
+11 月 30 日教师确认了周计划的填写与导出方式。总览中的主题、晨间谈话和集体活动可直接填写，周游戏和重点区域使用当周可用来源。新生成的本周重点、环境创设、生活习惯培养各三条，家园共育一条。材料候选结合实际活动列出本周所需用品。Word 周表优先一页，内容较长时续页并保留全文。完整字段与验收结果见[桌面周计划规格](../specs/desktop-weekly-plan.md)和[本轮复验](../bootstrap/desktop-feedback-20261130-review.md)。
+
 ## 归属与唯一性
 
 周计划由本地制作教师维护和确认，不再要求同班共享查看、管理员编辑删除或负责人调班接管。制作身份及班级配置的具体映射随本地身份规格确定。

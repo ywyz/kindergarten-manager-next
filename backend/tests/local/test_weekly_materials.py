@@ -861,3 +861,168 @@ def test_materials_schema_revision_and_guidance_are_complete():
     )
     assert "当 selection.focus_area 为 null 时" in system_text
     assert "所有 items 都必须是 origin=suggested 且 evidence_refs=[]" in system_text
+
+
+def test_materials_payload_carries_public_week_activities_only():
+    """The materials request tells the model which activities the week needs.
+
+    Real output regressed to ``items=[]`` because the request carried only the
+    grade and a possibly empty theme.  The payload now includes the week's
+    teaching-day activity text through a *public* projection that can be rebuilt
+    exactly from the frozen draft — the morning-talk topic, the collective theme
+    and the teacher's own entries.  It never includes a local dependency id, a
+    content hash, child data, a reflection or the raw lesson plan, and it does
+    not invent a field (such as the collective objectives) that the saved draft
+    does not retain.
+    """
+    snapshot, content = _selected_content()
+    projection = inputs.project_weekly_input(
+        "weekly_materials_generate", _raw(snapshot, content), content
+    )
+    payload = projection.payload
+    days = payload["week_days"]
+    assert days, "a week with saved teaching activities must produce day context"
+    for day in days:
+        assert set(day) == {
+            "date",
+            "morning_talk_topic",
+            "group_activity_theme",
+            "teacher_entered",
+        }
+        # No internal identity leaks into the provider payload.
+        for forbidden in (
+            "daily_plan_id",
+            "content_id",
+            "content_hash",
+            "content_version",
+            "group_id",
+            "game_id",
+            "group_activity_objectives",
+            "group_activity_process",
+            "reflection",
+        ):
+            assert forbidden not in repr(day), forbidden
+    # The frozen dependency manifest still carries its private references.
+    assert "handles" in projection.server_manifest
+
+
+def test_legacy_paid_materials_snapshot_without_week_days_still_validates():
+    """A materials input paid for before this change stays readable.
+
+    The stored payload is the exact shape that was sent then: it has
+    ``weekly_context`` but no ``week_days`` key.  Validation must accept it
+    against the legacy payload rather than reject it as "projection mismatch",
+    so an already-generated candidate can still be adopted without re-paying.
+    """
+    snapshot, content = _selected_content()
+    projection = inputs.project_weekly_input(
+        "weekly_materials_generate", _raw(snapshot, content), content
+    )
+    stored = copy.deepcopy(projection.payload)
+    stored.pop("week_days", None)
+    # This fixture has a chosen focus area, so there is no suggestion context to
+    # adjust; the legacy shape is exactly "current minus week_days".
+    assert "suggestion_context" not in stored
+    validated = inputs.validate_stored_weekly_input(
+        "weekly_materials_generate",
+        stored,
+        projection.dependencies,
+        content,
+        plan_identity=projection.server_manifest["plan"],
+    )
+    assert "week_days" not in validated.payload
+
+
+def test_legacy_materials_snapshot_before_week_context_also_validates():
+    snapshot, content = _selected_content()
+    projection = inputs.project_weekly_input(
+        "weekly_materials_generate", _raw(snapshot, content), content
+    )
+    stored = copy.deepcopy(projection.payload)
+    stored.pop("week_days", None)
+    stored.pop("weekly_context", None)
+    validated = inputs.validate_stored_weekly_input(
+        "weekly_materials_generate",
+        stored,
+        projection.dependencies,
+        content,
+        plan_identity=projection.server_manifest["plan"],
+    )
+    assert "week_days" not in validated.payload
+    assert "weekly_context" not in validated.payload
+
+
+def test_legacy_materials_snapshot_keeps_suggestion_context_without_new_flag():
+    """The real older shape kept ``suggestion_context`` minus only the new flag.
+
+    A paid materials snapshot from before this change *does* carry
+    ``suggestion_context`` (mode/reason/grade/theme/has_selected_context) but has
+    no ``has_week_activities`` and no ``week_days``.  That exact shape must
+    validate; only those two keys are tolerated as absent, nothing else.
+    """
+    snapshot, content = _selected_content()
+    # The suggestion context only exists when no focus area is chosen.
+    content = w.new_content(snapshot)
+    projection = inputs.project_weekly_input(
+        "weekly_materials_generate", _raw(snapshot, content), content
+    )
+    stored = copy.deepcopy(projection.payload)
+    stored.pop("week_days", None)
+    context = stored["suggestion_context"]
+    assert "has_week_activities" in context, "fixture must start from new shape"
+    context.pop("has_week_activities")
+    # The old shape still has the rest of the suggestion context.
+    assert set(context) == {
+        "mode",
+        "reason",
+        "grade",
+        "grade_label",
+        "theme",
+        "has_selected_context",
+    }
+    validated = inputs.validate_stored_weekly_input(
+        "weekly_materials_generate",
+        stored,
+        projection.dependencies,
+        content,
+        plan_identity=projection.server_manifest["plan"],
+    )
+    assert "week_days" not in validated.payload
+    assert "has_week_activities" not in validated.payload["suggestion_context"]
+
+
+def test_legacy_relaxation_applies_only_to_materials():
+    """Only the materials task gets the *new* key tolerance.
+
+    Every weekly task keeps its pre-existing contract: a snapshot stored before
+    the program-owned week context (current shape minus ``weekly_context``) is
+    still accepted exactly.  But a non-materials task must *not* get the new
+    materials-only tolerance for a missing ``week_days``/``has_week_activities``.
+    """
+    snapshot, content = _selected_content()
+    projection = inputs.project_weekly_input(
+        "weekly_key_week_focus", _raw(snapshot, content), content
+    )
+    stored = copy.deepcopy(projection.payload)
+    # A removed current field must be refused for a non-materials task.
+    stored.pop("days", None)
+    with pytest.raises(Exception):
+        inputs.validate_stored_weekly_input(
+            "weekly_key_week_focus",
+            stored,
+            projection.dependencies,
+            content,
+            plan_identity=projection.server_manifest["plan"],
+        )
+
+    # ...but the original no-week-context compatibility is preserved.
+    without_context = copy.deepcopy(projection.payload)
+    without_context.pop("weekly_context", None)
+    validated = inputs.validate_stored_weekly_input(
+        "weekly_key_week_focus",
+        without_context,
+        projection.dependencies,
+        content,
+        plan_identity=projection.server_manifest["plan"],
+    )
+    assert "weekly_context" not in validated.payload

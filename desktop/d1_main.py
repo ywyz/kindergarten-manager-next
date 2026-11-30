@@ -501,6 +501,9 @@ def build_runtime(args):
         )
         _startup_log(f"build_runtime:app built port {port}")
         service = ServiceRun(app, port)
+        # The service app is needed later to wire the maintenance host's
+        # credential clearing into the local reset route.
+        service.app = app
         service.weekly_export_manager = getattr(
             app.state, "weekly_export_manager", None
         )
@@ -8060,8 +8063,13 @@ def _run_reopen_sequence(
             recovery_holder=recovery_holder,
         )
         bundle.retire_destroy = lambda: _retire_destroy_window(bundle)
-        bundle.host_api._bind_maintenance(
-            _build_maintenance_host(args, runtime, lifecycle, bundle)
+        _maintenance = _build_maintenance_host(args, runtime, lifecycle, bundle)
+        bundle.host_api._bind_maintenance(_maintenance)
+        # The local "start over" route must clear this machine's managed
+        # credential files, not just the database rows.  The maintenance host owns
+        # those stores, so its clearing routine is wired into the service app.
+        bundle.service.app.state.forget_credentials = (
+            _maintenance.forget_credentials
         )
         _install_renderer_recovery(
             window,
@@ -8170,9 +8178,11 @@ def _run_interactive_session(args, state: dict) -> int:
     )
     lifecycle.install(bundle)
     bundle.retire_destroy = lambda: _retire_destroy_window(bundle)
-    host_api._bind_maintenance(
-        _build_maintenance_host(args, runtime, lifecycle, bundle)
-    )
+    _maintenance = _build_maintenance_host(args, runtime, lifecycle, bundle)
+    host_api._bind_maintenance(_maintenance)
+    # See the document-generation path: the reset must also clear the managed
+    # credential stores, which live with the maintenance host.
+    service.app.state.forget_credentials = _maintenance.forget_credentials
     _install_renderer_recovery(
         window, host_api, lifecycle, bundle, runtime, args, recovery_holder
     )

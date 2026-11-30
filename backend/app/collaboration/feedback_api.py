@@ -46,6 +46,7 @@ from .feedback_service import (
     MAX_BODY_BYTES,
     FeedbackListItem,
     get_feedback_by_receipt,
+    delete_feedback_by_receipt,
     list_feedback,
     submit_feedback,
     update_feedback_reply,
@@ -134,6 +135,12 @@ class FeedbackReplyIn(_StrictModel):
     # Independent action from the status: setting a reply never changes the
     # processing state and marking ``resolved`` never writes a reply.
     reply: str = Field(..., max_length=4000)
+
+
+class FeedbackReceiptDeleteOut(_StrictModel):
+    """Result of deleting one submission by its private receipt."""
+
+    deleted: int
 
 
 class FeedbackReceiptLookupIn(_StrictModel):
@@ -357,6 +364,25 @@ def read_by_receipt(
         replied_at=_iso(value.replied_at) if value.replied_at else None,
         created_at=_iso(value.created_at),
     )
+
+
+@feedback_router.post("/receipt/delete", response_model=FeedbackReceiptDeleteOut)
+def delete_by_receipt(
+    data: FeedbackReceiptLookupIn,
+    session: Session = Depends(get_session),
+    settings: CollaborationSettings = Depends(get_settings),
+) -> FeedbackReceiptDeleteOut:
+    """Delete exactly the submission addressed by this private receipt.
+
+    A teacher resetting her local data deletes only feedback whose private
+    receipt she still holds locally; no public id, name, contact or enumeration
+    is accepted, another teacher's feedback can never be selected, and an
+    unknown/malformed receipt is the same uniform 404 as the read route.
+    """
+    deleted = delete_feedback_by_receipt(
+        session, settings, receipt=data.receipt
+    )
+    return FeedbackReceiptDeleteOut(deleted=deleted)
 
 
 admin_feedback_router = APIRouter(

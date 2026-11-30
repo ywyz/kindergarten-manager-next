@@ -348,6 +348,34 @@ def leave_current_class(
         session.flush()
 
 
+def revoke_own_tokens(
+    session: Session, principal: TeacherPrincipal
+) -> int:
+    """Revoke the calling teacher's own bearer tokens (all of them).
+
+    The subject is the authenticated principal, so a caller can only revoke their
+    own tokens.  No token value, hash or other teacher's data is read or
+    returned; only the count of tokens revoked is reported.  This is what lets a
+    local "reset my data" end the online session immediately, so the old token
+    cannot keep acting against the collaboration service after the local profile
+    is gone.
+    """
+    now = datetime.now(timezone.utc)
+    with session.begin():
+        rows = session.execute(
+            select(TeacherToken)
+            .where(
+                TeacherToken.teacher_id == principal.teacher_id,
+                TeacherToken.revoked_at.is_(None),
+            )
+            .with_for_update()
+        ).scalars().all()
+        for row in rows:
+            row.revoked_at = now
+        session.flush()
+        return len(rows)
+
+
 def list_classmates(
     session: Session, principal: TeacherPrincipal
 ) -> list[ClassmateOut]:

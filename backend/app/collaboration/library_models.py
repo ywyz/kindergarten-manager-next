@@ -60,6 +60,10 @@ class LibraryActivity(CollaborationBase):
             "or (status = 'published' and withdrawn_at is null)",
             name="ck_library_activity_withdrawn",
         ),
+        CheckConstraint(
+            "share_rev is null or share_rev >= 1",
+            name="ck_library_share_rev",
+        ),
         ForeignKeyConstraint(
             ["author_teacher_id", "school_id"],
             ["teachers.id", "teachers.school_id"],
@@ -83,6 +87,9 @@ class LibraryActivity(CollaborationBase):
             "author_teacher_id",
             "school_id",
         ),
+        # One auto-shared plan has exactly one activity.  NULLs (historical rows
+        # and ordinary manual publishes) are not constrained by MySQL UNIQUE.
+        Index("uq_library_share_uid", "share_uid", unique=True),
         _table_options(),
     )
 
@@ -93,8 +100,13 @@ class LibraryActivity(CollaborationBase):
         Uuid(as_uuid=True),
         nullable=False,
     )
-    author_teacher_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid(as_uuid=True), nullable=False
+    author_teacher_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), nullable=True
+    )
+    # A teacher who reset her data detaches from content that stays shared: the
+    # id is cleared and this retained label keeps the detail view readable.
+    author_name_snapshot: Mapped[str | None] = mapped_column(
+        String(120), nullable=True
     )
     status: Mapped[str] = mapped_column(_ascii_string(16), nullable=False)
     current_version_no: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -111,6 +123,12 @@ class LibraryActivity(CollaborationBase):
     withdrawn_at: Mapped[datetime | None] = mapped_column(
         UTCDateTime(), nullable=True
     )
+    # Idempotent daily-plan auto-share identity.  ``share_uid`` is derived on the
+    # server from the authenticated teacher and the teacher's own plan id;
+    # ``share_rev`` is the share revision (the local plan content version).
+    # Both are NULL for manual publishes and for every row predating the slice.
+    share_uid: Mapped[str | None] = mapped_column(_ascii_string(64), nullable=True)
+    share_rev: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
 
 class LibraryActivityVersion(CollaborationBase):

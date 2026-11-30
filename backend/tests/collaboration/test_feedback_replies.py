@@ -37,6 +37,7 @@ from app.collaboration.feedback_service import (
     list_feedback,
     submit_feedback,
     update_feedback_reply,
+    delete_feedback_by_receipt,
     update_feedback_status,
 )
 
@@ -121,6 +122,34 @@ class FeedbackReplyAndReceiptTests(unittest.TestCase):
             return session.get(FeedbackSubmission, submission_id)
 
     # -- independence ----------------------------------------------------
+    def test_delete_by_receipt_removes_only_that_submission(self):
+        """A reset can delete only feedback whose private receipt it holds."""
+        _, mine = self._submit(receipt="synthetic-receipt-mine-0001")
+        _, other = self._submit(
+            content="另一个老师的反馈", receipt="synthetic-receipt-other-0002"
+        )
+        with self.Session() as session:
+            deleted = delete_feedback_by_receipt(
+                session, self.settings, receipt="synthetic-receipt-mine-0001"
+            )
+        self.assertEqual(deleted, 1)
+        self.assertIsNone(self._row(mine.submission_id))
+        # The other teacher's feedback is untouched.
+        self.assertIsNotNone(self._row(other.submission_id))
+        # Re-deleting (or an unknown receipt) is the same uniform refusal.
+        with self.Session() as session:
+            with self.assertRaises(Exception):
+                delete_feedback_by_receipt(
+                    session, self.settings, receipt="synthetic-receipt-mine-0001"
+                )
+        # A public id/request id is not a usable key.
+        with self.Session() as session:
+            with self.assertRaises(Exception):
+                delete_feedback_by_receipt(
+                    session, self.settings, receipt=str(other.request_id)
+                )
+        self.assertIsNotNone(self._row(other.submission_id))
+
     def test_reply_does_not_change_status_and_status_does_not_write_reply(self):
         _, receipt = self._submit()
         with self.Session() as session:

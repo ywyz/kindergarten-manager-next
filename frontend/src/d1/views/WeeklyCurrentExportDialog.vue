@@ -17,6 +17,7 @@ import {
   formatWeeklyFact,
   newWeeklyRequestId,
   projectWeeklyError,
+  weeklyErrorFieldLabel,
   weeklyFrozenSourceDates,
   type WeeklyConfirmationPreview,
   type WeeklyConfirmationSummary,
@@ -41,6 +42,8 @@ const emit = defineEmits<{
   (e: 'busy', value: boolean): void
   (e: 'blocking', value: BlockingDraft | null): void
   (e: 'done', value: 'saved' | 'canceled' | 'failed' | 'pending' | 'unknown'): void
+  /** A precise save refusal: close this dialog and focus the named edit field. */
+  (e: 'locate-field', path: string): void
 }>()
 
 const api: WeeklyExportApi = createWeeklyExportApi()
@@ -57,6 +60,8 @@ const done = ref(false)
 const needsSave = ref(false)
 const error = ref('')
 const notice = ref('')
+const failurePath = ref('')
+const failureLabel = computed(() => weeklyErrorFieldLabel(failurePath.value))
 const preview = ref<WeeklyConfirmationPreview | null>(null)
 const previewGuard = ref<{ identity: string; input_revision: number; sequence: number } | null>(null)
 const currentConfirmation = ref<WeeklyConfirmationSummary | null>(null)
@@ -97,6 +102,7 @@ function resetTransient(): void {
   needsSave.value = false
   error.value = ''
   notice.value = ''
+  failurePath.value = ''
   preview.value = null
   previewGuard.value = null
   currentConfirmation.value = null
@@ -125,6 +131,11 @@ function retireTransfer(): void {
 function saveFailureMessage(): string {
   const failure = props.controller.getLastFailure?.() ?? null
   return failure?.message ?? '保存未完成'
+}
+function setFailurePath(failure: { details?: Record<string, unknown> } | null): void {
+  failurePath.value = typeof failure?.details?.field_path === 'string'
+    ? failure.details.field_path
+    : ''
 }
 
 async function loadSourceDates(snapshot: WeeklyConfirmationPreview['target']): Promise<void> {
@@ -179,6 +190,7 @@ async function prepareCurrent(): Promise<void> {
   loading.value = true
   error.value = ''
   notice.value = ''
+  failurePath.value = ''
   saveUnknown.value = false
   confirmUnknown.value = false
   done.value = false
@@ -240,6 +252,7 @@ async function saveAndPrepare(): Promise<boolean> {
       }
       if (outcome !== 'saved' && outcome !== 'unchanged') {
         needsSave.value = true
+        setFailurePath(controller.getLastFailure?.() ?? null)
         error.value = `保存未完成：${saveFailureMessage()}。当前输入已保留，请先保存成功后再导出`
         return false
       }
@@ -265,7 +278,9 @@ async function saveAndPrepare(): Promise<boolean> {
   } catch (errorValue) {
     if (isCurrent(generation)) {
       needsSave.value = true
-      error.value = projectWeeklyError(errorValue).message
+      const projected = projectWeeklyError(errorValue)
+      setFailurePath(projected)
+      error.value = projected.message
     }
     return false
   } finally {
@@ -417,6 +432,7 @@ async function confirmPrepared(generation: number): Promise<void> {
       barrier.value = true
       notice.value = `${projected.message}；原请求已保留，请只读核对`
     } else {
+      setFailurePath(projected)
       error.value = projected.message
     }
   } finally {
@@ -445,7 +461,11 @@ async function generate(): Promise<void> {
     try {
       await finishExport(currentConfirmation.value, generation)
     } catch (errorValue) {
-      if (isCurrent(generation)) error.value = projectWeeklyError(errorValue).message
+      if (isCurrent(generation)) {
+        const projected = projectWeeklyError(errorValue)
+        setFailurePath(projected)
+        error.value = projected.message
+      }
     } finally {
       if (generation === openGeneration) exporting.value = false
     }
@@ -655,7 +675,18 @@ defineExpose({
       type="warning"
       :closable="false"
     />
-    <el-alert v-if="error" :title="error" type="error" :closable="false" />
+    <el-alert v-if="error" :title="error" type="error" :closable="false">
+      <el-button
+        v-if="failurePath"
+        size="small"
+        text
+        type="primary"
+        data-d1="weekly-export-locate-field"
+        @click="emit('locate-field', failurePath)"
+      >
+        回到编辑页定位到{{ failureLabel }}
+      </el-button>
+    </el-alert>
     <el-alert v-if="notice" :title="notice" type="warning" :closable="false" />
     <div v-loading="loading" data-d1="weekly-current-export">
       <template v-if="preview && currentTarget">

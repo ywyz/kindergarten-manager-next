@@ -50,6 +50,7 @@ import {
 import ThemeToggle from './components/ThemeToggle.vue'
 import SetupView from './views/SetupView.vue'
 import SetupServicesStep from './views/SetupServicesStep.vue'
+import GuidanceOverlay from './views/GuidanceOverlay.vue'
 import WorkbenchView from './views/WorkbenchView.vue'
 import EditorView from './views/EditorView.vue'
 import ObservationsView from './views/ObservationsView.vue'
@@ -100,6 +101,17 @@ const bootError = ref('')
 const pageHost = ref<HostApi | null>(null)
 const context = ref<LocalContext | null>(null)
 const view = ref<View>({ name: 'workbench', panel: 'home' })
+const guidanceView = computed(() => {
+  if (bootState.value === 'connecting' || bootState.value === 'error') return ''
+  if (bootState.value === 'uninitialized') return 'setup'
+  if (view.value.name === 'settings' && view.value.section === 'collaboration') {
+    return 'settings-collaboration'
+  }
+  return view.value.name
+})
+const guidanceSubview = computed(() =>
+  view.value.name === 'workbench' ? (view.value.panel ?? 'home') : '')
+
 /** Stable left-page navigation target for child editors' Teleport. */
 const PAGE_NAVIGATION_TARGET = '#d1-page-navigation'
 type DailyCalendarReturnState = {
@@ -123,7 +135,12 @@ const closeFinalAllowed = ref(false)
 const settingsDraftActive = ref(false)
 const settingsDraftTargets = ref<SettingsDraftTarget[]>([])
 /** The mounted settings page; its exposed methods are the only bridge. */
-const settingsViewRef = ref<{ draftTargets?: () => SettingsDraftTarget[]; focusTarget?: (target: SettingsDraftTarget) => void } | null>(null)
+const settingsViewRef = ref<{
+  draftTargets?: () => SettingsDraftTarget[]
+  focusTarget?: (target: SettingsDraftTarget) => void
+  confirmEditor?: () => void
+  editorState?: () => { open: boolean; dirty: boolean; stale: boolean }
+} | null>(null)
 /** Latest structured blocked-draft notice, with direct per-target actions. */
 const blockedDraftNotice = ref<BlockingDraft | null>(null)
 /** B2 maintenance panel: independent from pageBusy/close lock. */
@@ -609,7 +626,72 @@ const describeSaveFailure = (outcome: SaveOutcome): string => {
   }
 }
 
+function isEditableShortcutTarget(target: EventTarget | null): boolean {
+  const element = target as HTMLElement | null
+  if (!element) return false
+  const tag = element.tagName?.toLowerCase()
+  return tag === 'input'
+    || tag === 'textarea'
+    || tag === 'select'
+    || element.isContentEditable === true
+}
+
 /**
+ * One save shortcut for every document editor.  The registered editor bridge
+ * owns the real save/conflict/failure path; settings/workbench/todo get a
+ * generic browser event so their own components can opt in without a cross-file
+ * write.  Ctrl+Z inside a text control is left to the browser's native undo and
+ * IME composition; outside a text control it dispatches an optional app undo.
+ */
+async function saveCurrentDocumentShortcut(): Promise<void> {
+  if (closeLocked.value || pageBusy.value || maintenanceLocked.value) return
+  if (editorBridge) {
+    const outcome = await editorBridge.saveCurrent()
+    if (outcome === 'saved' || outcome === 'unchanged') {
+      ElMessage.success(outcome === 'saved' ? '已保存当前文稿' : '当前文稿没有待保存修改')
+    } else if (outcome === 'indeterminate') {
+      ElMessage.warning('保存结果待核对：请先核对原请求，未自动重发')
+    } else if (outcome === 'conflict') {
+      ElMessage.warning('保存遇到版本冲突：当前输入已保留，请按页面提示处理')
+    } else {
+      ElMessage.warning('保存未完成：当前输入已保留，请按页面提示处理后重试')
+    }
+    return
+  }
+  if (view.value.name === 'settings') {
+    const editor = settingsViewRef.value?.editorState?.()
+    if (editor?.open && settingsViewRef.value?.confirmEditor) {
+      settingsViewRef.value.confirmEditor()
+      return
+    }
+  }
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('kgm-request-save'))
+  }
+}
+
+function onShortcutKeydown(event: KeyboardEvent): void {
+  if (event.defaultPrevented || event.altKey || event.shiftKey) return
+  if (!(event.ctrlKey || event.metaKey)) return
+  const key = event.key.toLowerCase()
+  if (key === 's') {
+    // Never let the embedded browser open its own Save Page dialog.
+    event.preventDefault()
+    event.stopPropagation()
+    void saveCurrentDocumentShortcut()
+    return
+  }
+  if (key === 'z') {
+    if (isEditableShortcutTarget(event.target)) return
+    event.preventDefault()
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('kgm-request-undo'))
+    }
+  }
+}
+
+/**
+ * Make a blocked settings action visibly fail at the top of the page. This is/**
  * Make a blocked settings action visibly fail at the top of the page. This is
  * called only when an action is refused, never for ordinary field edits or
  * draft-target refreshes, so it does not fight scrolling or focus.
@@ -2283,6 +2365,9 @@ async function bootstrap(): Promise<void> {
 }
 
 onBeforeUnmount(() => {
+  if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+    window.removeEventListener('keydown', onShortcutKeydown, true)
+  }
   autoSaveRunner?.stop()
   autoSaveRunner = null
   todoSyncRunner?.stop()
@@ -2306,6 +2391,9 @@ onBeforeUnmount(() => {
 })
 
 onMounted(() => {
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('keydown', onShortcutKeydown, true)
+  }
   // The real WebView has a document/body; Node component harnesses may not.
   // Do not keep test processes alive with background timers in that case.
   if (typeof document !== 'undefined' && document.body) {
@@ -2786,6 +2874,8 @@ onMounted(() => {
       @recovered="onMaintenanceRecovered"
       @completed="onMaintenanceCompleted"
     />
+
+    <GuidanceOverlay :view="guidanceView" :subview="guidanceSubview" />
 
     <el-card
       v-if="blockedDraftNotice"

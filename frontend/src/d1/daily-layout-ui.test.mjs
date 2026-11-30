@@ -519,7 +519,7 @@ const DatePickerStub = {
 
 const TagStub = {
   setup(_props, { slots, attrs }) {
-    return () => vue.h('span', { ...attrs }, slots.default?.())
+    return () => vue.h('span', { ...attrs }, slots.reference?.() ?? slots.default?.())
   },
 }
 
@@ -531,6 +531,13 @@ const AlertStub = {
         props.title ? vue.h('p', {}, props.title) : null,
         slots.default?.(),
       ])
+  },
+}
+
+const PopconfirmStub = {
+  props: { title: String, confirmButtonText: String, cancelButtonText: String },
+  setup(_props, { slots, attrs }) {
+    return () => vue.h('span', { ...attrs }, slots.default?.())
   },
 }
 
@@ -599,8 +606,13 @@ async function mountEditor(routes, propsOverrides = {}, options = {}) {
     frozen: false,
     ...propsOverrides,
   })
+  const emitted = []
   const app = vue.createRenderer(ops).createApp({
-    render: () => vue.h(component, { ...controls }),
+    render: () => vue.h(component, {
+      ...controls,
+      onLeave: (...args) => emitted.push(['leave', ...args]),
+      onOpenEditor: (...args) => emitted.push(['open-editor', ...args]),
+    }),
   })
   app.component('el-card', CardStub)
   app.component('el-button', ButtonStub)
@@ -609,6 +621,7 @@ async function mountEditor(routes, propsOverrides = {}, options = {}) {
   app.component('el-date-picker', DatePickerStub)
   app.component('el-tag', TagStub)
   app.component('el-alert', AlertStub)
+  app.component('el-popconfirm', PopconfirmStub)
   app.component('el-select', SelectStub)
   app.component('el-option', OptionStub)
   app.mount(appRoot)
@@ -626,6 +639,7 @@ async function mountEditor(routes, propsOverrides = {}, options = {}) {
     root,
     app,
     controls,
+    emitted,
     hook: harness.window.__d1Editor,
     calls: fetchImpl.calls,
   }
@@ -825,6 +839,7 @@ async function testMountedRailOrderAndModifyChooser() {
       'open-modify',
       'manual-save',
       'open-export',
+      'clear-current-plan',
       'open-tasks',
       'back-calendar',
     ],
@@ -910,6 +925,135 @@ async function testMountedRailOrderAndModifyChooser() {
   )
   app.unmount()
   ok('mounted rail: four main actions in order; 修改指定内容 submits its column requirement in one layer')
+}
+
+async function testMountedInlineCardAutosave() {
+  const patches = []
+  const { root, hook, app, calls } = await mountEditor(saveRoutes(patches))
+  assert.ok(byD1Button(root, 'inline-edit-group'), 'the group card exposes a direct edit entry')
+  const epochBefore = hook.editEpoch()
+  byD1Button(root, 'inline-edit-group').props.onClick({})
+  await settle()
+  assert.equal(hook.inlineEditing(), 'group', 'the card switches to the inline editor')
+  assert.ok(byD1(root, 'inline-group'), 'the inline group editor is rendered in the card')
+  assert.ok(byD1(root, 'inline-group-theme'), 'the inline group theme field exists')
+  assert.ok(byD1(root, 'inline-save-status'), 'the auto-save state is visible')
+  assert.equal(
+    calls.filter((call) => call.method === 'POST' || call.method === 'PATCH').length,
+    0,
+    'entering direct edit writes nothing',
+  )
+
+  hook.setInlineGroupTheme('卡片内直接修改')
+  await settle()
+  assert.equal(hook.dirty(), true, 'inline input is a normal local edit')
+  assert.ok(hook.editEpoch() > epochBefore, 'inline input invalidates older async ordering')
+  await hook.autoSaveInlineEdits()
+  await waitUntil(() => hook.version() === 4, 'inline autosave')
+  await settle()
+  assert.equal(patches.length, 1, 'one idle auto-save writes one version')
+  assert.equal(patches[0].adopted_content.group_activity.theme, '卡片内直接修改')
+  assert.equal(hook.inlineSaveState(), 'saved')
+  assert.equal(hook.inlineEditing(), 'group', 'saving keeps the card editable')
+
+  await hook.finishInlineEdit(false)
+  await settle()
+  assert.equal(hook.inlineEditing(), null, '完成编辑 closes the inline surface')
+  assert.equal(hook.dirty(), false, 'the saved card is clean')
+  assert.match(nodeText(byD1(root, 'layout-section-group')), /卡片内直接修改/)
+  app.unmount()
+  ok('mounted inline card: direct edit auto-saves one real version and keeps the saved text visible')
+}
+
+async function testInlineSaveFailureAndSwitchOrdering() {
+  const patches = []
+  let failPatch = true
+  let currentVersion = 3
+  const routes = {
+    'GET /api/daily-plans/by-date': () => jsonResponse(200, planFixture()),
+    'PATCH /api/daily-plans/p1': ({ body }) => {
+      patches.push(body)
+      if (failPatch) return apiError(500, 'LOCAL_STORAGE_ERROR', '合成保存失败')
+      currentVersion += 1
+      const next = planFixture({ current_content_version: currentVersion })
+      next.content = {
+        ...next.content,
+        version: currentVersion,
+        raw_lesson_plan: body.raw_lesson_plan,
+        adopted_content: clone(body.adopted_content),
+      }
+      return jsonResponse(200, next)
+    },
+  }
+  const { root, hook, app } = await mountEditor(routes)
+  byD1Button(root, 'inline-edit-group').props.onClick({})
+  await settle()
+  hook.setInlineGroupTheme('失败也要保留')
+  await hook.autoSaveInlineEdits()
+  await settle()
+  assert.equal(patches.length, 1)
+  assert.equal(hook.inlineEditing(), 'group', 'a failed auto-save keeps the card editable')
+  assert.equal(hook.inlineSaveState(), 'failed')
+  assert.equal(hook.dirty(), true, 'the failed input stays dirty and is never discarded')
+  assert.equal(hook.content().group_activity.theme, '失败也要保留')
+
+  failPatch = false
+  await hook.autoSaveInlineEdits()
+  await waitUntil(() => hook.version() === 4, 'retry auto-save')
+  await settle()
+  assert.equal(patches.length, 2)
+  assert.equal(hook.inlineSaveState(), 'saved')
+  assert.equal(hook.dirty(), false)
+
+  // Switching directly to another card must save the first card and then leave
+  // the newly selected card open, regardless of network ordering.
+  hook.setInlineGroupTheme('切换前保存')
+  hook.startInlineEdit('talk')
+  await waitUntil(() => hook.version() === 5, 'switch protective save')
+  await settle()
+  assert.equal(hook.inlineEditing(), 'talk', 'the new card stays open after the previous save')
+  assert.equal(patches.length, 3)
+  assert.equal(patches[2].adopted_content.group_activity.theme, '切换前保存')
+  hook.setInlineTalkTopic('切换后直接编辑')
+  await hook.autoSaveInlineEdits()
+  await waitUntil(() => hook.version() === 6, 'talk autosave')
+  await settle()
+  assert.equal(patches[3]?.adopted_content.morning_talk.topic ?? patches[3]?.adopted_content.morning_talk?.topic, '切换后直接编辑')
+  app.unmount()
+  ok('inline cards: a failed save keeps input/card, and direct switching saves the old card before the new one')
+}
+
+async function testDailyUndoOutsideTextFields() {
+  const { root, hook, app } = await mountEditor(saveRoutes([]))
+  const before = clone(hook.content())
+  hook.fillAll('撤销测试')
+  await new Promise((resolve) => setTimeout(resolve, 650))
+  await hook.undoDailyEdit()
+  await settle()
+  assert.deepEqual(hook.content(), before, 'undo restores the previous daily document state')
+  app.unmount()
+  ok('daily undo restores the last non-text edit while native text undo remains untouched')
+}
+
+async function testClearCurrentPlanWritesOnlyThisDocument() {
+  const patches = []
+  const { root, hook, app } = await mountEditor(saveRoutes(patches))
+  assert.ok(byD1Button(root, 'clear-current-plan'), 'the clear action is visible for the opened plan')
+  await hook.clearCurrentPlan()
+  await waitUntil(() => hook.version() === 4, 'clear save')
+  await settle()
+  assert.equal(patches.length, 1, 'clear writes one normal new version')
+  const content = patches[0].adopted_content
+  assert.equal(patches[0].raw_lesson_plan, '')
+  assert.deepEqual(content.morning_games ?? [], [])
+  assert.deepEqual(content.post_group_games ?? [], [])
+  assert.deepEqual(content.afternoon_outdoor?.games ?? [], [])
+  assert.equal(content.group_activity?.theme ?? '', '')
+  assert.equal(content.morning_talk?.topic ?? '', '')
+  assert.equal(content.reflection ?? '', '')
+  assert.equal(hook.dirty(), false)
+  app.unmount()
+  ok('clear current plan persists a new empty version without deleting the plan, history or other dates')
 }
 
 async function testMountedTasksEntryAndHistoryGuard() {
@@ -1560,6 +1704,29 @@ async function testRailSplitEmptyRawOpensOriginalInputFirst() {
   ok('rail split with empty raw: the original-lesson input dialog opens first, then the same action splits')
 }
 
+async function testDaySteppingRoutesRealDates() {
+  const { root, emitted, app } = await mountEditor(saveRoutes([]))
+  const leaveCount = emitted.filter((event) => event[0] === 'leave').length
+  byD1Button(root, 'editor-prev-day').props.onClick({})
+  await settle()
+  const previous = emitted.filter((event) => event[0] === 'leave').at(-1)
+  assert.equal(emitted.filter((event) => event[0] === 'leave').length, leaveCount + 1, 'previous day uses the guarded leave path')
+  assert.equal(previous[1], 'date')
+  assert.equal(await previous[2](), 'left')
+  const openedPrevious = emitted.filter((event) => event[0] === 'open-editor').at(-1)
+  assert.deepEqual(openedPrevious.slice(1), ['2026-10-18', 'create'], 'previous day resolves the real ISO date through create mode')
+
+  byD1Button(root, 'editor-next-day').props.onClick({})
+  await settle()
+  const next = emitted.filter((event) => event[0] === 'leave').at(-1)
+  assert.equal(next[1], 'date')
+  assert.equal(await next[2](), 'left')
+  const openedNext = emitted.filter((event) => event[0] === 'open-editor').at(-1)
+  assert.deepEqual(openedNext.slice(1), ['2026-10-20', 'create'], 'next day crosses the date correctly')
+  app.unmount()
+  ok('day stepping: previous/next use the guarded date route and real ISO dates')
+}
+
 async function testMountedEmptyDraftDocument() {
   const routes = {
     'GET /api/daily-plans/by-date': () => apiError(404, 'DAILY_PLAN_NOT_FOUND', '未创建'),
@@ -1778,6 +1945,7 @@ async function testNarrowActionsBeforeDocument() {
       'open-modify',
       'manual-save',
       'open-export',
+      'clear-current-plan',
       'open-tasks',
       'back-calendar',
     ],
@@ -1799,6 +1967,7 @@ async function testNarrowActionsBeforeDocument() {
 }
 
 await testMountedContinuousDocument()
+await testDaySteppingRoutesRealDates()
 await testNarrowActionsBeforeDocument()
 await testMountedEmptyDraftDocument()
 await testMountedFirstOpenEmptyDateWritesNothing()
@@ -1808,6 +1977,10 @@ await testRailSplitSaveFailureOrUnknownDoesNotStart()
 await testRailSplitCreatesDraftThenStartsOnce()
 await testRailSplitEmptyRawOpensOriginalInputFirst()
 await testMountedRailOrderAndModifyChooser()
+await testMountedInlineCardAutosave()
+await testInlineSaveFailureAndSwitchOrdering()
+await testClearCurrentPlanWritesOnlyThisDocument()
+await testDailyUndoOutsideTextFields()
 await testMountedTasksEntryAndHistoryGuard()
 await testMountedEditDialogIndependentCopy()
 await testMountedReflectionAndRawDialog()

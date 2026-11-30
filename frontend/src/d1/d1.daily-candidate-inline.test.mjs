@@ -48,7 +48,9 @@ function ok(name) {
   assert.match(candidateSource, /<Teleport :to="inlineTarget/, 'inline card is teleported beside the field')
   assert.match(candidateSource, /function adoptDirect\(\)/, 'one-click adopt path exists')
   assert.match(candidateSource, /data-d1="candidate-cancel-edit"/, 'cancel keeps its locator')
-  assert.match(candidateSource, /v-if="!inline"[\s\S]{0,160}data-d1="candidate-preview"/, 'separate preview is hidden inline')
+  assert.match(candidateSource, /v-if="!inline && !targetedWorkflow"[\s\S]{0,160}data-d1="candidate-preview"/, 'separate preview is hidden inline or for targeted adopt')
+  assert.match(candidateSource, /preview && !inline && !targetedWorkflow && adaptProcessRows\.length === 0/, 'targeted adopt also hides the separate comparison')
+  assert.match(candidateSource, /v-if="!inline && !targetedWorkflow"[\s\S]{0,120}data-d1="candidate-preview"/, 'targeted adopt hides the separate preview button too')
 
   assert.match(editorSource, /:inline="candidateInline"/, 'editor passes inline mode')
   assert.match(editorSource, /:inline-target="candidateInlineTarget"/, 'editor passes the real anchor')
@@ -56,7 +58,10 @@ function ok(name) {
   const panelTag = editorSource.match(/<AiTaskPanel\b[\s\S]*?\/>/)?.[0]
   assert.ok(panelTag, 'the real editor task panel exists')
   assert.match(panelTag, /@draft-active="aiTaskDraftActive = \$event"/, 'pending task submission participates in editor leave protection')
-  assert.match(editorSource, /candidateInline\.value = false/, 'ordinary daily candidates use dialogs')
+  assert.match(editorSource, /candidateInline\.value = candidateDirectAdopt\.value && !!inlineTarget/, 'targeted activity candidates render inline; ordinary ones stay in the review dialog')
+  assert.match(editorSource, /taskType === 'daily_other_activities' && !!targetSection/, 'only targeted section candidates allow direct adopt')
+  assert.match(editorSource, /targetedSection/, 'the inline candidate is anchored to its real board')
+  assert.match(candidateSource, /type === 'daily_other_activities'/, 'other-activity candidates are editable/adoptable without a second comparison')
   assert.match(panelSource, /'open-candidate', candidateId: string, taskType: TaskType/, 'task type reaches the editor')
   assert.match(panelSource, /emit\(\s*'open-candidate',[\s\S]{0,160}task\.candidate_id[\s\S]{0,120}task\.task_type/, 'real task type is emitted')
   assert.match(panelSource, /defineExpose\(\{[^}]*\bcontinueAfterSplit\b[^}]*\}\)/, 'the parent component ref can call the guarded continuation')
@@ -284,6 +289,75 @@ async function testInlineCancelWritesNothing() {
   ok('#16 inline cancel: ends the local candidate edit with zero writes')
 }
 
+async function testTargetedOtherActivityEditsAndAdoptsInline() {
+  const otherCandidate = {
+    ...splitCandidate(),
+    id: 'cand-other',
+    task_id: 'task-other',
+    task_type: 'daily_other_activities',
+    available_targets: ['morning_talk'],
+    raw_candidate: {
+      morning_talk: { topic: '原晨谈', questions: '原问题' },
+    },
+  }
+  let saves = 0
+  const api = scriptedApi({
+    candidate: otherCandidate,
+    onPost: async (path, body) => {
+      if (path.endsWith('/preview-adoption')) {
+        return {
+          preview_token: 'tok-other', expires_at: '2026-11-08T15:00:00Z', content_version: 3,
+          candidate_id: 'cand-other', selected_targets: body.selected_targets,
+          before: { morning_talk: { topic: '原晨谈', questions: '原问题' } },
+          after: { morning_talk: body.edited_candidate.morning_talk }, warnings: [],
+        }
+      }
+      return {
+        changed: true, plan_id: 'p1', content_id: 'c2', content_version: 4,
+        candidate_id: 'cand-other', selected_targets: ['morning_talk'], request_id: body.request_id,
+      }
+    },
+  })
+  const harness = new Harness({ '../client': api.client, '../operations': api.operations })
+  const { state } = harness.setup('views/CandidatePreview.vue', {
+    open: true, planId: 'p1', candidateId: 'cand-other', contentVersion: 3,
+    inline: true, directAdopt: true, targetSection: 'morning_talk',
+    saveBody: async () => { saves += 1; return 'unchanged' }, captureEpoch: () => 7,
+  })
+  for (let i = 0; i < 5 && state.phase.value !== 'ready'; i += 1) await new Promise((r) => setTimeout(r, 0))
+  assert.equal(state.phase.value, 'ready')
+  assert.equal(state.directAdopt.value, true)
+  assert.equal(state.inlineEligible(), true)
+  state.otherForm.value.morning_talk.topic = '改后晨谈'
+  await state.adoptDirect()
+  assert.equal(saves, 1)
+  const previews = api.calls.filter((call) => call.path.endsWith('/preview-adoption'))
+  const adopts = api.calls.filter((call) => call.path.endsWith('/adopt'))
+  assert.equal(previews.length, 1)
+  assert.equal(adopts.length, 1)
+  assert.equal(previews[0].body.edited_candidate.morning_talk.topic, '改后晨谈')
+  assert.deepEqual([...previews[0].body.selected_targets], ['morning_talk'])
+  harness.unmount()
+
+  const cancelApi = scriptedApi({
+    candidate: otherCandidate,
+    onPost: async () => { throw new Error('cancel must not POST') },
+  })
+  const cancelHarness = new Harness({ '../client': cancelApi.client, '../operations': cancelApi.operations })
+  const { state: cancelState } = cancelHarness.setup('views/CandidatePreview.vue', {
+    open: true, planId: 'p1', candidateId: 'cand-other', contentVersion: 3,
+    inline: true, directAdopt: true, targetSection: 'morning_talk',
+    saveBody: async () => 'unchanged', captureEpoch: () => 7,
+  })
+  for (let i = 0; i < 5 && cancelState.phase.value !== 'ready'; i += 1) await new Promise((r) => setTimeout(r, 0))
+  cancelState.otherForm.value.morning_talk.topic = '取消的晨谈'
+  cancelState.cancelEdit()
+  assert.equal(cancelApi.calls.filter((call) => call.method === 'POST').length, 0)
+  assert.equal(cancelState.otherForm.value.morning_talk.topic, '原晨谈', 'cancel restores the candidate copy')
+  cancelHarness.unmount()
+  ok('targeted other-activity candidate: edit then adopt writes once; cancel restores without touching the draft')
+}
+
 async function testAdaptKeepsExplicitPreview() {
   const candidate = { ...splitCandidate(), task_type: 'daily_process_adapt', raw_candidate: { process: '原过程' }, available_targets: ['process'] }
   const api = scriptedApi({ candidate, onPost: async () => { throw new Error('no write without preview') } })
@@ -401,6 +475,7 @@ async function testMismatchedAdoptReceiptCannotContinueAndRecoveryEmitsOnce() {
 const tests = [
   testInlineSplitOneClickAdopt,
   testInlineCancelWritesNothing,
+  testTargetedOtherActivityEditsAndAdoptsInline,
   testAdaptKeepsExplicitPreview,
   testInlineUnknownKeepsOriginalRequest,
   testMismatchedAdoptReceiptCannotContinueAndRecoveryEmitsOnce,

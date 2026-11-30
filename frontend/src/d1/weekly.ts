@@ -266,7 +266,33 @@ export interface WeeklyManualSelector {
   focus_guidance: string | null
 }
 
-export type WeeklyGamePatch = WeeklyDailySelector | WeeklyManualSelector
+/**
+ * 2026-11-30 teacher_override contract: keep the existing slot/focus source
+ * provenance and replace only its editable text.  Used for both a daily-plan
+ * source and an adopted AI item, so their source history stays intact.
+ */
+export interface WeeklySlotOverridePatch {
+  source_kind: 'teacher_override'
+  name: string
+  shared_objectives: string | null
+  guidance_points: string | null
+  focus_guidance: string | null
+}
+
+export interface WeeklyFocusOverridePatch {
+  source_kind: 'teacher_override'
+  context_kind: 'area' | 'outdoor' | 'special_room'
+  area: string | null
+  name: string
+  objectives: string | null
+  guidance: string | null
+  support_strategy: string | null
+}
+
+export type WeeklyGamePatch =
+  | WeeklyDailySelector
+  | WeeklyManualSelector
+  | WeeklySlotOverridePatch
 
 export interface WeeklyPatch {
   theme?: string
@@ -275,7 +301,7 @@ export interface WeeklyPatch {
     { morning_talk_topic: string | null; group_activity_theme: string | null }
   >
   outdoor_game_slots?: Partial<Record<WeeklySlot, WeeklyGamePatch | null>>
-  focus_area?: WeeklyDailySelector | null
+  focus_area?: WeeklyDailySelector | WeeklyFocusOverridePatch | null
   weekly_columns?: Partial<WeeklyColumns>
   materials?: string | null
 }
@@ -570,8 +596,8 @@ export function formatFrozenWeeklyTarget(snapshot: ConfirmationSnapshotV1, sourc
   lines.push(focus ? (focus.source_kind === 'ai_supplement' ? `重点区域：AI 补充 ${focus.name} · 目标 ${focus.objectives || '—'} · 指导 ${focus.guidance || '—'} · 支持 ${focus.support_strategy || '—'}` : `重点区域：${weeklyContextKindLabel(focus.context_kind)} ${focus.area || ''} · ${focus.name} · ${frozenSourceLabel(focus, dates)} · 目标 ${focus.objectives || '—'} · 指导 ${focus.guidance || '—'} · 支持 ${focus.support_strategy || '—'}`) : '重点区域：未选择')
   lines.push(`本周重点：${content.weekly_columns.key_week_focus || '—'}`)
   lines.push(`环境创设：${content.weekly_columns.environment_setup || '—'}`)
-  lines.push(`习惯与文化：${content.weekly_columns.habit_culture || '—'}`)
-  lines.push(`家园合作：${content.weekly_columns.home_cooperation || '—'}`)
+  lines.push(`生活习惯培养：${content.weekly_columns.habit_culture || '—'}`)
+  lines.push(`家园共育：${content.weekly_columns.home_cooperation || '—'}`)
   if (content.materials === null) lines.push('材料：未选择材料')
   else if (content.materials === '') lines.push('材料：材料为空')
   else {
@@ -598,8 +624,8 @@ const WEEKLY_DETERMINISTIC_LABELS: Record<string, string> = {
 const WEEKLY_COLUMN_LABELS: Record<string, string> = {
   key_week_focus: '本周重点',
   environment_setup: '环境创设',
-  habit_culture: '习惯与文化',
-  home_cooperation: '家园合作',
+  habit_culture: '生活习惯培养',
+  home_cooperation: '家园共育',
 }
 const WEEKLY_FOCUS_FIELD_LABELS: Record<string, string> = {
   name: '名称',
@@ -613,32 +639,50 @@ const WEEKLY_CALENDAR_LABELS: Record<string, string> = {
   term_end: '学期结束日期',
   calendar_revision_id: '日历版本',
 }
-function weeklyFieldPathLabel(path: string): string {
-  if (path === 'theme') return '主题'
-  if (path === 'materials') return '材料'
-  if (path === 'source_manifest.header.header_teacher_names') return '班级教师姓名'
-  if (path === 'source_manifest.header.caregiver_name') return '保育员'
-  if (path === 'source_manifest.source_context_hash') return '来源信息'
-  if (path === 'calendar_basis') return '日历依据'
-  const day = path.match(/^deterministic\[([^\]]+)\]\.effective\.([^.]*)$/)
+function weeklyFieldPathLabelOrNull(path: string): string | null {
+  // Save validation may report the full content path while preview/fact
+  // errors report the draft-relative path; both name the same teacher field.
+  const clean = path.startsWith('content.') ? path.slice('content.'.length) : path
+  if (clean === 'theme') return '主题'
+  if (clean === 'materials') return '材料'
+  if (clean === 'source_manifest.header.header_teacher_names') return '班级教师姓名'
+  if (clean === 'source_manifest.header.caregiver_name') return '保育员'
+  if (clean === 'source_manifest.source_context_hash') return '来源信息'
+  if (clean === 'calendar_basis') return '日历依据'
+  const day = clean.match(/^deterministic\[([^\]]+)\]\.(?:effective|override)\.([^.]*)$/)
   if (day) return `${day[1]} ${WEEKLY_DETERMINISTIC_LABELS[day[2]] ?? '当日安排'}`
-  const daySource = path.match(/^deterministic\[([^\]]+)\]\.source$/)
+  const daySource = clean.match(/^deterministic\[([^\]]+)\]\.source$/)
   if (daySource) return `${daySource[1]} 日计划来源`
-  const column = path.match(/^weekly_columns\.([^.]+)$/)
+  const column = clean.match(/^weekly_columns\.([^.]+)$/)
   if (column) return WEEKLY_COLUMN_LABELS[column[1]] ?? '周计划栏目'
-  const slot = path.match(/^outdoor_game_slots\.([^.]+)(?:\.([^.]+))?$/)
+  const slot = clean.match(/^outdoor_game_slots\.([^.]+)(?:\.([^.]+))?$/)
   if (slot) {
     const slotLabel = WEEKLY_SLOT_LABELS[slot[1]] ?? '户外游戏'
     return slot[2] ? `${slotLabel}·${WEEKLY_GAME_FIELD_LABELS[slot[2]] ?? '内容'}` : slotLabel
   }
-  const focus = path.match(/^focus_area(?:\.([^.]+))?$/)
+  const focus = clean.match(/^focus_area(?:\.([^.]+))?$/)
   if (focus) return focus[1] ? `重点区域·${WEEKLY_FOCUS_FIELD_LABELS[focus[1]] ?? '内容'}` : '重点区域'
-  const calendarDay = path.match(/^calendar_basis\.days\[([^\]]+)\]\.day_state$/)
+  const calendarDay = clean.match(/^calendar_basis\.days\[([^\]]+)\]\.day_state$/)
   if (calendarDay) return `${calendarDay[1]} 日期状态`
-  const calendar = path.match(/^calendar_basis\.([^.]+)$/)
+  const calendar = clean.match(/^calendar_basis\.([^.]+)$/)
   if (calendar) return WEEKLY_CALENDAR_LABELS[calendar[1]] ?? '日历依据'
-  if (path.startsWith('source_manifest.header.')) return '班级表头'
-  return '周计划内容'
+  if (clean.startsWith('source_manifest.header.')) return '班级表头'
+  return null
+}
+function weeklyFieldPathLabel(path: string): string {
+  return weeklyFieldPathLabelOrNull(path) ?? '周计划内容'
+}
+/** Precise teacher-facing location for a projected error, if the path is known. */
+export function weeklyErrorFieldLabel(fieldPath: unknown): string | null {
+  return typeof fieldPath === 'string' && fieldPath
+    ? weeklyFieldPathLabelOrNull(fieldPath)
+    : null
+}
+/** True only for a non-empty Chinese backend explanation, never raw codes/HTTP text. */
+function isTeacherFacingBackendMessage(message: string): boolean {
+  return /[一-鿿]/.test(message)
+    && !message.includes('请求失败（HTTP')
+    && !message.includes('WEEKLY_')
 }
 export function formatWeeklyFieldLabel(path: string): string {
   return weeklyFieldPathLabel(path)
@@ -922,7 +966,21 @@ export function projectWeeklyError(error: unknown): WeeklyUiError {
       }
     }
     const known = error.code ? ERROR_MESSAGES[error.code] : undefined
-    if (known) return { ...known, details: error.details }
+    if (known) {
+      if (error.code === 'WEEKLY_INVALID' && isTeacherFacingBackendMessage(error.message)) {
+        // The save/export validator returns the exact rule (for example a
+        // duplicate collective game) plus field_path. Keep that reason instead
+        // of replacing it with a generic message, and name the field so the
+        // teacher can locate and fix only the offending input.
+        const location = weeklyErrorFieldLabel(error.details?.field_path)
+        return {
+          ...known,
+          message: location ? `${error.message}（位置：${location}）` : error.message,
+          details: error.details,
+        }
+      }
+      return { ...known, details: error.details }
+    }
     return {
       code: error.code ?? 'WEEKLY_REQUEST_FAILED',
       message: '周计划请求未完成，请核对后重试',

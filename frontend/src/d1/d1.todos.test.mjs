@@ -400,6 +400,13 @@ assert.match(panel, /:aria-pressed="item\.completed"/)
 assert.match(panel, /border-radius:\s*50%/)
 assert.ok(panel.includes('data-d1="todo-select-all"'))
 assert.match(panel, /function toggleSelectAll\(/)
+// Ctrl/Cmd+S from the shell must save from this panel too: an open editor
+// saves itself, otherwise a typed quick title is created through the existing
+// guarded flow, and the listener is removed on unmount.
+assert.match(panel, /addEventListener\('kgm-request-save', onRequestSave/)
+assert.match(panel, /removeEventListener\('kgm-request-save', onRequestSave/)
+assert.match(panel, /if \(editorOpen\.value\) \{\s*confirmEditor\(\)/)
+assert.match(panel, /await quickCreate\(\)/)
 ok('workbench normal entry and minimal todo controls are present')
 
 {

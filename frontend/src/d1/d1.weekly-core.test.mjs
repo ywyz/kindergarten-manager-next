@@ -222,6 +222,75 @@ function makeController(version = 1, content = makeContent(), viewContent = unde
 }
 
 {
+  const dailyGame = {
+    source_kind: 'daily_plan', manual_item_id: null,
+    daily_plan_id: 'd1', content_id: 'c1', content_version: 1, content_hash: 'h1',
+    section: 'morning_games', group_id: 'g1', game_id: 'game1',
+    name: '旧游戏', shared_objectives: '旧目标', guidance_points: '旧指导',
+    focus_guidance: '旧重点',
+  }
+  const aiGame = {
+    source_kind: 'ai_supplement', manual_item_id: null,
+    ai_item_id: 'ai-1', candidate_id: 'cand-1', input_id: 'input-1',
+    basis_keys: ['game:1'],
+    daily_plan_id: null, content_id: null, content_version: null, content_hash: null,
+    section: null, group_id: null, game_id: null,
+    name: 'AI 游戏', shared_objectives: 'AI 目标', guidance_points: 'AI 指导',
+    focus_guidance: 'AI 重点',
+  }
+  const focus = {
+    source_kind: 'daily_plan', manual_item_id: null,
+    daily_plan_id: 'd1', content_id: 'c1', content_version: 1, content_hash: 'h1',
+    section: 'post_group_games', group_id: 'g2', game_id: 'game2',
+    context_kind: 'area', area: '区域', name: '区域游戏',
+    objectives: '目标', guidance: '指导', support_strategy: '支持',
+  }
+  const aiFocus = {
+    source_kind: 'ai_supplement', manual_item_id: null,
+    ai_item_id: 'ai-focus-1', candidate_id: 'cand-focus-1', input_id: 'input-focus-1',
+    basis_keys: ['focus:1'],
+    daily_plan_id: null, content_id: null, content_version: null, content_hash: null,
+    section: null, group_id: null, game_id: null,
+    context_kind: 'outdoor', area: '户外', name: 'AI 重点',
+    objectives: 'AI 目标', guidance: 'AI 指导', support_strategy: 'AI 支持',
+  }
+  const baseline = makeContent({
+    outdoor_game_slots: { collective_1: dailyGame, collective_2: aiGame, free_choice_1: null },
+    focus_area: focus,
+  })
+  const current = weekly.cloneWeekly(baseline)
+  current.outdoor_game_slots.collective_1.shared_objectives = '教师改目标'
+  current.outdoor_game_slots.collective_2.name = '教师改 AI 名称'
+  current.focus_area.guidance = '教师改指导'
+  const patch = editor.weeklyPatchFrom(baseline, current)
+  jsonEqual(patch.outdoor_game_slots.collective_1, {
+    source_kind: 'teacher_override', name: '旧游戏', shared_objectives: '教师改目标',
+    guidance_points: '旧指导', focus_guidance: '旧重点',
+  })
+  jsonEqual(patch.outdoor_game_slots.collective_2, {
+    source_kind: 'teacher_override', name: '教师改 AI 名称', shared_objectives: 'AI 目标',
+    guidance_points: 'AI 指导', focus_guidance: 'AI 重点',
+  })
+  jsonEqual(patch.focus_area, {
+    source_kind: 'teacher_override', context_kind: 'area', area: '区域', name: '区域游戏',
+    objectives: '目标', guidance: '教师改指导', support_strategy: '支持',
+  })
+  assert.equal(Object.keys(patch.outdoor_game_slots.collective_1).includes('daily_plan_id'), false)
+  assert.equal(Object.keys(patch.outdoor_game_slots.collective_2).includes('ai_item_id'), false)
+
+  const aiBaseline = makeContent({ focus_area: aiFocus })
+  const aiCurrent = weekly.cloneWeekly(aiBaseline)
+  aiCurrent.focus_area.support_strategy = '教师改 AI 支持'
+  const aiPatch = editor.weeklyPatchFrom(aiBaseline, aiCurrent)
+  jsonEqual(aiPatch.focus_area, {
+    source_kind: 'teacher_override', context_kind: 'outdoor', area: '户外', name: 'AI 重点',
+    objectives: 'AI 目标', guidance: 'AI 指导', support_strategy: '教师改 AI 支持',
+  })
+  assert.equal(Object.keys(aiPatch.focus_area).includes('ai_item_id'), false)
+  ok('teacher_override sends only editable text and keeps daily/AI provenance out of the patch')
+}
+
+{
   const stored = makeContent()
   stored.deterministic[0] = {
     ...stored.deterministic[0],
@@ -605,7 +674,45 @@ function q3Generated() {
   assert.equal(network.code, 'WEEKLY_UNKNOWN')
   assert.equal(network.retry, 'query')
   assert.equal(network.message, '提交结果未确认，请先核对原请求')
+
+  const duplicate = weekly.projectWeeklyError(
+    new clientStub.ApiError(
+      422,
+      '同类别同名游戏不能占两个集体槽',
+      'WEEKLY_INVALID',
+      { field_path: 'content.outdoor_game_slots.collective_2' },
+    ),
+  )
+  assert.equal(duplicate.code, 'WEEKLY_INVALID')
+  assert.match(duplicate.message, /同类别同名游戏不能占两个集体槽/)
+  assert.match(duplicate.message, /集体游戏二/)
+  assert.equal(duplicate.message.includes('WEEKLY_INVALID'), false)
+  const duplicateNotice = editor.weeklySaveNotice('failed', duplicate)
+  assert.match(duplicateNotice, /同类别同名游戏不能占两个集体槽/)
+  assert.match(duplicateNotice, /集体游戏二/)
+  assert.match(duplicateNotice, /当前输入已保留/)
+
+  const dayField = weekly.projectWeeklyError(
+    new clientStub.ApiError(
+      422,
+      '晨间谈话不能为空',
+      'WEEKLY_INVALID',
+      { field_path: 'content.deterministic[2026-11-03].override.morning_talk_topic' },
+    ),
+  )
+  assert.match(dayField.message, /2026-11-03 晨谈/)
+
+  const internal = weekly.projectWeeklyError(
+    new clientStub.ApiError(422, 'RAW_INTERNAL_IMPLEMENTATION', 'WEEKLY_INVALID', {
+      field_path: 'content.opaque.path',
+    }),
+  )
+  assert.equal(internal.message, '周计划内容无效，请核对后重试')
+  assert.equal(internal.message.includes('RAW_INTERNAL_IMPLEMENTATION'), false)
+  assert.equal(weekly.weeklyErrorFieldLabel('content.weekly_columns.home_cooperation'), '家园共育')
+  assert.equal(weekly.weeklyErrorFieldLabel('content.opaque.path'), null)
   ok('range no-match projects a precise message without raw backend text')
+  ok('WEEKLY_INVALID keeps the real rule and names the exact field without raw codes')
   ok('errors project to Chinese semantic messages without raw JSON')
 }
 

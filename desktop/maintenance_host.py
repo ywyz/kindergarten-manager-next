@@ -26,6 +26,63 @@ class MaintenanceHostError(RuntimeError):
         self.message = message
 
 
+def _forget_ai_keys(root: Path, db_path: Path | None = None) -> int:
+    """Remove *this profile's* DPAPI master keys, never the shared root.
+
+    The AI credential store keeps one protected master key per
+    ``<credential_root>/<database_uuid>/<key_id>.dpapi``.  A credential root can
+    hold more than one profile (a restored or second archive), so a recursive
+    delete would destroy another teacher's key.  Instead the key ids are read
+    from this archive's own ``local_ai_credentials`` rows and each file is removed
+    through :meth:`CredentialStore.clear_master_key`, which re-verifies the
+    restricted DACL and refuses junctions/hardlinks.
+
+    Returns 1 when every own key is gone (including "there were none").
+    """
+    if db_path is None or not Path(db_path).is_file():
+        return 0
+    try:
+        import sqlite3
+
+        connection = sqlite3.connect(f"file:{Path(db_path).as_posix()}?mode=ro", uri=True)
+        try:
+            rows = connection.execute(
+                "SELECT DISTINCT key_id FROM local_ai_credentials "
+                "WHERE key_id IS NOT NULL"
+            ).fetchall()
+        finally:
+            connection.close()
+    except Exception:  # noqa: BLE001 - unreadable archive clears nothing
+        return 0
+    key_ids = [row[0] for row in rows if isinstance(row[0], str) and row[0]]
+    if not key_ids:
+        return 1
+    try:
+        from app.local.credentials import CredentialStore
+
+        for key_id in key_ids:
+            CredentialStore(root, _database_uuid_of(db_path)).clear_master_key(key_id)
+        return 1
+    except Exception:  # noqa: BLE001 - best effort, reported as its own count
+        return 0
+
+
+def _database_uuid_of(db_path: Path) -> str:
+    """The archive's own database uuid (one per profile in ``local_ai_state``)."""
+    import sqlite3
+
+    connection = sqlite3.connect(f"file:{Path(db_path).as_posix()}?mode=ro", uri=True)
+    try:
+        row = connection.execute(
+            "SELECT database_uuid FROM local_ai_state LIMIT 1"
+        ).fetchone()
+    finally:
+        connection.close()
+    if not row or not isinstance(row[0], str):
+        raise RuntimeError("database_uuid missing")
+    return row[0]
+
+
 _DIAG_EVENT_FALLBACK = {
     "webdav_backup": "WEBDAV_BACKUP_FAILED",
     "webdav_download": "WEBDAV_DOWNLOAD_FAILED",
@@ -564,6 +621,78 @@ class MaintenanceHost:
         }
 
     # -- automatic backup schedule ----------------------------------------
+    def forget_credentials(self) -> dict[str, int]:
+        """Remove this machine's managed credential files (reset-self only).
+
+        Covers exactly the app's own stores: the generic WebDAV endpoint, the
+        separate Nextcloud target, the DPAPI-protected schedule password and the
+        schedule itself, plus the AI key chain in the shared credential root.
+        It never touches an external file, an export, a backup package, a remote
+        backup version or the teacher's own Nextcloud tasks — only this app's
+        stored links.  Each store is independent, so one failure is reported as
+        its own count and never blocks the others.
+        """
+        forgotten: dict[str, int] = {}
+        for name, store in (
+            ("webdav", self.webdav_store),
+            ("nextcloud", self.nextcloud_store),
+        ):
+            if store is None:
+                continue
+            try:
+                store.clear()
+                forgotten[name] = 1
+            except Exception:  # noqa: BLE001 - per-store best effort
+                forgotten[name] = 0
+        if self.schedule_secret_store is not None:
+            try:
+                self.schedule_secret_store.clear()
+                forgotten["backup_schedule_password"] = 1
+            except Exception:  # noqa: BLE001
+                forgotten["backup_schedule_password"] = 0
+        if self.schedule_store is not None:
+            try:
+                path = getattr(self.schedule_store, "config_path", None)
+                if path is not None and path.is_file():
+                    path.unlink()
+                forgotten["backup_schedule"] = 1
+            except Exception:  # noqa: BLE001
+                forgotten["backup_schedule"] = 0
+        root = getattr(self.schedule_store, "credential_root", None)
+        runtime = getattr(self.backup_service, "runtime", None)
+        if root is None:
+            root = getattr(runtime, "credential_root", None)
+        if root is not None:
+            db_path = getattr(runtime, "db_path", None)
+            forgotten["ai_key"] = _forget_ai_keys(
+                Path(root), Path(db_path) if db_path else None
+            )
+        # The optional Nextcloud *tasks* (CalDAV) account is a separate store
+        # under the same credential root and is not part of any backup target.
+        # Without this the fresh setup would inherit the previous teacher's
+        # CalDAV account; the remote tasks themselves are never touched.
+        forgotten["todo_sync"] = self._forget_todo_sync_credentials(root)
+        return forgotten
+
+    def _forget_todo_sync_credentials(self, root) -> int:
+        base = root
+        if base is None:
+            return 0
+        base = Path(base)
+        path = base / "todo-sync-store" / "nextcloud.json"
+        try:
+            if not path.is_file():
+                # Nothing stored: report success without touching anything.
+                return 1
+            # The store enforces the owner-only DACL on delete; reuse it rather
+            # than unlinking an arbitrary path ourselves.
+            from app.local.todo_sync_credentials import NextcloudCredentialStore
+
+            NextcloudCredentialStore(base).clear()
+            return 0 if path.is_file() else 1
+        except Exception:  # noqa: BLE001 - best effort, reported as its own count
+            return 0
+
     def _require_schedule(self) -> None:
         if self.schedule_store is None:
             raise MaintenanceHostError(

@@ -94,6 +94,23 @@ assert.match(editor.source, /weekly-ai-column-\$\{key\}/)
 assert.match(editor.source, /data-d1="weekly-ai-materials"/)
 assert.match(editor.source, /startColumnAi|startAllColumnsAi/)
 assert.match(editor.source, /materialEditable/)
+assert.match(editor.source, /weekly-theme-input/)
+assert.match(editor.source, /weekly-day-morning-/)
+assert.match(editor.source, /weekly-ai-materials-overview/)
+assert.match(editor.source, /autoFillUniqueSources/)
+assert.match(editor.source, /weekly-columns-unconfirmed/)
+assert.match(editor.source, /weekly-confirmation-meaning/)
+assert.match(editor.source, /weekly-locate-failure/)
+assert.match(editor.source, /weeklyErrorFieldLabel/)
+assert.match(editor.source, /setFailureLocation/)
+assert.match(editor.source, /weekly-game-input-/)
+assert.match(editor.source, /weekly-focus-input-/)
+assert.match(editor.source, /weekly-column-input-/)
+assert.match(editor.source, /weekly-materials-input/)
+assert.match(editor.source, /activeSection !== 'overview'/)
+assert.equal(editor.source.includes('maxlength="200"'), false)
+assert.equal(editor.source.includes('maxlength="500"'), false)
+assert.match(editor.source, /scheduleDraftAutoSave/)
 ok('editor compiles with save/back/export/shared actions, scoped AI actions and contextual source/material entries')
 
 const history = compileView('WeeklyHistoryPanel.vue')
@@ -138,6 +155,9 @@ assert.match(currentExport.script, /queryOriginal/)
 assert.match(currentExport.template, /保存并生成/)
 assert.match(currentExport.template, /关闭/)
 assert.match(currentExport.template, /已确认 v/)
+assert.match(currentExport.source, /weekly-export-locate-field/)
+assert.match(currentExport.source, /weeklyErrorFieldLabel/)
+assert.match(currentExport.source, /weekly-export-locate-field[\s\S]*?locate-field/)
 // The duplicate history entry moved to the editor "任务" section.
 assert.equal(currentExport.source.includes('open-history'), false)
 assert.equal(currentExport.source.includes('weekly-current-export-history'), false)
@@ -241,6 +261,7 @@ function FakeController(options) {
   this.content = clone(options.detail.draft.content)
   this.baseline = clone(this.content)
   this.unknown = false
+  this.lastFailure = null
   this.listeners = []
   this.saveCalls = 0
   FakeController.last = this
@@ -249,9 +270,11 @@ FakeController.prototype.identity = function () { return `${this.detail.plan.id}
 FakeController.prototype.getContent = function () { return clone(this.content) }
 FakeController.prototype.getDetail = function () { return this.detail }
 FakeController.prototype.updateContent = function (mutator) { mutator(this.content); this.emit() }
+FakeController.prototype.replaceContent = function (next) { this.content = clone(next); this.emit() }
 FakeController.prototype.isDirty = function () { return JSON.stringify(this.content) !== JSON.stringify(this.baseline) }
 FakeController.prototype.isBusy = function () { return this.unknown }
 FakeController.prototype.hasUnknown = function () { return this.unknown }
+FakeController.prototype.getLastFailure = function () { return this.lastFailure }
 FakeController.prototype.isFactsPending = function () { return false }
 FakeController.prototype.factsAreStale = function () { return false }
 FakeController.prototype.blockingDraft = function () { return this.unknown ? { kind: 'weekly', message: 'unknown' } : null }
@@ -271,15 +294,41 @@ FakeController.prototype.resetForContext = function () {}
 {
   const detail = detailFixture()
   const api = { get: async () => clone(detail) }
-  const weeklyStub = { createWeeklyApi: () => api, createWeeklyExportApi: () => ({ preview: async () => ({}) }), newWeeklyRequestId: () => idWeekly.newWeeklyRequestId(), projectWeeklyError: () => ({ message: 'error' }) }
+  const weeklyStub = { createWeeklyApi: () => api, createWeeklyExportApi: () => ({ preview: async () => ({}) }), newWeeklyRequestId: () => idWeekly.newWeeklyRequestId(), projectWeeklyError: () => ({ message: 'error' }), weeklyErrorFieldLabel: idWeekly.weeklyErrorFieldLabel }
   const harness = new SfcHarness({ '../weekly': weeklyStub, '../weekly-editor': { WeeklyEditorController: FakeController } })
   const { state, template } = harness.setup('WeeklyPlanEditorView.vue', { planId: 'p1' })
   harness.runMounted()
   await new Promise((resolve) => setTimeout(resolve, 0))
   state.updateColumn('key_week_focus', '真实重点')
   state.updateColumn('home_cooperation', '真实合作')
+  state.updateThemeValue('一周真实主题')
+  state.updateDayValue(0, 'morning_talk_topic', '教师直接晨谈')
+  state.updateDayValue(0, 'group_activity_theme', '教师直接集体活动')
+  assert.equal(FakeController.last.content.theme, '一周真实主题')
+  assert.equal(FakeController.last.content.deterministic[0].override.morning_talk_topic, '教师直接晨谈')
+  assert.equal(FakeController.last.content.deterministic[0].override.group_activity_theme, '教师直接集体活动')
   assert.equal(FakeController.last.content.weekly_columns.key_week_focus, '真实重点')
   assert.equal(FakeController.last.content.weekly_columns.home_cooperation, '真实合作')
+  state.updateColumn('environment_setup', '自动保存环境')
+  await state.autoSaveDraft()
+  assert.equal(FakeController.last.saveCalls, 1, 'an idle inline edit saves through the normal PATCH path')
+  assert.match(state.notice.value, /已自动保存草稿/)
+  const beforeUndo = FakeController.last.content.weekly_columns.key_week_focus
+  state.updateColumn('key_week_focus', '待撤销的文字')
+  await state.undoWeeklyEdit()
+  assert.equal(FakeController.last.content.weekly_columns.key_week_focus, beforeUndo, 'Ctrl+Z restores the previous edit outside text fields')
+  assert.match(state.notice.value, /已撤销/)
+  await state.clearCurrentWeekly()
+  assert.equal(FakeController.last.saveCalls, 2, 'clear persists through the same normal save path')
+  assert.equal(FakeController.last.content.theme, '')
+  assert.equal(FakeController.last.content.outdoor_game_slots.collective_1, null)
+  assert.equal(FakeController.last.content.focus_area, null)
+  assert.equal(FakeController.last.content.weekly_columns.key_week_focus, '')
+  assert.equal(FakeController.last.content.materials, null)
+  assert.equal(FakeController.last.content.deterministic[0].override.morning_talk_topic, '', 'teaching-day cell is explicitly blank, not inherited')
+  assert.equal(FakeController.last.content.deterministic[0].override.group_activity_theme, '', 'teaching-day cell is explicitly blank, not inherited')
+  assert.equal(state.dirty.value, false)
+  assert.match(state.notice.value, /已清空当前周计划/)
   const followed = { date: '2026-11-02', day_state: 'teaching', source_state: 'saved', source: null, override: { morning_talk_topic: null, group_activity_theme: null }, effective: { morning_talk_topic: '日计划晨谈', group_activity_theme: '日计划活动' } }
   assert.equal(state.dailyCellValue(followed, 'morning_talk_topic'), '日计划晨谈')
   assert.equal(state.dailyCellStateLabel(followed, 'morning_talk_topic'), '跟随日计划')
@@ -311,12 +360,124 @@ FakeController.prototype.resetForContext = function () {}
 
 {
   const detail = detailFixture()
+  detail.source_candidates = [
+    flatCandidate({ section: 'morning_games', category: 'collective', name: '唯一集体游戏' }),
+    flatCandidate({ section: 'post_group_games', category: 'focus', context_kind: 'area', area: '积木区', name: '唯一重点区域', group_id: 'pg1', game_id: 'pk1', objectives: '目标', guidance: '指导', support_strategy: '支持' }),
+  ]
+  const api = { get: async () => clone(detail) }
+  const weeklyStub = { createWeeklyApi: () => api, createWeeklyExportApi: () => ({}), newWeeklyRequestId: () => idWeekly.newWeeklyRequestId(), projectWeeklyError: () => ({ message: 'error' }), weeklyErrorFieldLabel: idWeekly.weeklyErrorFieldLabel }
+  const harness = new SfcHarness({ '../weekly': weeklyStub, '../weekly-editor': { WeeklyEditorController: FakeController } })
+  const { state } = harness.setup('WeeklyPlanEditorView.vue', { planId: 'p1' })
+  harness.runMounted()
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(state.content.value.outdoor_game_slots.collective_1.name, '唯一集体游戏')
+  assert.equal(state.content.value.focus_area.name, '唯一重点区域')
+  assert.equal(state.dirty.value, true, 'unique source fill is a local draft edit until saved')
+
+  const multiple = detailFixture()
+  multiple.source_candidates = [
+    flatCandidate({ name: '候选甲' }),
+    flatCandidate({ name: '候选乙', game_id: 'game2' }),
+  ]
+  const multipleApi = { get: async () => clone(multiple) }
+  const multipleStub = { createWeeklyApi: () => multipleApi, createWeeklyExportApi: () => ({}), newWeeklyRequestId: () => idWeekly.newWeeklyRequestId(), projectWeeklyError: () => ({ message: 'error' }), weeklyErrorFieldLabel: idWeekly.weeklyErrorFieldLabel }
+  const multipleHarness = new SfcHarness({ '../weekly': multipleStub, '../weekly-editor': { WeeklyEditorController: FakeController } })
+  const multipleState = multipleHarness.setup('WeeklyPlanEditorView.vue', { planId: 'p1' }).state
+  multipleHarness.runMounted()
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(multipleState.content.value.outdoor_game_slots.collective_1.name, '候选甲')
+  assert.equal(multipleState.content.value.outdoor_game_slots.collective_2.name, '候选乙', 'two distinct collective games fill both slots in date order')
+  assert.equal(multipleState.content.value.outdoor_game_slots.free_choice_1, null, 'ambiguous free choice is not auto-selected')
+
+  const savedDraft = detailFixture()
+  savedDraft.draft.version = 2
+  savedDraft.source_candidates = [
+    flatCandidate({ date: '2026-11-02', name: '周一游戏', game_id: 'g1' }),
+    flatCandidate({ date: '2026-11-03', name: '周二游戏', game_id: 'g2' }),
+    flatCandidate({ date: '2026-11-04', name: '周一游戏', game_id: 'g3' }),
+  ]
+  const savedApi = { get: async () => clone(savedDraft) }
+  const savedStub = { createWeeklyApi: () => savedApi, createWeeklyExportApi: () => ({}), newWeeklyRequestId: () => idWeekly.newWeeklyRequestId(), projectWeeklyError: () => ({ message: 'error' }), weeklyErrorFieldLabel: idWeekly.weeklyErrorFieldLabel }
+  const savedHarness = new SfcHarness({ '../weekly': savedStub, '../weekly-editor': { WeeklyEditorController: FakeController } })
+  const savedState = savedHarness.setup('WeeklyPlanEditorView.vue', { planId: 'p1' }).state
+  savedHarness.runMounted()
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(savedState.content.value.outdoor_game_slots.collective_1.name, '周一游戏', 'v2 empty fields still import sources')
+  assert.equal(savedState.content.value.outdoor_game_slots.collective_2.name, '周二游戏', 'duplicate names are removed')
+  ok('weekly overview fills two distinct collective games in date order for any draft version and removes duplicates')
+
+  const clearedDetail = detailFixture()
+  clearedDetail.draft.version = 4
+  clearedDetail.draft.content.theme = ''
+  clearedDetail.draft.content.deterministic[0].override = { morning_talk_topic: '', group_activity_theme: '' }
+  clearedDetail.draft.content.outdoor_game_slots = { collective_1: null, collective_2: null, free_choice_1: null }
+  clearedDetail.draft.content.focus_area = null
+  clearedDetail.source_candidates = [
+    flatCandidate({ date: '2026-11-02', name: '不应回填一', game_id: 'g1' }),
+    flatCandidate({ date: '2026-11-03', name: '不应回填二', game_id: 'g2' }),
+  ]
+  const clearedApi = { get: async () => clone(clearedDetail) }
+  const clearedStub = { createWeeklyApi: () => clearedApi, createWeeklyExportApi: () => ({}), newWeeklyRequestId: () => idWeekly.newWeeklyRequestId(), projectWeeklyError: () => ({ message: 'error' }), weeklyErrorFieldLabel: idWeekly.weeklyErrorFieldLabel }
+  const clearedHarness = new SfcHarness({ '../weekly': clearedStub, '../weekly-editor': { WeeklyEditorController: FakeController } })
+  const clearedState = clearedHarness.setup('WeeklyPlanEditorView.vue', { planId: 'p1' }).state
+  clearedHarness.runMounted()
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(clearedState.content.value.outdoor_game_slots.collective_1, null, 'a fully cleared week is not auto-refilled on reopen')
+  assert.equal(clearedState.content.value.outdoor_game_slots.collective_2, null)
+  assert.equal(clearedState.content.value.focus_area, null)
+  ok('weekly auto-import is suppressed for a server-persisted fully cleared week')
+}
+
+{
+  const detail = detailFixture()
+  detail.draft.content.outdoor_game_slots.collective_2 = {
+    source_kind: 'manual', manual_item_id: 'm2', client_key: 'k2', name: '同名游戏',
+    shared_objectives: '目标', guidance_points: '指导', focus_guidance: '重点',
+  }
+  const api = { get: async () => clone(detail) }
+  const weeklyStub = { createWeeklyApi: () => api, createWeeklyExportApi: () => ({}), newWeeklyRequestId: () => idWeekly.newWeeklyRequestId(), projectWeeklyError: () => ({ message: 'error' }), weeklyErrorFieldLabel: idWeekly.weeklyErrorFieldLabel }
+  const editorStub = {
+    WeeklyEditorController: FakeController,
+    weeklySaveNotice: (outcome, failure) => outcome === 'saved' ? '已保存' : (failure?.message ?? 'error'),
+  }
+  const harness = new SfcHarness({ '../weekly': weeklyStub, '../weekly-editor': editorStub })
+  const { state } = harness.setup('WeeklyPlanEditorView.vue', { planId: 'p1' })
+  harness.runMounted()
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  const originalSave = FakeController.prototype.saveCurrent
+  FakeController.prototype.saveCurrent = async function () {
+    this.lastFailure = {
+      code: 'WEEKLY_INVALID',
+      message: '同类别同名游戏不能占两个集体槽（位置：集体游戏二）',
+      retry: 'none',
+      details: { field_path: 'content.outdoor_game_slots.collective_2' },
+    }
+    return 'failed'
+  }
+  try {
+    assert.equal(await state.save(), 'failed')
+    assert.match(state.notice.value, /同类别同名游戏不能占两个集体槽/)
+    assert.match(state.notice.value, /集体游戏二/)
+    assert.equal(state.failureLocation.value.label, '集体游戏二')
+    assert.equal(state.failureLocation.value.section, 'collective_2')
+    await state.locateFailure()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    assert.equal(state.activeSection.value, 'collective_2')
+    assert.equal(state.sectionDialogOpen.value, true, 'the exact game card editor opens for repair')
+  } finally {
+    FakeController.prototype.saveCurrent = originalSave
+  }
+  ok('weekly save refusal keeps the real rule, names the game card and opens its editor')
+}
+
+{
+  const detail = detailFixture()
   const api = { get: async () => clone(detail) }
   const weeklyStub = {
     createWeeklyApi: () => api,
     createWeeklyExportApi: () => ({}),
     newWeeklyRequestId: () => idWeekly.newWeeklyRequestId(),
-    projectWeeklyError: () => ({ message: 'error' }),
+    projectWeeklyError: () => ({ message: 'error' }), weeklyErrorFieldLabel: idWeekly.weeklyErrorFieldLabel,
     weeklyFrozenSourceDates: () => ({}),
     fetchWeeklySourceDate: async () => '',
     formatFrozenWeeklyTarget: () => [],
@@ -451,7 +612,7 @@ FakeController.prototype.resetForContext = function () {}
     weeklyFrozenSourceDates: () => ({}),
     fetchWeeklySourceDate: async () => '',
     formatFrozenWeeklyTarget: () => [],
-    projectWeeklyError: () => ({ message: 'error' }),
+    projectWeeklyError: () => ({ message: 'error' }), weeklyErrorFieldLabel: idWeekly.weeklyErrorFieldLabel,
   }
   const editorHarness = new SfcHarness({ '../weekly': weeklyStub, '../weekly-editor': { WeeklyEditorController: FakeController } })
   const { state: editorState, template: editorTemplate } = editorHarness.setup('WeeklyPlanEditorView.vue', { planId: 'p1' })
@@ -486,7 +647,7 @@ FakeController.prototype.resetForContext = function () {}
   }
   try {
     const api = { get: async () => clone(detail) }
-    const weeklyStub = { createWeeklyApi: () => api, createWeeklyExportApi: () => ({}), newWeeklyRequestId: () => idWeekly.newWeeklyRequestId(), projectWeeklyError: () => ({ message: 'error' }) }
+    const weeklyStub = { createWeeklyApi: () => api, createWeeklyExportApi: () => ({}), newWeeklyRequestId: () => idWeekly.newWeeklyRequestId(), projectWeeklyError: () => ({ message: 'error' }), weeklyErrorFieldLabel: idWeekly.weeklyErrorFieldLabel }
     const harness = new SfcHarness({ '../weekly': weeklyStub, '../weekly-editor': { WeeklyEditorController: FakeController } })
     const { state } = harness.setup('WeeklyPlanEditorView.vue', { planId: 'p1' })
     harness.runMounted()
@@ -621,7 +782,7 @@ function exportGenerated(requestId, exportId = 'e') {
     retry: async () => ({}),
   }
   const host = { save_weekly_export: async (input) => ({ status: 'canceled', filename: input.filename }), get_weekly_export_result: async () => ({ status: 'canceled' }) }
-  const stub = { createWeeklyExportApi: () => api, newWeeklyRequestId: () => idWeekly.newWeeklyRequestId(), projectWeeklyError: () => ({ message: 'error' }), weeklyFrozenSourceDates: () => ({}), fetchWeeklySourceDate: async () => '', formatFrozenWeeklyTarget: () => [] }
+  const stub = { createWeeklyExportApi: () => api, newWeeklyRequestId: () => idWeekly.newWeeklyRequestId(), projectWeeklyError: () => ({ message: 'error' }), weeklyErrorFieldLabel: idWeekly.weeklyErrorFieldLabel, weeklyFrozenSourceDates: () => ({}), fetchWeeklySourceDate: async () => '', formatFrozenWeeklyTarget: () => [] }
   const harness = new SfcHarness({ '../weekly': stub })
   const { state, emitted } = harness.setup('WeeklyExportDialog.vue', { planId: 'p1', open: true, mode: 'single', host, disabled: false })
   state.preview.value = preview
@@ -646,7 +807,7 @@ function exportGenerated(requestId, exportId = 'e') {
   preview.selection = [{ ...preview.selection[0], confirmation_version: 2, draft_version: 1 }]
   const calls = []
   const api = { preview: async (input) => { calls.push(clone(input)); return preview }, create: async () => ({}), getOperation: async () => ({}), retry: async () => ({}) }
-  const stub = { createWeeklyExportApi: () => api, newWeeklyRequestId: () => idWeekly.newWeeklyRequestId(), projectWeeklyError: () => ({ message: 'error' }), weeklyFrozenSourceDates: () => ({}), fetchWeeklySourceDate: async () => '', formatFrozenWeeklyTarget: () => [] }
+  const stub = { createWeeklyExportApi: () => api, newWeeklyRequestId: () => idWeekly.newWeeklyRequestId(), projectWeeklyError: () => ({ message: 'error' }), weeklyErrorFieldLabel: idWeekly.weeklyErrorFieldLabel, weeklyFrozenSourceDates: () => ({}), fetchWeeklySourceDate: async () => '', formatFrozenWeeklyTarget: () => [] }
   const host = { save_weekly_export: async () => ({ status: 'saved', filename: '周计划.docx' }), get_weekly_export_result: async () => ({ status: 'saved', filename: '周计划.docx' }) }
   const confirmation = { id: 'c1', version: 2, draft_version: 1, snapshot_hash: 'h' }
   const harness = new SfcHarness({ '../weekly': stub })
@@ -670,7 +831,7 @@ function exportGenerated(requestId, exportId = 'e') {
 {
   const preview = exportPreviewFixture()
   const api = { preview: async () => preview, create: async () => ({}), getOperation: async () => ({}), retry: async () => ({}) }
-  const stub = { createWeeklyExportApi: () => api, newWeeklyRequestId: () => idWeekly.newWeeklyRequestId(), projectWeeklyError: () => ({ message: 'error' }), weeklyFrozenSourceDates: () => ({}), fetchWeeklySourceDate: async () => '', formatFrozenWeeklyTarget: () => [] }
+  const stub = { createWeeklyExportApi: () => api, newWeeklyRequestId: () => idWeekly.newWeeklyRequestId(), projectWeeklyError: () => ({ message: 'error' }), weeklyErrorFieldLabel: idWeekly.weeklyErrorFieldLabel, weeklyFrozenSourceDates: () => ({}), fetchWeeklySourceDate: async () => '', formatFrozenWeeklyTarget: () => [] }
   const harness = new SfcHarness({ '../weekly': stub })
   const { state } = harness.setup('WeeklyExportDialog.vue', { planId: 'p1', open: true, mode: 'range' })
   const operation = { export_id: 'e1' }
@@ -773,7 +934,7 @@ function exportGenerated(requestId, exportId = 'e') {
   preview.items = [exportItem('c7', 7, 1, 'h7'), exportItem('c8', 8, 2, 'h8')]
   const inputs = []
   const api = { preview: async (input) => { inputs.push(clone(input)); return preview }, create: async () => ({}), getOperation: async () => ({}), retry: async () => ({}) }
-  const stub = { createWeeklyExportApi: () => api, newWeeklyRequestId: () => idWeekly.newWeeklyRequestId(), projectWeeklyError: () => ({ message: 'error' }), weeklyFrozenSourceDates: () => ({}), fetchWeeklySourceDate: async () => '', formatFrozenWeeklyTarget: () => [] }
+  const stub = { createWeeklyExportApi: () => api, newWeeklyRequestId: () => idWeekly.newWeeklyRequestId(), projectWeeklyError: () => ({ message: 'error' }), weeklyErrorFieldLabel: idWeekly.weeklyErrorFieldLabel, weeklyFrozenSourceDates: () => ({}), fetchWeeklySourceDate: async () => '', formatFrozenWeeklyTarget: () => [] }
   const harness = new SfcHarness({ '../weekly': stub })
   const { state, template } = harness.setup('WeeklyExportDialog.vue', { planId: 'p1', open: true, mode: 'range' })
   state.rangeStart.value = '2027-03-01'
@@ -810,7 +971,7 @@ function exportGenerated(requestId, exportId = 'e') {
     preview: async (input) => { starts.push(input.start_date); return input.start_date === '2027-03-01' ? gateA.promise : gateB.promise },
     create: async () => ({}), getOperation: async () => ({}), retry: async () => ({}),
   }
-  const stub = { createWeeklyExportApi: () => api, newWeeklyRequestId: () => idWeekly.newWeeklyRequestId(), projectWeeklyError: () => ({ message: 'error' }), weeklyFrozenSourceDates: () => ({}), fetchWeeklySourceDate: async () => '', formatFrozenWeeklyTarget: () => [] }
+  const stub = { createWeeklyExportApi: () => api, newWeeklyRequestId: () => idWeekly.newWeeklyRequestId(), projectWeeklyError: () => ({ message: 'error' }), weeklyErrorFieldLabel: idWeekly.weeklyErrorFieldLabel, weeklyFrozenSourceDates: () => ({}), fetchWeeklySourceDate: async () => '', formatFrozenWeeklyTarget: () => [] }
   const harness = new SfcHarness({ '../weekly': stub })
   const { state } = harness.setup('WeeklyExportDialog.vue', { planId: 'p1', open: true, mode: 'range' })
   const tick = () => new Promise((resolve) => setTimeout(resolve, 0))
@@ -849,7 +1010,7 @@ function exportGenerated(requestId, exportId = 'e') {
     preview: async (input) => { modes.push(input.mode); return input.mode === 'single' ? singleGate.promise : rangePreview },
     create: async () => ({}), getOperation: async () => ({}), retry: async () => ({}),
   }
-  const stub = { createWeeklyExportApi: () => api, newWeeklyRequestId: () => idWeekly.newWeeklyRequestId(), projectWeeklyError: () => ({ message: 'error' }), weeklyFrozenSourceDates: () => ({}), fetchWeeklySourceDate: async () => '', formatFrozenWeeklyTarget: () => [] }
+  const stub = { createWeeklyExportApi: () => api, newWeeklyRequestId: () => idWeekly.newWeeklyRequestId(), projectWeeklyError: () => ({ message: 'error' }), weeklyErrorFieldLabel: idWeekly.weeklyErrorFieldLabel, weeklyFrozenSourceDates: () => ({}), fetchWeeklySourceDate: async () => '', formatFrozenWeeklyTarget: () => [] }
   const harness = new SfcHarness({ '../weekly': stub })
   const { state } = harness.setup('WeeklyExportDialog.vue', { planId: 'p1', open: true, mode: 'single', confirmation: { id: 'c7', version: 7, draft_version: 1, snapshot_hash: 'h7' } })
   const tick = () => new Promise((resolve) => setTimeout(resolve, 0))
@@ -1285,7 +1446,7 @@ for (const [code, message, noticePattern] of [
     },
     get_weekly_export_result: async (input) => ({ status: 'saved', filename: input.filename }),
   }
-  const stub = { createWeeklyExportApi: () => api, newWeeklyRequestId: () => idWeekly.newWeeklyRequestId(), projectWeeklyError: () => ({ message: 'error' }), weeklyFrozenSourceDates: () => ({}), fetchWeeklySourceDate: async () => '', formatFrozenWeeklyTarget: () => [] }
+  const stub = { createWeeklyExportApi: () => api, newWeeklyRequestId: () => idWeekly.newWeeklyRequestId(), projectWeeklyError: () => ({ message: 'error' }), weeklyErrorFieldLabel: idWeekly.weeklyErrorFieldLabel, weeklyFrozenSourceDates: () => ({}), fetchWeeklySourceDate: async () => '', formatFrozenWeeklyTarget: () => [] }
   const harness = new SfcHarness({ '../weekly': stub })
   const { state } = harness.setup('WeeklyExportDialog.vue', { planId: 'p1', open: true, mode: 'single', confirmation: { id: 'c7', version: 7, draft_version: 1, snapshot_hash: 'h7' }, host, disabled: false })
   state.preview.value = preview
@@ -1326,7 +1487,7 @@ for (const [code, message, noticePattern] of [
     save_weekly_export: async () => { calls.save += 1; return { status: 'saved' } },
     get_weekly_export_result: async () => ({ status: 'saved' }),
   }
-  const stub = { createWeeklyExportApi: () => api, newWeeklyRequestId: () => idWeekly.newWeeklyRequestId(), projectWeeklyError: () => ({ message: 'error' }), weeklyFrozenSourceDates: () => ({}), fetchWeeklySourceDate: async () => '', formatFrozenWeeklyTarget: () => [] }
+  const stub = { createWeeklyExportApi: () => api, newWeeklyRequestId: () => idWeekly.newWeeklyRequestId(), projectWeeklyError: () => ({ message: 'error' }), weeklyErrorFieldLabel: idWeekly.weeklyErrorFieldLabel, weeklyFrozenSourceDates: () => ({}), fetchWeeklySourceDate: async () => '', formatFrozenWeeklyTarget: () => [] }
   const harness = new SfcHarness({ '../weekly': stub })
   const { state, emitted } = harness.setup('WeeklyExportDialog.vue', { planId: 'p1', open: true, mode: 'single', confirmation: { id: 'c7', version: 7, draft_version: 1, snapshot_hash: 'h7' }, host, disabled: false })
   state.openPanel()
@@ -1399,7 +1560,7 @@ for (const [code, message, noticePattern] of [
   const listCalls = []
   const responses = []
   const api = { list: async (query) => { listCalls.push(clone(query)); return responses.shift() ?? { items: [], next_cursor: null } } }
-  const weeklyStub = { createWeeklyApi: () => api, newWeeklyRequestId: () => idWeekly.newWeeklyRequestId(), projectWeeklyError: () => ({ message: 'error' }), weeklyTermWeekOptions: weekly.weeklyTermWeekOptions }
+  const weeklyStub = { createWeeklyApi: () => api, newWeeklyRequestId: () => idWeekly.newWeeklyRequestId(), projectWeeklyError: () => ({ message: 'error' }), weeklyErrorFieldLabel: idWeekly.weeklyErrorFieldLabel, weeklyTermWeekOptions: weekly.weeklyTermWeekOptions }
   const harness = new SfcHarness({ '../weekly': weeklyStub, '../client': { apiGet: async () => ({ term: terms[0], terms }) } })
   const { state } = harness.setup('WeeklyPlansView.vue', { disabled: false })
   const tick = () => new Promise((resolve) => setTimeout(resolve, 0))
@@ -1512,7 +1673,7 @@ for (const [code, message, noticePattern] of [
       return { items: [], next_cursor: null }
     },
   }
-  const weeklyStub = { createWeeklyApi: () => api, newWeeklyRequestId: () => idWeekly.newWeeklyRequestId(), projectWeeklyError: () => ({ message: 'error' }), weeklyTermWeekOptions: weekly.weeklyTermWeekOptions }
+  const weeklyStub = { createWeeklyApi: () => api, newWeeklyRequestId: () => idWeekly.newWeeklyRequestId(), projectWeeklyError: () => ({ message: 'error' }), weeklyErrorFieldLabel: idWeekly.weeklyErrorFieldLabel, weeklyTermWeekOptions: weekly.weeklyTermWeekOptions }
   const harness = new SfcHarness({ '../weekly': weeklyStub, '../client': { apiGet: async () => ({ term: terms[0], terms }) } })
   const { state } = harness.setup('WeeklyPlansView.vue', { disabled: false })
   const tick = () => new Promise((resolve) => setTimeout(resolve, 0))
@@ -1561,7 +1722,7 @@ for (const [code, message, noticePattern] of [
   const weeklyStub = {
     createWeeklyApi: () => api,
     newWeeklyRequestId: () => idWeekly.newWeeklyRequestId(),
-    projectWeeklyError: () => ({ message: 'error' }),
+    projectWeeklyError: () => ({ message: 'error' }), weeklyErrorFieldLabel: idWeekly.weeklyErrorFieldLabel,
     weeklyTermWeekOptions: weekly.weeklyTermWeekOptions,
     weeklyIsoWeekday: weekly.weeklyIsoWeekday,
     weeklyWeekAnchorForNumber: weekly.weeklyWeekAnchorForNumber,
@@ -1660,7 +1821,7 @@ for (const [code, message, noticePattern] of [
   const weeklyStub = {
     createWeeklyApi: () => api,
     newWeeklyRequestId: () => idWeekly.newWeeklyRequestId(),
-    projectWeeklyError: () => ({ message: 'error' }),
+    projectWeeklyError: () => ({ message: 'error' }), weeklyErrorFieldLabel: idWeekly.weeklyErrorFieldLabel,
     weeklyTermWeekOptions: weekly.weeklyTermWeekOptions,
     weeklyIsoWeekday: weekly.weeklyIsoWeekday,
     weeklyWeekAnchorForNumber: weekly.weeklyWeekAnchorForNumber,
@@ -1701,7 +1862,7 @@ for (const [code, message, noticePattern] of [
   const weeklyStub = {
     createWeeklyApi: () => api,
     newWeeklyRequestId: () => idWeekly.newWeeklyRequestId(),
-    projectWeeklyError: () => ({ message: 'error' }),
+    projectWeeklyError: () => ({ message: 'error' }), weeklyErrorFieldLabel: idWeekly.weeklyErrorFieldLabel,
     weeklyTermWeekOptions: weekly.weeklyTermWeekOptions,
     weeklyIsoWeekday: weekly.weeklyIsoWeekday,
     weeklyWeekAnchorForNumber: weekly.weeklyWeekAnchorForNumber,
@@ -1866,7 +2027,7 @@ for (const [code, message, noticePattern] of [
     createWeeklyApi: () => api,
     createWeeklyExportApi: () => ({}),
     newWeeklyRequestId: () => idWeekly.newWeeklyRequestId(),
-    projectWeeklyError: () => ({ message: 'error' }),
+    projectWeeklyError: () => ({ message: 'error' }), weeklyErrorFieldLabel: idWeekly.weeklyErrorFieldLabel,
     weeklyFrozenSourceDates: () => ({}),
     fetchWeeklySourceDate: async () => '',
     formatFrozenWeeklyTarget: () => [],

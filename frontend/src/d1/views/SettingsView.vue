@@ -9,6 +9,7 @@
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
+import { ElMessageBox } from 'element-plus'
 import { apiGet, apiPost, ApiError, pathSegment } from '../client'
 import type {
   ConfigApplyResult,
@@ -71,12 +72,81 @@ function setDailyShareChoice(value: DailyShareChoice | string): void {
   }
 }
 const DAILY_SHARE_OPTIONS: Array<{ label: string; value: DailyShareChoice }> = [
-  { label: '愿意，保存后由我按需预览分享', value: 'enabled' },
+  { label: '愿意，保存时自动更新园本活动', value: 'enabled' },
   { label: '不分享', value: 'disabled' },
   { label: '再次询问', value: 'unset' },
 ]
 
 const activeSettingsPage = ref<SettingsPage>('identity')
+
+/**
+ * "删除本人所有数据，重新开始".
+ *
+ * One explicit confirmation, then a single call to the local reset route.  The
+ * route clears this machine's own data, forgets this machine's managed
+ * credentials and (where the archive was linked) clears the online account; it
+ * keeps published school-library content and colleagues' data.  On success the
+ * shell re-reads the context, which lands on first-time setup.  A failure keeps
+ * everything and shows the real reason so the teacher can retry.
+ */
+const resetBusy = ref(false)
+const resetError = ref('')
+
+async function startOver(): Promise<void> {
+  if (props.frozen || resetBusy.value) return
+  try {
+    await ElMessageBox.confirm(
+      '将删除本机的个人档案、班级与学期、日计划、观察、周计划和待办，并解除本机保存的 WebDAV、Nextcloud、AI 与协作连接。' +
+        '已导出的 Word、备份包、自动备份版本和你在 Nextcloud 上的任务不会被删除；已发布的园所共享内容会保留，只移除你的署名关联。' +
+        '删除后需要重新完成首次设置。',
+      '删除本人所有数据，重新开始',
+      {
+        confirmButtonText: '确认删除并重新开始',
+        cancelButtonText: '取消',
+        type: 'warning',
+        distinguishCancelAndClose: true,
+      },
+    )
+  } catch {
+    return
+  }
+  resetBusy.value = true
+  resetError.value = ''
+  try {
+    await apiPost('/api/local/reset-self', {
+      confirm: true,
+      // Stable per explicit confirmation so a retry after a lost response can
+      // never be applied twice; a cancelled dialog keeps its own value.
+      request_id: newRequestId(),
+    })
+    ElMessage.success('本机数据已清除，正在返回首次设置')
+    if (props.reloadContext) {
+      await props.reloadContext()
+    }
+  } catch (error) {
+    resetError.value =
+      error instanceof ApiError ? error.message : '清除失败，本机数据未删除'
+  } finally {
+    resetBusy.value = false
+  }
+}
+
+function newRequestId(): string {
+  // The local reset receipt stores the id in a 36-character UUID column with a
+  // length check, so a random hex blob would be refused at the database layer.
+  // Use the platform UUID generator (with a getRandomValues fallback that still
+  // produces the canonical 8-4-4-4-12 form).
+  if (typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID()
+  }
+  const bytes = new Uint8Array(16)
+  crypto.getRandomValues(bytes)
+  bytes[6] = (bytes[6]! & 0x0f) | 0x40
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+}
+
 
 function setSettingsPage(page: SettingsPage): void {
   activeSettingsPage.value = page
@@ -2366,7 +2436,7 @@ defineExpose({
                       :value="minutes"
                     />
                   </el-select>
-                  <p class="muted">默认每 5 分钟；仅在有未保存修改、且没有未确认候选或冲突时保存，不自动确认或发布。</p>
+                  <p class="muted">默认每 5 分钟；仅在有未保存修改、且没有未确认候选或冲突时保存。自动保存不会自动确认 AI 候选，也不会改动你手工改写的文字。</p>
                 </div>
                 <div class="field">
                   <label>日计划园内分享</label>
@@ -2383,7 +2453,12 @@ defineExpose({
                       :value="option.value"
                     />
                   </el-select>
-                  <p class="muted">只有选择“愿意”才会在日计划中提供手动分享入口；分享前仍需逐栏预览和确认。</p>
+                  <p class="muted">
+                    选择“愿意”后，日计划每次保存都会自动把该课时的公开内容（活动名称、目标、玩法与必要材料）
+                    更新到园所共享活动库的同一份园本活动；同一课时重复保存只更新这一份，不会重复新建。
+                    自动分享的内容不包含儿童姓名、观察记录、反思或原教案全文——这些只保留在本机。
+                    选择“不分享”时不会自动分享；再次询问会在需要时先征求你的同意。
+                  </p>
                 </div>
                 <el-button
                   data-d1="settings-replay-setup"
@@ -2401,6 +2476,39 @@ defineExpose({
                 <p class="muted">本机 SQLite：个人档案、学期与日历、日计划、观察、周计划和本地班级游戏配置只保存在本机。</p>
                 <p class="muted">在线 MySQL：只保存园所／教师、班级关系、同班在线游戏配置和在线共享周。</p>
                 <p class="muted">日计划共享与 AI 在线设置当前不同步；密钥和本机档案不会上传。</p>
+              </el-card>
+              <el-card class="section" shadow="never" data-d1="settings-start-over">
+                <template #header>删除本人所有数据，重新开始</template>
+                <p class="muted">
+                  清除本机的个人档案、班级与学期、日计划、观察、周计划和待办，并解除本机保存的
+                  WebDAV、Nextcloud、AI 与协作连接。清除完成后回到首次设置，需要重新建立档案。
+                </p>
+                <p class="muted">
+                  以下内容不会被删除：已导出的 Word、本机与云端的备份包和备份版本、你在
+                  Nextcloud 上的待办任务、园所共享活动库中已发布的内容（仅移除你的署名关联），
+                  以及其他老师的数据。
+                </p>
+                <p class="muted">
+                  仅使用在线反馈、从未连接协作的档案照常清除；曾连接过在线协作的档案如果当前没有连接，
+                  会先提示重新连接原账号，本机数据在完成前不会删除。
+                </p>
+                <el-alert
+                  v-if="resetError"
+                  type="error"
+                  :closable="false"
+                  class="section"
+                  :title="resetError"
+                  data-d1="settings-start-over-error"
+                />
+                <el-button
+                  type="danger"
+                  data-d1="settings-start-over-button"
+                  :loading="resetBusy"
+                  :disabled="frozen || resetBusy"
+                  @click="startOver"
+                >
+                  删除本人所有数据，重新开始
+                </el-button>
               </el-card>
               <div class="kgm-sheet" data-d1="settings-group-about">
                 <div class="kgm-sheet-header">版本与说明</div>

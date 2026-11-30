@@ -122,6 +122,22 @@ class WeeklyWorkerIsolationTests(unittest.TestCase):
         self.assertIn("weekly_ai_workers.py", completed.stdout)
 
 
+def column_sample(task_type: str, base: str) -> str:
+    """A synthetic column body in the real fixed-count shape.
+
+    A new weekly-column generation must return exactly its fixed item count
+    (3 for key-week-focus / environment / habit, 1 for home cooperation), each
+    numbered on its own real line.  Tests that drive a *successful* generation
+    must use this shape; the production check refuses any other count.
+    """
+    count = ai_task_service.WEEKLY_COLUMN_ITEM_COUNTS[task_type]
+    if count == 1:
+        return base
+    return "\n".join(
+        f"{index}. {base}{index}" for index in range(1, count + 1)
+    )
+
+
 class WeeklyAIServiceFixture(LocalTestCase):
     def setUp(self):
         super().setUp()
@@ -1040,7 +1056,7 @@ class WeeklyAIServiceTests(WeeklyAIServiceFixture):
             ai_task_service.finalize_success(
                 self.session,
                 claim,
-                {"kind": "success", "candidate_text": '{"text":"环境建议"}'},
+                {"kind": "success", "candidate_text": '{"text":"1. 环境建议一\\n2. 环境建议二\\n3. 环境建议三"}'},
                 ai_task_service._now(),
             )
         )

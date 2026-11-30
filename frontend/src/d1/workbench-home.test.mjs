@@ -524,6 +524,10 @@ async function main() {
     const { exposed, mountEl } = await mountPanel(api, { today: '' })
     await waitFor(() => exposed.loading === false, 'clock todo load')
     exposed.setMonth('2026-11')
+    // setMonth only schedules a render; the day cells for the new month do not
+    // exist until Vue flushes. Waiting here keeps the click deterministic instead
+    // of relying on the default month happening to match.
+    await settle()
     click(byD1(mountEl, 'home-day-2026-11-01'))
     await settle()
     exposed.refreshToday(new Date('2026-11-15T23:59:00+08:00'))
@@ -747,7 +751,21 @@ async function main() {
     assert.match(panelSource, /store\.toggle\(/)
     assert.match(panelSource, /store\.state\.pending/)
     assert.doesNotMatch(panelSource, /state\.draft|createTodoStore\s*\(/)
-    assert.doesNotMatch(panelSource, /api\/local\/calendar|api\/daily-plans|open-editor/)
+    // The only permitted plan access is the month-level marker read: exactly one
+    // GET to the plan range endpoint, built from month bounds.  The panel never
+    // writes/creates a plan, never opens the editor and never reads the teaching
+    // calendar.
+    assert.doesNotMatch(panelSource, /api\/local\/calendar|open-editor/)
+    const planReads = panelSource.match(/\/api\/daily-plans/g) || []
+    assert.equal(planReads.length, 1, 'exactly one read-only plan query')
+    assert.match(
+      panelSource,
+      /`\/api\/daily-plans\?from=\$\{bounds\.from\}&to=\$\{bounds\.to\}&limit=200`/,
+    )
+    assert.doesNotMatch(
+      panelSource,
+      /api\.(?:post|put|patch|delete)\s*\(|method:\s*['"](?:POST|PUT|PATCH|DELETE)['"]/i,
+    )
     assert.doesNotMatch(panelSource, /\bfetch\s*\(|XMLHttpRequest|WebSocket/)
     assert.match(panelSource, /data-d1="workbench-home-calendar"/)
     assert.match(panelSource, /data-d1="workbench-home-todos"/)

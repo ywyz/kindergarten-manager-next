@@ -81,6 +81,7 @@ const currentOwner = ref(
   `curriculum:${props.recordId}:${props.profileEpoch ?? 0}:${instanceId}`,
 )
 const form = ref<CurriculumContent>(emptyCurriculumContent())
+const inlineCurriculumField = ref<keyof CurriculumContent | null>(null)
 const baseline = ref<CurriculumContent>(emptyCurriculumContent())
 const document = ref<CurriculumDocument | null>(null)
 const baselineDocument = ref<CurriculumDocument | null>(null)
@@ -1025,6 +1026,61 @@ async function saveInternal(
     return 'failed'
   }
 }
+function editInlineCurriculumField(field: keyof CurriculumContent): void {
+  if (!canEdit.value || props.frozen) return
+  inlineCurriculumField.value = field
+  void nextTick().then(() => {
+    const host = globalThis.document?.querySelector(
+      `[data-d1="curriculum-inline-${field}"]`,
+    ) as HTMLElement | null
+    const input = host?.matches('textarea,input')
+      ? host
+      : host?.querySelector('textarea,input') as HTMLElement | null
+    input?.focus()
+  })
+}
+function setInlineCurriculumValue(field: keyof CurriculumContent, value: string): void {
+  const before = cloneCurriculumContent(form.value)
+  setField(field, value)
+  if (field === 'goals_adjustment' || field === 'preparation_adjustment' || field === 'process_adjustment') {
+    form.value = applyCurriculumRevisedDraft(cloneCurriculumContent(form.value), before, document.value)
+  }
+  scheduleCurriculumAutoSave()
+}
+function finishInlineCurriculumField(): void {
+  if (inlineCurriculumField.value === null) return
+  inlineCurriculumField.value = null
+  scheduleCurriculumAutoSave()
+  if (canMutate.value && isDirty.value && conflicts.value.length === 0) {
+    void saveCurrent(false)
+  }
+}
+
+async function clearCurrentCurriculum(): Promise<void> {
+  if (props.frozen || props.disabled || !loaded.value) return
+  try {
+    await ElMessageBox.confirm(
+      '清空当前这份课程审议的正文并保存为新版本？其它记录、历史版本和已导出文件不会被删除。',
+      '清空当前课程审议',
+      { confirmButtonText: '清空并保存', cancelButtonText: '取消', type: 'warning' },
+    )
+  } catch {
+    return
+  }
+  form.value = emptyCurriculumContent()
+  document.value = null
+  editEpoch.value += 1
+  clearCurriculumAutoTimer()
+  const outcome = await saveCurrent(false)
+  if (outcome === 'saved') {
+    ElMessage.success('已清空当前课程审议并保存为新版本；历史版本和其它记录保留')
+  } else if (outcome === 'unchanged') {
+    ElMessage.info('当前内容已经为空')
+  } else {
+    ElMessage.warning('清空内容已保留在编辑区，但保存未完成；请按页面提示处理')
+  }
+}
+
 function saveCurrent(forceNew = false): Promise<CurriculumSaveOutcome> {
   if (savePromise.value) return savePromise.value
   const generation = lifecycle.value
@@ -1516,6 +1572,45 @@ function onExportStale(): void {
   ElMessage.warning(conflictNotice.value)
 }
 
+let curriculumAutoTimer: ReturnType<typeof setTimeout> | null = null
+function clearCurriculumAutoTimer(): void {
+  if (curriculumAutoTimer !== null) {
+    clearTimeout(curriculumAutoTimer)
+    curriculumAutoTimer = null
+  }
+}
+function curriculumAutoSaveBlocked(): boolean {
+  return !loaded.value
+    || !canEdit.value
+    || pageBusy.value
+    || pendingUnknown.value !== null
+    || conflictNotice.value.length > 0
+    || curriculumModal.value !== null
+    || conflicts.value.length > 0
+    || preview.value !== null
+    || exportOpen.value
+    || props.frozen
+    || props.disabled === true
+}
+function scheduleCurriculumAutoSave(): void {
+  clearCurriculumAutoTimer()
+  if (curriculumAutoSaveBlocked() || !isDirty.value) return
+  curriculumAutoTimer = setTimeout(() => {
+    curriculumAutoTimer = null
+    if (curriculumAutoSaveBlocked() || !isDirty.value) return
+    void saveCurrent(false).then((outcome) => {
+      if (outcome === 'saved' || outcome === 'unchanged') {
+        actionError.value = ''
+      }
+    })
+  }, 2500)
+}
+watch(
+  isDirty,
+  () => scheduleCurriculumAutoSave(),
+  { immediate: false },
+)
+
 watch(
   form,
   () => {
@@ -1525,6 +1620,7 @@ watch(
       previewStale.value = true
       ElMessage.warning('表单已修改，本次预览已失效；请重新保存并预览')
     }
+    scheduleCurriculumAutoSave()
   },
   { deep: true },
 )
@@ -1676,6 +1772,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  clearCurriculumAutoTimer()
   lifecycle.value += 1
   loadSeq.value += 1
   previewSeq.value += 1
@@ -1738,6 +1835,15 @@ defineExpose({
           @click="manualSave"
         >
           保存
+        </el-button>
+        <el-button
+          type="danger"
+          plain
+          :disabled="!canMutate"
+          data-d1="curriculum-clear-content"
+          @click="clearCurrentCurriculum"
+        >
+          清空当前课程审议
         </el-button>
         <el-button
           type="primary"
@@ -1954,6 +2060,7 @@ defineExpose({
         <div class="curriculum-sheet-title">
           {{ form.activity_name || '课程审议' }} · 课程审议
         </div>
+        <p class="muted">正文可直接点击修改，失焦后自动保存；含状态、日期等非文本控件的栏目仍用“编辑”按钮打开。</p>
         <div class="table-scroll">
           <table class="read-table curriculum-preview-table">
             <thead>
@@ -1968,10 +2075,28 @@ defineExpose({
               <tr data-d1="curriculum-lesson-original-row" :ref="(el) => setCurriculumSectionAnchor('lesson_original', el)">
                 <th scope="row">原稿教案</th>
                 <td colspan="2">
+                  <el-input
+                    v-if="inlineCurriculumField === 'lesson_original'"
+                    :model-value="form.lesson_original"
+                    type="textarea"
+                    :rows="8"
+                    :disabled="!canMutate"
+                    data-d1="curriculum-inline-lesson_original"
+                    @input="(value: string) => setInlineCurriculumValue('lesson_original', value)"
+                    @blur="finishInlineCurriculumField"
+                    @keydown.esc.prevent="inlineCurriculumField = null"
+                  />
                   <div
-                    class="read-text read-long"
+                    v-else
+                    class="read-text read-long read-click-edit"
                     data-curriculum-field="lesson_original"
                     data-d1="curriculum-read-lesson-original"
+                    role="button"
+                    tabindex="0"
+                    title="点击直接编辑原稿教案"
+                    @click="editInlineCurriculumField('lesson_original')"
+                    @keydown.enter.prevent="editInlineCurriculumField('lesson_original')"
+                    @keydown.space.prevent="editInlineCurriculumField('lesson_original')"
                   >
                     {{ displayCurriculumText(form.lesson_original) }}
                   </div>
@@ -2046,7 +2171,18 @@ defineExpose({
                 <th scope="row">活动目标</th>
                 <td data-d1="curriculum-goals-original">
                   <span class="read-label">原稿</span>
-                  <div class="read-text">
+                  <el-input
+                    v-if="inlineCurriculumField === 'goals_original'"
+                    :model-value="form.goals_original"
+                    type="textarea"
+                    :rows="curriculumModalFieldRows('goals_original')"
+                    :disabled="!canMutate"
+                    data-d1="curriculum-inline-goals_original"
+                    @input="(value: string) => setInlineCurriculumValue('goals_original', value)"
+                    @blur="finishInlineCurriculumField"
+                    @keydown.esc.prevent="inlineCurriculumField = null"
+                  />
+                  <div v-else class="read-text read-click-edit" role="button" tabindex="0" title="点击直接编辑目标原稿" @click="editInlineCurriculumField('goals_original')" @keydown.enter.prevent="editInlineCurriculumField('goals_original')" @keydown.space.prevent="editInlineCurriculumField('goals_original')">
                     {{ displayCurriculumText(form.goals_original) }}
                   </div>
                 </td>
@@ -2054,7 +2190,18 @@ defineExpose({
                   <span class="read-label">
                     修订状态：{{ curriculumStatusLabel(form.goals_status) }}
                   </span>
-                  <div class="read-text">
+                  <el-input
+                    v-if="inlineCurriculumField === 'goals_adjustment'"
+                    :model-value="form.goals_adjustment"
+                    type="textarea"
+                    :rows="curriculumModalFieldRows('goals_adjustment')"
+                    :disabled="!canMutate"
+                    data-d1="curriculum-inline-goals_adjustment"
+                    @input="(value: string) => setInlineCurriculumValue('goals_adjustment', value)"
+                    @blur="finishInlineCurriculumField"
+                    @keydown.esc.prevent="inlineCurriculumField = null"
+                  />
+                  <div v-else class="read-text read-click-edit" role="button" tabindex="0" title="点击直接编辑目标调整" @click="editInlineCurriculumField('goals_adjustment')" @keydown.enter.prevent="editInlineCurriculumField('goals_adjustment')" @keydown.space.prevent="editInlineCurriculumField('goals_adjustment')">
                     {{ displayCurriculumText(form.goals_adjustment) }}
                   </div>
                   <p
@@ -2080,7 +2227,18 @@ defineExpose({
                 <th scope="row">活动准备</th>
                 <td data-d1="curriculum-preparation-original">
                   <span class="read-label">原稿</span>
-                  <div class="read-text">
+                  <el-input
+                    v-if="inlineCurriculumField === 'preparation_original'"
+                    :model-value="form.preparation_original"
+                    type="textarea"
+                    :rows="curriculumModalFieldRows('preparation_original')"
+                    :disabled="!canMutate"
+                    data-d1="curriculum-inline-preparation_original"
+                    @input="(value: string) => setInlineCurriculumValue('preparation_original', value)"
+                    @blur="finishInlineCurriculumField"
+                    @keydown.esc.prevent="inlineCurriculumField = null"
+                  />
+                  <div v-else class="read-text read-click-edit" role="button" tabindex="0" title="点击直接编辑准备原稿" @click="editInlineCurriculumField('preparation_original')" @keydown.enter.prevent="editInlineCurriculumField('preparation_original')" @keydown.space.prevent="editInlineCurriculumField('preparation_original')">
                     {{ displayCurriculumText(form.preparation_original) }}
                   </div>
                 </td>
@@ -2088,7 +2246,18 @@ defineExpose({
                   <span class="read-label">
                     修订状态：{{ curriculumStatusLabel(form.preparation_status) }}
                   </span>
-                  <div class="read-text">
+                  <el-input
+                    v-if="inlineCurriculumField === 'preparation_adjustment'"
+                    :model-value="form.preparation_adjustment"
+                    type="textarea"
+                    :rows="curriculumModalFieldRows('preparation_adjustment')"
+                    :disabled="!canMutate"
+                    data-d1="curriculum-inline-preparation_adjustment"
+                    @input="(value: string) => setInlineCurriculumValue('preparation_adjustment', value)"
+                    @blur="finishInlineCurriculumField"
+                    @keydown.esc.prevent="inlineCurriculumField = null"
+                  />
+                  <div v-else class="read-text read-click-edit" role="button" tabindex="0" title="点击直接编辑准备调整" @click="editInlineCurriculumField('preparation_adjustment')" @keydown.enter.prevent="editInlineCurriculumField('preparation_adjustment')" @keydown.space.prevent="editInlineCurriculumField('preparation_adjustment')">
                     {{ displayCurriculumText(form.preparation_adjustment) }}
                   </div>
                   <p
@@ -2112,15 +2281,37 @@ defineExpose({
               </tr>
               <tr data-d1="curriculum-process-card" :ref="(el) => setCurriculumSectionAnchor('process', el)">
                 <th scope="row">活动过程</th>
-                <td>
+                <td data-d1="curriculum-process-original">
                   <span class="read-label">原稿</span>
-                  <div class="read-text">
+                  <el-input
+                    v-if="inlineCurriculumField === 'process_original'"
+                    :model-value="form.process_original"
+                    type="textarea"
+                    :rows="curriculumModalFieldRows('process_original')"
+                    :disabled="!canMutate"
+                    data-d1="curriculum-inline-process_original"
+                    @input="(value: string) => setInlineCurriculumValue('process_original', value)"
+                    @blur="finishInlineCurriculumField"
+                    @keydown.esc.prevent="inlineCurriculumField = null"
+                  />
+                  <div v-else class="read-text read-click-edit" role="button" tabindex="0" title="点击直接编辑过程原稿" @click="editInlineCurriculumField('process_original')" @keydown.enter.prevent="editInlineCurriculumField('process_original')" @keydown.space.prevent="editInlineCurriculumField('process_original')">
                     {{ displayCurriculumText(form.process_original) }}
                   </div>
                 </td>
-                <td>
+                <td data-d1="curriculum-process-adjustment">
                   <span class="read-label">调整内容</span>
-                  <div class="read-text">
+                  <el-input
+                    v-if="inlineCurriculumField === 'process_adjustment'"
+                    :model-value="form.process_adjustment"
+                    type="textarea"
+                    :rows="curriculumModalFieldRows('process_adjustment')"
+                    :disabled="!canMutate"
+                    data-d1="curriculum-inline-process_adjustment"
+                    @input="(value: string) => setInlineCurriculumValue('process_adjustment', value)"
+                    @blur="finishInlineCurriculumField"
+                    @keydown.esc.prevent="inlineCurriculumField = null"
+                  />
+                  <div v-else class="read-text read-click-edit" role="button" tabindex="0" title="点击直接编辑过程调整" @click="editInlineCurriculumField('process_adjustment')" @keydown.enter.prevent="editInlineCurriculumField('process_adjustment')" @keydown.space.prevent="editInlineCurriculumField('process_adjustment')">
                     {{ displayCurriculumText(form.process_adjustment) }}
                   </div>
                 </td>
@@ -2139,7 +2330,18 @@ defineExpose({
               <tr data-d1="curriculum-reason-card" :ref="(el) => setCurriculumSectionAnchor('reason', el)">
                 <th scope="row">调整理由</th>
                 <td colspan="2">
-                  <div class="read-text">
+                  <el-input
+                    v-if="inlineCurriculumField === 'reason'"
+                    :model-value="form.reason"
+                    type="textarea"
+                    :rows="curriculumModalFieldRows('reason')"
+                    :disabled="!canMutate"
+                    data-d1="curriculum-inline-reason"
+                    @input="(value: string) => setInlineCurriculumValue('reason', value)"
+                    @blur="finishInlineCurriculumField"
+                    @keydown.esc.prevent="inlineCurriculumField = null"
+                  />
+                  <div v-else class="read-text read-click-edit" role="button" tabindex="0" title="点击直接编辑调整理由" @click="editInlineCurriculumField('reason')" @keydown.enter.prevent="editInlineCurriculumField('reason')" @keydown.space.prevent="editInlineCurriculumField('reason')">
                     {{ displayCurriculumText(form.reason) }}
                   </div>
                 </td>
@@ -2231,7 +2433,18 @@ defineExpose({
               <tr data-d1="curriculum-lesson-revised-row" :ref="(el) => setCurriculumSectionAnchor('lesson_revised', el)">
                 <th scope="row">二次稿</th>
                 <td colspan="2">
-                  <div class="read-text read-long">
+                  <el-input
+                    v-if="inlineCurriculumField === 'lesson_revised'"
+                    :model-value="form.lesson_revised"
+                    type="textarea"
+                    :rows="curriculumModalFieldRows('lesson_revised')"
+                    :disabled="!canMutate"
+                    data-d1="curriculum-inline-lesson_revised"
+                    @input="(value: string) => setInlineCurriculumValue('lesson_revised', value)"
+                    @blur="finishInlineCurriculumField"
+                    @keydown.esc.prevent="inlineCurriculumField = null"
+                  />
+                  <div v-else class="read-text read-long read-click-edit" role="button" tabindex="0" title="点击直接编辑二次稿" @click="editInlineCurriculumField('lesson_revised')" @keydown.enter.prevent="editInlineCurriculumField('lesson_revised')" @keydown.space.prevent="editInlineCurriculumField('lesson_revised')">
                     {{ displayCurriculumText(form.lesson_revised) }}
                   </div>
                 </td>
@@ -2915,6 +3128,9 @@ defineExpose({
   width: 100%;
   overflow-x: auto;
 }
+.read-click-edit { cursor: text; border-radius: 4px; }
+.read-click-edit:hover,
+.read-click-edit:focus-visible { outline: 1px solid var(--kgm-accent); outline-offset: 2px; }
 .read-table {
   width: 100%;
   min-width: 860px;

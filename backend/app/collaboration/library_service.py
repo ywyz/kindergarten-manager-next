@@ -16,6 +16,7 @@ stayed local.
 from __future__ import annotations
 
 import json
+import hashlib
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping
@@ -502,7 +503,13 @@ def _summary_payload(
         "age_band": version.age_band,
         "summary": version.summary,
         "tags": _string_list(version.tags_json, "tags"),
-        "author_teacher_id": str(activity.author_teacher_id),
+        # A detached author (teacher who reset) has no id; the retained label is
+        # the only attribution, so a consumer cannot resolve any teacher from it.
+        "author_teacher_id": (
+            str(activity.author_teacher_id)
+            if activity.author_teacher_id is not None
+            else None
+        ),
         "author_name": author_name,
         "section_codes": list(codes),
         "updated_at": activity.updated_at.isoformat(),
@@ -511,13 +518,25 @@ def _summary_payload(
 
 
 def _author_names(session: Session, teacher_ids: Iterable[UUID]) -> dict[UUID, str]:
-    ids = list(dict.fromkeys(teacher_ids))
+    ids = [item for item in dict.fromkeys(teacher_ids) if item is not None]
     if not ids:
         return {}
     rows = session.execute(
         select(Teacher.id, Teacher.display_name).where(Teacher.id.in_(ids))
     ).all()
     return {row[0]: row[1] for row in rows}
+
+
+def _author_label(activity: LibraryActivity, names: Mapping[UUID, str]) -> str:
+    """Display name for an activity's author, including a detached author.
+
+    A teacher who reset her data has no author id any more; the retained
+    ``author_name_snapshot`` keeps the list/detail readable without pointing at
+    any teacher.
+    """
+    if activity.author_teacher_id is None:
+        return activity.author_name_snapshot or "已重置的教师"
+    return names.get(activity.author_teacher_id, "已重置的教师")
 
 
 def _codes_by_version(
@@ -727,7 +746,7 @@ def list_activities(
             _summary_payload(
                 activity,
                 version,
-                names.get(activity.author_teacher_id, ""),
+                _author_label(activity, names),
                 codes.get((activity.id, version.version_no), []),
                 snippet=snippets.get((activity.id, version.version_no)),
             )
@@ -795,7 +814,7 @@ def get_activity(
     payload = _summary_payload(
         activity,
         version,
-        names.get(activity.author_teacher_id, ""),
+        _author_label(activity, names),
         [section.section_code for section in sections],
     )
     ordered = sorted(
@@ -928,6 +947,179 @@ def publish_activity(
         _insert_version(session, activity, normalized, 1, now)
         session.flush()
     return get_activity(session, principal, activity_id)
+
+
+def share_uid_for(school_id: UUID, teacher_id: UUID, plan_id: str) -> str:
+    """Stable, server-derived auto-share identity for one teacher's plan.
+
+    The client never supplies this value.  It mixes the authenticated principal's
+    school and teacher with the teacher's own local plan id, so two teachers (or
+    two plans) can never address the same activity, and a forged or guessed id in
+    a request body is impossible: the server recomputes it from the principal and
+    the plan id it is given, and looks the row up by that recomputed value.
+    """
+    material = f"daily-plan-share\x00{school_id}\x00{teacher_id}\x00{plan_id}"
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def auto_share_daily_plan(
+    session: Session,
+    principal: TeacherPrincipal,
+    plan_id: object,
+    share_rev: object,
+    data: Mapping[str, Any],
+) -> dict:
+    """Idempotent auto-share of a teacher's own daily plan.
+
+    Contract for the desktop editor:
+
+    * the identity is ``share_uid_for(school, teacher, plan_id)`` — stable across
+      an app restart, a plan switch or a lost response, because it depends only on
+      the authenticated teacher and the plan id, never on a per-request token;
+    * ``share_rev`` is the share revision.  Re-sending the *same* revision, or a
+      newer revision whose shared content is byte-identical, is a no-op that adds
+      neither an activity nor a version and returns the existing one;
+    * a newer revision with different shared content appends exactly one version
+      row and advances the current version;
+    * an *older* revision is answered with the retained current state and never
+      rolls the version order back (a late/duplicate request cannot regress the
+      library);
+    * the author and school always come from the authenticated principal, so a
+      body cannot claim another author, and only the five shared sections' public
+      fields are ever written — local text, reflections, photos and children data
+      never cross this boundary.
+
+    The share is compatible with "reset my data": a reset removes the teacher's
+    *link* to these rows, but the already-published shared activity keeps its own
+    retained author id and a display name captured at publish time, so it stays
+    readable to the school after the teacher resets.
+    """
+    if not isinstance(plan_id, str) or not plan_id.strip():
+        raise invalid_library("plan_id 必须是计划标识")
+    if isinstance(share_rev, bool) or not isinstance(share_rev, int) or share_rev < 1:
+        raise invalid_library("share_rev 必须是正整数")
+    normalized = _normalize_activity(
+        title=data.get("title"),
+        age_band=data.get("age_band"),
+        summary=data.get("summary"),
+        tags=data.get("tags"),
+        teaching_tip=data.get("teaching_tip"),
+        sections=data.get("sections"),
+    )
+    share_uid = share_uid_for(
+        principal.school_id, principal.teacher_id, plan_id
+    )
+    with session.begin():
+        activity = session.scalars(
+            select(LibraryActivity)
+            .where(
+                LibraryActivity.share_uid == share_uid,
+                LibraryActivity.school_id == principal.school_id,
+                LibraryActivity.author_teacher_id == principal.teacher_id,
+            )
+            .with_for_update()
+        ).one_or_none()
+        if activity is None:
+            now = _utcnow()
+            activity = LibraryActivity(
+                id=uuid4(),
+                school_id=principal.school_id,
+                author_teacher_id=principal.teacher_id,
+                status="published",
+                current_version_no=1,
+                created_at=now,
+                updated_at=now,
+                withdrawn_at=None,
+                share_uid=share_uid,
+                share_rev=share_rev,
+            )
+            session.add(activity)
+            session.flush()
+            _insert_version(session, activity, normalized, 1, now)
+            session.flush()
+            activity_id = activity.id
+        elif activity.status != "published":
+            # A withdrawn share is the author's explicit end of that line; an
+            # automatic re-share must not silently republish it.  The caller
+            # gets the retained state and the teacher decides explicitly.
+            activity_id = activity.id
+        else:
+            current = session.get(
+                LibraryActivityVersion, (activity.id, activity.current_version_no)
+            )
+            if (
+                activity.share_rev is not None
+                and share_rev < activity.share_rev
+            ):
+                # A late or duplicate older request never rolls the order back.
+                activity_id = activity.id
+            elif activity.share_rev is not None and share_rev == activity.share_rev:
+                # Same revision: same content is a pure no-op; a genuinely
+                # different body for a revision already recorded is refused
+                # rather than silently rewritten.
+                if current is None or _version_matches(session, current, normalized):
+                    activity_id = activity.id
+                else:
+                    raise version_conflict(activity.current_version_no)
+            elif current is not None and _version_matches(session, current, normalized):
+                # A newer revision carrying identical shared content adds no
+                # version; only the recorded share revision advances.
+                activity.share_rev = share_rev
+                activity_id = activity.id
+            else:
+                new_version_no = activity.current_version_no + 1
+                now = _utcnow()
+                _insert_version(session, activity, normalized, new_version_no, now)
+                activity.current_version_no = new_version_no
+                activity.updated_at = now
+                activity.share_rev = share_rev
+                session.flush()
+                activity_id = activity.id
+    return get_activity(session, principal, activity_id)
+
+
+def _version_matches(
+    session: Session,
+    version: LibraryActivityVersion,
+    normalized: _NormalizedActivity,
+) -> bool:
+    """True when a stored version already equals this normalized share.
+
+    Compares the retained scalar fields and the exact set of stored section rows
+    (code, projected content, schema version), so re-sending identical shared
+    content — under the same or a newer revision — adds nothing.
+    """
+    if (
+        version.title != normalized.title
+        or version.age_band != normalized.age_band
+        or (version.summary or None) != (normalized.summary or None)
+        or (version.teaching_tip or None) != (normalized.teaching_tip or None)
+        or list(version.tags_json or []) != list(normalized.tags)
+    ):
+        return False
+    stored = session.scalars(
+        select(LibraryActivitySection).where(
+            LibraryActivitySection.activity_id == version.activity_id,
+            LibraryActivitySection.version_no == version.version_no,
+        )
+    ).all()
+    stored_map = {
+        row.section_code: (row.content_json, int(row.content_schema_version))
+        for row in stored
+    }
+    wanted_map = {
+        code: (content, int(schema_version))
+        for code, content, schema_version, _search in normalized.sections
+    }
+    return (
+        set(stored_map) == set(wanted_map)
+        and all(
+            _canonical(stored_map[code][0]) == _canonical(wanted_map[code][0])
+            and stored_map[code][1] == wanted_map[code][1]
+            for code in stored_map
+        )
+    )
+
 
 
 def update_activity(

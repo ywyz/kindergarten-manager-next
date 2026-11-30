@@ -26,6 +26,7 @@ def build_d1_app(
     frontend_dir: str | Path | None = None,
     executor: object | None = None,
     prompt_package_client_version: str | None = None,
+    forget_credentials: object | None = None,
 ) -> FastAPI:
     app = create_local_app(
         port=port,
@@ -34,6 +35,12 @@ def build_d1_app(
         executor=executor,
         prompt_package_client_version=prompt_package_client_version,
     )
+    if forget_credentials is not None:
+        # The maintenance host owns the managed credential stores (WebDAV,
+        # Nextcloud, backup schedule password, AI key).  Wiring its own clearing
+        # routine into the app state is what makes the local reset actually
+        # remove them; without it the reset only forgot the database rows.
+        app.state.forget_credentials = forget_credentials
     dist = Path(frontend_dir).resolve() if frontend_dir else d1_paths.frontend_dist()
     index = dist / "d1.html"
     if not dist.is_dir() or not index.is_file():

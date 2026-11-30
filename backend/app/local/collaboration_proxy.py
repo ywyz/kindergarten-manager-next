@@ -62,6 +62,8 @@ _ALLOWED_ENDPOINTS = frozenset(
         ("PUT", "/game-config"),
         ("POST", "/game-config/preview"),
         ("POST", "/game-config/confirm"),
+        # The teacher's own start-over, used only by the local reset flow.
+        ("POST", "/me/start-over"),
     }
 )
 
@@ -431,6 +433,14 @@ def _weekly_path_allowed(method: str, path: str) -> bool:
 
 def _endpoint_allowed(method: str, path: str) -> bool:
     if (method, path) in _ALLOWED_ENDPOINTS:
+        return True
+    # The start-over completion receipt is read with its single-purpose token in
+    # a request header; only the GET of that exact shape is allowed.
+    if method == "GET" and path.startswith("/start-over/"):
+        try:
+            UUID(path[len("/start-over/"):])
+        except (ValueError, TypeError):
+            return False
         return True
     if _weekly_path_allowed(method, path):
         return True
@@ -814,6 +824,80 @@ class CollaborationProxy(LibraryProxyMixin):
             self._teacher = None
         return self.status()
 
+    def start_over(self, request_id: str, verify_token: str) -> dict:
+        """End this teacher's online session and release her service-side links.
+
+        Calls the authenticated ``/me/start-over`` route, which revokes every
+        token, removes her private membership/config/receipts, detaches authorship
+        and clears the share key while keeping shared bodies and other teachers'
+        rows.
+
+        The reset revokes this very session, so a lost response leaves the next
+        call answering 401 — which proves nothing.  ``verify_token`` is a
+        single-purpose secret the caller already persisted locally and sent in a
+        request header (never the URL); on failure the completion receipt is read
+        back with it, so a committed reset can still be proven and the local reset
+        can finish.
+        """
+        generation, token = self._require_session()
+        private_headers = {
+            "X-KGM-Start-Over-Request": request_id,
+            "X-KGM-Start-Over-Verify": verify_token,
+        }
+        try:
+            payload = self._send(
+                generation,
+                token,
+                "POST",
+                "/me/start-over",
+                {},
+                extra_headers=private_headers,
+            )
+        except Exception:  # noqa: BLE001 - the response may be lost
+            proven = self.read_start_over_receipt(request_id, verify_token)
+            if proven is None:
+                raise
+            payload = proven
+        with self._lock:
+            if generation == self._generation:
+                self._generation += 1
+                self._token = None
+                self._teacher = None
+        return dict(payload or {})
+
+    @staticmethod
+    def read_start_over_receipt(request_id: str, verify_token: str) -> dict | None:
+        """Read the completion receipt with the single-purpose token.
+
+        This route needs no teacher session (the reset revoked it), so it works
+        after a restart too.  The token travels in a header, never the URL.  A
+        wrong token, unknown request or another teacher's receipt answers 404,
+        which this returns as None.
+        """
+        # Resolve the origin exactly as the live proxy does (packaged release
+        # origin first, then the environment), so the proof works in a signed
+        # package too — not only where the env var happens to be set.
+        _packaged, origin, _code, _message = _packaged_collaboration_origin()
+        if origin is None:
+            env_origin, _c, _m = _normalize_origin(
+                os.environ.get("APP_COLLABORATION_API_ORIGIN")
+            )
+            if env_origin is None:
+                return None
+            origin = env_origin
+        try:
+            body = CollaborationProxy(origin)._send(
+                0,
+                None,
+                "GET",
+                f"/start-over/{request_id}",
+                None,
+                extra_headers={"X-KGM-Start-Over-Verify": verify_token},
+            )
+        except Exception:  # noqa: BLE001 - no proof available
+            return None
+        return dict(body) if isinstance(body, dict) else None
+
     def classes(self) -> list[ClassOut]:
         generation, token = self._require_session()
         payload = self._send(generation, token, "GET", "/classes", None)
@@ -1104,6 +1188,8 @@ class CollaborationProxy(LibraryProxyMixin):
         method: str,
         path: str,
         payload: dict[str, Any] | None,
+        *,
+        extra_headers: dict[str, str] | None = None,
     ) -> Any:
         self._require_configured()
         assert self._origin is not None
@@ -1127,6 +1213,10 @@ class CollaborationProxy(LibraryProxyMixin):
             "Accept-Encoding": "identity",
             "User-Agent": "KGM-Desktop-Collaboration/1",
         }
+        if extra_headers:
+            # Private per-request values travel in headers so they never reach a
+            # request line or an access log.
+            headers.update(extra_headers)
         if token is not None:
             headers["Authorization"] = f"Bearer {token}"
         if body is not None:
@@ -1381,14 +1471,56 @@ def collaboration_status(
 
 @collaboration_router.post("/connect", response_model=StatusOut)
 def collaboration_connect(
+    request: Request,
     data: ConnectIn,
     proxy: CollaborationProxy = Depends(_proxy),
 ) -> StatusOut:
-    return proxy.connect(
+    status = proxy.connect(
         data.credential,
         data.expected_teacher_id,
         data.expected_school_id,
     )
+    _remember_link(request, status)
+    return status
+
+
+def _remember_link(request: Request, status: StatusOut) -> None:
+    """Record the non-secret link hint after a successful connect/redeem.
+
+    Only the local profile and the service-side school/teacher ids are stored;
+    the bearer stays memory-only.  This is what lets a later reset recognise that
+    this archive once used collaboration (and therefore must reconnect rather
+    than silently leave server-side data behind).  Best effort: a failure here
+    never breaks the connection itself.
+    """
+    try:
+        from app.local import collaboration_hint
+
+        runtime = getattr(request.app.state, "runtime", None)
+        teacher = status.teacher
+        if runtime is None or teacher is None:
+            return
+        profile_id = None
+        session = runtime.session()
+        try:
+            from sqlalchemy import select as _select
+
+            from app.local.models import LocalProfile
+
+            row = session.scalars(_select(LocalProfile).limit(1)).first()
+            profile_id = str(row.id) if row is not None else None
+        finally:
+            session.close()
+        if not profile_id:
+            return
+        collaboration_hint.record_hint(
+            runtime.db_path,
+            profile_id=profile_id,
+            school_id=str(teacher.school_id),
+            teacher_id=str(teacher.teacher_id),
+        )
+    except Exception:  # noqa: BLE001 - hint is an aid, never a gate
+        pass
 
 
 @collaboration_router.post("/disconnect", response_model=StatusOut)
@@ -1400,10 +1532,22 @@ def collaboration_disconnect(
 
 @collaboration_router.post("/redeem", response_model=RedeemResultOut)
 def collaboration_redeem(
+    request: Request,
     data: RedeemIn,
     proxy: CollaborationProxy = Depends(_proxy),
 ) -> RedeemResultOut:
-    return proxy.redeem(data.code)
+    result = proxy.redeem(data.code)
+    if result.connected and result.teacher is not None:
+        _remember_link(
+            request,
+            StatusOut(
+                configured=True,
+                connected=True,
+                teacher=result.teacher,
+                message=None,
+            ),
+        )
+    return result
 
 
 @collaboration_router.get("/classes", response_model=list[ClassOut])

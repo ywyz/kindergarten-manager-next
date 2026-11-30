@@ -20,6 +20,20 @@ from pydantic import (
 )
 
 
+class LocalResetSelfIn(BaseModel):
+    """Explicit "delete my own data and start over" request.
+
+    ``confirm`` must be exactly true: a missing or false value is refused, so a
+    stray or replayed request can never wipe a teacher's data by accident.  The
+    request id makes the operation safely retryable.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    request_id: str
+    confirm: bool = False
+
+
 class LocalInitializeIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

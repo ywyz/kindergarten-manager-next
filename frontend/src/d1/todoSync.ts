@@ -335,6 +335,29 @@ export function workbenchSyncLabel(): string {
   const setting = workbenchSyncStatus.value?.setting
   if (!setting || !setting.enabled) return ''
   const name = setting.list_name || '所选清单'
-  const at = setting.last_sync_at ? `，上次同步 ${setting.last_sync_at}` : ''
+  const at = setting.last_sync_at
+    ? `，上次同步 ${formatLocalSyncTime(setting.last_sync_at)}`
+    : ''
   return `已与 Nextcloud「${name}」双向同步（新增、编辑和完成）${at}`
+}
+
+/**
+ * Render the host's sync timestamp in this machine's local time.
+ *
+ * The backend stores naive UTC and (since the fix) emits an explicit UTC offset
+ * ("...+00:00"), while an older stored value may have no offset at all.  A bare
+ * "YYYY-MM-DD HH:MM:SS" would be read by the browser as *local* time and show the
+ * wrong clock, so an unqualified value is treated as UTC here too.  An
+ * unparseable value is shown verbatim rather than as "Invalid Date".
+ */
+export function formatLocalSyncTime(value: string): string {
+  const hasZone = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(value.trim())
+  const iso = value.includes('T') ? value : value.replace(' ', 'T')
+  const parsed = new Date(hasZone ? iso : `${iso}Z`)
+  if (Number.isNaN(parsed.getTime())) return value
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return (
+    `${parsed.getFullYear()}-${pad(parsed.getMonth() + 1)}-${pad(parsed.getDate())} ` +
+    `${pad(parsed.getHours())}:${pad(parsed.getMinutes())}`
+  )
 }

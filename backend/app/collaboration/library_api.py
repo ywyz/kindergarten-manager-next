@@ -23,6 +23,7 @@ from .admin_service import AdminPrincipal
 from .api import get_principal, get_session
 from .library_schemas import (
     MAX_LIMIT,
+    AutoShareIn,
     LibraryActivityDetailOut,
     LibraryActivityIn,
     LibraryActivityListOut,
@@ -30,6 +31,7 @@ from .library_schemas import (
     WithdrawOut,
 )
 from .library_service import (
+    auto_share_daily_plan,
     get_activity,
     list_activities,
     publish_activity,
@@ -124,6 +126,34 @@ def withdraw_library_activity(
     _no_store(response)
     return WithdrawOut.model_validate(
         withdraw_activity(session, principal, activity_id)
+    )
+
+
+@router.post(_BASE + "/auto-share", response_model=LibraryActivityDetailOut)
+def auto_share_library_activity(
+    data: AutoShareIn,
+    response: Response,
+    session: Session = Depends(get_session),
+    principal: TeacherPrincipal = Depends(get_principal),
+) -> LibraryActivityDetailOut:
+    """Idempotent auto-share of the teacher's own daily plan (see service).
+
+    Same teacher + same plan is one stable activity: a repeated revision, or a
+    newer revision with identical shared content, returns the existing activity
+    without adding a version; an older revision never rolls the order back; a
+    real content change appends exactly one version.  The author and school come
+    from the authenticated principal only.
+    """
+    _no_store(response)
+    payload = data.model_dump()
+    return LibraryActivityDetailOut.model_validate(
+        auto_share_daily_plan(
+            session,
+            principal,
+            payload["plan_id"],
+            payload["share_rev"],
+            payload,
+        )
     )
 
 

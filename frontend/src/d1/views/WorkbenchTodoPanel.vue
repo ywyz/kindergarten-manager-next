@@ -5,7 +5,7 @@
  * component so a quick workbench switch cannot discard a draft or an
  * explicitly initiated unknown write.
  */
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   todoStore,
@@ -107,6 +107,9 @@ async function quickCreate(): Promise<void> {
   } finally {
     quickBusy.value = false
   }
+  // A local write may trigger the background Nextcloud sync; poll the status a
+  // few times so the new local-time stamp appears here without reopening.
+  void refreshSyncStatusSoon()
 }
 const viewLocked = computed(() =>
   state.saving
@@ -168,17 +171,78 @@ watch(
     if (profileId) void activeStore.load()
   },
 )
+/**
+ * Ctrl/Cmd+S from the app shell (`kgm-request-save`).
+ *
+ * The shell dispatches one global event; each editor handles it.  This panel
+ * saves whatever *this* panel owns: an open editor dialog saves its own draft,
+ * otherwise a typed quick-create title is created through the existing guarded
+ * flow (never a second request while one is pending).  Nothing else on the page
+ * is touched, and no Nextcloud task is altered directly — the normal sync
+ * linkage still runs.
+ */
+async function onRequestSave(): Promise<void> {
+  if (writeDisabled.value) return
+  if (editorOpen.value) {
+    confirmEditor()
+    return
+  }
+  if (quickTitle.value.trim() && !quickDisabled.value) {
+    await quickCreate()
+    state.quickTitle = ''
+  }
+  // The background Nextcloud sync may already have run and recorded its time;
+  // reload the status so the page shows the new local-time stamp immediately.
+  await loadSyncStatus()
+}
 onMounted(() => {
   activeStore.setProfile(props.profileId)
   if (props.profileId) void activeStore.load()
   void loadSyncStatus()
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('kgm-request-save', onRequestSave as EventListener)
+  }
 })
+onBeforeUnmount(() => {
+  alive = false
+  if (syncPollTimer !== null) {
+    clearTimeout(syncPollTimer)
+    syncPollTimer = null
+  }
+  if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+    window.removeEventListener('kgm-request-save', onRequestSave as EventListener)
+  }
+})
+
+let syncPollTimer: ReturnType<typeof setTimeout> | null = null
+let alive = true
 
 async function loadSyncStatus(): Promise<void> {
   await syncStore.loadStatus()
   if (syncState.status) {
     rememberWorkbenchSyncStatus(syncState.status)
   }
+}
+
+/**
+ * Poll the sync status a few times after a local write.
+ *
+ * The backend schedules its two-way sync in a background worker, so the new
+ * "last synced" timestamp appears shortly *after* the save resolves.  A short
+ * bounded poll lets the panel show it immediately instead of requiring a reopen.
+ * It only reads status; it never triggers a sync and stops on unmount.
+ */
+function refreshSyncStatusSoon(attempts = 4): void {
+  if (attempts <= 0) return
+  if (syncPollTimer !== null) clearTimeout(syncPollTimer)
+  syncPollTimer = setTimeout(() => {
+    syncPollTimer = null
+    if (!alive) return
+    void (async () => {
+      await loadSyncStatus()
+      refreshSyncStatusSoon(attempts - 1)
+    })()
+  }, 800)
 }
 
 async function syncNow(): Promise<void> {
@@ -311,10 +375,37 @@ function confirmEditor(): void {
   state.draftTitle = editorTitle.value
   state.draftDueDate = editorDue.value
   cancelEditor()
+  // Fill-back alone never reaches the database: run the one guarded save so the
+  // editor's content is actually persisted (creation or update) with the usual
+  // duplicate protection.
+  void activeStore.save()
 }
 
 function beginEdit(item: LocalTodo): void {
   openEditEditor(item)
+}
+
+/**
+ * Clear this one editor draft after an explicit confirmation.
+ *
+ * Scoped to the dialog the teacher currently has open: it never touches the
+ * quick-create input, other todos, the archive list or the external Nextcloud
+ * list.  Cancelling keeps the draft exactly as typed.
+ */
+async function clearEditorDraft(): Promise<void> {
+  if (writeDisabled.value) return
+  try {
+    await ElMessageBox.confirm(
+      '清空当前这份待办编辑内容？其他待办和在线清单不受影响。',
+      '清空本次编辑',
+      { confirmButtonText: '清空', cancelButtonText: '取消', type: 'warning' },
+    )
+  } catch {
+    return
+  }
+  editorTitle.value = ''
+  editorDue.value = ''
+  editorError.value = ''
 }
 
 defineExpose({
@@ -323,6 +414,7 @@ defineExpose({
   openEditEditor,
   confirmEditor,
   cancelEditor,
+  clearEditorDraft,
 })
 </script>
 
@@ -654,6 +746,13 @@ defineExpose({
         data-d1="todo-editor-error"
       />
       <template #footer>
+        <el-button
+          data-d1="todo-editor-clear"
+          :disabled="writeDisabled || (!editorTitle && !editorDue)"
+          @click="clearEditorDraft"
+        >
+          清空本次内容
+        </el-button>
         <el-button data-d1="todo-editor-cancel" @click="cancelEditor">取消</el-button>
         <el-button
           type="primary"

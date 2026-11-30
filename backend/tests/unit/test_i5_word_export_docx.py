@@ -1081,6 +1081,59 @@ class WeeklyDocxTests(unittest.TestCase):
         for residue in ("SYNTHETIC-TEACHER-RESIDUE-A", "SYNTHETIC-TEACHER-RESIDUE-B", "老狼老狼几点了", "我是班级小主人", "国庆放假"):
             self.assertNotIn(residue, _text(root), residue)
 
+    def test_w6_weekly_short_column_rows_never_split_across_pages(self):
+        """A short weekly column keeps its label and content on one page.
+
+        Real two-page output was splitting the last row so 生活习惯培养's label
+        cell landed on the next page without its content.  Every short column row
+        must carry ``cantSplit`` so the label can never be cut away from its body.
+        """
+        data = docx.generate_weekly_export_docx([_weekly_view()])
+        _, root = _open(data)
+        table = _tables(root)[0]
+        rows = table.findall(f".//{docx._w('tr')}")
+        column_rows = rows[5:9]
+        self.assertEqual(len(column_rows), 4)
+        for index, row in enumerate(column_rows):
+            tr_pr = row.find(docx._w("trPr"))
+            self.assertIsNotNone(tr_pr, f"row {index} has no trPr")
+            self.assertIsNotNone(
+                tr_pr.find(docx._w("cantSplit")),
+                f"weekly column row {index} would split across a page",
+            )
+        # The label text stays in the same row as its content.
+        text = _text(table)
+        for label in ("生活习惯", "家园共育"):
+            self.assertIn(label, text)
+
+    def test_w6_materials_are_packed_compactly_without_losing_items(self):
+        """Many materials share lines instead of one item per line.
+
+        One line per item is what pushed a real week's materials onto a second
+        page.  Consecutive items now share a line up to a comfortable width, and
+        every original item is still present verbatim (no truncation, no rewrite).
+        """
+        items = [
+            "红色卡纸", "绿色卡纸", "安全剪刀", "固体胶", "树叶", "水彩笔",
+            "调色盘", "抹布", "围裙", "小篮子",
+        ]
+        materials = "\n".join(items)
+        lines = docx._compact_material_lines(materials)
+        self.assertLess(len(lines), len(items), lines)
+        joined = "、".join(lines)
+        for item in items:
+            self.assertIn(item, joined, item)
+        # Nothing but the separator was added.
+        self.assertEqual(
+            "".join(lines).replace("、", ""), "".join(items)
+        )
+
+    def test_w6_single_material_line_is_unchanged(self):
+        self.assertEqual(
+            docx._compact_material_lines("纸杯、托盘"), ["纸杯、托盘"]
+        )
+        self.assertEqual(docx._compact_material_lines(""), [])
+
     def test_w6_header_includes_grade_and_class(self):
         data = docx.generate_weekly_export_docx(
             [_weekly_view(grade="大班", class_name="向日葵班")]

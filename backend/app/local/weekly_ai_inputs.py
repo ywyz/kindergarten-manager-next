@@ -1346,6 +1346,8 @@ def _materials_payload(
     handles: Mapping[str, str],
     config: Mapping[str, Any],
     config_handles: Mapping[int, str],
+    *,
+    include_week_days: bool = True,
 ) -> dict:
     ref_to_handle = {
         (location["kind"], location["name"], location["occurrence"]): config_handles[index]
@@ -1357,14 +1359,27 @@ def _materials_payload(
         "task_type": "weekly_materials_generate",
         "grade": raw["header"]["grade"],
         "weekly_context": _weekly_context(raw),
+        # The week's own teaching activities, projected to *public* text only:
+        # each teaching day's morning-talk topic, collective-activity theme and
+        # objectives plus the teacher's own weekly-draft entries.  This is the
+        # same public projection the focus task uses — it carries no local
+        # dependency ids, no content hash, no child data, no reflection and no raw
+        # lesson plan, so it is safe for the provider payload while the frozen
+        # dependency manifest stays internal.
+        "week_days": _material_week_days(raw, content) if include_week_days else None,
         "selection": _material_selected_payload(
             selected_basis, handles, ref_to_handle
         ),
         "config": _config_payload(config, config_handles),
     }
+    if "week_days" in payload and payload["week_days"] is None:
+        # An older materials schema had no week-activity key at all.
+        payload.pop("week_days")
     if selected_basis.get("focus_area") is None:
         # Payload-only suggestion context; the frozen basis/provenance schema
-        # is unchanged and still has no focus entry in this mode.
+        # is unchanged and still has no focus entry in this mode.  The theme row
+        # may be empty; the caller must still be able to answer from the week's
+        # activities, and this context never adds a fixed item count.
         payload["suggestion_context"] = {
             "mode": "suggested",
             "reason": "no_focus_area",
@@ -1376,7 +1391,49 @@ def _materials_payload(
                 for item in (selected_basis.get("outdoor_game_slots") or {}).values()
             ),
         }
+        if include_week_days:
+            payload["suggestion_context"]["has_week_activities"] = bool(
+                payload.get("week_days")
+            )
     return payload
+
+
+def _material_week_days(
+    raw: Mapping[str, Any], content: Mapping[str, Any]
+) -> list[dict]:
+    """Public per-day activity text for the materials task.
+
+    Only the fields the *frozen draft itself* retains are projected: the day,
+    its morning-talk topic, the collective activity theme and the teacher's own
+    weekly-draft overrides.  The saved draft does not keep the collective
+    objectives/process text, so those are deliberately not invented here — that
+    omission is exactly what kept this projection stable across a rebuild (an
+    earlier version emitted objectives from the live source and a rebuild had to
+    drop them, so the stored payload no longer matched its projection).
+    No local dependency id, content hash, child data, reflection or raw lesson
+    plan crosses this boundary.
+    """
+    days: list[dict] = []
+    for raw_day in raw["days"]:
+        if raw_day["day_state"] != "teaching":
+            continue
+        source = raw_day["source"]
+        entered = _teacher_entered(content, raw_day["date"])
+        if source is None and not any(entered.values()):
+            continue
+        days.append(
+            {
+                "date": raw_day["date"],
+                "morning_talk_topic": (
+                    source.get("morning_talk_topic") if source else None
+                ),
+                "group_activity_theme": (
+                    source.get("group_activity_theme") if source else None
+                ),
+                "teacher_entered": entered,
+            }
+        )
+    return days
 
 
 def _habit_basis_morning_groups(groups: Sequence[Mapping[str, Any]]) -> list[dict]:
@@ -1507,6 +1564,8 @@ def _dependency_view(
     content: Mapping[str, Any],
     selected: Mapping[str, Any] | None,
     server_manifest: Mapping[str, Any],
+    *,
+    include_material_days: bool = True,
 ) -> dict:
     grade = raw["header"]["grade"]
     view: dict[str, Any] = {
@@ -1546,6 +1605,17 @@ def _dependency_view(
     elif task_type == "weekly_materials_generate":
         view["selected"] = copy.deepcopy(dict(selected or {}))
         view["config"] = _task_config(raw, content, selected, task_type)
+        # A changed weekly activity must stale an earlier materials candidate, so
+        # the dependency records the week's own activity text.  It uses the
+        # daily-basis shape (the only validated form here) built from the frozen
+        # draft, so it rebuilds exactly on a reopen and never depends on the live
+        # daily plan.  An older snapshot predating this key is rebuilt with an
+        # empty list so its stored dependency still matches exactly.
+        view["daily_sources"] = (
+            _daily_sources(raw, content, mode="focus")
+            if include_material_days
+            else []
+        )
     else:
         _fail("不支持的周任务类型", "task_type")
     return view
@@ -2380,8 +2450,18 @@ def _stored_raw_like(
                     "content_hash": source["content_hash"],
                     "morning_talk_topic": source.get("morning_talk_topic"),
                     "group_activity_theme": source.get("group_activity_theme"),
-                    "group_activity_objectives": None,
-                    "group_activity_process": None,
+                    # Keep the frozen values verbatim.  Blanking these to None
+                    # for a task whose dependency has no daily basis (materials)
+                    # changed the rebuilt payload from the stored one, so an
+                    # already-generated candidate or a restored snapshot was
+                    # refused as "projection mismatch".  The frozen row is the
+                    # authority for its own text fields.
+                    "group_activity_objectives": source.get(
+                        "group_activity_objectives"
+                    ),
+                    "group_activity_process": source.get(
+                        "group_activity_process"
+                    ),
                 }
                 if source
                 else None
@@ -2592,20 +2672,61 @@ def _stored_payload_compare(
     if _size(actual) > MAX_PAYLOAD_BYTES:
         _stored_fail("存储输入 payload 超限", "payload")
     expected_copy = copy.deepcopy(dict(expected))
-    if "weekly_context" not in actual:
-        # Backward compatibility: inputs persisted before the program-owned
-        # week context was introduced have no weekly_context key.  They must
-        # still validate against the exact legacy payload, and the stored
-        # shape is returned unchanged so receipt/candidate chain comparisons
-        # remain identical.  A present context is always checked exactly.
-        legacy_expected = copy.deepcopy(expected_copy)
-        legacy_expected.pop("weekly_context", None)
-        if _canonical(actual) != _canonical(legacy_expected):
-            _stored_fail("存储输入 payload 与投影不一致", "payload")
-        return copy.deepcopy(actual)
-    if _canonical(actual) != _canonical(expected_copy):
-        _stored_fail("存储输入 payload 与投影不一致", "payload")
-    return expected_copy
+    # Backward compatibility for *materials* snapshots only.  Before the week's
+    # own activity text was added, a materials payload carried neither
+    # ``week_days`` nor the nested ``suggestion_context.has_week_activities``
+    # flag; both were introduced together.  An already-paid snapshot must still
+    # validate against that exact older shape so it stays readable and adoptable
+    # without a re-generation.  No other task is relaxed: every other task's
+    # payload is still compared byte-for-byte against the current projection.
+    legacy_materials = task_type == "weekly_materials_generate"
+
+    def _accepted_shapes(value: dict) -> list[dict]:
+        """Every exact payload shape this task may have been stored under.
+
+        The pre-existing contract (unchanged for *every* weekly task) accepts a
+        snapshot persisted before the program-owned week context was introduced,
+        i.e. the current shape minus ``weekly_context``.  Only the materials task
+        additionally accepts the older shape without the new ``week_days`` and
+        ``suggestion_context.has_week_activities`` keys; no other task is relaxed.
+        """
+        current = copy.deepcopy(value)
+        without_context = copy.deepcopy(current)
+        without_context.pop("weekly_context", None)
+        if not legacy_materials:
+            return [current, without_context]
+        # Materials-only older shapes.  ``week_days`` and the nested
+        # ``suggestion_context.has_week_activities`` flag were introduced
+        # together; a snapshot may lack ``week_days`` while still carrying the
+        # week context, or lack the nested flag, or both.  Each candidate below
+        # is one exact shape built from the current projection; nothing else is
+        # altered and no other task is relaxed.
+        shapes: list[dict] = [current, without_context]
+        with_context_no_days = copy.deepcopy(current)
+        with_context_no_days.pop("week_days", None)
+        shapes.append(with_context_no_days)
+        with_context_no_days_no_flag = copy.deepcopy(with_context_no_days)
+        context = with_context_no_days_no_flag.get("suggestion_context")
+        if isinstance(context, dict):
+            context.pop("has_week_activities", None)
+            shapes.append(with_context_no_days_no_flag)
+        no_context_no_days = copy.deepcopy(without_context)
+        no_context_no_days.pop("week_days", None)
+        shapes.append(no_context_no_days)
+        no_flag_only = copy.deepcopy(current)
+        no_flag_context = no_flag_only.get("suggestion_context")
+        if isinstance(no_flag_context, dict):
+            no_flag_context.pop("has_week_activities", None)
+            shapes.append(no_flag_only)
+        return shapes
+
+    for shape in _accepted_shapes(expected_copy):
+        if _canonical(actual) == _canonical(shape):
+            # Return what was stored, so receipt and candidate chain comparisons
+            # stay identical to the snapshot the teacher already paid for.
+            return copy.deepcopy(actual)
+    _stored_fail("存储输入 payload 与投影不一致", "payload")
+    raise AssertionError("unreachable")
 
 
 def _validate_stored_weekly_input_impl(
@@ -2665,12 +2786,25 @@ def _validate_stored_weekly_input_impl(
     basis_input = {
         key: business[key] for key in weekly_plan_content.BASIS_KEYS
     }
-    try:
-        normalized_basis = weekly_plan_content._normalize_basis(
-            basis_input, "dependencies", expected_target=target, grade=grade
+    # Identify a pre-week-activity materials snapshot by its *published shape*,
+    # not by whether normalization happens to raise: an old basis with an empty
+    # day list is perfectly valid, so a try/except would never see it.  The old
+    # shape is exact: materials, no ``week_days`` payload key, no nested
+    # ``has_week_activities`` flag, and an empty ``daily_sources`` dependency.
+    stored_payload = dict(payload) if isinstance(payload, Mapping) else {}
+    stored_context = stored_payload.get("suggestion_context")
+    legacy_materials_basis = (
+        task_type == "weekly_materials_generate"
+        and "week_days" not in stored_payload
+        and (
+            not isinstance(stored_context, Mapping)
+            or "has_week_activities" not in stored_context
         )
-    except weekly_plan_content.WeeklyContentError:
-        _stored_fail("存储输入 basis 不合法", "dependencies")
+        and basis_input.get("daily_sources") == []
+    )
+    normalized_basis = weekly_plan_content._normalize_basis(
+        basis_input, "dependencies", expected_target=target, grade=grade
+    )
     if _canonical(normalized_basis) != _canonical(basis_input):
         _stored_fail("存储输入 basis 被静默规范化", "dependencies")
     business = {**business, **normalized_basis}
@@ -2744,6 +2878,32 @@ def _validate_stored_weekly_input_impl(
         )
         expected_dependencies = _dependency_view(
             task_type, target, raw_like, frozen, selected, manifest
+        )
+    if legacy_materials_basis:
+        # An old materials snapshot predates the week-activity basis.  Its whole
+        # dependency and payload are rebuilt exactly as that *older schema* would
+        # have produced them (no week days at all), and the stored value must
+        # match that older projection byte-for-byte.  Nothing is copied from the
+        # stored payload to weaken the check.
+        selected_map, config_handles = _stored_selected_handles(manifest, business)
+        config = raw_like["game_config"]
+        expected_payload = _materials_payload(
+            raw_like,
+            frozen,
+            selected,
+            selected_map,
+            config,
+            config_handles,
+            include_week_days=False,
+        )
+        expected_dependencies = _dependency_view(
+            task_type,
+            target,
+            raw_like,
+            frozen,
+            selected,
+            manifest,
+            include_material_days=False,
         )
     expected_dependencies["_server_manifest"] = copy.deepcopy(manifest)
     if "_batch_snapshot_hash" in deps:

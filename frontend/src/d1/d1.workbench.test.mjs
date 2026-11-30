@@ -648,6 +648,51 @@ function assertMonthGrid(section, month) {
   ok('calendar CSS keeps seven fixed columns with horizontal scrolling and a narrow-window breakpoint')
 }
 
+// The daily calendar exposes visible previous / next / today month controls.
+{
+  assert.match(source, /data-d1="month-previous"[^>]*@click="previousMonth"/)
+  assert.match(source, /data-d1="month-next"[^>]*@click="nextMonth"/)
+  assert.match(source, /data-d1="month-today"[^>]*@click="returnToToday"/)
+  assert.match(source, /上一月/)
+  assert.match(source, /下一月/)
+  ok('daily calendar renders visible previous / next / today month controls')
+}
+
+// Stepping the month keeps the term, crosses year boundaries, and reloads.
+{
+  const loaded = []
+  const apiGet = async (url) => {
+    const target = String(url)
+    if (target.startsWith('/api/local/calendar')) {
+      const from = new URL(target, 'http://test').searchParams.get('from') ?? ''
+      loaded.push(from.slice(0, 7))
+      return { from_date: '', to_date: '', items: monthDates(from.slice(0, 7)).map((date) => calendarItem(date)) }
+    }
+    if (target.startsWith('/api/daily-plans')) return { items: [], next_cursor: null }
+    if (target.startsWith('/api/local/terms/t1/daily-plans')) return { items: [], next_cursor: null }
+    throw new Error(`unexpected apiGet ${target}`)
+  }
+  const { state } = createWorkbench({ context: termsContext(), apiGet })
+  state.selectTerm('t1')
+  await settle()
+  assert.equal(state.month.value, '2026-09')
+  assert.equal(state.termFilter.value, 't1', 'stepping keeps the selected term')
+  state.previousMonth()
+  await settle()
+  assert.equal(state.month.value, '2026-08')
+  state.nextMonth()
+  state.nextMonth()
+  await settle()
+  assert.equal(state.month.value, '2026-10')
+  state.month.value = '2026-12'
+  await settle()
+  state.nextMonth()
+  await settle()
+  assert.equal(state.month.value, '2027-01', 'December steps into the next year')
+  assert.ok(loaded.includes('2026-09') && loaded.includes('2026-08'))
+  ok('previous/next month step the grid, keep the term and cross the year boundary')
+}
+
 // Workbench home/todos/daily panes come from the top-level entry, not a second nav.
 {
   let calendarCalls = 0

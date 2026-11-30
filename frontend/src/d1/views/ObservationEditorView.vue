@@ -17,7 +17,7 @@ import {
   onMounted,
   ref,
 } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   apiDelete,
   apiGet,
@@ -288,6 +288,13 @@ const retainPending = ref(false)
 const latestVersionHash = ref<string | null>(null)
 const termNotice = ref('')
 const autoTimer = ref<ReturnType<typeof setTimeout> | null>(null)
+type InlineObservationField =
+  | 'goal'
+  | 'process'
+  | 'environment'
+  | 'support'
+  | `eval.${EvaluationKey}`
+const inlineBodyField = ref<InlineObservationField | null>(null)
 const autoSaveDeferred = ref(false)
 let inFlight: Promise<SaveResult> | null = null
 let inFlightReason: SaveReason | null = null
@@ -605,6 +612,37 @@ function openObservationSection(key: ObservationSectionKey, event?: MouseEvent):
     return
   }
   openSectionEditor(key, event)
+}
+
+function inlineObservationMarker(field: InlineObservationField): string {
+  if (field === 'goal') return 'obs-goal-inline'
+  if (field === 'process') return 'obs-process-inline'
+  if (field === 'environment') return 'obs-environment-inline'
+  if (field === 'support') return 'obs-support-inline'
+  return `obs-eval-inline-${field.slice('eval.'.length)}`
+}
+function editInlineBody(field: InlineObservationField): void {
+  if (props.frozen || editDisabled.value || sectionDialogOpen.value) return
+  inlineBodyField.value = field
+  void nextTick().then(() => {
+    const host = document.querySelector(
+      `[data-d1="${inlineObservationMarker(field)}"]`,
+    ) as HTMLElement | null
+    const input = host?.matches('input,textarea')
+      ? host
+      : host?.querySelector('input,textarea') as HTMLElement | null
+    input?.focus()
+  })
+}
+function finishInlineBody(): void {
+  if (!inlineBodyField.value) return
+  inlineBodyField.value = null
+  onUserInput()
+  if (!autoSaveBlocked() && needsSave.value) void saveCurrent('auto')
+}
+function setInlineEvaluation(key: EvaluationKey, value: string): void {
+  form.value.analysis_evaluation[key] = value
+  onUserInput()
 }
 
 function openSectionEditor(key: ObservationSectionKey, event?: MouseEvent): void {
@@ -1698,6 +1736,48 @@ async function retryMaterial(): Promise<void> {
 }
 
 // -- save --------------------------------------------------------------------
+
+/** Clear only the narrative body; identity, children, photos and history stay. */
+async function clearCurrentObservation(): Promise<void> {
+  if (props.frozen || editDisabled.value || !current.value) return
+  const keep = form.value
+  form.value = {
+    ...keep,
+    environment: '',
+    observation_goal: '',
+    observation_process: '',
+    support_strategy: '',
+    analysis_evaluation: {
+      health: '',
+      language: '',
+      social: '',
+      science: '',
+      arts: '',
+    },
+  }
+  // Remove this draft's photo references; the asset files, older versions and
+  // other records remain untouched.
+  photos.value = []
+  onUserInput()
+  const outcome = await saveCurrent('manual')
+  if (outcome === 'saved') {
+    ElMessage.success('已清空当前观察正文并解除本稿照片引用；基本资料、原始照片文件和历史保留')
+  } else if (outcome !== 'unchanged') {
+    ElMessage.warning('观察正文已清空在编辑区，但保存未完成；请按页面提示处理')
+  }
+}
+async function requestClearCurrentObservation(): Promise<void> {
+  try {
+    await ElMessageBox.confirm(
+      '清空当前这份观察记录的叙述正文并解除本稿照片引用，保存为新版本？基本资料、幼儿名单、原始照片文件、其它记录和历史版本不会被删除。',
+      '清空当前观察正文',
+      { confirmButtonText: '清空并保存', cancelButtonText: '取消', type: 'warning' },
+    )
+  } catch {
+    return
+  }
+  await clearCurrentObservation()
+}
 
 async function saveCurrent(reason: SaveReason = 'manual'): Promise<SaveOutcome> {
   if (writeBlocked.value) return 'failed'
@@ -3957,7 +4037,13 @@ const bridge: EditorBridge = {
   isDirty: () => needsSave.value,
   identity: () => identity.value,
   settle: () => settleComposition(),
-  saveCurrent: () => saveCurrent('leave'),
+  saveCurrent: () => {
+    if (sectionDialogOpen.value) {
+      ElMessage.warning('栏目编辑弹窗尚未填回：请先确定或取消后再保存')
+      return Promise.resolve('failed')
+    }
+    return saveCurrent('leave')
+  },
   blockingDraft: () => {
     if (indeterminate.value) {
       return {
@@ -4427,6 +4513,16 @@ onBeforeUnmount(() => {
         >
           保存
         </el-button>
+        <el-button
+          type="danger"
+          plain
+          size="small"
+          :disabled="editDisabled"
+          data-d1="obs-clear-content"
+          @click="requestClearCurrentObservation"
+        >
+          清空当前观察正文
+        </el-button>
       </div>
     </div>
 
@@ -4597,7 +4693,7 @@ onBeforeUnmount(() => {
             {{ section.label }}
             <span class="section-jump-badge">{{ section.badge }}</span>
           </el-button>
-          <span class="muted">左侧为阅读表栏目入口；点栏目直接打开独立编辑，照片在独立管理弹窗中处理。</span>
+          <span class="muted">点击阅读正文可直接编辑并自动保存；点栏目按钮打开全文编辑，照片在独立管理弹窗中处理。</span>
         </nav>
       </Teleport>
 
@@ -4661,7 +4757,19 @@ onBeforeUnmount(() => {
             <div class="sheet-body" role="cell" data-d1="obs-subjects">
               <div class="read-lines">
                 <div class="read-line"><span class="read-label">重点观察幼儿</span><span>{{ observationSubjectList(form.subjects).join('、') || '（未填写）' }}</span></div>
-                <div class="read-line"><span class="read-label">观察环境</span><span class="read-text read-text-scroll" tabindex="0">{{ observationDisplay(form.environment) }}</span></div>
+                <div class="read-line">
+                  <span class="read-label">观察环境</span>
+                  <el-input
+                    v-if="inlineBodyField === 'environment'"
+                    :model-value="form.environment"
+                    :disabled="editDisabled"
+                    data-d1="obs-environment-inline"
+                    @input="(value: string) => { form.environment = value; onUserInput() }"
+                    @blur="finishInlineBody"
+                    @keydown.esc.prevent="inlineBodyField = null"
+                  />
+                  <span v-else class="read-text read-text-scroll read-click-edit" tabindex="0" role="button" title="点击直接编辑观察环境" @click="editInlineBody('environment')" @keydown.enter.prevent="editInlineBody('environment')" @keydown.space.prevent="editInlineBody('environment')">{{ observationDisplay(form.environment) }}</span>
+                </div>
               </div>
             </div>
             <div class="sheet-edit">
@@ -4673,10 +4781,38 @@ onBeforeUnmount(() => {
             <div class="sheet-label" role="rowheader">观察正文</div>
             <div class="sheet-body" role="cell" data-d1="obs-body">
               <div class="read-lines">
-                <div class="read-line"><span class="read-label">观察目标</span><p class="read-text read-text-scroll" tabindex="0" data-d1="obs-goal-read">{{ observationDisplay(form.observation_goal) }}</p></div>
-                <div class="read-line"><span class="read-label">观察记录</span><p class="read-text read-text-scroll" tabindex="0" data-d1="obs-process-read">{{ observationDisplay(form.observation_process) }}</p></div>
+                <div class="read-line">
+                  <span class="read-label">观察目标</span>
+                  <el-input
+                    v-if="inlineBodyField === 'goal'"
+                    :model-value="form.observation_goal"
+                    type="textarea"
+                    :rows="2"
+                    :disabled="editDisabled"
+                    data-d1="obs-goal-inline"
+                    @input="(value: string) => { form.observation_goal = value; onUserInput() }"
+                    @blur="finishInlineBody"
+                    @keydown.esc.prevent="inlineBodyField = null"
+                  />
+                  <p v-else class="read-text read-text-scroll read-click-edit" tabindex="0" role="button" title="点击直接编辑观察目标" data-d1="obs-goal-read" @click="editInlineBody('goal')" @keydown.enter.prevent="editInlineBody('goal')" @keydown.space.prevent="editInlineBody('goal')">{{ observationDisplay(form.observation_goal) }}</p>
+                </div>
+                <div class="read-line">
+                  <span class="read-label">观察记录</span>
+                  <el-input
+                    v-if="inlineBodyField === 'process'"
+                    :model-value="form.observation_process"
+                    type="textarea"
+                    :rows="5"
+                    :disabled="editDisabled"
+                    data-d1="obs-process-inline"
+                    @input="(value: string) => { form.observation_process = value; onUserInput() }"
+                    @blur="finishInlineBody"
+                    @keydown.esc.prevent="inlineBodyField = null"
+                  />
+                  <p v-else class="read-text read-text-scroll read-click-edit" tabindex="0" role="button" title="点击直接编辑观察记录" data-d1="obs-process-read" @click="editInlineBody('process')" @keydown.enter.prevent="editInlineBody('process')" @keydown.space.prevent="editInlineBody('process')">{{ observationDisplay(form.observation_process) }}</p>
+                </div>
               </div>
-              <p class="muted">长正文在本栏内滚动；点“阅读 / 编辑”打开全文并修改，不裁切内容。</p>
+              <p class="muted">点正文直接编辑；也可点“阅读 / 编辑”打开全文，长内容不裁切。</p>
             </div>
             <div class="sheet-edit">
               <el-button type="primary" text :disabled="props.frozen || editDisabled" data-d1="obs-section-edit-body" @click="openSectionEditor('body', $event)">阅读 / 编辑</el-button>
@@ -4686,7 +4822,18 @@ onBeforeUnmount(() => {
           <div class="sheet-row" data-d1="obs-section-support" role="row">
             <div class="sheet-label" role="rowheader">支持策略</div>
             <div class="sheet-body" role="cell" data-d1="obs-support-read">
-              <p class="read-text read-text-scroll" tabindex="0">{{ observationDisplay(form.support_strategy) }}</p>
+              <el-input
+                v-if="inlineBodyField === 'support'"
+                :model-value="form.support_strategy"
+                type="textarea"
+                :rows="4"
+                :disabled="editDisabled"
+                data-d1="obs-support-inline"
+                @input="(value: string) => { form.support_strategy = value; onUserInput() }"
+                @blur="finishInlineBody"
+                @keydown.esc.prevent="inlineBodyField = null"
+              />
+              <p v-else class="read-text read-text-scroll read-click-edit" tabindex="0" role="button" title="点击直接编辑支持策略" @click="editInlineBody('support')" @keydown.enter.prevent="editInlineBody('support')" @keydown.space.prevent="editInlineBody('support')">{{ observationDisplay(form.support_strategy) }}</p>
             </div>
             <div class="sheet-edit">
               <el-button type="primary" text :disabled="props.frozen || editDisabled" data-d1="obs-section-edit-support" @click="openSectionEditor('support', $event)">阅读 / 编辑</el-button>
@@ -4699,7 +4846,18 @@ onBeforeUnmount(() => {
               <div class="read-lines">
                 <div v-for="row in observationEvaluationRows(form)" :key="row.key" class="read-line" :data-d1="`obs-eval-read-${row.key}`">
                   <span class="read-label">{{ row.label }}</span>
-                  <p class="read-text read-text-scroll" tabindex="0">{{ observationDisplay(row.value) }}</p>
+                  <el-input
+                    v-if="inlineBodyField === `eval.${row.key}`"
+                    :model-value="form.analysis_evaluation[row.key]"
+                    type="textarea"
+                    :rows="3"
+                    :disabled="editDisabled"
+                    :data-d1="`obs-eval-inline-${row.key}`"
+                    @input="(value: string) => setInlineEvaluation(row.key, value)"
+                    @blur="finishInlineBody"
+                    @keydown.esc.prevent="inlineBodyField = null"
+                  />
+                  <p v-else class="read-text read-text-scroll read-click-edit" tabindex="0" role="button" :title="`点击直接编辑${row.label}`" @click="editInlineBody(`eval.${row.key}`)" @keydown.enter.prevent="editInlineBody(`eval.${row.key}`)" @keydown.space.prevent="editInlineBody(`eval.${row.key}`)">{{ observationDisplay(row.value) }}</p>
                 </div>
               </div>
             </div>
@@ -5687,6 +5845,9 @@ onBeforeUnmount(() => {
   align-items: start;
   margin-top: 16px;
 }
+.read-click-edit { cursor: text; border-radius: 4px; }
+.read-click-edit:hover,
+.read-click-edit:focus-visible { outline: 1px solid var(--kgm-accent); outline-offset: 2px; }
 .read-sheet {
   min-width: 0;
   container-type: inline-size;

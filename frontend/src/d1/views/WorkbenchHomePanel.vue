@@ -11,7 +11,7 @@
  * parent's guarded `open-todos` event.
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ApiError } from '../client'
+import { ApiError, apiGet } from '../client'
 import {
   CALENDAR_SOURCE_NOTE,
 } from '../workbench-calendar-data'
@@ -87,6 +87,55 @@ const calendarCells = computed<CalendarCell[]>(() =>
     details: cell.date ? dayDetails(cell.date) : null,
   })),
 )
+
+// --- days that already have a daily plan (month-level marker) ---------------
+// One range read per displayed month (never one request per cell), guarded by
+// the same request sequence pattern the rest of this panel uses so a slow older
+// response cannot paint a newer month.  A day with a saved plan — including a
+// non-teaching day such as a rest day or a date outside the term — is marked
+// and stays openable; a blank day with no plan is the date to create.
+interface PlanRangePayload {
+  items?: Array<{ plan_date?: string }>
+}
+const planDates = ref<Record<string, true>>({})
+const planDatesLoading = ref(false)
+let planSeq = 0
+
+function monthBounds(value: string): { from: string; to: string } | null {
+  if (!validMonth(value)) return null
+  const [year, monthText] = value.split('-').map(Number)
+  const last = new Date(Date.UTC(year, monthText, 0)).getUTCDate()
+  return { from: `${value}-01`, to: `${value}-${String(last).padStart(2, '0')}` }
+}
+
+async function loadMonthPlanDates(): Promise<void> {
+  const bounds = monthBounds(month.value)
+  if (!bounds) return
+  const seq = ++planSeq
+  planDatesLoading.value = true
+  try {
+    const payload = await apiGet<PlanRangePayload>(
+      `/api/daily-plans?from=${bounds.from}&to=${bounds.to}&limit=200`,
+    )
+    if (seq !== planSeq || !alive) return
+    const marks: Record<string, true> = {}
+    for (const item of payload.items ?? []) {
+      if (typeof item.plan_date === 'string') marks[item.plan_date] = true
+    }
+    planDates.value = marks
+  } catch (err) {
+    // A marker read never blocks the calendar; it only drops the markers.
+    if (seq !== planSeq || !alive) return
+    planDates.value = {}
+  } finally {
+    if (seq === planSeq) planDatesLoading.value = false
+  }
+}
+
+function hasPlan(date: string | null): boolean {
+  return Boolean(date && planDates.value[date])
+}
+
 const selectedDetails = computed(() => dayDetails(selectedDate.value))
 const selectedTermLabel = computed(() => {
   const details = selectedDetails.value
@@ -150,7 +199,25 @@ watch(month, (value, previous) => {
       ? todayIso.value
       : `${value}-01`
   }
+  // A new month needs its own (single) plan-marker read.  Crossing a month or
+  // term boundary, or switching profile/disabling the panel, drops the previous
+  // month's marks immediately so a stale mark can never paint the new grid.
+  planDates.value = {}
+  void loadMonthPlanDates()
 })
+
+watch(
+  () => [props.profileId, props.disabled] as const,
+  () => {
+    // Bump the sequence even when there is nothing to load, so a response that
+    // is already in flight for the previous profile/state can never paint marks
+    // after this panel was disabled or lost its profile.
+    planSeq += 1
+    planDates.value = {}
+    planDatesLoading.value = false
+    if (props.profileId && !props.disabled) void loadMonthPlanDates()
+  },
+)
 
 function cellLunar(cell: CalendarCell): string {
   return cell.details?.lunar.available ? cell.details.lunar.short : ''
@@ -179,6 +246,7 @@ function cellClasses(cell: CalendarCell): Record<string, boolean> {
     weekend: Boolean(details && details.weekdayIndex >= 5),
     rest: details?.annual.rest ?? false,
     makeup: details?.annual.makeup ?? false,
+    'has-plan': hasPlan(cell.date),
   }
 }
 
@@ -190,6 +258,11 @@ function cellAria(cell: CalendarCell): string {
   if (details.solarTerm.name) parts.push(details.solarTerm.name)
   if (details.festivals.length) parts.push(details.festivals.join('、'))
   if (details.annual.label) parts.push(details.annual.label)
+  // State only what this calendar actually knows: whether a saved plan was read
+  // for this date.  Creation eligibility belongs to the daily-plan editor and is
+  // deliberately not asserted here (a non-teaching day may still be openable, and
+  // this panel never decides write access).
+  parts.push(hasPlan(cell.date) ? '已有日计划，可选择打开' : '暂无日计划')
   return parts.join('；')
 }
 
@@ -384,6 +457,7 @@ const refreshOnFocus = () => refreshToday()
 
 onMounted(() => {
   void loadTodos()
+  if (props.profileId && !props.disabled) void loadMonthPlanDates()
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.addEventListener('focus', refreshOnFocus)
   }
@@ -496,7 +570,15 @@ defineExpose({
                 </span>
               </span>
               <span class="home-day-lunar">{{ cellLunar(cell) }}</span>
-              <span class="home-day-marker" :class="cellMarkerKind(cell)">{{ cellMarker(cell) }}</span>              <span
+              <span class="home-day-marker" :class="cellMarkerKind(cell)">{{ cellMarker(cell) }}</span>
+              <span
+                v-if="hasPlan(cell.date)"
+                class="home-day-plan-mark"
+                data-d1="home-day-plan-mark"
+              >
+                已排计划
+              </span>
+              <span
                 v-if="cell.date && todoCountOnDate(cell.date)"
                 class="home-day-todo"
                 data-d1="home-day-todos"
@@ -928,6 +1010,30 @@ defineExpose({
   color: var(--kgm-accent);
   font-size: 0.66rem;
   white-space: nowrap;
+}
+/* A day with a saved plan: a filled pill plus a visible dot, so the mark is
+   not conveyed by colour alone (the cell aria text also states it). */
+.home-day-plan-mark {
+  margin-top: 0;
+  padding: 0 5px;
+  line-height: 1.2;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--kgm-accent) 16%, transparent);
+  color: var(--kgm-accent);
+  font-size: 0.66rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.home-day-plan-mark::before {
+  content: "● ";
+  font-size: 0.6em;
+  vertical-align: 1px;
+}
+.home-day.has-plan {
+  background: color-mix(in srgb, var(--kgm-accent) 6%, transparent);
+}
+.home-day.has-plan .home-day-number {
+  font-weight: 700;
 }
 .home-dialog-detail p { margin: 4px 0; }
 .home-dialog-plan { margin-top: 14px; border-top: 1px solid var(--kgm-border); padding-top: 10px; }

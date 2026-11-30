@@ -83,7 +83,7 @@ class WeeklyConfirmationOut(_StrictModel):
     grade: Grade
     term_name: str
     content: WeeklyContent
-    confirmed_by: UUID
+    confirmed_by: UUID | None = None
     confirmed_at: datetime
 
 

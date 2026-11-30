@@ -14,7 +14,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 
 from .admin_api import router as admin_router
-from .api import router
+from .api import router, start_over_router
 from .class_promotion_api import router as class_promotion_router
 from .config import CollaborationSettings
 from .errors import CollaborationError
@@ -143,6 +143,9 @@ def create_collaboration_app(
         )
 
     app.include_router(router)
+    # The start-over completion receipt is read with its own single-purpose
+    # verification token, because the reset revoked the ordinary session.
+    app.include_router(start_over_router)
     app.include_router(admin_router)
     app.include_router(class_promotion_router)
     app.include_router(weekly_plan_router)

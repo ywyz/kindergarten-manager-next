@@ -337,7 +337,11 @@ def _confirmation(row: WeeklyPlanConfirmation) -> dict:
         "grade": row.grade,
         "term_name": row.term_name,
         "content": row.content,
-        "confirmed_by": str(row.confirmed_by),
+        # A teacher who reset her data detaches from the confirmation; the id is
+        # NULL while the shared content and every other record stay intact.
+        "confirmed_by": (
+            str(row.confirmed_by) if row.confirmed_by is not None else None
+        ),
         "confirmed_at": row.confirmed_at.isoformat(),
     }
 

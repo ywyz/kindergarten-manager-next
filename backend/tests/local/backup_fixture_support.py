@@ -599,6 +599,37 @@ FINGERPRINT_EXTRA_TABLES: dict[str, Table] = {
         Column("show_completed_todos", Boolean(), nullable=False),
         Column("updated_at", DateTime(), nullable=False),
     ),
+    # 0027: the self-reset receipt table is also SQL-only (profile-independent),
+    # so it is enumerated explicitly to match the migration exactly.
+    "local_reset_receipts": Table(
+        "local_reset_receipts",
+        MetaData(),
+        Column("request_id", String(36), primary_key=True),
+        Column("generation_hash", String(64), nullable=False),
+        Column("summary_json", JSON(), nullable=False),
+        Column("created_at", DateTime(), nullable=False),
+    ),
+    # 0028: the in-flight reset marker (request id + single-purpose token).
+    "local_reset_pending": Table(
+        "local_reset_pending",
+        MetaData(),
+        Column("singleton", Integer(), primary_key=True),
+        Column("request_id", String(36), nullable=False),
+        Column("verify_token", String(128), nullable=False),
+        Column("generation_hash", String(64), nullable=False),
+        Column("created_at", DateTime(), nullable=False),
+    ),
+    # 0029: the non-secret collaboration link hint (profile + service ids only),
+    # declared exactly as the migration creates it so the strict table-set check
+    # still enumerates every real table and never relaxes.
+    "local_collaboration_hint": Table(
+        "local_collaboration_hint",
+        MetaData(),
+        Column("profile_id", String(32), primary_key=True),
+        Column("school_id", String(36), nullable=False),
+        Column("teacher_id", String(36), nullable=False),
+        Column("linked_at", DateTime(), nullable=False),
+    ),
 }
 
 

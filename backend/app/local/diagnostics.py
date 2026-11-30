@@ -249,6 +249,20 @@ class DiagnosticsStore:
                 except OSError:
                     pass
 
+    # -- reset -------------------------------------------------------------
+    def clear(self) -> None:
+        """Drop every stored event, in memory and on disk.
+
+        The teacher's own reset removes these diagnostics: they contain the old
+        archive's operation times and types.  Emptying the in-memory ring under
+        the same lock that ``record``/``_persist`` use stops a stale queue from
+        being rewritten, and the store file is truncated to an empty snapshot (a
+        missing file would be recreated on the next record anyway).  Never raises.
+        """
+        with self._lock:
+            self._events = []
+            self._persist([])
+
     # -- retention ---------------------------------------------------------
     def _retention_prune(self, events: list[dict]) -> list[dict]:
         """Drop over-age and over-cap events; the newest events survive."""

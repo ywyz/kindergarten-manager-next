@@ -251,6 +251,75 @@ WEEKLY_TARGETS = {
     "weekly_materials_generate": "materials",
 }
 
+# Fixed per-column item counts for the four weekly text columns (2026-11-30
+# teacher decision).  These live in ``instructions`` — the hard constraints —
+# not in the signed bundle's guidance, so an enabled official v13 package whose
+# older column guidance says "数量按实际" cannot override the teacher's current
+# requirement.  A column task's whole payload is the single ``text`` string, so
+# the count is expressed as numbered real lines.
+WEEKLY_COLUMN_ITEM_COUNTS = {
+    "weekly_key_week_focus": 3,
+    "weekly_environment_setup": 3,
+    "weekly_habit_culture": 3,
+    "weekly_home_cooperation": 1,
+}
+
+
+def _weekly_column_rule(task_type: str) -> str:
+    """Hard count/numbering rule for one weekly column task."""
+    count = WEEKLY_COLUMN_ITEM_COUNTS[task_type]
+    if count == 1:
+        return (
+            "本栏目固定只写 1 条：用 1 段完整、可直接使用的话表达，不加任何编号；"
+            "不要拆成多条，也不要添加与家园共育无关的补充条目。"
+        )
+    return (
+        f"本栏目固定写且只写 {count} 条：恰好 {count} 条独立、不重复、可分别执行的内容，"
+        "每条各占一行，依次以“1. ”、“2. ”、“3. ”阿拉伯数字编号；不得多写或少写，"
+        "不得合并成一段，不得用子项、空行或补充说明凑数。"
+    )
+
+
+# A leading item number is only "1. "/"2. "/"3. " with a real separator after
+# the digit.  "1.5米" or "3.5岁" has no separator, so it is never counted as an
+# item marker (and is never re-numbered).
+_COLUMN_ITEM_LINE = re.compile(r"^\s*([0-9]{1,2})\s*[.．、)）]\s*\S")
+
+
+def _column_item_count(text: str) -> int:
+    """Count the numbered items in a generated column body.
+
+    Only leading "N." markers are counted.  A body without any marker is a
+    single item.  Content such as "1.5米" is not a marker and cannot inflate
+    or deflate the count.
+    """
+    lines = [line for line in text.replace("\r\n", "\n").split("\n") if line.strip()]
+    marked = [line for line in lines if _COLUMN_ITEM_LINE.match(line)]
+    if not marked:
+        return 1 if lines else 0
+    return len(marked)
+
+
+def _assert_weekly_column_count(task_type: str, validated: dict) -> None:
+    """Refuse a new model column whose item count is not the fixed requirement.
+
+    This is a *generation* boundary only: it runs on freshly returned model
+    output, so a wrong count becomes a handled failure the teacher can retry,
+    never a silently trimmed or padded candidate.  Adopted, teacher-edited,
+    historical and restored column text is never checked or rewritten.
+    """
+    expected = WEEKLY_COLUMN_ITEM_COUNTS.get(task_type)
+    if expected is None:
+        return
+    text = validated.get("text") if isinstance(validated, dict) else None
+    if not isinstance(text, str):
+        return
+    actual = _column_item_count(text)
+    if actual != expected:
+        raise CandidateInvalid(
+            f"栏目条数不符（要求 {expected} 条，生成 {actual} 条），请重新生成"
+        )
+
 
 def require_task(
     session: Session,
@@ -2192,6 +2261,16 @@ def _render_system_text(
     ]
     if task_type in ("daily_lesson_split", "daily_process_adapt"):
         common = [rule for rule in common if not rule.startswith("多项内容、活动步骤")]
+    if task_type in WEEKLY_COLUMN_ITEM_COUNTS:
+        # The generic "数量按实际，不强行凑三条" rule is the opposite of the
+        # teacher's current fixed-count requirement, so it must not reach the
+        # model for these four columns.  The numbering/newline escape part of
+        # that rule still applies and is restated below.
+        common = [rule for rule in common if not rule.startswith("多项内容、活动步骤")]
+        common.append(
+            "本栏目的内容有多条时，每条使用真实换行；JSON 字符串中的换行必须使用转义换行，"
+            "解码后是真实换行，不能向教师显示字面 \\n。"
+        )
     if task_type == "daily_process_adapt":
         # The patch protocol replaces the generic full-document numbering rule;
         # otherwise the model is told both "return one patch" and "renumber all
@@ -2271,6 +2350,29 @@ def _render_system_text(
         ],
         "weekly_materials_generate": [
             "当 selection.focus_area 为 null 时，所有 items 都必须是 origin=suggested 且 evidence_refs=[]；只能依据 grade、weekly_context、theme、suggestion_context 和已保存的可靠已选上下文设计材料，不得输出 source_handle 或声称来自原文。",
+            "材料只列本周实际必需：从输入中本周已选用的日活动、重点游戏和主题出发，列出这些活动真正要用的具体材料；同一类材料合并成一条（例如“彩纸、胶棒等美工材料”合为一条），不要为每项活动重复罗列相同用品。",
+            "不得出现没有根据的通用储备或常备用品（如通用防晒、通用急救包、成箱备用纸杯等）；输入没有支持其必要性的物品不要写。宁可少列也不凑数，不发明教师没给的固定条数。",
+            "只建议本周必需材料，优先一页能放下；确实很多时列出全部真正必需的条目，不删减、不合并到失去具体性。",
+        ],
+        "weekly_key_week_focus": [
+            "只围绕输入中的 theme、daily_sources 与班级年级写本周重点，不编造未提供的活动、幼儿表现或材料。",
+            _weekly_column_rule("weekly_key_week_focus"),
+            "旧个人指导中与上述固定条数冲突的写法（如按实际数量、可多可少、不编号）不适用于本栏目，以本固定条数为准。",
+        ],
+        "weekly_environment_setup": [
+            "只依据输入中的 theme、selected、config 和班级年级写环境创设建议，涉及区域、专用室或户外场地时使用配置里真实出现的地点，不虚构场地或材料库存。",
+            _weekly_column_rule("weekly_environment_setup"),
+            "旧个人指导中与上述固定条数冲突的写法不适用于本栏目，以本固定条数为准。",
+        ],
+        "weekly_habit_culture": [
+            "只依据输入中的 theme、日期和 daily_sources 写生活习惯培养建议，不把计划内容说成已经发生的课堂事实。",
+            _weekly_column_rule("weekly_habit_culture"),
+            "旧个人指导中与上述固定条数冲突的写法不适用于本栏目，以本固定条数为准。",
+        ],
+        "weekly_home_cooperation": [
+            "只依据输入中的 theme 和 daily_sources 写家园共育建议，面向家长、可直接使用，不引入未提供的家庭信息或名单。",
+            _weekly_column_rule("weekly_home_cooperation"),
+            "旧个人指导中与上述固定条数冲突的写法（如多条列出、逐条编号）不适用于本栏目，以本固定条数为准。",
         ],
         "game_observation_generate": [
             "根据记录类型、基本资料、已有四栏正文、全部有序照片及简短说明，一次生成四个栏目；四个栏目都必须返回，暂无可写内容时使用空字符串，评价分析必须是五个领域齐全的对象。",
@@ -3256,6 +3358,7 @@ def finalize_success(session: Session, claim: Claim, result: dict[str, Any], now
                 validated = weekly_ai_contracts.parse_column_candidate(
                     text, task_type=claim.task_type
                 )
+                _assert_weekly_column_count(claim.task_type, validated)
         elif claim.source_kind == "class_game_config":
             from app.local import config_service
 

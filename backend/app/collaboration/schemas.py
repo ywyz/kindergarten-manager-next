@@ -151,3 +151,32 @@ class OperationOut(_StrictModel):
 class HealthOut(_StrictModel):
     status: Literal["ok"]
     service: Literal["collaboration"]
+
+
+class TokenRevokeOut(_StrictModel):
+    """Result of a teacher ending their own online session.
+
+    Only a count is returned; no token value, hash or other teacher's data is
+    ever included.
+    """
+
+    revoked: int
+
+
+class StartOverOut(_StrictModel):
+    """Count-only result of a teacher's own "start over" on the service.
+
+    No name, token, contact value or content is ever returned.
+    """
+
+    revoked_tokens: int
+    removed_memberships: int
+    removed_game_configs: int
+    detached_library_activities: int
+    detached_weekly_confirmations: int
+
+
+class StartOverReceiptOut(StartOverOut):
+    """The stored completion record, read back after a lost response."""
+
+    request_id: UUID

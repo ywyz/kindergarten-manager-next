@@ -2,7 +2,7 @@
 
 面向幼儿园教师的本地教育工作支持应用，支持每日活动计划、游戏观察记录和周计划。项目由个人维护，原创内容采用 MIT 许可，暂无商业发行计划。
 
-默认分支 `main` 保存稳定源码，开发集成使用 `dev/0.1`，`docs` 用于文档维护。11 月 29 日的教师反馈修复位于 `fix/desktop-feedback-20261129`。[当前任务](docs/tasks/current.md) · [复验记录](docs/bootstrap/desktop-feedback-20261129-review.md)
+默认分支 `main` 保存稳定源码，开发集成使用 `dev/0.1`，`docs` 用于文档维护。11 月 30 日的教师测试覆盖周计划、日计划、待办同步和个人数据清空。[当前任务](docs/tasks/current.md) · [本轮复验记录](docs/bootstrap/desktop-feedback-20261130-review.md)
 
 Windows 11 x64 预览版提供签名安装程序和应用内更新。打开对应预览版本，下载 `KGNext-Win11-x64-Preview-Setup.exe`。[下载签名安装包](https://github.com/ywyz/kindergarten-manager-next/releases/download/v0.1.0-listening-test.20261130/KGNext-Win11-x64-Preview-Setup.exe) · [发行说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0-listening-test.20261130)
 

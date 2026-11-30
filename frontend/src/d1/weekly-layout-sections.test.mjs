@@ -324,6 +324,7 @@ class FakeController {
   getContent() { return clone(this.content) }
   getDetail() { return this.detail }
   updateContent(mutator) { mutator(this.content); this.emit() }
+  replaceContent(next) { this.content = clone(next); this.emit() }
   isDirty() { return JSON.stringify(this.content) !== JSON.stringify(this.baseline) }
   isBusy() { return this.unknown }
   hasUnknown() { return this.unknown }
@@ -1094,11 +1095,16 @@ async function main() {
     // The single AI panel stays mounted (pollers keep running) but hidden.
     assert.ok(byD1(mountEl, 'weekly-ai-pane'))
     assert.equal(walkElements(mountEl).filter((node) => node.props?.['data-d1'] === 'weekly-ai-pane').length, 1)
-    const gameText = nodeText(byD1(mountEl, 'weekly-game-collective_1'))
-    for (const expected of ['骑行接力小车队', '发展身体平衡能力。', '沿指定路线骑行。', '关注停车与交接。']) {
-      assert.ok(gameText.includes(expected), `${expected} must be readable`)
+    const gameFields = [
+      ['weekly-game-input-name', '骑行接力小车队'],
+      ['weekly-game-input-shared_objectives', '发展身体平衡能力。'],
+      ['weekly-game-input-guidance_points', '沿指定路线骑行。'],
+      ['weekly-game-input-focus_guidance', '关注停车与交接。'],
+    ]
+    for (const [marker, expected] of gameFields) {
+      assert.equal(byD1(mountEl, marker)?.props.value, expected, `${expected} is directly editable`)
     }
-    // The body is read-only: the four game fields have no inputs.
+    // The section modal remains available for bulk/source selection.
     assert.equal(byD1(mountEl, 'weekly-section-game-name'), null)
     // Open the modal from the explicit edit button.
     const edit = byD1(mountEl, 'weekly-section-edit')
@@ -1220,6 +1226,7 @@ async function main() {
     // Columns contain textareas only inside the modal.
     assert.equal(byD1(mountEl, 'weekly-section-column-key_week_focus'), null)
     byD1(mountEl, 'weekly-section-columns').props.onClick({ currentTarget: byD1(mountEl, 'weekly-section-columns') })
+    await settle()
     byD1(mountEl, 'weekly-section-edit').props.onClick({ currentTarget: byD1(mountEl, 'weekly-section-edit') })
     await settle()
     const original = byD1(mountEl, 'weekly-section-column-key_week_focus').props.value
@@ -1416,6 +1423,7 @@ async function main() {
     const { app, mountEl, harness } = await mountEditorDom({ detail: detailFixture() })
     const hook = harness.window.__d1WeeklyEditor
     byD1(mountEl, 'weekly-section-columns').props.onClick({ currentTarget: byD1(mountEl, 'weekly-section-columns') })
+    await settle()
     byD1(mountEl, 'weekly-section-edit').props.onClick({ currentTarget: byD1(mountEl, 'weekly-section-edit') })
     await settle()
     let input = byD1(mountEl, 'weekly-section-column-key_week_focus')
@@ -1456,6 +1464,7 @@ async function main() {
       return originalUpdate(mutator)
     }
     byD1(mountEl, 'weekly-section-columns').props.onClick({ currentTarget: byD1(mountEl, 'weekly-section-columns') })
+    await settle()
     byD1(mountEl, 'weekly-section-edit').props.onClick({ currentTarget: byD1(mountEl, 'weekly-section-edit') })
     await settle()
     let input = byD1(mountEl, 'weekly-section-column-key_week_focus')

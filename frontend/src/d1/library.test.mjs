@@ -323,13 +323,18 @@ const ADOPTED = {
     assert.equal(calls[3].method, 'PUT')
     assert.equal(calls[3].url, `${LIBRARY_BASE}/act-1`)
     assert.equal(calls[3].body.expected_version_no, 2)
-    await api.withdraw('act-1')
+    await api.autoShare({ ...payload, plan_id: 'p1', share_rev: 3 })
     assert.equal(calls[4].method, 'POST')
-    assert.equal(calls[4].url, `${LIBRARY_BASE}/act-1/withdraw`)
+    assert.equal(calls[4].url, `${LIBRARY_BASE}/auto-share`)
+    assert.equal(calls[4].body.plan_id, 'p1')
+    assert.equal(calls[4].body.share_rev, 3)
+    await api.withdraw('act-1')
+    assert.equal(calls[5].method, 'POST')
+    assert.equal(calls[5].url, `${LIBRARY_BASE}/act-1/withdraw`)
   } finally {
     globalThis.fetch = originalFetch
   }
-  ok('library REST: documented collection/detail/update/withdraw paths and bodies')
+  ok('library REST: documented collection/detail/update/auto-share/withdraw paths and bodies')
 }
 
 console.log(`school-activity-library: ${passed} checks passed`)

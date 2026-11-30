@@ -23,6 +23,7 @@ from app.local.collaboration_proxy import (
 from app.local.library_proxy import (
     LibraryActivityDetail,
     LibraryActivityList,
+    LibraryAutoShareIn,
     LibraryPublishIn,
     LibrarySectionIn,
     LibraryUpdateIn,
@@ -209,15 +210,26 @@ class LibraryProxyAllowlistTests(unittest.TestCase):
                 "POST", f"/library/activities/{ACTIVITY_ID}/withdraw"
             )
         )
+        # The idempotent auto-share route is an exact POST-only endpoint.
+        self.assertTrue(
+            _endpoint_allowed("POST", "/library/activities/auto-share")
+        )
         for method, path in (
             ("DELETE", "/library/activities"),
             ("POST", f"/library/activities/{ACTIVITY_ID}"),
-            ("GET", f"/library/activities/{ACTIVITY_ID}/withdraw"),
+            ("GET", "/library/activities/{ACTIVITY_ID}/withdraw"),
             ("POST", f"/library/activities/{ACTIVITY_ID}?x=1"),
             ("GET", "/library/activities/not-a-uuid"),
             ("GET", "/library/activities/x/y/z"),
             ("GET", "/library/other"),
             ("GET", "/weekly/plans"),
+            # auto-share is never a GET/PUT, never carries a query, and never
+            # accepts an extra segment.
+            ("GET", "/library/activities/auto-share"),
+            ("PUT", "/library/activities/auto-share"),
+            ("POST", "/library/activities/auto-share?x=1"),
+            ("POST", "/library/activities/auto-share/extra"),
+            ("POST", "/library/activities/auto-share/withdraw"),
         ):
             with self.subTest(method=method, path=path):
                 self.assertFalse(_endpoint_allowed(method, path))
@@ -317,6 +329,40 @@ class LibraryProxyRelayTests(unittest.TestCase):
         method, path, payload = calls[1]
         self.assertEqual((method, path), ("PUT", f"/library/activities/{ACTIVITY_ID}"))
         self.assertEqual(payload["expected_version_no"], 2)
+
+    def test_auto_share_relays_the_share_key_and_publish_fields_only(self):
+        """The idempotent share forwards the share key plus publish fields.
+
+        No author/school/share-id field is ever sent: the server derives those
+        from the authenticated teacher.  The route is POST .../auto-share.
+        """
+        proxy = self.proxy()
+        calls = []
+
+        def send(generation, bearer, method, path, payload):
+            calls.append((method, path, payload))
+            return detail()
+
+        proxy._send = send  # type: ignore[method-assign]
+        body = LibraryAutoShareIn(
+            plan_id="plan-synthetic-1",
+            share_rev=3,
+            title="秋天的树叶",
+            age_band="middle",
+            sections=[LibrarySectionIn(**item) for item in sections()],
+        )
+        proxy.library_auto_share(body)
+        method, path, payload = calls[0]
+        self.assertEqual((method, path), ("POST", "/library/activities/auto-share"))
+        self.assertEqual(payload["plan_id"], "plan-synthetic-1")
+        self.assertEqual(payload["share_rev"], 3)
+        for forbidden in (
+            "author_teacher_id",
+            "school_id",
+            "share_uid",
+            "version_no",
+        ):
+            self.assertNotIn(forbidden, payload)
 
     def test_withdraw_returns_typed_result(self):
         proxy = self.proxy()

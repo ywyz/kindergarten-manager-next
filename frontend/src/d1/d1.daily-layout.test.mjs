@@ -121,10 +121,20 @@ function between(source, startToken, endToken, needle, label) {
     const morningBlock = editorSource.slice(morningStart, editorSource.indexOf('data-d1="layout-section-talk"'))
     assert.equal(
       (morningBlock.match(new RegExp(`group\\.${field}`, 'g')) ?? []).length,
-      1,
-      `the morning block renders ${field} for every group exactly once`,
+      2,
+      `the morning block keeps ${field} in both the reading card and the direct-edit card`,
     )
   }
+
+  // 2026-11-30: every activity card exposes a direct-edit surface that binds
+  // the live form and auto-saves; the independent dialog remains for AI flows.
+  for (const section of ['morning', 'talk', 'group', 'post', 'afternoon']) {
+    assert.match(editorSource, new RegExp(`data-d1="inline-edit-${section}"`), `${section} card exposes direct edit`)
+    assert.match(editorSource, new RegExp(`data-d1="inline-${section}"`), `${section} inline editor exists`)
+  }
+  assert.match(editorSource, /function autoSaveInlineEdits/)
+  assert.match(editorSource, /@input="onInlineInput"/)
+  assert.match(editorSource, /inlineSaveLabel\(\)/)
 
   // Operations are not repeated inside the reading document.
   for (const gone of [
@@ -154,10 +164,10 @@ function between(source, startToken, endToken, needle, label) {
 
   // Main operations: the rail actions in the required order (拆分教案并修改 —
   // shown as 填入原教案 while the raw lesson is empty — plus the two generation
-  // entries), plus
-  // the auxiliary entries (任务 and the real back-to-calendar destination);
-  // the shell rail owns the true 返回工作台 and the module navigation owns
-  // settings, so the editor must not duplicate either.
+  // entries), plus the auxiliary entries (任务, consent-based library sharing,
+  // the existing split/adapt comparison entry and the real back-to-calendar
+  // destination); the shell rail owns the true 返回工作台 and the module
+  // navigation owns settings, so the editor must not duplicate either.
   assert.match(editorSource, /data-d1="start-split-from-rail"/)
   assert.match(editorSource, /@click="startSplitFromRail"/)
   assert.match(editorSource, /data-d1="start-split-from-rail"[\s\S]{0,200}拆分教案并修改/)
@@ -180,7 +190,12 @@ function between(source, startToken, endToken, needle, label) {
       'open-modify',
       'manual-save',
       'open-export',
+      'clear-current-plan',
+      'daily-share-toggle',
       'open-tasks',
+      'open-library-share',
+      'rail-focus-split-adapt',
+      'rail-accept-split-adapt',
       'back-calendar',
     ],
     'the rail keeps the main actions in order plus the auxiliary entries',

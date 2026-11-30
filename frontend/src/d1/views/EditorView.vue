@@ -34,6 +34,7 @@ import {
   onBeforeUnmount,
   onMounted,
   ref,
+  watch,
 } from 'vue'
 import { ElMessage } from 'element-plus'
 import {
@@ -70,7 +71,12 @@ import { desktopPreferences } from '../desktopPreferences'
 import {
   activitySourcesForSave,
   applyLibrarySectionToForm,
+  createLibraryApi,
   isLibrarySectionCode,
+  libraryErrorMessage,
+  libraryTitleFromSelectedSections,
+  LIBRARY_CONTENT_SCHEMA_VERSION,
+  LIBRARY_SECTIONS,
   layoutSectionToLibrarySection,
   librarySectionHasContent,
   librarySectionLabel,
@@ -79,6 +85,8 @@ import {
   type LibraryActivityDetail,
   type LibraryApplyEvent,
   type LibrarySectionCode,
+  type LibrarySectionContent,
+  type LibraryShareInput,
 } from '../library'
 import {
   applyOtherCandidateToForm,
@@ -101,6 +109,7 @@ import HistoryPanel from './HistoryPanel.vue'
 import LibraryBrowserDialog from './LibraryBrowserDialog.vue'
 import LibraryShareDialog from './LibraryShareDialog.vue'
 import { splitEditFromRaw } from '../ai'
+import { cloneUndoDocument, undoSnapshotEquals } from '../document-undo'
 import { inlineDiff } from '../process-compare'
 import type { HistoryRestoreResult } from '../types'
 
@@ -230,10 +239,12 @@ const conflict = ref<ConflictState | null>(null)
 const indeterminate = ref<IndeterminateState | null>(null)
 const datePickerValue = ref(props.planDate)
 const exportOpen = ref(false)
+const clearConfirmOpen = ref(false)
 /** D2 W5: candidate review dialog (independent from the body editor). */
 const candidateOpen = ref(false)
 const candidateId = ref('')
 const candidateSection = ref<OtherSection | null>(null)
+const candidateDirectAdopt = ref(false)
 const candidateDraftActive = ref(false)
 const aiTaskDraftActive = ref(false)
 /** #16: ordinary daily candidates render beside their own editing region. */
@@ -316,6 +327,25 @@ const SECTION_AI: Array<{
  */
 const layoutSection = ref<DailyLayoutSectionKey>('raw')
 const layoutEditing = ref<DailyLayoutSectionKey | null>(null)
+/**
+ * 2026-11-30 teacher decision: each activity card is directly editable in the
+ * reading document, and edits auto-save as real versions.  The existing
+ * independent-copy dialog stays for the AI/other flows, while this inline
+ * surface binds to the live form with the same dirty/save/conflict guards.
+ */
+const inlineEditing = ref<DailyLayoutSectionKey | null>(null)
+const inlineSaveState = ref<'idle' | 'pending' | 'saving' | 'saved' | 'failed'>('idle')
+let inlineSaveTimer: ReturnType<typeof setTimeout> | null = null
+const inlineInputDisabled = computed(
+  () =>
+    props.frozen
+    || !canEdit.value
+    || historyRestoreBlocked.value
+    || layoutEditing.value !== null
+    || candidateOpen.value
+    || candidateDraftActive.value
+    || aiTaskDraftActive.value,
+)
 const layoutModalOpen = ref(false)
 const layoutDraft = ref<DailyLayoutDraft>(
   cloneDailyLayoutDraft(emptyContentForm(), '', ''),
@@ -364,6 +394,9 @@ const libraryInitialSection = ref<LibrarySectionCode | null>(null)
 const librarySources = ref<
   Partial<Record<LibrarySectionCode, ActivitySource>>
 >({})
+const libraryApi = createLibraryApi()
+let autoShareQueue: Promise<void> = Promise.resolve()
+let autoSharedVersion = ''
 const dailyShareChoice = computed(
   () => desktopPreferences.state.dailyShareChoice,
 )
@@ -371,15 +404,12 @@ const dailyShareReady = computed(() => desktopPreferences.ready.value)
 const dailyShareEnabled = computed(
   () => dailyShareReady.value && dailyShareChoice.value === 'enabled',
 )
-/** Blocking first interaction on every daily route; saved choices never ask again. */
-const dailyShareConsentVisible = computed(
-  () => !props.frozen
-    && (!!plan.value || draftActive.value)
-    && dailyShareReady.value
-    && dailyShareChoice.value === 'unset',
-)
+/** The auxiliary rail is the one place to grant or revoke share consent. */
 function chooseDailyShare(value: 'enabled' | 'disabled'): void {
   void desktopPreferences.update({ dailyShareChoice: value })
+}
+function toggleDailyShare(value: string | number | boolean): void {
+  chooseDailyShare(value === true || value === 'true' ? 'enabled' : 'disabled')
 }
 /** Section elements of the continuous document, used for locate/scroll only. */
 const sectionEls = ref<Partial<Record<DailyLayoutSectionKey, HTMLElement | null>>>({})
@@ -468,6 +498,69 @@ const layoutDraftDirty = computed(
       || dailyLayoutDraftSignature(layoutDraft.value, layoutEditing.value)
         !== layoutBaselineSignature.value),
 )
+function clearInlineSaveTimer(): void {
+  if (inlineSaveTimer !== null) {
+    clearTimeout(inlineSaveTimer)
+    inlineSaveTimer = null
+  }
+}
+async function autoSaveInlineEdits(): Promise<void> {
+  clearInlineSaveTimer()
+  if (!inlineEditing.value || !dirty.value) return
+  if (props.frozen || !canEdit.value || historyRestoreBlocked.value) return
+  inlineSaveState.value = 'saving'
+  const outcome = await saveCurrent()
+  inlineSaveState.value = outcome === 'saved' || outcome === 'unchanged'
+    ? 'saved'
+    : 'failed'
+}
+function onInlineInput(): void {
+  touchEpoch()
+  inlineSaveState.value = 'pending'
+  clearInlineSaveTimer()
+  inlineSaveTimer = setTimeout(() => {
+    void autoSaveInlineEdits()
+  }, 2500)
+}
+function startInlineEdit(section: DailyLayoutSectionKey): void {
+  if (inlineInputDisabled.value) return
+  if (inlineEditing.value && inlineEditing.value !== section) {
+    void finishInlineEdit(false)
+  }
+  inlineEditing.value = section
+  layoutSection.value = section
+  inlineSaveState.value = 'idle'
+}
+async function finishInlineEdit(scroll = true): Promise<void> {
+  const section = inlineEditing.value
+  clearInlineSaveTimer()
+  if (dirty.value) await autoSaveInlineEdits()
+  // A failed/unknown save keeps the inline card and every typed value open for
+  // immediate repair; only a clean/saved card closes.
+  if (dirty.value) return
+  // Switching directly from one card to another changes the ref while this
+  // save is in flight; only the section that initiated the close may clear it.
+  if (inlineEditing.value === section) inlineEditing.value = null
+  if (scroll && section) {
+    await nextTick()
+    scrollLayoutSection(section)
+  }
+}
+function toggleInlineEdit(section: DailyLayoutSectionKey): void {
+  if (inlineEditing.value === section) void finishInlineEdit()
+  else startInlineEdit(section)
+}
+function inlineSaveLabel(): string {
+  if (inlineSaveState.value === 'pending') return '修改待自动保存'
+  if (inlineSaveState.value === 'saving') return '正在自动保存…'
+  if (inlineSaveState.value === 'failed') return '自动保存未完成，请按上方提示处理'
+  if (inlineSaveState.value === 'saved') {
+    const version = plan.value?.current_content_version
+    return version ? `已自动保存为 v${version}` : '已自动保存'
+  }
+  return '修改会自动保存'
+}
+
 /** Stale identity or any non-writable page state disables filling back. */
 const layoutConfirmDisabled = computed(
   () => layoutStale.value || editDisabled.value,
@@ -592,6 +685,10 @@ function openLayoutEditor(section: DailyLayoutSectionKey = layoutSection.value):
     ElMessage.warning('历史记录窗口已打开：请先关闭历史后再编辑本栏')
     return
   }
+  // The modal uses its own copy; stop the inline surface first so the two
+  // editing areas can never compete for the same field.
+  clearInlineSaveTimer()
+  inlineEditing.value = null
   layoutSection.value = section
   layoutEditing.value = section
   layoutOrigin.value = {
@@ -713,7 +810,15 @@ function postContextLabel(kind: string): string {
   return POST_CONTEXT_LABELS[kind] ?? kind
 }
 
-function applyPlan(next: DailyPlan, options: { preserveEditorKey?: boolean } = {}): void {
+function applyPlan(
+  next: DailyPlan,
+  options: { preserveEditorKey?: boolean; preserveInlineEdit?: boolean } = {},
+): void {
+  clearInlineSaveTimer()
+  if (!options.preserveInlineEdit) {
+    inlineEditing.value = null
+    inlineSaveState.value = 'idle'
+  }
   markLayoutStale()
   clearLibrarySources()
   plan.value = next
@@ -732,6 +837,7 @@ function applyPlan(next: DailyPlan, options: { preserveEditorKey?: boolean } = {
   // so the teacher can still make the explicit recovery decision.
   if (otherGenerated.value?.state === 'applied') otherGenerated.value = null
   phase.value = 'ready'
+  resetDailyUndo()
 }
 
 function clearLibrarySources(): void {
@@ -770,6 +876,81 @@ function withActivitySources<T extends Record<string, unknown>>(
   return Object.keys(sources).length
     ? { ...payload, activity_sources: sources }
     : payload
+}
+
+/**
+ * Consent-based automatic publication.  It runs after the local save has
+ * already committed, so a library/network failure can only produce a notice
+ * and never rolls back the teacher's plan.  One activity per plan is updated
+ * in place; an identical saved version is never published twice.
+ */
+function autoShareUnavailable(error: unknown): boolean {
+  const candidate = error as { status?: number; code?: string }
+  return candidate?.code === 'COLLABORATION_PROXY_ENDPOINT'
+    || candidate?.status === 404
+    || candidate?.status === 405
+}
+
+function scheduleAutoShare(plan: DailyPlan): void {
+  if (!dailyShareEnabled.value) return
+  autoShareQueue = autoShareQueue
+    .then(() => autoShareSavedPlan(plan))
+    .catch((error) => {
+      if (autoShareUnavailable(error)) {
+        ElMessage.warning('本地已保存；当前服务端尚未支持幂等分享，本次分享暂时未同步，本地草稿已保留。不会跨重启重复发布。')
+        return
+      }
+      ElMessage.warning(
+        `本地已保存，但园本活动库自动上传失败：${libraryErrorMessage(error, '请稍后在园本分享中重试')}`,
+      )
+    })
+}
+
+async function autoShareSavedPlan(plan: DailyPlan): Promise<void> {
+  if (!dailyShareEnabled.value) return
+  const versionKey = `${plan.id}:${plan.current_content_version}`
+  if (versionKey === autoSharedVersion) return
+  const sections: Array<{
+    section_code: LibrarySectionCode
+    content_schema_version: number
+    content: LibrarySectionContent
+  }> = []
+  for (const meta of LIBRARY_SECTIONS) {
+    const content = projectLibrarySectionContent(
+      meta.code,
+      plan.content.adopted_content,
+    )
+    if (librarySectionHasContent(meta.code, content)) {
+      sections.push({
+        section_code: meta.code,
+        content_schema_version: LIBRARY_CONTENT_SCHEMA_VERSION,
+        content,
+      })
+    }
+  }
+  if (!sections.length) return
+  const title = libraryTitleFromSelectedSections(sections).trim()
+    || '日计划活动'
+  const input: LibraryShareInput = {
+    title: title.slice(0, 100),
+    age_band: (plan.grade === 'small' || plan.grade === 'middle' || plan.grade === 'large')
+      ? plan.grade
+      : classGrade.value,
+    summary: null,
+    tags: [],
+    teaching_tip: null,
+    sections,
+  }
+  // The server derives the activity identity from the authenticated teacher
+  // and this plan id, so a restart, a lost response or a repeated version
+  // returns the same activity/version instead of publishing a duplicate.
+  await libraryApi.autoShare({
+    ...input,
+    plan_id: plan.id,
+    share_rev: plan.current_content_version,
+  })
+  autoSharedVersion = versionKey
+  ElMessage.success('本地已保存；已按你的同意自动更新园本活动库')
 }
 
 function openLibraryShare(): void {
@@ -884,6 +1065,9 @@ function applyLibraryToDraft(event: LibraryApplyEvent): void {
 }
 
 function startDraft(): void {
+  clearInlineSaveTimer()
+  inlineEditing.value = null
+  inlineSaveState.value = 'idle'
   markLayoutStale()
   clearLibrarySources()
   plan.value = null
@@ -903,6 +1087,7 @@ function startDraft(): void {
   indeterminate.value = null
   errorText.value = ''
   phase.value = 'ready'
+  resetDailyUndo()
 }
 
 function stableContent(value: unknown): string {
@@ -1180,7 +1365,7 @@ async function performCreate(): Promise<SaveResult> {
     }
     const created = response.data
     if (editEpoch.value === snapshotEpoch) {
-      applyPlan(created, { preserveEditorKey: true })
+      applyPlan(created, { preserveEditorKey: true, preserveInlineEdit: true })
     } else {
       // Late input during the create: keep the live form, adopt the server
       // baseline and backfill only submitted temporary identities.
@@ -1194,6 +1379,7 @@ async function performCreate(): Promise<SaveResult> {
       errorText.value = ''
       phase.value = 'ready'
     }
+    scheduleAutoShare(created)
     return { status: 'saved', version: created.current_content_version }
   } catch (err) {
     if (err instanceof ApiError) {
@@ -1273,7 +1459,7 @@ async function performSave(): Promise<SaveResult> {
       body,
     )
     if (editEpoch.value === snapshotEpoch) {
-      applyPlan(updated)
+      applyPlan(updated, { preserveInlineEdit: true })
     } else {
       // Late input: never overwrite the live form; rebase and backfill IDs
       // only for objects still carrying the submitted temporary key.
@@ -1283,6 +1469,7 @@ async function performSave(): Promise<SaveResult> {
     }
     conflict.value = null
     indeterminate.value = null
+    scheduleAutoShare(updated)
     return { status: 'saved', version: updated.current_content_version }
   } catch (err) {
     if (err instanceof ApiError) {
@@ -1302,6 +1489,38 @@ async function performSave(): Promise<SaveResult> {
     return { status: 'indeterminate', message: String(err) }
   } finally {
     locked.value = false
+  }
+}
+
+/**
+ * Clear only this opened document.  It writes a normal new content version
+ * (never deletes the plan, history or shared/confirmed data) and keeps the
+ * existing save/conflict/failure path.
+ */
+async function clearCurrentPlan(): Promise<void> {
+  clearConfirmOpen.value = false
+  if (props.frozen || editDisabled.value) return
+  if (layoutEditing.value || candidateOpen.value || candidateDraftActive.value) {
+    ElMessage.warning('请先关闭当前编辑弹窗或候选，再清空本份内容')
+    return
+  }
+  form.value = emptyContentForm()
+  rawLessonPlan.value = ''
+  reflectionMaterials.value = ''
+  librarySources.value = {}
+  otherGenerated.value = null
+  touchEpoch()
+  if (!plan.value && draftActive.value) {
+    ElMessage.success('已清空本地草稿；保存后写入服务端')
+    return
+  }
+  const outcome = await saveCurrent()
+  if (outcome === 'saved') {
+    ElMessage.success('已清空当前日计划并保存为新版本；历史版本、来源和其它日期不变')
+  } else if (outcome === 'unchanged') {
+    ElMessage.info('当前内容已经为空')
+  } else {
+    ElMessage.warning('清空内容已保留在编辑区，但保存未完成；请按页面提示处理后重试')
   }
 }
 
@@ -1964,6 +2183,73 @@ const docMetaText = computed(() => {
 // teacher's implementation material describes what actually happened.
 const REFLECTION_TASK_TYPE: TaskType = 'daily_reflection_generate'
 const reflectionMaterials = ref('')
+
+interface DailyUndoSnapshot {
+  form: PlanContentForm
+  raw: string
+  materials: string
+  sources: Partial<Record<LibrarySectionCode, ActivitySource>>
+}
+const dailyUndoStack: DailyUndoSnapshot[] = []
+let dailyUndoApplying = false
+let dailyUndoTimer: ReturnType<typeof setTimeout> | null = null
+function captureDailyUndo(): DailyUndoSnapshot {
+  return {
+    form: cloneUndoDocument(form.value),
+    raw: rawLessonPlan.value,
+    materials: reflectionMaterials.value,
+    sources: cloneUndoDocument(librarySources.value),
+  }
+}
+let dailyUndoSnapshot = captureDailyUndo()
+function resetDailyUndo(): void {
+  if (dailyUndoTimer !== null) {
+    clearTimeout(dailyUndoTimer)
+    dailyUndoTimer = null
+  }
+  dailyUndoStack.length = 0
+  dailyUndoSnapshot = captureDailyUndo()
+}
+function scheduleDailyUndoSnapshot(): void {
+  if (dailyUndoApplying) return
+  if (dailyUndoTimer !== null) clearTimeout(dailyUndoTimer)
+  dailyUndoTimer = setTimeout(() => {
+    dailyUndoTimer = null
+    const next = captureDailyUndo()
+    if (undoSnapshotEquals(dailyUndoSnapshot, next)) return
+    dailyUndoStack.push(dailyUndoSnapshot)
+    if (dailyUndoStack.length > 40) dailyUndoStack.shift()
+    dailyUndoSnapshot = next
+  }, 500)
+}
+async function undoDailyEdit(): Promise<void> {
+  if (props.frozen || locked.value || phase.value === 'saving') return
+  if (dailyUndoTimer !== null) {
+    clearTimeout(dailyUndoTimer)
+    dailyUndoTimer = null
+    const next = captureDailyUndo()
+    if (!undoSnapshotEquals(dailyUndoSnapshot, next)) {
+      dailyUndoStack.push(dailyUndoSnapshot)
+      dailyUndoSnapshot = next
+    }
+  }
+  if (!dailyUndoStack.length) return
+  const previous = dailyUndoStack.pop()
+  if (!previous) return
+  dailyUndoApplying = true
+  form.value = cloneUndoDocument(previous.form)
+  rawLessonPlan.value = previous.raw
+  reflectionMaterials.value = previous.materials
+  librarySources.value = cloneUndoDocument(previous.sources)
+  dailyUndoSnapshot = captureDailyUndo()
+  dailyUndoApplying = false
+  touchEpoch()
+  await nextTick()
+  ElMessage.info('已撤销最近一次日计划编辑；文本框内仍使用原生撤销')
+}
+function onDailyUndoShortcut(): void {
+  void undoDailyEdit()
+}
 /** Requirement typed in 修改指定内容 while the material editor is opened. */
 const reflectionLayoutInstruction = ref('')
 const reflectionTask = ref<AiTask | null>(null)
@@ -2254,13 +2540,29 @@ async function openCandidate(
   }
   candidateId.value = id
   candidateSection.value = targetSection
-  candidateInline.value = false
-  candidateInlineTarget.value = null
+  candidateDirectAdopt.value = (
+    (taskType === 'daily_process_adapt' && !splitFlow.value)
+    || (taskType === 'daily_other_activities' && !!targetSection)
+  )
+  const targetedSection = taskType === 'daily_other_activities' && targetSection
+    ? SECTION_AI.find((item) => item.key === targetSection)
+    : null
+  const inlineTarget = targetedSection
+    ? sectionEls.value[targetedSection.layout] ?? null
+    : null
+  // Targeted 修改指定内容 for an activity board edits the candidate inline
+  // beside that board; ordinary full generation keeps the independent review
+  // dialog and its explicit comparison.
+  candidateInline.value = candidateDirectAdopt.value && !!inlineTarget
+  candidateInlineTarget.value = inlineTarget
   if (taskType === 'daily_lesson_split') focusLayoutSection('raw')
   else if (taskType === 'daily_other_activities' && targetSection) {
-    const section = SECTION_AI.find((item) => item.key === targetSection)
-    if (section) focusLayoutSection(section.layout)
+    if (targetedSection) focusLayoutSection(targetedSection.layout)
   } else if (taskType === REFLECTION_TASK_TYPE) focusLayoutSection('reflection')
+  // The candidate is the next explicit step: close the task dialog so it can
+  // never sit above an inline candidate and intercept 取消本次编辑/采用并保存.
+  aiTaskDialogOpen.value = false
+  tasksOpen.value = false
   candidateOpen.value = true
   // A new split candidate starts a fresh pre-adoption adapt chain; opening
   // another candidate must not cancel an already registered split relation.
@@ -2788,6 +3090,7 @@ function onCandidateOpen(value: boolean): void {
   if (value) return
   candidateId.value = ''
   candidateSection.value = null
+  candidateDirectAdopt.value = false
   candidateDraftActive.value = false
 }
 
@@ -3486,6 +3789,7 @@ async function applySplitAdoptionResult(
     splitAdoptPending.value = null
     splitAdoptError.value = ''
     ElMessage.success(`已采用并保存适龄结果（内容版本 v${result.content_version}）`)
+    scheduleAutoShare(server)
   } catch (err) {
     splitAdoptError.value = err instanceof ApiError
       ? `采用已保存，但读取新版本失败：${err.message}`
@@ -3673,6 +3977,7 @@ async function onCandidateAdopted(
         focusLayoutSection('group')
       }
       ElMessage.success(`已采用并保存（内容版本 v${result.content_version}）`)
+      scheduleAutoShare(server)
     } else {
       // R11: the body changed after the adopt was submitted. Never advance the
       // baseline/version or silently rebase; keep the original input and
@@ -4072,6 +4377,19 @@ async function startSplitFromRail(): Promise<void> {
   }
 }
 
+function shiftIsoDate(value: string, days: number): string {
+  const [year, month, day] = value.split('-').map(Number)
+  const date = new Date(Date.UTC(2000, (month || 1) - 1, day || 1))
+  date.setUTCFullYear(year || 2000)
+  date.setUTCDate(date.getUTCDate() + days)
+  return `${String(date.getUTCFullYear()).padStart(4, '0')}-${String(date.getUTCMonth() + 1).padStart(2, '0')}-${String(date.getUTCDate()).padStart(2, '0')}`
+}
+
+function shiftDay(days: number): void {
+  const value = shiftIsoDate(props.planDate, days)
+  onDateChange(value)
+}
+
 function onDateChange(value: string | null): void {
   if (!value || value === props.planDate) return
   leave('date', () => {
@@ -4094,7 +4412,13 @@ const bridge: EditorBridge = {
     conflict.value !== null,
   identity: () => (editorKey.value ? `${editorKey.value}:${editEpoch.value}` : 'none'),
   settle: () => settleComposition(),
-  saveCurrent,
+  saveCurrent: async () => {
+    if (layoutEditing.value) {
+      ElMessage.warning('请先确定或取消当前栏目的编辑，再保存日计划')
+      return 'failed'
+    }
+    return saveCurrent()
+  },
   blockingDraft: () =>
     candidateDraftActive.value
       ? {
@@ -4138,7 +4462,16 @@ const bridge: EditorBridge = {
         : null,
 }
 
+watch(
+  [form, rawLessonPlan, reflectionMaterials, librarySources],
+  () => scheduleDailyUndoSnapshot(),
+  { deep: true },
+)
+
 onMounted(() => {
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('kgm-request-undo', onDailyUndoShortcut)
+  }
   // Verification hook for the packaged selftest driver: real page state and
   // real operations only (setText feeds the form model, save runs the real
   // manual save path).
@@ -4215,6 +4548,8 @@ onMounted(() => {
       touchEpoch()
     },
     save: () => manualSave(),
+    clearCurrentPlan: () => clearCurrentPlan(),
+    undoDailyEdit: () => undoDailyEdit(),
     confirmCreate: () => confirmCreate(),
     leaveToCalendar: () => backToCalendar(),
     goSettings: () => goSettings(),
@@ -4282,6 +4617,20 @@ onMounted(() => {
       form.value.group_activity.process = value
       touchEpoch()
     },
+    inlineEditing: () => inlineEditing.value,
+    inlineSaveState: () => inlineSaveState.value,
+    startInlineEdit: (section: DailyLayoutSectionKey) => startInlineEdit(section),
+    finishInlineEdit: (scroll?: boolean) => finishInlineEdit(scroll),
+    onInlineInput: () => onInlineInput(),
+    autoSaveInlineEdits: () => autoSaveInlineEdits(),
+    setInlineGroupTheme: (value: string) => {
+      form.value.group_activity.theme = value
+      onInlineInput()
+    },
+    setInlineTalkTopic: (value: string) => {
+      form.value.morning_talk.topic = value
+      onInlineInput()
+    },
     layoutSection: () => layoutSection.value,
     selectLayoutSection: (section: DailyLayoutSectionKey) => selectLayoutSection(section),
     openLayoutEditor: (section?: DailyLayoutSectionKey) => openLayoutEditor(section),
@@ -4324,6 +4673,14 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   editorAlive = false
+  if (dailyUndoTimer !== null) {
+    clearTimeout(dailyUndoTimer)
+    dailyUndoTimer = null
+  }
+  if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+    window.removeEventListener('kgm-request-undo', onDailyUndoShortcut)
+  }
+  clearInlineSaveTimer()
   delete (window as unknown as { __d1Editor?: object }).__d1Editor
   emit('register-editor', null)
 })
@@ -4341,6 +4698,9 @@ onBeforeUnmount(() => {
     <div class="toolbar">
       <h2>日计划 · {{ props.planDate }}</h2>
       <div class="toolbar-meta">
+        <el-button size="small" :disabled="props.frozen" data-d1="editor-prev-day" @click="shiftDay(-1)">
+          上一日
+        </el-button>
         <el-date-picker
           v-model="datePickerValue"
           type="date"
@@ -4351,6 +4711,9 @@ onBeforeUnmount(() => {
           data-d1="editor-date"
           @change="onDateChange"
         />
+        <el-button size="small" :disabled="props.frozen" data-d1="editor-next-day" @click="shiftDay(1)">
+          下一日
+        </el-button>
         <el-tag v-if="draftActive" size="small" type="warning" data-d1="draft">草稿未保存</el-tag>
         <el-tag v-else-if="dirty" size="small" type="warning" data-d1="dirty">未保存</el-tag>
         <el-tag v-if="props.frozen || locked" size="small" type="info">已锁定</el-tag>
@@ -4358,30 +4721,17 @@ onBeforeUnmount(() => {
     </div>
 
     <el-dialog
-      :model-value="dailyShareConsentVisible"
-      title="首次使用：日计划园内分享"
-      width="min(560px, 92vw)"
-      :show-close="false"
+      v-model="clearConfirmOpen"
+      title="清空当前日计划"
+      width="min(480px, 92vw)"
       :close-on-click-modal="false"
-      :close-on-press-escape="false"
-      data-d1="daily-share-consent"
+      append-to-body
+      data-d1="clear-current-dialog"
     >
-      <p class="muted">
-        是否愿意把本人日计划分享到本园园本活动库？分享入口只在你明确愿意后出现；每次仍会逐栏预览、去名并确认，绝不自动发布，也不会上传班级、日期、原始教案、反思、儿童资料或本机标识。之后可在设置中修改。
-      </p>
-      <el-alert
-        v-if="desktopPreferences.error.value"
-        type="error"
-        :closable="false"
-        :title="`偏好保存失败：${desktopPreferences.error.value}`"
-      />
+      <p>清空当前这份日计划的全部正文并保存为新版本？其它日期、历史版本和园本共享内容不会被删除。</p>
       <template #footer>
-        <el-button data-d1="daily-share-consent-no" @click="chooseDailyShare('disabled')">
-          暂不分享
-        </el-button>
-        <el-button type="primary" data-d1="daily-share-consent-yes" @click="chooseDailyShare('enabled')">
-          愿意，按需手动分享
-        </el-button>
+        <el-button data-d1="clear-current-cancel" @click="clearConfirmOpen = false">取消</el-button>
+        <el-button type="danger" data-d1="clear-current-confirm" @click="clearCurrentPlan">清空并保存</el-button>
       </template>
     </el-dialog>
 
@@ -4599,17 +4949,6 @@ onBeforeUnmount(() => {
               >
                 从园本活动库查找
               </el-button>
-              <el-button
-                v-if="dailyShareEnabled"
-                size="small"
-                type="primary"
-                plain
-                :disabled="props.frozen || editDisabled || !plan || draftActive"
-                data-d1="open-library-share"
-                @click="openLibraryShare"
-              >
-                分享到园本活动库
-              </el-button>
             </div>
           </header>
 
@@ -4649,8 +4988,87 @@ onBeforeUnmount(() => {
                 >
                   从园本活动库查找
                 </el-button>
+                <el-button
+                  size="small"
+                  text
+                  type="primary"
+                  :disabled="inlineInputDisabled"
+                  data-d1="inline-edit-morning"
+                  @click="toggleInlineEdit('morning')"
+                >
+                  {{ inlineEditing === 'morning' ? '完成编辑' : '直接编辑' }}
+                </el-button>
               </div>
             </div>
+            <div v-if="inlineEditing === 'morning'" class="inline-card-editor" data-d1="inline-morning">
+              <p class="inline-save-hint" data-d1="inline-save-status">{{ inlineSaveLabel() }}</p>
+              <p class="muted">固定栏目：<strong>{{ morningExerciseLabel }}</strong></p>
+              <div
+                v-for="(group, gi) in form.morning_games"
+                :key="group.group_id || (group as any)._tmp || `im-${gi}`"
+                class="group-block"
+              >
+                <div class="group-head">
+                  <el-tag size="small">
+                    {{ group.group_kind === 'collective' ? '集体游戏组' : '自主游戏组（自选）' }}
+                  </el-tag>
+                  <el-button size="small" text type="danger" :disabled="inlineInputDisabled" @click="removeMorningGroup(gi); onInlineInput()">
+                    移除该组
+                  </el-button>
+                </div>
+                <div
+                  v-for="(game, ggi) in group.games"
+                  :key="game.game_id || (game as any)._tmp || `img-${gi}-${ggi}`"
+                  class="game-row"
+                >
+                  <el-input
+                    v-model="game.name"
+                    placeholder="游戏名称"
+                    :disabled="inlineInputDisabled"
+                    :data-d1="`inline-morning-game-${gi}-${ggi}`"
+                    @input="onInlineInput"
+                  />
+                  <el-button size="small" text type="danger" :disabled="inlineInputDisabled" @click="removeMorningGame(gi, ggi); onInlineInput()">
+                    删除
+                  </el-button>
+                </div>
+                <el-button size="small" :disabled="inlineInputDisabled" @click="addMorningGame(gi); onInlineInput()">
+                  添加游戏
+                </el-button>
+                <div class="field-grid">
+                  <div class="field">
+                    <label>重点指导（游戏名称）</label>
+                    <el-input v-model="group.focus_guidance" placeholder="填写本组游戏名称；晨间仅选一组填写" :disabled="inlineInputDisabled" data-d1="inline-morning-focus" @input="onInlineInput" />
+                  </div>
+                  <div class="field">
+                    <label>共用目标</label>
+                    <el-input v-model="group.shared_objectives" type="textarea" :rows="2" :disabled="inlineInputDisabled" data-d1="inline-morning-objectives" @input="onInlineInput" />
+                  </div>
+                  <div class="field">
+                    <label>指导要点</label>
+                    <el-input v-model="group.guidance_points" type="textarea" :rows="2" :disabled="inlineInputDisabled" data-d1="inline-morning-guidance" @input="onInlineInput" />
+                  </div>
+                </div>
+              </div>
+              <p v-if="!form.morning_games.length" class="muted">暂无晨间游戏组（最多一个集体组与一个自主组）</p>
+              <div class="row">
+                <el-button
+                  size="small"
+                  :disabled="inlineInputDisabled || form.morning_games.some((g) => g.group_kind === 'collective')"
+                  @click="addMorningGroup('collective'); onInlineInput()"
+                >
+                  添加集体游戏组
+                </el-button>
+                <el-button
+                  size="small"
+                  :disabled="inlineInputDisabled || form.morning_games.some((g) => g.group_kind === 'free_choice')"
+                  @click="addMorningGroup('free_choice'); onInlineInput()"
+                >
+                  添加自主游戏组
+                </el-button>
+              </div>
+            </div>
+            <div v-else class="read-card-body">
             <p class="fixed-label">固定栏目：<strong>{{ morningExerciseLabel }}</strong></p>
             <div
               v-for="(group, gi) in form.morning_games"
@@ -4684,6 +5102,7 @@ onBeforeUnmount(() => {
               </div>
             </div>
             <p v-if="!form.morning_games.length" class="muted">暂无晨间游戏组（最多一个集体组与一个自主组）</p>
+            </div>
           </section>
 
           <section
@@ -4707,8 +5126,30 @@ onBeforeUnmount(() => {
                 >
                   从园本活动库查找
                 </el-button>
+                <el-button
+                  size="small"
+                  text
+                  type="primary"
+                  :disabled="inlineInputDisabled"
+                  data-d1="inline-edit-talk"
+                  @click="toggleInlineEdit('talk')"
+                >
+                  {{ inlineEditing === 'talk' ? '完成编辑' : '直接编辑' }}
+                </el-button>
               </div>
             </div>
+            <div v-if="inlineEditing === 'talk'" class="inline-card-editor" data-d1="inline-talk">
+              <p class="inline-save-hint" data-d1="inline-save-status">{{ inlineSaveLabel() }}</p>
+              <div class="field">
+                <label>话题</label>
+                <el-input v-model="form.morning_talk.topic" :disabled="inlineInputDisabled" data-d1="inline-talk-topic" @input="onInlineInput" />
+              </div>
+              <div class="field">
+                <label>问题设计</label>
+                <el-input v-model="form.morning_talk.questions" type="textarea" :rows="4" :disabled="inlineInputDisabled" data-d1="inline-talk-questions" @input="onInlineInput" />
+              </div>
+            </div>
+            <div v-else class="read-card-body">
             <div class="read-field">
               <span class="read-label">话题</span>
               <p class="read-value">{{ form.morning_talk.topic || '（未填写）' }}</p>
@@ -4716,6 +5157,7 @@ onBeforeUnmount(() => {
             <div class="read-field">
               <span class="read-label">问题设计</span>
               <p class="read-value">{{ form.morning_talk.questions || '（未填写）' }}</p>
+            </div>
             </div>
           </section>
 
@@ -4740,8 +5182,48 @@ onBeforeUnmount(() => {
                 >
                   从园本活动库查找
                 </el-button>
+                <el-button
+                  size="small"
+                  text
+                  type="primary"
+                  :disabled="inlineInputDisabled"
+                  data-d1="inline-edit-group"
+                  @click="toggleInlineEdit('group')"
+                >
+                  {{ inlineEditing === 'group' ? '完成编辑' : '直接编辑' }}
+                </el-button>
               </div>
             </div>
+            <div v-if="inlineEditing === 'group'" class="inline-card-editor" data-d1="inline-group">
+              <p class="inline-save-hint" data-d1="inline-save-status">{{ inlineSaveLabel() }}</p>
+              <div class="field">
+                <label>活动主题</label>
+                <el-input v-model="form.group_activity.theme" :disabled="inlineInputDisabled" data-d1="inline-group-theme" @input="onInlineInput" />
+              </div>
+              <div class="field">
+                <label>目标</label>
+                <el-input v-model="form.group_activity.objectives" type="textarea" :rows="splitFieldRows" :disabled="inlineInputDisabled" data-d1="inline-group-objectives" @input="onInlineInput" />
+              </div>
+              <div class="field">
+                <label>准备</label>
+                <el-input v-model="form.group_activity.preparation" type="textarea" :rows="splitFieldRows" :disabled="inlineInputDisabled" data-d1="inline-group-preparation" @input="onInlineInput" />
+              </div>
+              <div class="field-grid">
+                <div class="field">
+                  <label>重点</label>
+                  <el-input v-model="form.group_activity.key_points" type="textarea" :rows="splitFieldRows" :disabled="inlineInputDisabled" data-d1="inline-group-key" @input="onInlineInput" />
+                </div>
+                <div class="field">
+                  <label>难点</label>
+                  <el-input v-model="form.group_activity.difficult_points" type="textarea" :rows="splitFieldRows" :disabled="inlineInputDisabled" data-d1="inline-group-difficult" @input="onInlineInput" />
+                </div>
+              </div>
+              <div class="field">
+                <label>过程</label>
+                <el-input v-model="form.group_activity.process" type="textarea" :rows="6" :disabled="inlineInputDisabled" data-d1="inline-group-process" @input="onInlineInput" />
+              </div>
+            </div>
+            <div v-else class="read-card-body">
             <div class="read-field">
               <span class="read-label">活动主题</span>
               <p class="read-value">{{ form.group_activity.theme || '（未填写）' }}</p>
@@ -4766,6 +5248,7 @@ onBeforeUnmount(() => {
               <span class="read-label">过程</span>
               <pre v-if="form.group_activity.process.trim()" class="read-pre" data-d1="read-group-process">{{ form.group_activity.process }}</pre>
               <p v-else class="read-value">（未填写）</p>
+            </div>
             </div>
             <div v-if="splitBaselineProcess.trim()" class="read-field" data-d1="read-split-baseline">
               <span class="read-label">拆分基准过程（Word 标红对照，只读）</span>
@@ -4881,8 +5364,72 @@ onBeforeUnmount(() => {
                 >
                   从园本活动库查找
                 </el-button>
+                <el-button
+                  size="small"
+                  text
+                  type="primary"
+                  :disabled="inlineInputDisabled"
+                  data-d1="inline-edit-post"
+                  @click="toggleInlineEdit('post')"
+                >
+                  {{ inlineEditing === 'post' ? '完成编辑' : '直接编辑' }}
+                </el-button>
               </div>
             </div>
+            <div v-if="inlineEditing === 'post'" class="inline-card-editor" data-d1="inline-post">
+              <p class="inline-save-hint" data-d1="inline-save-status">{{ inlineSaveLabel() }}</p>
+              <div
+                v-for="(group, gi) in form.post_group_games"
+                :key="group.group_id || (group as any)._tmp || `ip-${gi}`"
+                class="group-block"
+              >
+                <div class="group-head">
+                  <el-select v-model="group.context_kind" size="small" class="context-select" :disabled="inlineInputDisabled" @change="onInlineInput">
+                    <el-option label="室内区域" value="area" />
+                    <el-option label="户外" value="outdoor" />
+                    <el-option label="专用室" value="special_room" />
+                  </el-select>
+                  <el-input v-if="group.context_kind === 'area'" v-model="group.area" size="small" class="area-input" placeholder="两个区域，用顿号分隔，如美工区、建构区" :disabled="inlineInputDisabled" data-d1="inline-post-area" @input="onInlineInput" />
+                  <el-button size="small" text type="danger" :disabled="inlineInputDisabled" @click="removePostGroup(gi); onInlineInput()">
+                    移除该组
+                  </el-button>
+                </div>
+                <div
+                  v-for="(game, ggi) in group.games"
+                  :key="game.game_id || (game as any)._tmp || `ipg-${gi}-${ggi}`"
+                  class="game-row"
+                >
+                  <el-input v-model="game.name" placeholder="游戏名称" :disabled="inlineInputDisabled" :data-d1="`inline-post-game-${gi}-${ggi}`" @input="onInlineInput" />
+                  <el-button size="small" text type="danger" :disabled="inlineInputDisabled" @click="removePostGame(gi, ggi); onInlineInput()">
+                    删除
+                  </el-button>
+                </div>
+                <el-button size="small" :disabled="inlineInputDisabled" @click="addPostGame(gi); onInlineInput()">添加游戏</el-button>
+                <div class="field-grid">
+                  <div class="field">
+                    <label>重点指导（区域名称）</label>
+                    <el-input v-model="group.focus_guidance" placeholder="填写上述区域中的一个名称" :disabled="inlineInputDisabled" data-d1="inline-post-focus" @input="onInlineInput" />
+                  </div>
+                  <div class="field">
+                    <label>目标</label>
+                    <el-input v-model="group.objectives" type="textarea" :rows="2" :disabled="inlineInputDisabled" data-d1="inline-post-objectives" @input="onInlineInput" />
+                  </div>
+                  <div class="field">
+                    <label>指导</label>
+                    <el-input v-model="group.guidance" type="textarea" :rows="2" :disabled="inlineInputDisabled" data-d1="inline-post-guidance" @input="onInlineInput" />
+                  </div>
+                  <div class="field">
+                    <label>支持策略</label>
+                    <el-input v-model="group.support_strategy" type="textarea" :rows="2" :disabled="inlineInputDisabled" data-d1="inline-post-support" @input="onInlineInput" />
+                  </div>
+                </div>
+              </div>
+              <p v-if="!form.post_group_games.length" class="muted">暂无集体活动后游戏组</p>
+              <el-button size="small" :disabled="inlineInputDisabled" data-d1="inline-add-post-group" @click="addPostGroup(); onInlineInput()">
+                添加游戏组
+              </el-button>
+            </div>
+            <div v-else class="read-card-body">
             <div
               v-for="(group, gi) in form.post_group_games"
               :key="group.group_id || (group as any)._tmp || `p-${gi}`"
@@ -4918,6 +5465,7 @@ onBeforeUnmount(() => {
               </div>
             </div>
             <p v-if="!form.post_group_games.length" class="muted">暂无集体活动后游戏组</p>
+            </div>
           </section>
 
           <section
@@ -4941,8 +5489,57 @@ onBeforeUnmount(() => {
                 >
                   从园本活动库查找
                 </el-button>
+                <el-button
+                  size="small"
+                  text
+                  type="primary"
+                  :disabled="inlineInputDisabled"
+                  data-d1="inline-edit-afternoon"
+                  @click="toggleInlineEdit('afternoon')"
+                >
+                  {{ inlineEditing === 'afternoon' ? '完成编辑' : '直接编辑' }}
+                </el-button>
               </div>
             </div>
+            <div v-if="inlineEditing === 'afternoon'" class="inline-card-editor" data-d1="inline-afternoon">
+              <p class="inline-save-hint" data-d1="inline-save-status">{{ inlineSaveLabel() }}</p>
+              <div class="field">
+                <label>区域名称</label>
+                <el-input v-model="form.afternoon_outdoor.area" placeholder="两个户外区域，用顿号分隔，如骑行、沙水池" :disabled="inlineInputDisabled" data-d1="inline-afternoon-area" @input="onInlineInput" />
+              </div>
+              <div
+                v-for="(game, ggi) in form.afternoon_outdoor.games"
+                :key="game.game_id || (game as any)._tmp || `ia-${ggi}`"
+                class="game-row"
+              >
+                <el-input v-model="game.name" placeholder="游戏名称" :disabled="inlineInputDisabled" :data-d1="`inline-afternoon-game-${ggi}`" @input="onInlineInput" />
+                <el-button size="small" text type="danger" :disabled="inlineInputDisabled" @click="removeAfternoonGame(ggi); onInlineInput()">
+                  删除
+                </el-button>
+              </div>
+              <el-button size="small" :disabled="inlineInputDisabled" data-d1="inline-add-afternoon-game" @click="addAfternoonGame(); onInlineInput()">
+                添加游戏
+              </el-button>
+              <div class="field-grid">
+                <div class="field">
+                  <label>重点观察（区域名称）</label>
+                  <el-input v-model="form.afternoon_outdoor.observation_focus" placeholder="填写上述户外区域中的一个名称" :disabled="inlineInputDisabled" data-d1="inline-afternoon-focus" @input="onInlineInput" />
+                </div>
+                <div class="field">
+                  <label>目标</label>
+                  <el-input v-model="form.afternoon_outdoor.objectives" type="textarea" :rows="2" :disabled="inlineInputDisabled" data-d1="inline-afternoon-objectives" @input="onInlineInput" />
+                </div>
+                <div class="field">
+                  <label>指导</label>
+                  <el-input v-model="form.afternoon_outdoor.guidance" type="textarea" :rows="2" :disabled="inlineInputDisabled" data-d1="inline-afternoon-guidance" @input="onInlineInput" />
+                </div>
+                <div class="field">
+                  <label>支持策略</label>
+                  <el-input v-model="form.afternoon_outdoor.support_strategy" type="textarea" :rows="2" :disabled="inlineInputDisabled" data-d1="inline-afternoon-support" @input="onInlineInput" />
+                </div>
+              </div>
+            </div>
+            <div v-else class="read-card-body">
             <div class="read-field">
               <span class="read-label">区域名称</span>
               <p class="read-value">{{ form.afternoon_outdoor.area || '（未填写区域名称）' }}</p>
@@ -4969,6 +5566,7 @@ onBeforeUnmount(() => {
             <div class="read-field">
               <span class="read-label">支持策略</span>
               <p class="read-value">{{ form.afternoon_outdoor.support_strategy || '（未填写）' }}</p>
+            </div>
             </div>
           </section>
 
@@ -5085,7 +5683,7 @@ onBeforeUnmount(() => {
       <div class="row footer">
         <span v-if="phase === 'conflict'" class="muted">请先处理上方的版本冲突</span>
         <span v-else class="muted">
-          正文为完整阅读模式：修改请用主操作「修改指定内容」，拆分用「拆分教案并修改」；「保存」写入新版本，AI 任务与版本历史见「任务」。
+          每栏可直接点「直接编辑」在卡片内修改，停止输入约 2.5 秒自动保存为新版本；也可用主操作「修改指定内容」定向处理，拆分用「拆分教案并修改」。AI 任务与版本历史见「任务」。
         </span>
       </div>
     </template>
@@ -5134,9 +5732,55 @@ onBeforeUnmount(() => {
         <el-button :disabled="props.frozen || !plan" data-d1="open-export" @click="exportOpen = true">
           导出 Word
         </el-button>
+        <el-button type="danger" plain :disabled="props.frozen || editDisabled" data-d1="clear-current-plan" @click="clearConfirmOpen = true">
+          清空当前日计划
+        </el-button>
         <span class="rail-label">辅助</span>
+        <label class="share-consent-toggle" data-d1="daily-share-toggle">
+          <el-switch
+            :model-value="dailyShareEnabled"
+            :disabled="props.frozen || !dailyShareReady"
+            aria-label="保存后自动分享到园本活动库"
+            @change="toggleDailyShare"
+          />
+          <span>保存后自动分享园本活动库</span>
+        </label>
+        <p v-if="!dailyShareReady" class="muted share-consent-hint">正在读取分享设置…</p>
+        <p v-else-if="dailyShareChoice === 'unset'" class="muted share-consent-hint">未开启：不会上传任何内容。</p>
+        <p v-else class="muted share-consent-hint">
+          {{ dailyShareEnabled ? '已同意：保存后自动更新同一活动，可随时关闭。' : '已关闭：不会自动上传。' }}
+        </p>
+        <p v-if="desktopPreferences.error.value" class="muted share-consent-hint">
+          分享设置保存失败：{{ desktopPreferences.error.value }}
+        </p>
         <el-button :disabled="props.frozen" data-d1="open-tasks" @click="tasksOpen = true">
           任务
+        </el-button>
+        <el-button
+          v-if="dailyShareEnabled"
+          :disabled="props.frozen || editDisabled || !plan || draftActive"
+          data-d1="open-library-share"
+          @click="openLibraryShare"
+        >
+          园本分享与撤回
+        </el-button>
+        <el-button
+          v-if="splitFlow?.autoFilled && !splitFlow.cancelled"
+          :disabled="props.frozen"
+          data-d1="rail-focus-split-adapt"
+          @click="focusLayoutSection('group')"
+        >
+          适龄修改对照
+        </el-button>
+        <el-button
+          v-if="splitFlow?.autoFilled && !splitFlow.cancelled && splitFlow.status === 'ready' && !splitFlow.applied"
+          type="primary"
+          plain
+          :disabled="editDisabled || splitReviewStale || splitAdoptBusy || !!splitAdoptPending"
+          data-d1="rail-accept-split-adapt"
+          @click="adoptSplitAdaptInline"
+        >
+          同意适龄修改
         </el-button>
         <el-button :disabled="props.frozen" data-d1="back-calendar" @click="backToCalendar">
           日历与已保存计划
@@ -5634,6 +6278,7 @@ onBeforeUnmount(() => {
       :inline="candidateInline"
       :inline-target="candidateInlineTarget"
       :target-section="candidateSection"
+      :direct-adopt="candidateDirectAdopt"
       :split-adapt="splitFlow && splitFlow.splitCandidateId === candidateId ? splitFlow : null"
       @update:open="onCandidateOpen"
       @adopted="onCandidateAdopted"
@@ -5787,6 +6432,28 @@ onBeforeUnmount(() => {
 }
 .fixed-label {
   margin: 0 0 12px;
+}
+.inline-card-editor {
+  border: 1px solid var(--kgm-border);
+  border-radius: 10px;
+  padding: 12px 14px;
+  margin: 8px 0 12px;
+  background: var(--kgm-bg);
+}
+.inline-save-hint {
+  margin: 0 0 10px;
+  font-size: 12px;
+  color: var(--kgm-accent);
+}
+.inline-card-editor .field,
+.inline-card-editor .field-grid {
+  margin-top: 8px;
+}
+.inline-card-editor .group-block {
+  border: 1px dashed var(--kgm-border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin: 10px 0;
 }
 .group-block {
   border: 1px solid var(--kgm-border);
@@ -6049,6 +6716,18 @@ onBeforeUnmount(() => {
   .daily-pane {
     padding: 14px;
   }
+}
+.share-consent-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.82rem;
+  color: var(--kgm-text);
+  min-height: 32px;
+}
+.share-consent-hint {
+  font-size: 0.76rem;
+  margin: 0 0 6px;
 }
 .footer {
   margin-top: 20px;

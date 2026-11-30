@@ -180,6 +180,14 @@ function evaluateView(client) {
         message.info = () => {}
         return { ElMessage: message }
       }
+      if (spec === '../document-undo') {
+        const cloneUndo = (value) => JSON.parse(JSON.stringify(value))
+        return {
+          cloneUndoDocument: cloneUndo,
+          undoSnapshotEquals: (left, right) =>
+            JSON.stringify(left) === JSON.stringify(right),
+        }
+      }
       if (spec === '../client') return client
       if (spec === '../editor') return editorHelpers
       if (spec === '../operations') {

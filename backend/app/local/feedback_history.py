@@ -43,6 +43,7 @@ from app.local.base import utc_now
 MAX_HISTORY_ITEMS = 50
 MAX_RECEIPT_CHARS = 128
 _RECEIPT_LOOKUP_PATH = "/api/collaboration/feedback/receipt"
+_RECEIPT_DELETE_PATH = "/api/collaboration/feedback/receipt/delete"
 _RECEIPT_MAX_RESPONSE_BYTES = 32 * 1024
 
 
@@ -210,6 +211,36 @@ class ReceiptClient:
         self._ssl_context = ssl_context
 
     def read(self, receipt: str) -> dict[str, Any]:
+        return self._post(_RECEIPT_LOOKUP_PATH, receipt)
+
+    def delete(self, receipt: str) -> dict[str, Any]:
+        """Delete exactly this receipt's submission on the collaboration service.
+
+        Same fixed-origin HTTPS client, no redirects and the receipt as the only
+        key, so a reset can remove only feedback this machine still holds a
+        private receipt for.  An *already-deleted* submission and an *older
+        service that has no delete route* both answer 404; they are distinguished
+        below so a missing route is reported as retryable rather than mistaken
+        for a successful delete, and a repeated delete is still a clean no-op.
+        """
+        try:
+            return self._post(_RECEIPT_DELETE_PATH, receipt)
+        except LocalError as exc:
+            if getattr(exc, "status_code", None) == 404:
+                if getattr(exc, "code", "") == "FEEDBACK_RECEIPT_INVALID":
+                    # The service knows the route and says the row is gone: a
+                    # repeated delete is the desired end state, not an error.
+                    return {"deleted": 0}
+                # 404 without that service code means this deployment has no
+                # delete route yet.  Report it as unavailable/retryable.
+                raise _receipt_error(
+                    503,
+                    "FEEDBACK_DELETE_UNAVAILABLE",
+                    "反馈服务暂不支持删除，请稍后重试",
+                ) from exc
+            raise
+
+    def _post(self, path: str, receipt: str) -> dict[str, Any]:
         if self._origin is None:
             raise _receipt_error(
                 503, "FEEDBACK_NOT_CONFIGURED", "未配置反馈服务地址，请联系部署方"
@@ -218,7 +249,7 @@ class ReceiptClient:
             {"receipt": receipt}, ensure_ascii=False, separators=(",", ":")
         ).encode("utf-8")
         request = urllib.request.Request(
-            f"{self._origin}{_RECEIPT_LOOKUP_PATH}",
+            f"{self._origin}{path}",
             data=body,
             headers={
                 "Accept": "application/json",
@@ -420,6 +451,37 @@ def refresh_reply(
 
 
 feedback_history_router = APIRouter(prefix="/feedback", tags=["feedback"])
+
+
+def delete_own_submissions(
+    session: Session, *, client: ReceiptClient | None = None
+) -> dict[str, int]:
+    """Delete this machine's own online feedback, one private receipt at a time.
+
+    Only the receipts stored in this machine's own history are used, so a teacher
+    can remove exactly the submissions she submitted from here — including when
+    she only ever used feedback and never linked a collaboration account.  A
+    submission whose receipt this machine does not hold cannot be reached (there
+    is no public id, name or contact lookup), so an old anonymous submission is
+    left alone rather than guessed.  Each receipt is attempted independently: one
+    failure (offline, already deleted, transient error) is counted and never
+    blocks the others, and nothing is removed locally before the attempt.
+    """
+    resolved = client or create_receipt_client()
+    receipts = [
+        row.receipt
+        for row in session.scalars(select(LocalFeedbackHistory)).all()
+        if isinstance(row.receipt, str) and row.receipt
+    ]
+    deleted = 0
+    failed = 0
+    for receipt in receipts:
+        try:
+            resolved.delete(receipt)
+            deleted += 1
+        except Exception:  # noqa: BLE001 - one failure never blocks the rest
+            failed += 1
+    return {"submissions": deleted, "submissions_failed": failed}
 
 
 def _session(request: Request) -> Session:

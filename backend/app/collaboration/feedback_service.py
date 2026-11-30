@@ -888,3 +888,35 @@ def get_feedback_by_receipt(
         replied_at=_as_utc(row.replied_at),
         created_at=_as_utc(row.created_at) or _utcnow(),
     )
+
+
+def delete_feedback_by_receipt(
+    session: Session,
+    settings: CollaborationSettings,
+    *,
+    receipt: object,
+) -> int:
+    """Delete exactly the submission addressed by its private receipt.
+
+    The receipt is the only key: no public id, request id, name, contact or list
+    enumeration can select a row, so a teacher can remove only submissions whose
+    private receipt she still holds, and another teacher's feedback can never be
+    touched.  A malformed or unknown receipt is the same uniform 404 the read
+    route returns, so probing learns nothing.  Deleting one row never affects any
+    other submission.
+    """
+    clean_receipt = validate_receipt(receipt)
+    if clean_receipt is None:
+        raise feedback_receipt_invalid()
+    digest = digest_receipt(settings, clean_receipt)
+    with session.begin():
+        row = session.scalars(
+            select(FeedbackSubmission)
+            .where(FeedbackSubmission.receipt_hash == digest)
+            .with_for_update()
+        ).one_or_none()
+        if row is None:
+            raise feedback_receipt_invalid()
+        session.delete(row)
+        session.flush()
+    return 1

@@ -264,9 +264,51 @@ def test_all_six_payloads_follow_task_whitelists_and_handles():
     assert "活动过程" not in json.dumps(home.payload, ensure_ascii=False)
 
     materials = snapshots["weekly_materials_generate"]
-    assert set(materials.payload) == {"schema_version", "task_type", "grade", "weekly_context", "selection", "config"}
+    assert set(materials.payload) == {
+        "schema_version",
+        "task_type",
+        "grade",
+        "weekly_context",
+        # The materials task intentionally gained a minimal week-activity
+        # projection so it can derive required materials from this week's own
+        # activities instead of a bare grade/theme.
+        "week_days",
+        "selection",
+        "config",
+    }
     assert "theme" not in materials.payload
     assert materials.payload["selection"]["focus_area"]["source_handle"] == "p1"
+    # Only the *public* per-day text the frozen draft itself retains may cross
+    # this boundary.  Internal dependency ids, content hashes/versions, child
+    # data, reflections and raw lesson text must never appear.
+    week_days = materials.payload["week_days"]
+    assert isinstance(week_days, list)
+    # This synthetic week has real teaching days, so the projection must carry
+    # them (an empty list would silently pass a struct-only check).
+    assert week_days, "the week's teaching days must reach the materials task"
+    for day in week_days:
+        assert set(day) == {
+            "date",
+            "morning_talk_topic",
+            "group_activity_theme",
+            "teacher_entered",
+        }
+        assert set(day["teacher_entered"]) == {
+            "morning_talk_topic",
+            "group_activity_theme",
+        }
+    projected = json.dumps(week_days, ensure_ascii=False)
+    for forbidden in (
+        "daily_plan_id",
+        "content_id",
+        "content_hash",
+        "content_version",
+        "group_activity_objectives",
+        "group_activity_process",
+        "reflection",
+        "child_name",
+    ):
+        assert forbidden not in projected
 
     for projection in snapshots.values():
         context = projection.payload["weekly_context"]

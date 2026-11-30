@@ -829,6 +829,39 @@ def _fill_weekly_outdoor(cell, slots):
     slot_line("自主游戏：", free_choice)
 
 
+# Rough number of full-width characters that still fit on one comfortable line
+# of the weekly focus cell at the template's font size.  Used only to decide how
+# many material items share a line, never to truncate text.
+_MATERIAL_LINE_BUDGET = 26
+
+
+def _compact_material_lines(text) -> list[str]:
+    """Lay a materials list out compactly without losing any item.
+
+    The confirmed-week materials section is plain text with one item per line.
+    When there are many real items, one line per item pushes the table onto a
+    second page for just a few short words.  This joins consecutive items onto
+    one line up to a comfortable width, keeping every item and its wording, so
+    the first page is used fully before a genuine continuation.  Nothing is
+    dropped, shortened or rewritten.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return []
+    items = [line.strip() for line in text.replace("\r\n", "\n").split("\n") if line.strip()]
+    lines: list[str] = []
+    current = ""
+    for item in items:
+        candidate = f"{current}、{item}" if current else item
+        if current and len(candidate) > _MATERIAL_LINE_BUDGET:
+            lines.append(current)
+            current = item
+        else:
+            current = candidate
+    if current:
+        lines.append(current)
+    return lines
+
+
 def _fill_weekly_focus(cell, focus, materials):
     writer = _CellWriter(cell)
     name = ""
@@ -836,9 +869,34 @@ def _fill_weekly_focus(cell, focus, materials):
         name = focus.get("area") or focus.get("name") or ""
     writer.field("本周重点指导区域：", name)
     writer.field("目标：", focus.get("objectives") if focus else None)
-    writer.field("材料：", materials)
+    material_lines = _compact_material_lines(materials)
+    if material_lines:
+        writer.line(f"材料：{material_lines[0]}")
+        for extra in material_lines[1:]:
+            writer.line(extra)
+    else:
+        writer.line("材料：")
     writer.field("指导：", focus.get("guidance") if focus else None)
     writer.field("支持策略：", focus.get("support_strategy") if focus else None)
+
+
+def _set_cant_split(row) -> None:
+    """Keep one weekly-table row on a single page.
+
+    The weekly table's last four rows are the short text columns.  When such a
+    row is split across a page break Word can push the row's label cell to the
+    next page while leaving it visually disconnected from its content, which is
+    what truncated the 生活习惯培养 title.  ``cantSplit`` keeps the label and its
+    content together; long content simply continues on the next page as a whole
+    row, never cut mid-title.
+    """
+    tr_pr = row.find(_w("trPr"))
+    if tr_pr is None:
+        tr_pr = etree.SubElement(row, _w("trPr"))
+        row.remove(tr_pr)
+        row.insert(0, tr_pr)
+    if tr_pr.find(_w("cantSplit")) is None:
+        etree.SubElement(tr_pr, _w("cantSplit"))
 
 
 def _fill_weekly_column(cell, span: int, width: int, value) -> None:
@@ -905,6 +963,7 @@ def _build_weekly_table(canonical_table, view):
     # label cell is already a separate cell in the same row.
     label_width = 920
     for row, key in zip(rows[5:9], column_keys):
+        _set_cant_split(row)
         _fill_weekly_column(
             _cells(row)[1],
             count + 1,

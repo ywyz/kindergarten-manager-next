@@ -76,6 +76,8 @@ const props = defineProps<{
   inlineTarget?: HTMLElement | null
   /** A new targeted other-activities candidate shows/adopts only this board. */
   targetSection?: OtherSection | null
+  /** Targeted 修改指定内容: allow direct edit + adopt without a separate preview click. */
+  directAdopt?: boolean
   /** Status/process of the one automatic pre-adoption split adapt task. */
   splitAdapt?: {
     status: 'pending' | 'ready' | 'failed' | 'unknown'
@@ -169,7 +171,18 @@ const selected = ref<string[]>([])
 
 const taskType = computed<TaskType | null>(() => candidate.value?.task_type ?? null)
 const editable = computed(() => !!candidate.value && candidateEditable(candidate.value))
-const directAdopt = computed(() => taskType.value === 'daily_lesson_split')
+const directAdopt = computed(() =>
+  taskType.value === 'daily_lesson_split'
+  || (props.directAdopt === true
+    && (taskType.value === 'daily_process_adapt'
+      || taskType.value === 'daily_other_activities'
+      || taskType.value === 'daily_reflection_generate')),
+)
+/**
+ * The targeted 修改指定内容 workflow (not the ordinary split dialog) hides the
+ * separate comparison entry.  Split may still expose compare + adopt.
+ */
+const targetedWorkflow = computed(() => props.inline === true || props.directAdopt === true)
 const availableTargets = computed(() => {
   const all = candidate.value?.available_targets ?? []
   if (taskType.value === 'daily_other_activities' && props.targetSection) {
@@ -476,7 +489,11 @@ function inlineEligible(): boolean {
   return (
     type === 'daily_lesson_split' ||
     type === 'daily_other_activities' ||
-    type === 'daily_reflection_generate'
+    type === 'daily_reflection_generate' ||
+    (props.directAdopt === true
+      && (type === 'daily_process_adapt'
+        || type === 'daily_other_activities'
+        || type === 'daily_reflection_generate'))
   )
 }
 
@@ -1497,7 +1514,7 @@ onBeforeUnmount(() => {
       </div>
 
       <div
-        v-if="preview && !inline && adaptProcessRows.length === 0"
+        v-if="preview && !inline && !targetedWorkflow && adaptProcessRows.length === 0"
         class="preview-block"
         data-d1="candidate-preview-compare"
       >
@@ -1517,7 +1534,7 @@ onBeforeUnmount(() => {
           取消本次候选编辑（恢复原候选）
         </el-button>
         <el-button
-          v-if="!inline"
+          v-if="!inline && !targetedWorkflow"
           data-d1="candidate-preview"
           :loading="previewing"
           :disabled="disabled || !editable || operationBlocked"

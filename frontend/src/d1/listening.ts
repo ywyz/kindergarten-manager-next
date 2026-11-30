@@ -2399,12 +2399,14 @@ export class ListeningSession {
     }
   }
 
-  async removePhoto(groupId: string): Promise<SaveOutcome> {
+  async removePhoto(
+    groupId: string,
+    domain = this.state.domain,
+  ): Promise<SaveOutcome> {
     const lifecycle = this.state.lifecycle
     const saved = await this.saveCurrent()
     if (lifecycle !== this.state.lifecycle) return 'indeterminate'
     if (saved !== 'saved' && saved !== 'unchanged') return saved
-    const domain = this.state.domain
     const form = this.state.forms[domain]
     const group = form?.groups.find((item) => item.group_id === groupId)
     if (!group) return 'failed'

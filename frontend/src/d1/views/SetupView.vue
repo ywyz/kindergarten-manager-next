@@ -269,6 +269,9 @@ function enterWithoutServices(): void {
 }
 
 onMounted(() => {
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('kgm-request-save', onSetupSaveShortcut)
+  }
   // Verification hook for the packaged selftest driver: fills the same form
   // model and submits through the real submit() path.
   ;(window as unknown as { __d1Setup?: object }).__d1Setup = {
@@ -288,7 +291,14 @@ onMounted(() => {
   }
 })
 
+function onSetupSaveShortcut(): void {
+  if (!submitting.value) void submit()
+}
+
 onBeforeUnmount(() => {
+  if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+    window.removeEventListener('kgm-request-save', onSetupSaveShortcut)
+  }
   delete (window as unknown as { __d1Setup?: object }).__d1Setup
   clearBufferedServices()
 })

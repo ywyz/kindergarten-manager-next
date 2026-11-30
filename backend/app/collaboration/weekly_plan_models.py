@@ -180,8 +180,8 @@ class WeeklyPlanConfirmation(CollaborationBase):
     grade: Mapped[str] = mapped_column(_ascii_string(8), nullable=False)
     term_name: Mapped[str] = mapped_column(String(80), nullable=False)
     content: Mapped[dict] = mapped_column(JSON, nullable=False)
-    confirmed_by: Mapped[uuid.UUID] = mapped_column(
-        Uuid(as_uuid=True), nullable=False
+    confirmed_by: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), nullable=True
     )
     confirmed_at: Mapped[datetime] = mapped_column(
         UTCDateTime(),

@@ -1408,7 +1408,10 @@ def _normalize_basis(value: Any, field_path: str, *, expected_target: str, grade
         if theme is None or manual_text is None:
             _fail("home basis 必须保留 theme/manual_text", field_path)
     elif target == "materials":
-        if selected_value is None or theme is not None or manual_text is not None or calendar_value is not None or daily:
+        # The week's own activity days are a legitimate material basis: a changed
+        # weekly activity must make an earlier material candidate stale.  Only the
+        # fields that can never carry material meaning stay forbidden.
+        if selected_value is None or theme is not None or manual_text is not None or calendar_value is not None:
             _fail("materials basis 含未使用字段", field_path)
         if not config:
             # A material basis may consist of a manual/daily selection without
@@ -2511,6 +2514,20 @@ def _manual_slot(value: Mapping[str, Any], path: str, previous_ids: set[str], ma
     }
 
 
+def _is_teacher_override(raw: Mapping[str, Any], old: Mapping[str, Any] | None) -> bool:
+    """True when the body is an explicit teacher override of an existing item.
+
+    The wire contract for editing an existing slot/focus in place is a single
+    ``source_kind='teacher_override'`` object that carries only the editable text
+    fields.  Its whole point is that the teacher may retype the words of a
+    *daily-plan* or an *AI* item without changing which day/AI item it came from.
+    A plain ``source_kind='daily_plan'``/``'ai_supplement'`` object keeps the old
+    meaning (a fixed reference / an unchanged AI item), so the two are never
+    confused.
+    """
+    return raw.get("source_kind") == "teacher_override"
+
+
 def _apply_slots(
     previous: Mapping[str, Any],
     payload: Any,
@@ -2546,10 +2563,27 @@ def _apply_slots(
             result[key] = None
             continue
         raw = _map(value, f"outdoor_game_slots.{key}")
+        if _is_teacher_override(raw, previous_slots.get(key)):
+            result[key] = _teacher_override(
+                previous_slots.get(key),
+                raw,
+                f"outdoor_game_slots.{key}",
+                focus=False,
+                slot_key=key,
+            )
+            continue
         if allow_ai and raw.get("source_kind") == "ai_supplement":
             old = previous_slots.get(key)
-            if old is None or canonical_json(old) != canonical_json(raw):
-                _fail("普通 PATCH 只能原样回传既有 AI 项", f"outdoor_game_slots.{key}")
+            if old is None or old.get("source_kind") != "ai_supplement":
+                _fail(
+                    "不允许新建 AI 项；请用教师覆盖或来源选择",
+                    f"outdoor_game_slots.{key}",
+                )
+            if canonical_json(old) != canonical_json(raw):
+                _fail(
+                    "编辑既有 AI 项请使用 source_kind=teacher_override",
+                    f"outdoor_game_slots.{key}",
+                )
             result[key] = copy.deepcopy(old)
             continue
         if raw.get("source_kind") == "manual":
@@ -2588,13 +2622,160 @@ def _apply_focus(
     if payload is None:
         return None
     raw = _map(payload, "focus_area")
+    if _is_teacher_override(raw, previous["focus_area"]):
+        return _teacher_override(
+            previous["focus_area"],
+            raw,
+            "focus_area",
+            focus=True,
+        )
     if allow_ai and raw.get("source_kind") == "ai_supplement":
         old = previous["focus_area"]
-        if old is None or canonical_json(old) != canonical_json(raw):
-            _fail("普通 PATCH 只能原样回传既有 AI 重点区域", "focus_area")
+        if old is None or old.get("source_kind") != "ai_supplement":
+            _fail("不允许新建 AI 重点区域；请用教师覆盖或来源选择", "focus_area")
+        if canonical_json(old) != canonical_json(raw):
+            _fail(
+                "编辑既有 AI 重点区域请使用 source_kind=teacher_override",
+                "focus_area",
+            )
         return copy.deepcopy(old)
     selector = _selector(payload, "focus_area", section="post_group_games")
     return _resolve_focus(selector, snapshot)
+
+
+# Editable content fields a teacher may change on an existing item without
+# changing which day/AI item it came from.  The identity fields (daily_plan_id,
+# content_id, content_version, content_hash, group_id, game_id, section,
+# candidate_id, input_id, ai_item_id, basis_keys) are *not* editable here: the
+# source provenance is preserved exactly, and a different game is chosen by
+# submitting a fresh selector instead.
+_SLOT_OVERRIDE_KEYS = frozenset(
+    {
+        "source_kind",
+        "name",
+        "shared_objectives",
+        "guidance_points",
+        "focus_guidance",
+    }
+)
+_FOCUS_OVERRIDE_KEYS = frozenset(
+    {
+        "source_kind",
+        "context_kind",
+        "area",
+        "name",
+        "objectives",
+        "guidance",
+        "support_strategy",
+    }
+)
+
+
+def _teacher_override(
+    old: Mapping[str, Any] | None,
+    raw: Mapping[str, Any],
+    path: str,
+    *,
+    slot_key: str | None = None,
+    focus: bool = False,
+) -> dict:
+    """Keep an existing item's provenance and replace only its editable text.
+
+    Works uniformly for a ``daily_plan`` slot/focus and an ``ai_supplement`` one:
+    the stored identity/provenance fields are copied verbatim from ``old`` and
+    only the listed content keys are read from ``raw``.  A missing content key
+    keeps the current value, so a partial edit never clears text the teacher did
+    not touch.  Nothing here can create or re-target a source, so a confirmed
+    version and its source reference are unaffected; a save only appends a new
+    draft version.
+    """
+    if old is None:
+        _fail("只能覆盖已有条目", path)
+    if old.get("source_kind") not in ("daily_plan", "ai_supplement"):
+        _fail("只能覆盖日来源或 AI 来源条目", f"{path}.source_kind")
+    allowed = _FOCUS_OVERRIDE_KEYS if focus else _SLOT_OVERRIDE_KEYS
+    data = _map(raw, path)
+    unknown = set(data) - set(allowed)
+    if unknown:
+        _fail(f"教师覆盖只能修改可编辑字段 count={len(unknown)}", path)
+    if data.get("source_kind") != "teacher_override":
+        _fail("覆盖必须显式声明 source_kind=teacher_override", f"{path}.source_kind")
+    result = copy.deepcopy(dict(old))
+    if focus:
+        context = data.get("context_kind", result["context_kind"])
+        if context not in CONTEXT_KINDS:
+            _fail("context_kind 非法", f"{path}.context_kind")
+        result["context_kind"] = context
+        result["area"] = _text(
+            data.get("area", result["area"]), f"{path}.area", allow_none=True
+        )
+        result["objectives"] = _text(
+            data.get("objectives", result["objectives"]),
+            f"{path}.objectives",
+            allow_none=True,
+        )
+        result["guidance"] = _text(
+            data.get("guidance", result["guidance"]),
+            f"{path}.guidance",
+            allow_none=True,
+        )
+        result["support_strategy"] = _text(
+            data.get("support_strategy", result["support_strategy"]),
+            f"{path}.support_strategy",
+            allow_none=True,
+        )
+    else:
+        result["shared_objectives"] = _text(
+            data.get("shared_objectives", result["shared_objectives"]),
+            f"{path}.shared_objectives",
+            allow_none=True,
+        )
+        result["guidance_points"] = _text(
+            data.get("guidance_points", result["guidance_points"]),
+            f"{path}.guidance_points",
+            allow_none=True,
+        )
+        result["focus_guidance"] = _text(
+            data.get("focus_guidance", result["focus_guidance"]),
+            f"{path}.focus_guidance",
+            allow_none=True,
+        )
+    result["name"] = _text(
+        data.get("name", result["name"]),
+        f"{path}.name",
+        strip=True,
+        nonempty=True,
+        maximum=MAX_NAME_CHARS,
+    )
+    return result
+
+
+# Editable content fields a teacher may change on an existing daily-plan-sourced
+# slot/focus without breaking the reference to that day's saved plan.  The
+# identity fields (daily_plan_id, content_id, content_version, content_hash,
+# group_id, game_id, section) are *not* editable here: the source reference is
+# preserved exactly, and a different game is chosen by submitting a fresh
+# selector instead.
+_SLOT_OVERRIDE_KEYS = frozenset(
+    {
+        "source_kind",
+        "name",
+        "shared_objectives",
+        "guidance_points",
+        "focus_guidance",
+    }
+)
+_FOCUS_OVERRIDE_KEYS = frozenset(
+    {
+        "source_kind",
+        "context_kind",
+        "area",
+        "name",
+        "objectives",
+        "guidance",
+        "support_strategy",
+    }
+)
 
 
 def _apply_columns(previous: Mapping[str, Any], payload: Any) -> dict:
@@ -2721,6 +2902,10 @@ def apply_weekly_ai_adoption(
         _exact_keys(edited, frozenset({"text"}), "edited_value")
         original_text = _text(value.get("text"), "candidate_value.text", nonempty=True)
         edited_text = _text(edited.get("text"), "edited_value.text", nonempty=True)
+        # Stored verbatim: neither the model's original nor the teacher's edited
+        # column text is re-numbered or reformatted here.  The fixed 3/3/3/1
+        # item count is a constraint on *new* model generation, not a rewrite
+        # rule for adopted, edited, historical or restored content.
         base["weekly_columns"][target] = edited_text
         adopted_value = {"text": original_text}
         base["ai_provenance"][target] = {
