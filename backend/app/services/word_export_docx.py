@@ -899,9 +899,26 @@ def _set_cant_split(row) -> None:
         etree.SubElement(tr_pr, _w("cantSplit"))
 
 
-def _fill_weekly_column(cell, span: int, width: int, value) -> None:
+def _lstrip_weekly_line_starts(value):
+    """Strip only the leading whitespace of each rendered 本周重点 line.
+
+    Teachers type literal numbered lines (``1.``/``2.`` …) and may paste
+    spaces, ideographic spaces or tabs at the start.  CRLF/CR line endings are
+    normalized to the writer's ``\n`` boundary, then each line is lstripped.
+    Interior spacing, trailing text, blank-line boundaries and the stored
+    source value stay untouched.
+    """
+    if not isinstance(value, str):
+        return value
+    normalized = value.replace("\r\n", "\n").replace("\r", "\n")
+    return "\n".join(line.lstrip() for line in normalized.split("\n"))
+
+
+def _fill_weekly_column(
+    cell, span: int, width: int, value, *, format_template=None
+) -> None:
     _set_grid_span(cell, span, width)
-    _CellWriter(cell).field("", value)
+    _CellWriter(cell, format_template=format_template).field("", value)
 
 
 def _build_weekly_table(canonical_table, view):
@@ -959,16 +976,31 @@ def _build_weekly_table(canonical_table, view):
         "home_cooperation",
     )
     weekly_columns = view.get("weekly_columns") or {}
+    # 本周重点's template cell carries Word's List Paragraph style (``a5``),
+    # whose 720-twip left indent offsets every exported paragraph.  Use the
+    # adjacent 环境创设 cell's plain body format instead so numbered lines and
+    # natural hard line breaks start at the same cell padding as the other
+    # short columns.  Leading whitespace is then stripped per 本周重点 line at
+    # render time; interior spacing, trailing text, blank-line boundaries and
+    # the stored source value are unchanged.  The other three columns keep
+    # their own templates and text.
+    plain_body_format = _capture_templates(_cells(rows[6])[1])
     # The merged cell starts at the second label column; the first 933-wide
     # label cell is already a separate cell in the same row.
     label_width = 920
     for row, key in zip(rows[5:9], column_keys):
         _set_cant_split(row)
+        value = weekly_columns.get(key)
+        format_template = None
+        if key == "key_week_focus":
+            value = _lstrip_weekly_line_starts(value)
+            format_template = plain_body_format
         _fill_weekly_column(
             _cells(row)[1],
             count + 1,
             label_width + merged_width,
-            weekly_columns.get(key),
+            value,
+            format_template=format_template,
         )
     return table
 

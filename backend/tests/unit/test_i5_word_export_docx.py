@@ -65,6 +65,49 @@ def _grid_spans(row):
     return spans
 
 
+def _style_pprs(styles, style_id):
+    """Paragraph-property chain for a style, base style first."""
+    chain = []
+    seen = set()
+    while style_id and style_id not in seen:
+        seen.add(style_id)
+        style = next(
+            (
+                candidate
+                for candidate in styles.findall(docx._w("style"))
+                if candidate.get(docx._w("styleId")) == style_id
+            ),
+            None,
+        )
+        if style is None:
+            break
+        chain.append(style.find(docx._w("pPr")))
+        based_on = style.find(docx._w("basedOn"))
+        style_id = based_on.get(docx._w("val")) if based_on is not None else None
+    return list(reversed(chain))
+
+
+def _effective_indent(styles, paragraph):
+    """Merge ``w:ind`` from the applied styles and direct paragraph format."""
+    sources = []
+    p_pr = paragraph.find(docx._w("pPr"))
+    if p_pr is not None:
+        p_style = p_pr.find(docx._w("pStyle"))
+        if p_style is not None:
+            sources.extend(_style_pprs(styles, p_style.get(docx._w("val"))))
+        sources.append(p_pr)
+    indent = {}
+    for source in sources:
+        if source is None:
+            continue
+        node = source.find(docx._w("ind"))
+        if node is not None:
+            indent.update(
+                {etree.QName(key).localname: value for key, value in node.attrib.items()}
+            )
+    return indent
+
+
 def _assert_no_strikethrough(test, root):
     for tag in ("strike", "dstrike"):
         for element in root.iter(docx._w(tag)):
@@ -1080,6 +1123,87 @@ class WeeklyDocxTests(unittest.TestCase):
         self.assertIn("丙老师", _text(root))
         for residue in ("SYNTHETIC-TEACHER-RESIDUE-A", "SYNTHETIC-TEACHER-RESIDUE-B", "老狼老狼几点了", "我是班级小主人", "国庆放假"):
             self.assertNotIn(residue, _text(root), residue)
+
+    def test_w6_weekly_key_focus_strips_only_line_start_whitespace(self):
+        """本周重点 starts flush left without mutating the stored source text.
+
+        The template's 本周重点 cell applies Word's List Paragraph style (a5)
+        with a 720-twip left indent.  Every exported 1./2./3. line and natural
+        hard-break line drifted right because the style survived the cell
+        rewrite.  At render time each line is also lstripped so pasted ASCII
+        spaces, ideographic spaces and tabs cannot offset it again.  Only the
+        line start is removed: interior double spaces, trailing text, blank
+        lines, literal numbering and the stored source stay intact.
+        """
+        lines = [
+            " 1. 观察前导空格",
+            "\u3000 2. 全角空格开头",
+            "\t3. 制表符开头",
+            " 4. 保留  内部双空格",
+            "  \u3000\t",
+            "  5. 空行后的段落",
+        ]
+        expected = [
+            "1. 观察前导空格",
+            "2. 全角空格开头",
+            "3. 制表符开头",
+            "4. 保留  内部双空格",
+            "",
+            "5. 空行后的段落",
+            "",
+        ]
+        for newline in ("\n", "\r\n"):
+            with self.subTest(newline=repr(newline)):
+                source = newline.join(lines) + newline
+                view = _weekly_view(
+                    content=_weekly_content(
+                        columns={
+                            "key_week_focus": source,
+                            "environment_setup": "  环境 原文",
+                            "habit_culture": "\t习惯 原文",
+                            "home_cooperation": "\u3000家园 原文",
+                        }
+                    )
+                )
+                data = docx.generate_weekly_export_docx([view])
+                archive, root = _open(data)
+                styles = etree.fromstring(archive.read("word/styles.xml"))
+                rows = _tables(root)[0].findall(docx._w("tr"))
+                focus_cell = rows[5].findall(docx._w("tc"))[1]
+                environment_cell = rows[6].findall(docx._w("tc"))[1]
+
+                focus_paragraphs = focus_cell.findall(docx._w("p"))
+                exported = [_text(paragraph) for paragraph in focus_paragraphs]
+                self.assertEqual(exported, expected)
+                self.assertIn("保留  内部双空格", exported[3])
+                # Generation must never rewrite the stored teacher text.
+                self.assertEqual(
+                    view["weekly_columns"]["key_week_focus"], source
+                )
+                self.assertEqual(focus_cell.findall(f".//{docx._w('numPr')}"), [])
+                for paragraph in focus_paragraphs:
+                    indent = _effective_indent(styles, paragraph)
+                    for name in ("left", "start", "firstLine", "hanging"):
+                        self.assertIn(
+                            indent.get(name), (None, "", "0"), (name, indent)
+                        )
+                for paragraph in environment_cell.findall(docx._w("p")):
+                    indent = _effective_indent(styles, paragraph)
+                    for name in ("left", "start", "firstLine", "hanging"):
+                        self.assertIn(
+                            indent.get(name), (None, "", "0"), (name, indent)
+                        )
+                # Only 本周重点 is lstripped; the other short columns keep
+                # their leading whitespace, content and plain body start.
+                self.assertEqual(
+                    _text(rows[6].findall(docx._w("tc"))[1]), "  环境 原文"
+                )
+                self.assertEqual(
+                    _text(rows[7].findall(docx._w("tc"))[1]), "\t习惯 原文"
+                )
+                self.assertEqual(
+                    _text(rows[8].findall(docx._w("tc"))[1]), "\u3000家园 原文"
+                )
 
     def test_w6_weekly_short_column_rows_never_split_across_pages(self):
         """A short weekly column keeps its label and content on one page.
