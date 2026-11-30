@@ -9,6 +9,14 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { apiGet, apiPost, ApiError } from '../client'
 import type { LocalContext } from '../types'
+import SetupServicesStep from './SetupServicesStep.vue'
+import {
+  applyAiSetup,
+  applyWebdavSetup,
+  clearDraftSecrets,
+  webdavHost,
+  type SetupServicesResult,
+} from '../setupOnboarding'
 
 type Grade = 'small' | 'middle' | 'large'
 const GRADE_PREFIX: Record<Grade, string> = {
@@ -34,6 +42,18 @@ const form = ref({
 })
 const submitting = ref(false)
 const errorText = ref('')
+const stage = ref<'services' | 'teacher'>('services')
+const serviceResult = ref<SetupServicesResult | null>(null)
+const profileCreated = ref(false)
+let createdContext: LocalContext | null = null
+let aiApplyRequestId = ''
+let aiRequestSignature = ''
+let aiAppliedSignature = ''
+let aiExpectedVersion = 0
+let webdavApplied = false
+const submitLabel = computed(() =>
+  profileCreated.value ? '重试保存连接设置' : '完成设置并进入工作台',
+)
 const derivedClassName = computed(() => {
   const number = form.value.class_number
   if (number === null || !Number.isInteger(number) || number < 1 || number > 6) {
@@ -163,6 +183,91 @@ interface SetupFill {
   school_name?: string | null
 }
 
+function onServicesCollected(value: SetupServicesResult): void {
+  serviceResult.value = value
+  stage.value = 'teacher'
+  errorText.value = ''
+}
+
+function onServicesSkipped(): void {
+  serviceResult.value = null
+  stage.value = 'teacher'
+  errorText.value = ''
+}
+
+function returnToServices(): void {
+  if (submitting.value) return
+  stage.value = 'services'
+  errorText.value = ''
+}
+
+function errorMessage(error: unknown): string {
+  if (error instanceof ApiError) return error.message
+  if (error instanceof Error && error.message) return error.message
+  return String(error)
+}
+
+async function applyQueuedServices(): Promise<void> {
+  const result = serviceResult.value
+  if (!result) return
+  if (result.ai) {
+    const draftSignature = JSON.stringify([
+      result.ai.draft.baseUrl,
+      result.ai.draft.model,
+      result.ai.draft.secret,
+    ])
+    if (draftSignature !== aiAppliedSignature) {
+      const expectedVersion = Math.max(
+        result.ai.expectedVersion,
+        aiExpectedVersion,
+      )
+      const requestSignature = JSON.stringify([
+        result.ai.draft.baseUrl,
+        result.ai.draft.model,
+        result.ai.draft.secret,
+        expectedVersion,
+      ])
+      if (requestSignature !== aiRequestSignature) {
+        aiApplyRequestId = crypto.randomUUID()
+        aiRequestSignature = requestSignature
+      }
+      const saved = await applyAiSetup(
+        result.ai.draft,
+        expectedVersion,
+        aiApplyRequestId,
+      )
+      if (!saved.configured || !saved.has_secret) {
+        throw new Error('AI 配置已提交，但本机带密钥的配置未就绪')
+      }
+      if (!saved.ready) {
+        ElMessage.warning('AI 配置已保存，但本机凭据当前不可用；可在设置中重新填写')
+      }
+      aiExpectedVersion = saved.ai_config_version
+      aiAppliedSignature = draftSignature
+    }
+  }
+  if (result.webdav && !webdavApplied) {
+    await applyWebdavSetup(webdavHost(), result.webdav.draft)
+    webdavApplied = true
+  }
+}
+
+function clearBufferedServices(): void {
+  clearDraftSecrets(serviceResult.value)
+  serviceResult.value = null
+  aiApplyRequestId = ''
+  aiRequestSignature = ''
+  aiAppliedSignature = ''
+  aiExpectedVersion = 0
+}
+
+function enterWithoutServices(): void {
+  const payload = createdContext
+  if (!payload) return
+  clearBufferedServices()
+  emit('initialized', payload)
+}
+
 onMounted(() => {
   // Verification hook for the packaged selftest driver: fills the same form
   // model and submits through the real submit() path.
@@ -176,6 +281,7 @@ onMounted(() => {
         range: [fields.start_date, fields.end_date],
         school_name: fields.school_name ?? '',
       }
+      stage.value = 'teacher'
       closeEditor()
     },
     submit: () => submit(),
@@ -184,10 +290,15 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   delete (window as unknown as { __d1Setup?: object }).__d1Setup
+  clearBufferedServices()
 })
 
 async function submit(): Promise<void> {
   if (submitting.value) return
+  if (stage.value !== 'teacher' && !profileCreated.value) {
+    errorText.value = '请先完成连接设置步骤（AI 与备份），再填写教师资料'
+    return
+  }
   if (editorOpen.value && editorDirty.value) {
     errorText.value = '编辑弹窗尚未填回草稿：请先填回或取消编辑'
     return
@@ -201,21 +312,39 @@ async function submit(): Promise<void> {
   submitting.value = true
   errorText.value = ''
   try {
-    const payload = await apiPost<LocalContext>('/api/local/initialize', {
-      request_id: requestId,
-      display_name: form.value.display_name,
-      class_name: derivedClassName.value,
-      grade: form.value.grade,
-      term_name: form.value.term_name,
-      start_date: form.value.range[0],
-      end_date: form.value.range[1],
-      school_name: form.value.school_name.trim() || null,
-    })
-    emit('initialized', payload)
+    if (!profileCreated.value) {
+      const payload = await apiPost<LocalContext>('/api/local/initialize', {
+        request_id: requestId,
+        display_name: form.value.display_name,
+        class_name: derivedClassName.value,
+        grade: form.value.grade,
+        term_name: form.value.term_name,
+        start_date: form.value.range[0],
+        end_date: form.value.range[1],
+        school_name: form.value.school_name.trim() || null,
+      })
+      profileCreated.value = true
+      createdContext = payload
+    }
+    await applyQueuedServices()
+    const completed = createdContext
+    if (!completed) throw new Error('教师档案创建结果缺失')
+    clearBufferedServices()
+    emit('initialized', completed)
   } catch (err) {
+    if (profileCreated.value) {
+      // The profile is already durable. Retrying only resumes the remaining
+      // connection writes; it never posts /initialize again.
+      errorText.value =
+        `教师档案已创建，但连接设置未完整保存：${errorMessage(err)}。`
+        + '可重试，不会重复创建档案；也可先进入工作台，稍后在设置中重新打开向导。'
+      return
+    }
     if (err instanceof ApiError) {
       if (err.code === 'ALREADY_INITIALIZED') {
-        // Another process completed the setup: read it back, never overwrite.
+        // Another process completed the setup: read it back, never overwrite
+        // and never apply secrets buffered for the abandoned wizard.
+        clearBufferedServices()
         ElMessage.info('本地档案已初始化，正在读取现有资料')
         try {
           const existing = await apiGet<LocalContext>('/api/local/context')
@@ -232,22 +361,68 @@ async function submit(): Promise<void> {
       }
     } else {
       // Transport-level: the result may be unknown; keep the same key for retry.
-      errorText.value = `初始化结果未知：${String(err)}。可重试，应用会复用同一请求 ID。`
+      errorText.value =
+        `初始化结果未知：${errorMessage(err)}。`
+        + '可重试，应用会复用同一请求 ID；档案若已创建，重试不会再次初始化。'
     }
   } finally {
     submitting.value = false
   }
 }
+
 </script>
 
 <template>
   <div class="setup" data-d1="setup">
-    <el-card shadow="never">
+    <el-card v-if="stage === 'services'" shadow="never" data-d1="setup-services-card">
+      <template #header><span>首次设置 · 先连接 AI 与备份</span></template>
+      <p class="muted">先设置 AI 和备份，再填写教师、班级与学期。</p>
+      <SetupServicesStep
+        mode="first-run"
+        :initial="serviceResult"
+        :frozen="submitting"
+        @collected="onServicesCollected"
+      />
+      <div class="setup-restore-row">
+        <el-button
+          data-d1="setup-restore"
+          :disabled="submitting"
+          @click="emit('open-maintenance')"
+        >
+          从本地或 WebDAV 备份恢复
+        </el-button>
+        <el-button
+          text
+          data-d1="setup-skip-services"
+          :disabled="submitting"
+          @click="onServicesSkipped"
+        >
+          暂时跳过 AI 与备份，先填写教师资料
+        </el-button>
+        <span class="muted">无需先建立临时档案；恢复会替换本次尚未提交的连接草稿。</span>
+      </div>
+    </el-card>
+
+    <el-card v-else shadow="never">
       <template #header><span>首次设置（一个本地教师档案）</span></template>
       <p class="muted">
         资料仅保存在本机。填写后将直接进入工作台；园所名称可留空后补。
         也可先从本地备份文件或 WebDAV 备份恢复，无需先填写临时档案。
       </p>
+      <el-alert
+        v-if="serviceResult && (serviceResult.ai || serviceResult.webdav) && !profileCreated"
+        type="info"
+        :closable="false"
+        data-d1="setup-services-draft"
+        title="AI / WebDAV 连接设置草稿已保留在本次页面内存；完成教师资料后才会保存。"
+      />
+      <el-alert
+        v-if="profileCreated"
+        type="warning"
+        :closable="false"
+        data-d1="setup-profile-created"
+        title="教师档案已创建；连接设置尚未完整保存。重试只保存连接设置，不会重复创建档案。"
+      />
       <el-alert v-if="errorText" type="error" :closable="false" :title="errorText" data-d1="setup-error" />
       <div class="kgm-page-layout">
         <div class="kgm-page-main">
@@ -292,9 +467,25 @@ async function submit(): Promise<void> {
               data-d1="initialize"
               @click="submit"
             >
-              完成设置并进入工作台
+              {{ submitLabel }}
             </el-button>
-            <el-button data-d1="setup-restore" :disabled="editorDirty" @click="emit('open-maintenance')">
+            <el-button
+              v-if="serviceResult"
+              data-d1="setup-return-services"
+              :disabled="submitting"
+              @click="returnToServices"
+            >
+              返回修改 AI / 备份设置
+            </el-button>
+            <el-button
+              v-if="profileCreated"
+              data-d1="setup-enter-without-services"
+              :disabled="submitting"
+              @click="enterWithoutServices"
+            >
+              先进入工作台（稍后配置）
+            </el-button>
+            <el-button data-d1="setup-restore" :disabled="editorDirty || submitting" @click="emit('open-maintenance')">
               从备份恢复
             </el-button>
             <p class="muted">姓名、年级、班号和学期为必填；园所可留空。所有资料只保存在本机。</p>
@@ -426,6 +617,15 @@ async function submit(): Promise<void> {
   min-width: 0;
   color: var(--kgm-text);
   overflow-wrap: anywhere;
+}
+.setup-restore-row {
+  display: flex;
+  align-items: center;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--kgm-border);
 }
 @media (max-width: 640px) {
   .setup {

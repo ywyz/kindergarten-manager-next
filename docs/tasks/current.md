@@ -1,5 +1,9 @@
 # 当前任务
 
+## 2026-11-30 首次启动引导
+
+在 `fix/desktop-feedback-20261129` 实现分步配置 AI 和可选 WebDAV。首屏保留从备份恢复的入口。本次提交到修复分支，待后续引导一起发行。[首启规格](../specs/desktop-foundation-plan.md#61-首次打开时的配置引导2026-11-30) · [Windows 复验](../bootstrap/desktop-feedback-20261129-review.md#11-月-30-日首次启动引导)
+
 ## 2026-11-29 新装 Windows 11 教师反馈
 
 本轮在 `fix/desktop-feedback-20261129` 处理教师报告的 22 项反馈。OpenCode 与 Command Code 使用 DeepSeek V4.1 Flash max 实现，Codex 负责复验与预览发行。工作台日期跳转、个人待办、设置、自动备份、反馈回执以及日计划拆分和适龄采用的实测结果见[本轮复验](../bootstrap/desktop-feedback-20261129-review.md)。

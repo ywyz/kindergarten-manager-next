@@ -312,10 +312,15 @@ assert.match(
   /<FeedbackPanel :frozen="closeLocked" :open="feedbackOpen" \/>/,
   'the shared dialog mounts the panel with the close freeze and open state',
 )
+const feedbackDialogIndex = app.indexOf('data-d1="feedback-dialog"')
+assert.ok(feedbackDialogIndex > 0, 'the feedback dialog locator is present')
+const feedbackDialogStart = app.lastIndexOf('<el-dialog', feedbackDialogIndex)
+const feedbackDialogEnd = app.indexOf('</el-dialog>', feedbackDialogIndex)
+assert.ok(feedbackDialogStart >= 0 && feedbackDialogEnd > feedbackDialogIndex)
 assert.doesNotMatch(
-  app,
+  app.slice(feedbackDialogStart, feedbackDialogEnd),
   /destroy-on-close/,
-  'the shared dialog never destroys its panel instance',
+  'the shared feedback dialog itself never destroys its panel instance',
 )
 assert.match(
   app,

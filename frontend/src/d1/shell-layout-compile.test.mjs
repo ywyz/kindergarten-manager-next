@@ -15,6 +15,7 @@ const files = [
   'views/WorkbenchTodoPanel.vue',
   'views/SettingsView.vue',
   'views/SetupView.vue',
+  'views/SetupServicesStep.vue',
   'views/CollaborationPanel.vue',
   'views/BackupRestorePanel.vue',
   'views/UpdatePanel.vue',
@@ -69,6 +70,12 @@ const required = {
     'settings-backup-embedded', 'settings-open-update', 'settings-update-table',
   ],
   'views/SetupView.vue': ['setup-summary', 'setup-edit-identity', 'setup-edit-term', 'setup-editor-apply'],
+  'views/SetupServicesStep.vue': [
+    'setup-services', 'setup-ai-base-url', 'setup-ai-model', 'setup-ai-secret',
+    'setup-ai-next', 'setup-webdav-choice', 'setup-webdav-url',
+    'setup-webdav-username', 'setup-webdav-password', 'setup-webdav-finish',
+    'setup-webdav-recommendation',
+  ],
   'views/CollaborationPanel.vue': [
     'collaboration-page-nav', 'collaboration-page-connection',
     'collaboration-page-promotion', 'collaboration-page-config',

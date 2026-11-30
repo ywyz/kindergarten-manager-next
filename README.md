@@ -72,7 +72,9 @@ $env:APP_DISABLE_DOTENV = '1'
 & $sourcePython -X utf8 desktop/d1_main.py --frontend build/source-preview/frontend --data $previewData --credential-root $previewCredentials
 ```
 
-首次启动填写本地教师档案。AI 密钥在应用设置中输入，先不配置 AI 也可以验证手工编写、保存和导出。源码更新后应先查看迁移说明，并继续使用明确指定的数据目录；不要同时开启多个实例操作同一份数据。
+从源码首次启动时，先填写 AI 服务地址、模型和 API Key，再选择是否使用 WebDAV 备份，随后填写本地教师档案。两个连接都可以稍后在设置中补填，手工编写、保存和导出也可以直接使用。选择 WebDAV 时，填写服务提供的目录地址、用户名和专用密码。推荐使用[中国科技云数据胶囊](https://data.cstcloud.cn/)。
+
+源码更新后应先查看迁移说明，并继续使用明确指定的数据目录。请避免同时开启多个实例操作同一份数据。
 
 以上是源码运行方式，不是已完成签名的发行包安装说明。当前开发机无需为了源码体验关闭 Windows 安全保护。
 

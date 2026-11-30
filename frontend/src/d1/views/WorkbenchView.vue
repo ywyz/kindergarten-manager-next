@@ -28,7 +28,6 @@ import type {
 } from '../types'
 import type { BlockingDraft } from '../leave'
 import type { TodoStore } from '../todos'
-import { desktopPreferences } from '../desktopPreferences'
 
 const props = defineProps<{
   context: LocalContext
@@ -101,13 +100,6 @@ const homeSelectedStatus = ref<HomePlanStatus>({
   exists: false,
   error: '',
 })
-const guideVisible = computed(
-  () => desktopPreferences.ready.value
-    && !desktopPreferences.state.firstRunGuideSeen,
-)
-function finishGuide(): void {
-  desktopPreferences.update({ firstRunGuideSeen: true })
-}
 let homeStatusSeq = 0
 async function fetchHomePlanStatus(date: string): Promise<HomePlanStatus> {
   try {
@@ -619,26 +611,6 @@ defineExpose({ reload, blockingDraft, dailyView, captureDailyCalendarState, rest
     </el-alert>
 
     <div v-if="activePanel === 'home'" class="workbench-home-pane" data-d1="workbench-home-pane">
-      <section v-if="guideVisible" class="kgm-sheet first-run-guide" data-d1="first-run-guide">
-        <header class="first-run-guide-head">
-          <div>
-            <h3>首次使用提示</h3>
-            <p class="muted">这里放常用入口；随时可跳过，不影响已经保存的内容。</p>
-          </div>
-          <el-button size="small" data-d1="first-run-guide-skip" :disabled="frozen" @click="finishGuide">
-            跳过引导
-          </el-button>
-        </header>
-        <ol class="first-run-guide-steps">
-          <li><strong>工作台</strong>：今天或任选日期可直接查看/打开日计划，未建计划时从当天进入。</li>
-          <li><strong>个人待办</strong>：未完成项默认显示；输入标题按一次回车即可新建，已完成项可切换显示。</li>
-          <li><strong>设置 · 备份与更新</strong>：完整备份、恢复、WebDAV 和待办同步都在实际面板中操作。</li>
-          <li><strong>设置</strong>：在线协作、问题反馈、备份与更新均为独立导航；日计划分享是否愿意在“使用偏好”中修改。</li>
-        </ol>
-        <el-button type="primary" data-d1="first-run-guide-finish" :disabled="frozen" @click="finishGuide">
-          知道了
-        </el-button>
-      </section>
       <WorkbenchHomePanel
         ref="homePanelRef"
         :profile-id="props.context.profile?.id ?? ''"
@@ -821,29 +793,6 @@ defineExpose({ reload, blockingDraft, dailyView, captureDailyCalendarState, rest
 }
 .workbench-home-pane {
   min-width: 0;
-}
-.first-run-guide {
-  margin-bottom: 12px;
-  padding: 12px 16px;
-}
-.first-run-guide-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-.first-run-guide-head h3 {
-  margin: 0 0 2px;
-}
-.first-run-guide-head p {
-  margin: 0;
-}
-.first-run-guide-steps {
-  margin: 10px 0;
-  padding-left: 20px;
-  display: grid;
-  gap: 4px;
 }
 .home-plan-status {
   margin-bottom: 12px;

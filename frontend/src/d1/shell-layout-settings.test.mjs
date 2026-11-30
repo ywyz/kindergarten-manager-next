@@ -253,6 +253,25 @@ async function testSettingsPageButtonsAndRailStayWired() {
   assert.equal(settingsCode.includes('fake-save-all'), false)
   const settingsSource = fs.readFileSync(path.join(d1Dir, 'views/SettingsView.vue'), 'utf8')
   assert.match(settingsSource, /<slot name="backup-panel"/)
+  assert.match(settingsSource, /data-d1="settings-replay-setup"/)
+  assert.match(settingsSource, /emit\('replay-setup'\)/)
+  const appSource = fs.readFileSync(path.join(d1Dir, 'App.vue'), 'utf8')
+  assert.match(appSource, /@replay-setup="setupReplayOpen = true"/)
+  assert.match(appSource, /<SetupServicesStep[\s\S]{0,120}mode="replay"/)
+  assert.match(appSource, /data-d1="setup-replay-dialog"/)
+  assert.match(appSource, /destroy-on-close/)
+  assert.match(appSource, /:before-close="onSetupReplayBeforeClose"/)
+  assert.match(appSource, /@busy="setupReplayBusy = \$event"/)
+  assert.match(appSource, /function onSetupReplayBeforeClose/)
+  assert.match(appSource, /设置正在保存：请等待结果或失败后再关闭/)
+  const servicesSource = fs.readFileSync(
+    path.join(d1Dir, 'views/SetupServicesStep.vue'),
+    'utf8',
+  )
+  assert.match(servicesSource, /href="https:\/\/data\.cstcloud\.cn\/"/)
+  assert.match(servicesSource, /数据空间[\s\S]{0,80}WebDAV 地址/)
+  assert.match(servicesSource, /type="password"[\s\S]{0,160}show-password/)
+  assert.doesNotMatch(servicesSource, /localStorage|sessionStorage/)
   assert.match(settingsSource, /v-show="activeSettingsPage === 'ai'"/)
   assert.match(settingsSource, /v-show="activeSettingsPage === 'games'"/)
   const setupCode = compileSfcTemplate('views/SetupView.vue')
@@ -362,6 +381,7 @@ async function testSettingsTermAndClassStaleBinding() {
 function mountSetup(postImpl) {
   const harness = new Harness({ postImpl })
   const { state, emitted } = harness.setup('views/SetupView.vue', { context: null })
+  state.stage.value = 'teacher'
   state.form.value = {
     display_name: '王老师',
     grade: 'middle',

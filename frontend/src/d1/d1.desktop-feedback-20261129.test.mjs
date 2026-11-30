@@ -33,7 +33,6 @@ function ok(name) {
   assert.equal(normalizePreferences({ autoSaveMinutes: 10 }).autoSaveMinutes, 10)
   assert.equal(normalizePreferences({ todoSyncMinutes: 30 }).todoSyncMinutes, 30)
   assert.equal(normalizePreferences({ dailyShareChoice: 'enabled' }).dailyShareChoice, 'enabled')
-  assert.equal(normalizePreferences({ firstRunGuideSeen: true }).firstRunGuideSeen, true)
   let remote = { ...DEFAULT_PREFERENCES }
   const api = {
     get: async () => ({ ...remote }),
@@ -194,8 +193,6 @@ function ok(name) {
   assert.match(workbench, /data-d1="open-home-today-plan"/)
   assert.match(workbench, /data-d1="open-home-selected-plan"/)
   assert.match(workbench, /已有日计划|尚未创建日计划/)
-  assert.match(workbench, /data-d1="first-run-guide"/)
-  assert.match(workbench, /first-run-guide-skip/)
   assert.match(workbench, /@selected-date="onHomeSelectedDate"/)
   const home = read('views/WorkbenchHomePanel.vue')
   assert.match(home, /selected-date/)
@@ -220,8 +217,16 @@ function ok(name) {
   assert.match(settingsApp, /<BackupRestorePanel[\s\S]{0,200}embedded/)
   assert.match(settings, /data-d1="settings-auto-save-interval"/)
   assert.match(settings, /data-d1="settings-daily-share-choice"/)
-  assert.match(settings, /data-d1="settings-open-guide"/)
-  assert.match(settings, /emit\('open-guide'\)/)
+  assert.match(settings, /data-d1="settings-replay-setup"/)
+  assert.match(settings, /emit\('replay-setup'\)/)
+  assert.doesNotMatch(settings, /settings-open-guide/)
+  assert.equal(
+    (settings.match(/data-d1="settings-replay-setup"/g) ?? []).length,
+    1,
+    'settings has one dynamic replay entry',
+  )
+  assert.doesNotMatch(workbench, /first-run-guide/)
+  assert.doesNotMatch(workbench, /firstRunGuideSeen/)
   assert.match(settings, /data-d1="settings-page-collaboration"/)
   assert.match(settings, /data-d1="settings-open-feedback"[\s\S]{0,120}emit\('open-feedback'\)/)
   const aboutIndex = settings.indexOf('settings-page-about-content')
@@ -236,8 +241,8 @@ function ok(name) {
   assert.match(app, /createEditorAutoSave/)
   assert.match(app, /createTodoSyncRunner/)
   assert.match(app, /autoSaveRunner\?\.stop/)
-  assert.match(app, /openGuideFromSettings/)
-  assert.match(app, /@open-guide="openGuideFromSettings"/)
+  assert.match(app, /@replay-setup="setupReplayOpen = true"/)
+  assert.match(app, /<SetupServicesStep[\s\S]{0,120}mode="replay"/)
   assert.match(app, /desktopPreferences\.setProfile/)
   assert.match(app, /desktopPreferences\.load\(context\.value\.profile\.id, true\)/)
   const prefs = read('desktopPreferences.ts')

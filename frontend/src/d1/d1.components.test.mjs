@@ -4240,6 +4240,591 @@ async function testD1EntryUsesChineseElementPlusLocale() {
   ok('D1 entry installs the locked Element Plus zh-CN locale and first-run/settings layout')
 }
 
+function apiResponse(status, body) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => body,
+  }
+}
+
+async function testFirstRunServicesWaitForProfileAndRetryOnlyRemainingWrites() {
+  let initializeCount = 0
+  let failPatch = true
+  const patchBodies = []
+  const fetchImpl = async (url, init = {}) => {
+    const method = String(init.method || 'GET').toUpperCase()
+    const body = init.body ? JSON.parse(String(init.body)) : undefined
+    if (method === 'POST' && url === '/api/local/initialize') {
+      initializeCount += 1
+      return apiResponse(201, contextFixture())
+    }
+    if (method === 'PATCH' && url === '/api/local/ai/config') {
+      patchBodies.push(body)
+      if (failPatch) {
+        return apiResponse(500, {
+          error: { code: 'SYNTHETIC_FAILURE', message: '合成 AI 配置失败' },
+        })
+      }
+      return apiResponse(200, {
+        ai_config_version: 1,
+        protocol_id: 'chat_completions_v1',
+        base_url: body.base_url,
+        model: body.model,
+        has_secret: true,
+        configured: true,
+        ready: true,
+        reason: null,
+      })
+    }
+    if (method === 'GET' && String(url).startsWith('/api/local/ai/operations/')) {
+      return apiResponse(404, {
+        error: { code: 'AI_OPERATION_NOT_FOUND', message: '未找到操作回执' },
+      })
+    }
+    return apiResponse(404, { error: { code: 'NOT_FOUND', message: 'no route' } })
+  }
+  const harness = new Harness({ fetchImpl })
+  const { state, emitted } = harness.setup('views/SetupView.vue', { context: null })
+  state.stage.value = 'teacher'
+  state.form.value = {
+    display_name: '王老师',
+    grade: 'middle',
+    class_number: 1,
+    term_name: '秋季学期',
+    range: ['2026-09-01', '2027-01-31'],
+    school_name: '',
+  }
+  state.serviceResult.value = {
+    ai: {
+      draft: {
+        baseUrl: 'https://api.deepseek.com',
+        model: 'deepseek-flash',
+        secret: 'sk-synthetic',
+      },
+      expectedVersion: 0,
+    },
+    webdav: null,
+  }
+
+  await state.submit()
+  assert.equal(initializeCount, 1, 'one real profile initialization')
+  assert.equal(patchBodies.length, 1, 'AI config attempted once')
+  assert.match(state.errorText.value, /教师档案已创建/)
+  assert.equal(
+    emitted.filter(([event]) => event === 'initialized').length,
+    0,
+    'partial service failure does not enter the workbench yet',
+  )
+
+  failPatch = false
+  await state.submit()
+  assert.equal(initializeCount, 1, 'retry never duplicates profile initialization')
+  assert.equal(patchBodies.length, 2)
+  assert.equal(
+    patchBodies[0].request_id,
+    patchBodies[1].request_id,
+    'the same AI request id survives the failed retry',
+  )
+  assert.equal(patchBodies[1].secret, 'sk-synthetic')
+  assert.equal(
+    emitted.filter(([event]) => event === 'initialized').length,
+    1,
+    'successful retry emits exactly one initialized context',
+  )
+  ok('first-run services: saved after one profile init; failure retries only the remaining AI write')
+}
+
+async function testReplayUpdatesOnlyExplicitAiAndWebdavChanges() {
+  const calls = []
+  const fetchImpl = async (url, init = {}) => {
+    const method = String(init.method || 'GET').toUpperCase()
+    const body = init.body ? JSON.parse(String(init.body)) : undefined
+    calls.push({ method, url, body })
+    if (method === 'GET' && url === '/api/local/ai/config') {
+      return apiResponse(200, {
+        ai_config_version: 4,
+        protocol_id: 'chat_completions_v1',
+        base_url: 'https://api.deepseek.com',
+        model: 'deepseek-flash',
+        has_secret: true,
+        configured: true,
+        ready: true,
+        reason: null,
+      })
+    }
+    if (method === 'PATCH' && url === '/api/local/ai/config') {
+      return apiResponse(200, {
+        ai_config_version: 5,
+        protocol_id: 'chat_completions_v1',
+        base_url: body.base_url,
+        model: body.model,
+        has_secret: true,
+        configured: true,
+        ready: true,
+        reason: null,
+      })
+    }
+    return apiResponse(404, { error: { code: 'NOT_FOUND', message: 'no route' } })
+  }
+  const harness = new Harness({ fetchImpl })
+  harness.window.pywebview = {
+    api: {
+      async webdav_get_config() {
+        return {
+          available: true,
+          config: {
+            configured: true,
+            url: 'https://data.cstcloud.cn/dav/',
+            username: 'teacher',
+            password_available: true,
+          },
+        }
+      },
+      async save_webdav_config(payload) {
+        calls.push({ method: 'HOST', url: 'save_webdav_config', body: payload })
+        return {
+          ok: true,
+          config: {
+            configured: true,
+            url: payload.url,
+            username: payload.username,
+            password_available: true,
+          },
+        }
+      },
+    },
+  }
+  const { state, emitted } = harness.setup('views/SetupServicesStep.vue', {
+    mode: 'replay',
+  })
+  harness.runMounted()
+  await settle()
+  state.aiForm.model = 'deepseek-flash-updated'
+  state.aiForm.secret = 'sk-updated'
+  state.chooseWebdav('yes')
+  state.webdavDraft.password = 'new-webdav-password'
+  state.finish()
+  await settle()
+  const patch = calls.find((call) => call.method === 'PATCH')
+  assert.ok(patch, 'explicit AI change is submitted')
+  assert.equal(patch.body.expected_ai_config_version, 4)
+  assert.equal(patch.body.model, 'deepseek-flash-updated')
+  assert.equal(patch.body.secret, 'sk-updated')
+  const save = calls.find((call) => call.url === 'save_webdav_config')
+  assert.ok(save, 'explicit WebDAV update is submitted')
+  assert.equal(save.body.password, 'new-webdav-password')
+  assert.equal(emitted.filter(([event]) => event === 'finished').length, 1)
+  ok('settings replay: explicit AI/WebDAV edits save once; unchanged fields are not cleared')
+}
+
+async function testSkippedAiCanBeReenteredAfterGoingBack() {
+  const harness = new Harness({ fetchImpl: async () => apiResponse(404, {}) })
+  const { state, emitted } = harness.setup('views/SetupServicesStep.vue', {
+    mode: 'first-run',
+  })
+  harness.runMounted()
+  await settle()
+  state.skipAi()
+  assert.equal(state.aiSkipped.value, true)
+  assert.equal(state.step.value, 'webdav')
+  state.step.value = 'ai'
+  state.aiForm.secret = 'sk-returned'
+  state.nextFromAi()
+  assert.equal(state.aiSkipped.value, false)
+  assert.equal(state.step.value, 'webdav')
+  state.chooseWebdav('no')
+  state.finish()
+  const collected = emitted.filter(([event]) => event === 'collected').at(-1)?.[1]
+  assert.equal(collected.ai.draft.secret, 'sk-returned')
+  assert.equal(collected.webdav, null)
+  ok('first-run skip: going back and filling AI clears skipped state and collects the new draft')
+}
+
+async function testReturnedFirstRunGuidePrefillsFailedMemoryDraft() {
+  const harness = new Harness({ fetchImpl: async () => apiResponse(404, {}) })
+  const { state, emitted } = harness.setup('views/SetupServicesStep.vue', {
+    mode: 'first-run',
+    initial: {
+      ai: {
+        draft: {
+          baseUrl: 'https://bad.example/v1',
+          model: 'deepseek-flash',
+          secret: 'sk-bad',
+        },
+        expectedVersion: 0,
+        },
+      webdav: {
+        draft: {
+          enabled: true,
+          url: 'https://backup.example/webdav/',
+          username: 'teacher',
+          password: 'bad-password',
+        },
+        },
+    },
+  })
+  harness.runMounted()
+  await settle()
+  assert.equal(state.step.value, 'ai')
+  assert.equal(state.aiForm.baseUrl, 'https://bad.example/v1')
+  assert.equal(state.aiForm.secret, 'sk-bad')
+  assert.equal(state.webdavChoice.value, 'yes')
+  assert.equal(state.webdavDraft.url, 'https://backup.example/webdav/')
+  state.aiForm.baseUrl = 'https://api.deepseek.com'
+  state.aiForm.secret = 'sk-corrected'
+  state.nextFromAi()
+  state.finish()
+  const collected = emitted.filter(([event]) => event === 'collected').at(-1)?.[1]
+  assert.equal(collected.ai.draft.baseUrl, 'https://api.deepseek.com')
+  assert.equal(collected.ai.draft.secret, 'sk-corrected')
+  assert.equal(collected.webdav.draft.password, 'bad-password')
+  ok('returned first-run guide prefills the failing memory draft and collects corrected values')
+}
+
+async function testCorrectedAiDraftAfterProfileUsesFreshRequestId() {
+  let initializeCount = 0
+  let failPatch = true
+  const patchBodies = []
+  const fetchImpl = async (url, init = {}) => {
+    const method = String(init.method || 'GET').toUpperCase()
+    const body = init.body ? JSON.parse(String(init.body)) : undefined
+    if (method === 'POST' && url === '/api/local/initialize') {
+      initializeCount += 1
+      return apiResponse(201, contextFixture())
+    }
+    if (method === 'PATCH' && url === '/api/local/ai/config') {
+      patchBodies.push(body)
+      if (failPatch) {
+        return apiResponse(422, {
+          error: { code: 'AI_VALIDATION', message: '合成地址无效' },
+        })
+      }
+      return apiResponse(200, {
+        ai_config_version: 1,
+        protocol_id: 'chat_completions_v1',
+        base_url: body.base_url,
+        model: body.model,
+        has_secret: true,
+        configured: true,
+        ready: true,
+        reason: null,
+      })
+    }
+    return apiResponse(404, { error: { code: 'NOT_FOUND', message: 'no route' } })
+  }
+  const harness = new Harness({ fetchImpl })
+  const { state, emitted } = harness.setup('views/SetupView.vue', { context: null })
+  state.stage.value = 'teacher'
+  state.form.value = {
+    display_name: '王老师',
+    grade: 'middle',
+    class_number: 1,
+    term_name: '秋季学期',
+    range: ['2026-09-01', '2027-01-31'],
+    school_name: '',
+  }
+  state.serviceResult.value = {
+    ai: {
+      draft: {
+        baseUrl: 'https://bad.example/v1',
+        model: 'deepseek-flash',
+        secret: 'sk-bad',
+      },
+      expectedVersion: 0,
+    },
+    webdav: null,
+  }
+  await state.submit()
+  assert.equal(initializeCount, 1)
+  assert.match(state.errorText.value, /教师档案已创建/)
+  state.returnToServices()
+  assert.equal(state.stage.value, 'services')
+  assert.equal(state.serviceResult.value.ai.draft.secret, 'sk-bad')
+  state.serviceResult.value.ai.draft = {
+    baseUrl: 'https://api.deepseek.com',
+    model: 'deepseek-flash',
+    secret: 'sk-corrected',
+  }
+  state.onServicesCollected(state.serviceResult.value)
+  failPatch = false
+  await state.submit()
+  assert.equal(initializeCount, 1, 'corrected retry never re-initializes the profile')
+  assert.equal(patchBodies.length, 2)
+  assert.notEqual(
+    patchBodies[0].request_id,
+    patchBodies[1].request_id,
+    'a changed payload after definite rejection gets a fresh request id',
+  )
+  assert.equal(patchBodies[1].base_url, 'https://api.deepseek.com')
+  assert.equal(patchBodies[1].secret, 'sk-corrected')
+  assert.equal(emitted.filter(([event]) => event === 'initialized').length, 1)
+  ok('first-run failure: returned guide preserves the draft, changes payload/id, and retries without reinitialize')
+}
+
+async function testReplayModelOnlyKeepsKeyButOriginChangeRequiresKey() {
+  const calls = []
+  const fetchImpl = async (url, init = {}) => {
+    const method = String(init.method || 'GET').toUpperCase()
+    const body = init.body ? JSON.parse(String(init.body)) : undefined
+    calls.push({ method, url, body })
+    if (method === 'GET' && url === '/api/local/ai/config') {
+      return apiResponse(200, {
+        ai_config_version: 4,
+        protocol_id: 'chat_completions_v1',
+        base_url: 'https://api.deepseek.com/v1',
+        model: 'deepseek-flash',
+        has_secret: true,
+        configured: true,
+        ready: true,
+        reason: null,
+      })
+    }
+    if (method === 'PATCH' && url === '/api/local/ai/config') {
+      return apiResponse(200, {
+        ai_config_version: 5,
+        protocol_id: 'chat_completions_v1',
+        base_url: body.base_url,
+        model: body.model,
+        has_secret: true,
+        configured: true,
+        ready: true,
+        reason: null,
+      })
+    }
+    return apiResponse(404, { error: { code: 'NOT_FOUND', message: 'no route' } })
+  }
+  const harness = new Harness({ fetchImpl })
+  harness.window.pywebview = {
+    api: {
+      async webdav_get_config() {
+        return { available: false, config: { configured: false, password_available: false } }
+      },
+    },
+  }
+  const { state, emitted } = harness.setup('views/SetupServicesStep.vue', {
+    mode: 'replay',
+  })
+  harness.runMounted()
+  await settle()
+  state.aiForm.model = 'deepseek-flash-updated'
+  assert.equal(
+    state.aiNeedsSecret.value,
+    false,
+    'same-origin model edit does not require a new key',
+  )
+  state.nextFromAi()
+  state.chooseWebdav('no')
+  state.finish()
+  await settle()
+  const patch = calls.find((call) => call.method === 'PATCH')
+  assert.ok(patch)
+  assert.equal(patch.body.model, 'deepseek-flash-updated')
+  assert.equal('secret' in patch.body, false, 'blank key preserves the protected secret')
+  assert.equal(emitted.filter(([event]) => event === 'finished').length, 1)
+
+  const originHarness = new Harness({ fetchImpl })
+  originHarness.window.pywebview = harness.window.pywebview
+  const second = originHarness.setup('views/SetupServicesStep.vue', { mode: 'replay' })
+  originHarness.runMounted()
+  await settle()
+  second.state.aiForm.baseUrl = 'https://other.example/v1'
+  assert.equal(
+    second.state.aiNeedsSecret.value,
+    true,
+    'changed provider origin requires a newly entered key',
+  )
+  second.state.nextFromAi()
+  assert.equal(second.state.step.value, 'ai')
+  assert.match(second.state.errorText.value, /API Key/)
+  ok('settings replay: model-only edit keeps the protected key; changed origin requires a new key')
+}
+
+async function testFirstRunWebdavFailureRetriesWithoutDuplicateInitialization() {
+  let initializeCount = 0
+  let saveCount = 0
+  let patchCount = 0
+  let failSave = true
+  const fetchImpl = async (url, init = {}) => {
+    const method = String(init.method || 'GET').toUpperCase()
+    const body = init.body ? JSON.parse(String(init.body)) : undefined
+    if (method === 'POST' && url === '/api/local/initialize') {
+      initializeCount += 1
+      return apiResponse(201, contextFixture())
+    }
+    if (method === 'PATCH' && url === '/api/local/ai/config') {
+      patchCount += 1
+      return apiResponse(200, {
+        ai_config_version: 1,
+        protocol_id: 'chat_completions_v1',
+        base_url: body.base_url,
+        model: body.model,
+        has_secret: true,
+        configured: true,
+        ready: true,
+        reason: null,
+      })
+    }
+    return apiResponse(404, { error: { code: 'NOT_FOUND', message: 'no route' } })
+  }
+  const harness = new Harness({ fetchImpl })
+  harness.window.pywebview = {
+    api: {
+      async save_webdav_config() {
+        saveCount += 1
+        if (failSave) throw new Error('合成 WebDAV 连接失败')
+        return {
+          ok: true,
+          config: {
+            configured: true,
+            url: 'https://data.cstcloud.cn/dav/',
+            username: 'teacher',
+            password_available: true,
+          },
+        }
+      },
+    },
+  }
+  const { state, emitted } = harness.setup('views/SetupView.vue', { context: null })
+  assert.equal(state.stage.value, 'services')
+  state.stage.value = 'teacher'
+  state.form.value = {
+    display_name: '王老师',
+    grade: 'middle',
+    class_number: 1,
+    term_name: '秋季学期',
+    range: ['2026-09-01', '2027-01-31'],
+    school_name: '',
+  }
+  state.serviceResult.value = {
+    ai: {
+      draft: {
+        baseUrl: 'https://api.deepseek.com',
+        model: 'deepseek-flash',
+        secret: 'sk-synthetic',
+      },
+      expectedVersion: 0,
+    },
+    webdav: {
+      draft: {
+        enabled: true,
+        url: 'https://data.cstcloud.cn/dav/',
+        username: 'teacher',
+        password: 'synthetic-webdav-password',
+      },
+    },
+  }
+  await state.submit()
+  assert.equal(initializeCount, 1)
+  assert.equal(patchCount, 1)
+  assert.equal(saveCount, 1)
+  assert.match(state.errorText.value, /WebDAV|连接设置/)
+  assert.equal(emitted.filter(([event]) => event === 'initialized').length, 0)
+
+  failSave = false
+  await state.submit()
+  assert.equal(initializeCount, 1, 'WebDAV retry does not create a second profile')
+  assert.equal(patchCount, 1, 'successful AI config is not rewritten on WebDAV retry')
+  assert.equal(saveCount, 2)
+  assert.equal(emitted.filter(([event]) => event === 'initialized').length, 1)
+  ok('first-run WebDAV: failure retries after the single profile init; no duplicate registration/AI write')
+}
+
+async function testSetupServiceStepsCollectAiThenExplicitWebdavChoice() {
+  const harness = new Harness({ fetchImpl: async () => apiResponse(404, {}) })
+  const { state, emitted } = harness.setup('views/SetupServicesStep.vue', {
+    mode: 'first-run',
+  })
+  harness.runMounted()
+  await settle()
+  assert.equal(state.step.value, 'ai')
+  assert.equal(state.aiForm.baseUrl, 'https://api.deepseek.com')
+  assert.equal(state.aiForm.model, 'deepseek-flash')
+  assert.equal(
+    state.webdavAvailable.value,
+    false,
+    'an unavailable host still permits a no-WebDAV path',
+  )
+  state.nextFromAi()
+  assert.match(state.errorText.value, /API Key/)
+  state.aiForm.secret = 'sk-first-run'
+  state.nextFromAi()
+  assert.equal(state.step.value, 'webdav')
+  state.chooseWebdav('no')
+  state.finish()
+  const collected = emitted.filter(([event]) => event === 'collected').at(-1)?.[1]
+  assert.ok(collected)
+  assert.equal(collected.ai.draft.secret, 'sk-first-run')
+  assert.equal(collected.ai.expectedVersion, 0)
+  assert.equal(collected.webdav, null)
+  ok('first-run wizard: AI defaults editable, API Key required, explicit no-WebDAV choice collects memory-only draft')
+}
+
+async function testReplayKeepsExistingAiAndWebdavWithoutReentryOrImplicitClear() {
+  const calls = []
+  const fetchImpl = async (url, init = {}) => {
+    const method = String(init.method || 'GET').toUpperCase()
+    calls.push({ method, url })
+    if (method === 'GET' && url === '/api/local/ai/config') {
+      return apiResponse(200, {
+        ai_config_version: 4,
+        protocol_id: 'chat_completions_v1',
+        base_url: 'https://api.deepseek.com',
+        model: 'deepseek-flash',
+        has_secret: true,
+        configured: true,
+        ready: true,
+        reason: null,
+      })
+    }
+    return apiResponse(404, { error: { code: 'NOT_FOUND', message: 'no route' } })
+  }
+  const harness = new Harness({ fetchImpl })
+  harness.window.pywebview = {
+    api: {
+      async webdav_get_config() {
+        return {
+          available: true,
+          config: {
+            configured: true,
+            url: 'https://data.cstcloud.cn/dav/',
+            username: 'teacher',
+            password_available: true,
+          },
+        }
+      },
+      async save_webdav_config() {
+        calls.push({ method: 'HOST', url: 'save_webdav_config' })
+        return { ok: true, config: {} }
+      },
+    },
+  }
+  const { state, emitted } = harness.setup('views/SetupServicesStep.vue', {
+    mode: 'replay',
+  })
+  harness.runMounted()
+  await settle()
+  assert.equal(state.aiForm.baseUrl, 'https://api.deepseek.com')
+  assert.equal(state.aiForm.model, 'deepseek-flash')
+  assert.equal(state.aiForm.secret, '', 'existing secret is never filled into the form')
+  assert.equal(state.aiNeedsSecret.value, false, 'matching existing config needs no reentry')
+  assert.equal(state.webdavChoice.value, 'keep')
+  state.finish()
+  await settle()
+  assert.equal(emitted.filter(([event]) => event === 'finished').length, 1)
+  assert.equal(
+    calls.some((call) => call.method === 'PATCH'),
+    false,
+    'unchanged replay does not rewrite or clear the AI secret',
+  )
+  assert.equal(
+    calls.some((call) => call.url === 'save_webdav_config'),
+    false,
+    'keep-existing WebDAV choice does not rewrite the password',
+  )
+  ok('settings replay: matching AI/WebDAV config proceeds without reentry and never clears implicitly')
+}
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
@@ -4312,6 +4897,15 @@ const tests = [
   testApplyMergesOnlyAppliedFieldsKeepingOtherDrafts,
   testLateInputDuringApplyIsPreserved,
   testTermCreateApplyListsNewTermAndKeepsDrafts,
+  testFirstRunServicesWaitForProfileAndRetryOnlyRemainingWrites,
+  testFirstRunWebdavFailureRetriesWithoutDuplicateInitialization,
+  testReplayModelOnlyKeepsKeyButOriginChangeRequiresKey,
+  testSkippedAiCanBeReenteredAfterGoingBack,
+  testCorrectedAiDraftAfterProfileUsesFreshRequestId,
+  testReturnedFirstRunGuidePrefillsFailedMemoryDraft,
+  testReplayUpdatesOnlyExplicitAiAndWebdavChanges,
+  testSetupServiceStepsCollectAiThenExplicitWebdavChoice,
+  testReplayKeepsExistingAiAndWebdavWithoutReentryOrImplicitClear,
   testD1EntryUsesChineseElementPlusLocale,
   testCloseSettingsDraftDuringWaitStaysAndKeepsDraft,
   testCloseSettingsPreviewDuringWaitStays,

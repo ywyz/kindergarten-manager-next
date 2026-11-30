@@ -200,7 +200,7 @@ function evaluateComponent({ items = [], now = '2026-02-15T12:00:00', apiGet } =
       if (spec === '../desktopPreferences') {
         return {
           desktopPreferences: {
-            state: { firstRunGuideSeen: true },
+            state: {},
             ready: { value: true },
             update: () => {},
           },

@@ -231,7 +231,7 @@ function evaluateView(client) {
       if (spec === '../desktopPreferences') {
         return {
           desktopPreferences: {
-            state: { dailyShareChoice: 'enabled', firstRunGuideSeen: true },
+            state: { dailyShareChoice: 'enabled' },
             ready: { value: true },
             update: () => {},
           },

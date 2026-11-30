@@ -49,6 +49,7 @@ import {
 } from './theme'
 import ThemeToggle from './components/ThemeToggle.vue'
 import SetupView from './views/SetupView.vue'
+import SetupServicesStep from './views/SetupServicesStep.vue'
 import WorkbenchView from './views/WorkbenchView.vue'
 import EditorView from './views/EditorView.vue'
 import ObservationsView from './views/ObservationsView.vue'
@@ -128,6 +129,8 @@ const blockedDraftNotice = ref<BlockingDraft | null>(null)
 /** B2 maintenance panel: independent from pageBusy/close lock. */
 const maintenanceHost = createBackupRestoreHost()
 const maintenanceOpen = ref(false)
+const setupReplayOpen = ref(false)
+const setupReplayBusy = ref(false)
 /** Display-only restore completion/protection text from the new host. */
 const maintenanceNotice = ref('')
 const maintenanceBusy = ref(false)
@@ -154,6 +157,14 @@ const feedbackOpen = ref(false)
 
 function openFeedback(): void {
   feedbackOpen.value = true
+}
+
+function onSetupReplayBeforeClose(done: () => void): void {
+  if (setupReplayBusy.value) {
+    ElMessage.warning('设置正在保存：请等待结果或失败后再关闭')
+    return
+  }
+  done()
 }
 
 /**
@@ -925,6 +936,7 @@ async function onMaintenanceRecovered(): Promise<void> {
     listeningListRef.value?.resetForContext()
     curriculumEditorRef.value?.resetForContext()
     resetTheme('restore')
+    setupReplayOpen.value = false
     await reloadContext()
     if (context.value?.profile?.id) {
       await desktopPreferences.load(context.value.profile.id, true)
@@ -1064,15 +1076,6 @@ async function goSettings(
 
 function openSettingsView(section?: 'collaboration'): void {
   void leaveForAction('settings', () => goSettings(section))
-}
-
-/** Re-open the non-modal workbench guide after an explicit settings action. */
-function openGuideFromSettings(): void {
-  void leaveForAction('settings', () => {
-    desktopPreferences.update({ firstRunGuideSeen: false })
-    view.value = { name: 'workbench', panel: 'home' }
-    return 'left'
-  })
 }
 
 async function openSettingsForPrompt(focusPrompt?: string): Promise<void> {
@@ -2725,7 +2728,7 @@ onMounted(() => {
         @draft-targets="(targets) => settingsDraftTargets = targets"
         @section="onSettingsSection"
         @leave="onSettingsLeave"
-        @open-guide="openGuideFromSettings"
+        @replay-setup="setupReplayOpen = true"
         @check-update="openUpdateManual"
         @open-feedback="openFeedback"
       >
@@ -2747,6 +2750,27 @@ onMounted(() => {
         </main>
       </div>
     </template>
+
+    <el-dialog
+      v-model="setupReplayOpen"
+      title="重新检查 AI 与 WebDAV 设置"
+      width="min(720px, 94vw)"
+      :close-on-click-modal="false"
+      :before-close="onSetupReplayBeforeClose"
+      destroy-on-close
+      data-d1="setup-replay-dialog"
+      @closed="setupReplayBusy = false"
+    >
+      <SetupServicesStep
+        mode="replay"
+        :frozen="closeLocked"
+        @busy="setupReplayBusy = $event"
+        @finished="
+          setupReplayOpen = false;
+          ElMessage.success('AI 与 WebDAV 设置已检查；未填写的凭据保持不变')
+        "
+      />
+    </el-dialog>
 
     <!-- Standalone (setup/recovery) keeps the dialog path; normal Settings
          embeds the same controller through the slot above. -->

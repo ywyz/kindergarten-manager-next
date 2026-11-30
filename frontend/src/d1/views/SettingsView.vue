@@ -48,7 +48,7 @@ const emit = defineEmits<{
   (e: 'section', section: 'collaboration' | null): void
   (e: 'check-update'): void
   (e: 'open-feedback'): void
-  (e: 'open-guide'): void
+  (e: 'replay-setup'): void
 }>()
 
 type SettingsSection = 'main' | 'collaboration'
@@ -2385,9 +2385,16 @@ defineExpose({
                   </el-select>
                   <p class="muted">只有选择“愿意”才会在日计划中提供手动分享入口；分享前仍需逐栏预览和确认。</p>
                 </div>
-                <el-button data-d1="settings-open-guide" :disabled="frozen" @click="emit('open-guide')">
-                  再次查看首次使用引导
+                <el-button
+                  data-d1="settings-replay-setup"
+                  :disabled="frozen"
+                  @click="emit('replay-setup')"
+                >
+                  重新检查 AI 与 WebDAV 首次设置
                 </el-button>
+                <p class="muted">
+                  留空 API Key 或 WebDAV 密码表示保留现有受保护配置；不会清除或替换未填写的凭据。
+                </p>
               </el-card>
               <el-card class="section" shadow="never" data-d1="settings-data-boundary">
                 <template #header>本机与在线数据边界</template>

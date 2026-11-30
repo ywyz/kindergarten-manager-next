@@ -18,7 +18,6 @@ export interface DesktopPreferences {
   autoSaveMinutes: number
   /** 0 disables the background Nextcloud todo sync runner. */
   todoSyncMinutes: number
-  firstRunGuideSeen: boolean
   dailyShareChoice: DailyShareChoice
   showCompletedTodos: boolean
 }
@@ -35,7 +34,6 @@ export const PREFERENCE_ROOT = '/api/local/todos/desktop-preferences'
 export const DEFAULT_PREFERENCES: DesktopPreferences = {
   autoSaveMinutes: 5,
   todoSyncMinutes: 15,
-  firstRunGuideSeen: false,
   dailyShareChoice: 'unset',
   showCompletedTodos: false,
 }
@@ -58,7 +56,6 @@ export function normalizePreferences(raw: unknown): DesktopPreferences {
       TODO_SYNC_OPTIONS,
       DEFAULT_PREFERENCES.todoSyncMinutes,
     ),
-    firstRunGuideSeen: value.firstRunGuideSeen === true,
     dailyShareChoice:
       share === 'enabled' || share === 'disabled' || share === 'unset'
         ? share
