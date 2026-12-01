@@ -1283,29 +1283,11 @@ defineExpose({ reload: load })
         <el-button class="d1-page-back" :disabled="frozen || busy" data-d1="obs-back" @click="back">
           返回工作台
         </el-button>
-        <el-button
-          type="success"
-          :disabled="frozen || busy || selectedCount === 0"
-          data-d1="obs-export-open"
-          @click="openExport"
-        >
-          批量导出 Word（已选 {{ selectedCount }} 份）
-        </el-button>
       </div>
     </header>
 
-    <div class="action-bar">
-      <el-button
-        type="primary"
-        :disabled="frozen || busy"
-        data-d1="obs-create"
-        @click="openCreate"
-      >
-        新建观察记录
-      </el-button>
-      <span class="muted">先选择记录再批量导出；打开记录可继续填写当前草稿。</span>
-    </div>
-
+    <div class="kgm-page-layout" data-d1="observations-layout">
+      <div class="kgm-page-main">
     <el-alert
       v-if="loadError"
       type="error"
@@ -1499,6 +1481,32 @@ defineExpose({ reload: load })
           下一页
         </el-button>
       </div>
+    </div>
+      </div>
+
+      <aside class="kgm-page-rail" data-d1="observations-page-rail" aria-label="游戏观察列表操作">
+        <div class="kgm-rail-panel">
+          <h3 class="kgm-rail-title">列表操作</h3>
+          <el-button
+            type="primary"
+            class="kgm-primary-action"
+            :disabled="frozen || busy"
+            data-d1="obs-create"
+            @click="openCreate"
+          >
+            新建观察记录
+          </el-button>
+          <el-button
+            type="success"
+            :disabled="frozen || busy || selectedCount === 0"
+            data-d1="obs-export-open"
+            @click="openExport"
+          >
+            批量导出 Word（已选 {{ selectedCount }} 份）
+          </el-button>
+          <p class="muted">先选择记录再批量导出；打开记录可继续填写当前草稿。</p>
+        </div>
+      </aside>
     </div>
 
     <el-dialog

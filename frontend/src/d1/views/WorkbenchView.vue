@@ -614,19 +614,6 @@ defineExpose({ reload, blockingDraft, dailyView, captureDailyCalendarState, rest
           <span v-else> · 日历与未完成待办；完整待办管理在个人待办</span>
         </p>
       </div>
-      <div class="actions">
-        <el-button
-          v-if="activePanel === 'home'"
-          data-d1="workbench-open-feedback"
-          :disabled="frozen"
-          @click="emit('open-feedback')"
-        >
-          在线反馈
-        </el-button>
-        <el-button data-d1="check-update" :disabled="frozen" @click="emit('check-update')">
-          检查更新
-        </el-button>
-      </div>
     </div>
 
     <el-alert
@@ -639,7 +626,8 @@ defineExpose({ reload, blockingDraft, dailyView, captureDailyCalendarState, rest
       <el-button size="small" @click="load">重试</el-button>
     </el-alert>
 
-    <div v-if="activePanel === 'home'" class="workbench-home-pane" data-d1="workbench-home-pane">
+    <div v-if="activePanel === 'home'" class="workbench-home-pane kgm-page-layout" data-d1="workbench-home-pane">
+      <div class="kgm-page-main">
       <WorkbenchHomePanel
         ref="homePanelRef"
         :profile-id="props.context.profile?.id ?? ''"
@@ -683,6 +671,22 @@ defineExpose({ reload, blockingDraft, dailyView, captureDailyCalendarState, rest
           </el-button>
         </div>
       </div>
+      </div>
+      <aside class="kgm-page-rail" data-d1="workbench-home-page-rail" aria-label="工作台操作">
+        <div class="kgm-rail-panel">
+          <h3 class="kgm-rail-title">工作台操作</h3>
+          <el-button
+            data-d1="workbench-open-feedback"
+            :disabled="frozen"
+            @click="emit('open-feedback')"
+          >
+            在线反馈
+          </el-button>
+          <el-button data-d1="check-update" :disabled="frozen" @click="emit('check-update')">
+            检查更新
+          </el-button>
+        </div>
+      </aside>
     </div>
 
     <div v-else-if="activePanel === 'todos'" class="workbench-todos" data-d1="workbench-todos-pane">
@@ -696,6 +700,8 @@ defineExpose({ reload, blockingDraft, dailyView, captureDailyCalendarState, rest
     </div>
 
     <section v-else class="workbench-daily" data-d1="daily-plan-module">
+      <div class="kgm-page-layout workbench-daily-layout" data-d1="workbench-daily-layout">
+      <div class="kgm-page-main">
       <div class="workbench-daily-pane" data-d1="workbench-daily-pane">
                 <div class="module-head">
           <h3>日计划月历</h3>
@@ -741,14 +747,6 @@ defineExpose({ reload, blockingDraft, dailyView, captureDailyCalendarState, rest
               >
                 下一月
               </el-button>
-              <el-button
-                size="small"
-                :disabled="frozen"
-                data-d1="month-today"
-                @click="returnToToday"
-              >
-                今天
-              </el-button>
             </div>
           </div>
 
@@ -757,7 +755,6 @@ defineExpose({ reload, blockingDraft, dailyView, captureDailyCalendarState, rest
             <el-radio-button value="calendar">月历</el-radio-button>
             <el-radio-button value="saved">已保存计划</el-radio-button>
           </el-radio-group>
-          <el-button data-d1="term-all" :disabled="frozen" @click="returnToToday">回到今天</el-button>
         </div>
 
         <div v-if="dailyView === 'calendar'" class="kgm-sheet">
@@ -820,6 +817,16 @@ defineExpose({ reload, blockingDraft, dailyView, captureDailyCalendarState, rest
             </el-table-column>
           </el-table>
         </div>
+      </div>
+      </div>
+      <aside class="kgm-page-rail" data-d1="workbench-daily-page-rail" aria-label="日计划月历操作">
+        <div class="kgm-rail-panel">
+          <h3 class="kgm-rail-title">月历操作</h3>
+          <el-button data-d1="term-all" :disabled="frozen" @click="returnToToday">
+            <span class="month-today-compat" data-d1="month-today">回到今天</span>
+          </el-button>
+        </div>
+      </aside>
       </div>
     </section>
   </div>

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import sqlite3
 import threading
@@ -217,6 +218,403 @@ class WeeklyBackupTests(LocalTestCase):
                 )
         finally:
             connection.close()
+
+    def test_domain_judgement_cache_binds_to_source_and_candidate(self) -> None:
+        from app.local import ai_config_service, ai_task_service
+        from app.local.base import utc_now
+
+        ai_config_service.patch_config(
+            self.session,
+            expected_ai_config_version=0,
+            base_url="https://api.example.com/v1",
+            model="test-model",
+            secret="test-secret",
+            secret_provided=True,
+            request_id=str(uuid.uuid4()),
+            credential_root=self.runtime.credential_root,
+        )
+        self.session.commit()
+        requested = weekly_plan_service.resolve_activity_domain(
+            self.session,
+            runtime=self.runtime,
+            profile_id=self.profile.id,
+            plan_id=self.plan_id,
+            date_text=ANCHOR.isoformat(),
+            request_id=str(uuid.uuid4()),
+        )
+        self.assertEqual(requested["status"], "created")
+        claim = ai_task_service.claim_next(
+            self.runtime, now=utc_now(), started_ticks=12
+        )
+        self.assertIsNotNone(claim)
+        self.assertEqual(claim.task_type, "weekly_activity_domain")
+        self.assertTrue(
+            ai_task_service.commit_dispatch_mark(self.session, claim, utc_now())
+        )
+        self.assertTrue(
+            ai_task_service.finalize_success(
+                self.session,
+                claim,
+                {
+                    "kind": "success",
+                    "sent": True,
+                    "candidate_text": json.dumps(
+                        {"domain": "社会"}, ensure_ascii=False
+                    ),
+                },
+                utc_now(),
+            )
+        )
+        source = sqlite3.connect(str(self.runtime.db_path))
+        target = sqlite3.connect(str(self.copy))
+        try:
+            source.backup(target)
+        finally:
+            target.close()
+            source.close()
+        self._validate()
+
+        connection = sqlite3.connect(str(self.copy))
+        try:
+            changed = connection.execute(
+                "UPDATE local_activity_domain_judgement SET domain = '艺术' "
+                "WHERE domain = '社会'"
+            )
+            self.assertEqual(changed.rowcount, 1)
+            connection.commit()
+        finally:
+            connection.close()
+        with self.assertRaises(backup_validate.BackupValidationError) as raised:
+            self._validate()
+        self.assertEqual(raised.exception.code, "BACKUP_DB_LOGICAL_INVALID")
+
+    def test_domain_judgement_cache_requires_succeeded_task(self) -> None:
+        from app.local import ai_config_service, ai_task_service
+        from app.local.base import utc_now
+
+        ai_config_service.patch_config(
+            self.session,
+            expected_ai_config_version=0,
+            base_url="https://api.example.com/v1",
+            model="test-model",
+            secret="test-secret",
+            secret_provided=True,
+            request_id=str(uuid.uuid4()),
+            credential_root=self.runtime.credential_root,
+        )
+        self.session.commit()
+        weekly_plan_service.resolve_activity_domain(
+            self.session,
+            runtime=self.runtime,
+            profile_id=self.profile.id,
+            plan_id=self.plan_id,
+            date_text=ANCHOR.isoformat(),
+            request_id=str(uuid.uuid4()),
+        )
+        claim = ai_task_service.claim_next(
+            self.runtime, now=utc_now(), started_ticks=12
+        )
+        self.assertIsNotNone(claim)
+        self.assertTrue(
+            ai_task_service.commit_dispatch_mark(self.session, claim, utc_now())
+        )
+        self.assertTrue(
+            ai_task_service.finalize_success(
+                self.session,
+                claim,
+                {
+                    "kind": "success",
+                    "sent": True,
+                    "candidate_text": json.dumps(
+                        {"domain": "科学"}, ensure_ascii=False
+                    ),
+                },
+                utc_now(),
+            )
+        )
+        source = sqlite3.connect(str(self.runtime.db_path))
+        target = sqlite3.connect(str(self.copy))
+        try:
+            source.backup(target)
+        finally:
+            target.close()
+            source.close()
+        self._validate()
+
+        connection = sqlite3.connect(str(self.copy))
+        try:
+            connection.execute(
+                "UPDATE local_ai_tasks SET status = 'pending' "
+                "WHERE task_type = 'weekly_activity_domain'"
+            )
+            connection.commit()
+        finally:
+            connection.close()
+        with self.assertRaises(backup_validate.BackupValidationError) as raised:
+            self._validate()
+        self.assertEqual(raised.exception.code, "BACKUP_DB_LOGICAL_INVALID")
+
+    def test_frozen_confirmation_domain_requires_matching_cache(self) -> None:
+        from app.local import ai_config_service, ai_task_service
+        from app.local.base import utc_now
+        from app.local.models import LocalWeeklyPlanConfirmation
+
+        old_row = self.session.scalars(
+            select(LocalWeeklyPlanConfirmation).where(
+                LocalWeeklyPlanConfirmation.weekly_plan_id == self.plan_id
+            )
+        ).one()
+        old_id = old_row.id
+        old_snapshot = copy.deepcopy(old_row.snapshot_json)
+        old_hash = old_row.snapshot_hash
+        self.assertFalse(
+            any(
+                column.get("group_activity_domain")
+                for column in old_snapshot["columns"]
+            )
+        )
+
+        ai_config_service.patch_config(
+            self.session,
+            expected_ai_config_version=0,
+            base_url="https://api.example.com/v1",
+            model="test-model",
+            secret="test-secret",
+            secret_provided=True,
+            request_id=str(uuid.uuid4()),
+            credential_root=self.runtime.credential_root,
+        )
+        self.session.commit()
+        requested = weekly_plan_service.resolve_activity_domain(
+            self.session,
+            runtime=self.runtime,
+            profile_id=self.profile.id,
+            plan_id=self.plan_id,
+            date_text=ANCHOR.isoformat(),
+            request_id=str(uuid.uuid4()),
+        )
+        self.assertEqual(requested["status"], "created")
+        claim = ai_task_service.claim_next(
+            self.runtime, now=utc_now(), started_ticks=12
+        )
+        self.assertIsNotNone(claim)
+        self.assertTrue(
+            ai_task_service.commit_dispatch_mark(self.session, claim, utc_now())
+        )
+        self.assertTrue(
+            ai_task_service.finalize_success(
+                self.session,
+                claim,
+                {
+                    "kind": "success",
+                    "sent": True,
+                    "candidate_text": json.dumps(
+                        {"domain": "社会"}, ensure_ascii=False
+                    ),
+                },
+                utc_now(),
+            )
+        )
+
+        detail = weekly_plan_service.get_detail(
+            self.session, profile_id=self.profile.id, plan_id=self.plan_id
+        )
+        preview = weekly_plan_service.confirmation_preview(
+            self.session,
+            runtime=self.runtime,
+            profile_id=self.profile.id,
+            launch_id="backup-launch",
+            session_scope_hash=scope_hash("backup-scope"),
+            plan_id=self.plan_id,
+            expected_draft_version=detail["draft"]["version"],
+        )
+        confirmed = weekly_plan_service.confirm(
+            self.session,
+            runtime=self.runtime,
+            profile_id=self.profile.id,
+            launch_id="backup-launch",
+            session_scope_hash=scope_hash("backup-scope"),
+            request_id=str(uuid.uuid4()),
+            plan_id=self.plan_id,
+            expected_draft_version=detail["draft"]["version"],
+            context_token=preview["preview_token"],
+            ack_missing=True,
+            ack_stale=True,
+        )
+        new_id = confirmed["confirmation"]["id"]
+        new_snapshot = self.session.get(
+            LocalWeeklyPlanConfirmation, new_id
+        ).snapshot_json
+        self.assertIn(
+            "社会",
+            {
+                column.get("group_activity_domain")
+                for column in new_snapshot["columns"]
+            },
+        )
+
+        source = sqlite3.connect(str(self.runtime.db_path))
+        target = sqlite3.connect(str(self.copy))
+        try:
+            source.backup(target)
+        finally:
+            target.close()
+            source.close()
+        self._validate()
+        self.session.expire_all()
+        unchanged = self.session.get(LocalWeeklyPlanConfirmation, old_id)
+        self.assertEqual(unchanged.snapshot_json, old_snapshot)
+        self.assertEqual(unchanged.snapshot_hash, old_hash)
+
+        connection = sqlite3.connect(str(self.copy))
+        try:
+            raw = connection.execute(
+                "SELECT snapshot_json FROM local_weekly_plan_confirmations "
+                "WHERE id = ?",
+                (new_id,),
+            ).fetchone()[0]
+            snapshot = json.loads(raw)
+            for column in snapshot["columns"]:
+                if column.get("group_activity_domain"):
+                    column["group_activity_domain"] = "艺术"
+            connection.execute(
+                "UPDATE local_weekly_plan_confirmations "
+                "SET snapshot_json = ?, snapshot_hash = ? WHERE id = ?",
+                (
+                    json.dumps(snapshot, ensure_ascii=False),
+                    weekly_plan_snapshot.snapshot_hash(snapshot),
+                    new_id,
+                ),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+        with self.assertRaises(backup_validate.BackupValidationError) as raised:
+            self._validate()
+        self.assertEqual(raised.exception.code, "BACKUP_DB_LOGICAL_INVALID")
+
+        source = sqlite3.connect(str(self.runtime.db_path))
+        target = sqlite3.connect(str(self.copy))
+        try:
+            source.backup(target)
+        finally:
+            target.close()
+            source.close()
+        connection = sqlite3.connect(str(self.copy))
+        try:
+            connection.execute("DELETE FROM local_activity_domain_judgement")
+            connection.commit()
+        finally:
+            connection.close()
+        with self.assertRaises(backup_validate.BackupValidationError) as raised:
+            self._validate()
+        self.assertEqual(raised.exception.code, "BACKUP_DB_LOGICAL_INVALID")
+
+    def test_legal_age_class_prefix_projection_validates(self) -> None:
+        data_dir = self.tmp_root / "prefix-data"
+        runtime = LocalRuntime(
+            data_dir, credential_root=self.tmp_root / "prefix-credentials"
+        )
+        runtime.prepare()
+        self.addCleanup(runtime.dispose)
+        session = runtime.session()
+        self.addCleanup(session.close)
+        profile_service.initialize(
+            session,
+            normalize_initialization(
+                request_id=str(uuid.uuid4()),
+                display_name="测试教师",
+                class_name="中一班",
+                grade="middle",
+                term_name="秋季学期",
+                start_date=ANCHOR.isoformat(),
+                end_date="2026-10-30",
+                school_name="测试幼儿园",
+            ),
+        )
+        session.expire_all()
+        profile = session.scalars(select(LocalProfile)).one()
+        term = session.scalars(select(LocalTerm)).one()
+        settings = session.get(LocalSettings, "singleton")
+        daily_plan_service.create_or_open(
+            session,
+            plan_date=ANCHOR,
+            raw_lesson_plan=None,
+            adopted_content={
+                "morning_talk": {"topic": "主题"},
+                "group_activity": {"theme": "中班语言：牵牛花"},
+            },
+        )
+        preview = weekly_plan_service.create_preview(
+            session,
+            runtime=runtime,
+            profile_id=profile.id,
+            launch_id="prefix-launch",
+            session_scope_hash=scope_hash("prefix-scope"),
+            term_id=term.id,
+            week_anchor_date=ANCHOR,
+        )
+        weekly_plan_service.create_or_open(
+            session,
+            runtime=runtime,
+            profile_id=profile.id,
+            launch_id="prefix-launch",
+            session_scope_hash=scope_hash("prefix-scope"),
+            request_id=str(uuid.uuid4()),
+            term_id=term.id,
+            week_anchor_date=ANCHOR,
+            expected_config_version=settings.config_version,
+            context_token=preview["create_token"],
+        )
+        session.commit()
+        copy = self.tmp_root / "prefix-copy.db"
+        source = sqlite3.connect(str(runtime.db_path))
+        target = sqlite3.connect(str(copy))
+        try:
+            source.backup(target)
+        finally:
+            target.close()
+            source.close()
+        facts = backup_validate.validate_database(
+            copy,
+            migrate_old=False,
+            require_current=True,
+            scratch_dir=self.tmp_root,
+        )
+        self.assertEqual(facts["revision"], head_revision())
+
+        from app.local import weekly_plan_content
+
+        connection = sqlite3.connect(str(copy))
+        try:
+            row = connection.execute(
+                "SELECT id, content_json FROM local_weekly_plan_contents "
+                "ORDER BY version LIMIT 1"
+            ).fetchone()
+            content = json.loads(row[1])
+            for item in content["deterministic"]:
+                if item["source"] is None:
+                    continue
+                item["source"]["group_activity_theme"] = "中班语言：牵牛花"
+                item["effective"]["group_activity_theme"] = "中班语言：牵牛花"
+            connection.execute(
+                "UPDATE local_weekly_plan_contents SET content_json = ?, "
+                "content_hash = ? WHERE id = ?",
+                (
+                    json.dumps(content, ensure_ascii=False),
+                    weekly_plan_content.content_hash(content),
+                    row[0],
+                ),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+        backup_validate.validate_database(
+            copy,
+            migrate_old=False,
+            require_current=True,
+            scratch_dir=self.tmp_root,
+        )
 
     def test_forged_deterministic_text_with_recomputed_hash_is_rejected(self) -> None:
         from app.local import weekly_plan_content

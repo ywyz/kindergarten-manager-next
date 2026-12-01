@@ -1406,3 +1406,42 @@ def test_teacher_override_of_ai_item_keeps_ai_provenance():
         assert updated[key] == ai[key], key
     assert updated["guidance_points"] == "老师补充的 AI 项指导"
     w.validate_content(patched)
+from app.local import weekly_plan_sources as sources
+
+
+def test_weekly_activity_title_drops_age_class_prefix_only():
+    assert sources.activity_title_for_week("中班语言：牵牛花") == "语言：牵牛花"
+    assert sources.activity_title_for_week("大班科学：影子") == "科学：影子"
+    assert sources.activity_title_for_week("小班美术：颜色") == "美术：颜色"
+    assert sources.activity_title_for_week("美好的礼貌用语") == "美好的礼貌用语"
+    assert sources.activity_title_for_week("中班的小花园") == "中班的小花园"
+    assert sources.activity_title_for_week("大班的一天") == "大班的一天"
+    assert sources.activity_title_for_week("中班语言：牵牛花") == "语言：牵牛花"
+    assert sources.activity_title_for_week("中班 语言：牵牛花") == "语言：牵牛花"
+    assert sources.activity_title_for_week("中班语言:牵牛花") == "语言:牵牛花"
+    assert sources.activity_title_for_week("大班 科学：影子") == "科学：影子"
+    assert sources.activity_title_for_week(None) is None
+
+
+def test_weekly_activity_title_keeps_natural_names_with_activity_words():
+    # Codex 复验：这些词是题名的一部分，不是领域标签，年龄班必须保留原文。
+    for title in (
+        "中班游戏的一天",
+        "大班体育节",
+        "小班游戏日",
+        "中班活动室的秘密",
+        "大班主题活动：秋收",
+        "托班音乐游戏",
+        "中班体育活动",
+    ):
+        assert sources.activity_title_for_week(title) == title, title
+    # 只有被冒号闭合的标签才算年龄班后的领域标签。
+    assert sources.activity_title_for_week("中班游戏：老鹰捉小鸡") == "游戏：老鹰捉小鸡"
+    assert sources.activity_title_for_week("大班体育：跳绳") == "体育：跳绳"
+
+def test_weekly_activity_title_domain_is_never_guessed():
+    assert sources.activity_title_domain("中班语言：牵牛花") == "语言"
+    assert sources.activity_title_domain("社会：合作") == "社会"
+    assert sources.activity_title_domain("美好的礼貌用语") is None
+    assert sources.activity_title_domain("牵牛花") is None
+    assert sources.activity_title_domain("语言：") is None

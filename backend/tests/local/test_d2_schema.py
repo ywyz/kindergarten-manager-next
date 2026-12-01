@@ -123,6 +123,75 @@ NULLABLE_VERSION_COLUMNS = {
     },
 }
 
+EXPECTED_PROMPT_BUNDLES = (
+    ("class_game_config_extract", 1, 1),
+    ("curriculum_edit", 1, 1),
+    ("curriculum_review", 1, 1),
+    ("curriculum_split", 1, 1),
+    ("daily_lesson_split", 1, 1),
+    ("daily_lesson_split", 1, 2),
+    ("daily_other_activities", 1, 1),
+    ("daily_other_activities", 1, 2),
+    ("daily_other_activities", 1, 3),
+    ("daily_process_adapt", 1, 1),
+    ("daily_process_adapt", 1, 2),
+    ("daily_process_adapt", 1, 3),
+    ("daily_reflection_generate", 1, 1),
+    ("daily_reflection_generate", 1, 2),
+    ("daily_reflection_generate", 1, 3),
+    ("directional_revision", 1, 1),
+    ("directional_revision", 1, 2),
+    ("directional_revision", 1, 3),
+    ("game_observation_generate", 1, 1),
+    ("game_observation_generate", 1, 2),
+    ("game_observation_generate", 1, 3),
+    ("game_observation_rewrite", 1, 1),
+    ("game_observation_rewrite", 1, 2),
+    ("game_observation_rewrite", 1, 3),
+    ("listening_domain_evaluate", 1, 1),
+    ("listening_domain_evaluate", 1, 2),
+    ("listening_goal_suggest", 1, 1),
+    ("listening_goal_suggest", 1, 2),
+    ("listening_group_notes", 1, 1),
+    ("listening_group_notes", 1, 2),
+    ("listening_group_notes", 1, 3),
+    ("listening_note_draft", 1, 1),
+    ("listening_note_draft", 1, 2),
+    ("listening_note_draft", 1, 3),
+    ("weekly_activity_domain", 1, 1),
+    ("weekly_environment_setup", 1, 1),
+    ("weekly_games_select", 2, 1),
+    ("weekly_habit_culture", 1, 1),
+    ("weekly_home_cooperation", 1, 1),
+    ("weekly_key_week_focus", 1, 1),
+    ("weekly_materials_generate", 2, 1),
+)
+
+EXPECTED_PROMPT_HEADS = {
+    "class_game_config_extract": (1, 1, 1),
+    "curriculum_edit": (1, 1, 1),
+    "curriculum_review": (1, 1, 1),
+    "curriculum_split": (1, 1, 1),
+    "daily_lesson_split": (1, 1, 2),
+    "daily_other_activities": (1, 1, 3),
+    "daily_process_adapt": (1, 1, 3),
+    "daily_reflection_generate": (1, 1, 3),
+    "directional_revision": (1, 1, 3),
+    "game_observation_generate": (1, 1, 3),
+    "game_observation_rewrite": (1, 1, 3),
+    "listening_domain_evaluate": (1, 1, 2),
+    "listening_goal_suggest": (1, 1, 2),
+    "listening_group_notes": (1, 1, 3),
+    "listening_note_draft": (1, 1, 3),
+    "weekly_activity_domain": (1, 1, 1),
+    "weekly_environment_setup": (1, 1, 1),
+    "weekly_games_select": (1, 2, 1),
+    "weekly_habit_culture": (1, 1, 1),
+    "weekly_home_cooperation": (1, 1, 1),
+    "weekly_key_week_focus": (1, 1, 1),
+    "weekly_materials_generate": (1, 2, 1),
+}
+
 D2_TABLES_WITH_CREATED_AT = {
     "local_ai_executions",
     "local_class_game_heads",
@@ -177,32 +246,41 @@ class D2SchemaTests(LocalTestCase):
         self.assertTrue(EXPECTED_D2_TABLES <= tables, tables)
         self.assertEqual(query_rows(db, "PRAGMA foreign_key_check"), [])
 
-        # 7 个冻结/当前 bundle：r1/r2 三类，适龄另有 r3
+        # Full current bundle set, including historical revisions retained for
+        # old profiles and new task types; this is an explicit spec list, not a
+        # count derived from the rows under test.
         bundles = query_rows(
             db,
-            "SELECT task_type, contract_version, default_revision, bundle_hash "
-            "FROM local_prompt_bundles WHERE task_type LIKE 'daily_%' "
-            "ORDER BY task_type, default_revision",
-        )
-        self.assertEqual(len(bundles), 7)
-        observation_bundles = query_rows(
-            db,
-            "SELECT task_type FROM local_prompt_bundles "
-            "WHERE task_type LIKE 'game_observation_%' ORDER BY task_type",
+            "SELECT task_type, contract_version, default_revision, "
+            "input_schema_json, output_schema_json, guidance_defaults_json, "
+            "bundle_hash FROM local_prompt_bundles "
+            "ORDER BY task_type, contract_version, default_revision",
         )
         self.assertEqual(
-            [b["task_type"] for b in observation_bundles],
-            ["game_observation_generate", "game_observation_rewrite"],
-        )
-        self.assertEqual(
-            [b["default_revision"] for b in bundles],
-            [1, 2, 1, 2, 1, 2, 3],
+            [
+                (b["task_type"], b["contract_version"], b["default_revision"])
+                for b in bundles
+            ],
+            list(EXPECTED_PROMPT_BUNDLES),
         )
         for b in bundles:
-            self.assertEqual(b["contract_version"], 1)
-            self.assertIn(b["default_revision"], (1, 2, 3))
             self.assertIsNotNone(b["bundle_hash"])
             self.assertEqual(len(b["bundle_hash"]), 64)
+            self.assertEqual(
+                b["bundle_hash"],
+                self._canonical_bundle_hash(
+                    json.loads(b["input_schema_json"]),
+                    json.loads(b["output_schema_json"]),
+                    json.loads(b["guidance_defaults_json"]),
+                ),
+            )
+            for key in ("input_schema_json", "output_schema_json"):
+                schema = json.loads(b[key])
+                if "$schema" in schema:
+                    self.assertEqual(
+                        schema["$schema"],
+                        "https://json-schema.org/draft/2020-12/schema",
+                    )
 
         # created_at 存在于所有 D2 表（包括曾遗漏的 3 表）
         for table in EXPECTED_D2_TABLES:
@@ -361,31 +439,26 @@ class D2SchemaTests(LocalTestCase):
             self.assertIsNotNone(state[0]["database_uuid"])
             self.assertIsNone(state[0]["current_config_version"])
 
-            # 11 类个人提示头：3 daily + 2 observation + 6 weekly
+            # Full current personal-prompt head set: every current task type,
+            # including the new weekly-domain task, with the explicitly pinned
+            # historical/current latest default revision per task.
             heads = query_rows(
                 runtime.db_path,
                 "SELECT task_type, current_revision, required_contract_version, latest_default_revision "
                 "FROM local_personal_prompt_heads WHERE profile_id = ? ORDER BY task_type",
                 (profile_id,),
             )
-            self.assertEqual(len(heads), 11)
-            daily_heads = [h for h in heads if h["task_type"].startswith("daily_")]
-            observation_heads = [
-                h for h in heads if h["task_type"].startswith("game_observation_")
-            ]
-            self.assertEqual(len(daily_heads), 3)
-            self.assertEqual(len(observation_heads), 2)
-            for h in daily_heads:
-                self.assertEqual(h["current_revision"], 1)
-                self.assertEqual(h["required_contract_version"], 1)
-                self.assertEqual(
-                    h["latest_default_revision"],
-                    3 if h["task_type"] == "daily_process_adapt" else 2,
-                )
-            for h in observation_heads:
-                self.assertEqual(h["current_revision"], 1)
-                self.assertEqual(h["required_contract_version"], 1)
-                self.assertEqual(h["latest_default_revision"], 1)
+            self.assertEqual(
+                {
+                    h["task_type"]: (
+                        h["current_revision"],
+                        h["required_contract_version"],
+                        h["latest_default_revision"],
+                    )
+                    for h in heads
+                },
+                EXPECTED_PROMPT_HEADS,
+            )
 
             # 空游戏头
             class_id = payload["class"]["id"]
@@ -1411,7 +1484,8 @@ class D2SchemaTests(LocalTestCase):
             db,
             "SELECT task_type, input_schema_json, output_schema_json, "
             "guidance_defaults_json, bundle_hash FROM local_prompt_bundles "
-            "WHERE task_type LIKE 'daily_%'",
+            "WHERE task_type IN ('daily_lesson_split', 'daily_process_adapt', "
+            "'daily_other_activities') ORDER BY task_type, default_revision",
         )
         out = {}
         for row in rows:
@@ -1513,9 +1587,9 @@ class D2SchemaTests(LocalTestCase):
         finally:
             session.close()
         self.assertEqual(
-            query_scalar(db, "SELECT count(*) FROM local_personal_prompt_heads"), 11)
+            query_scalar(db, "SELECT count(*) FROM local_personal_prompt_heads"), 22)
         self.assertEqual(
-            query_scalar(db, "SELECT count(*) FROM local_personal_prompt_versions"), 11)
+            query_scalar(db, "SELECT count(*) FROM local_personal_prompt_versions"), 22)
         self.assertEqual(
             query_scalar(db, "SELECT count(*) FROM local_class_game_revisions"), 1)
         self.assertEqual(

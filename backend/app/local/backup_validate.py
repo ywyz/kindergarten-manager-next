@@ -896,12 +896,20 @@ def _weekly_source_row(
     )
     adopted = row["adopted"]
     if check_text:
+        from app.local import weekly_plan_sources
+
         talk = adopted.get("morning_talk") or {}
         activity = adopted.get("group_activity") or {}
+        actual_theme = activity.get("theme") or ""
+        projected_theme = (
+            weekly_plan_sources.activity_title_for_week(actual_theme) or ""
+        )
+        # The stored weekly source may be the original daily title (old drafts)
+        # or its legitimate age-class-stripped projection (current drafts).
         _weekly_require(
             (source.get("morning_talk_topic") or "") == (talk.get("topic") or "")
             and (source.get("group_activity_theme") or "")
-            == (activity.get("theme") or ""),
+            in {actual_theme, projected_theme},
             f"{label} deterministic text",
         )
     return adopted
@@ -3032,9 +3040,296 @@ def _listening_checks(connection: sqlite3.Connection) -> None:
         ) from exc
 
 
+def _activity_domain_checks(
+    connection: sqlite3.Connection,
+    daily_contents: dict[tuple[str, str], dict],
+) -> dict[tuple[str, str, str, int, str], str]:
+    """Bind every cached domain label to its successful frozen judgement.
+
+    The cache is a derived convenience row, never independent business truth:
+    its title must be the exact saved daily title, and its domain must equal
+    the immutable candidate produced by the succeeded task/input/execution for
+    that very daily content version.
+    """
+    from app.local import weekly_activity_domain_contracts as contracts
+
+    try:
+        rows = connection.execute(
+            "SELECT id, profile_id, daily_plan_id, content_id, content_version, "
+            "title, domain, candidate_id, source_revision "
+            "FROM local_activity_domain_judgement"
+        ).fetchall()
+    except sqlite3.Error as exc:
+        raise BackupValidationError(
+            "BACKUP_DB_LOGICAL_INVALID", "备份数据库活动领域缓存无法读取"
+        ) from exc
+
+    cache: dict[tuple[str, str, str, int, str], str] = {}
+    for cache_id, profile_id, daily_plan_id, content_id, content_version, \
+            title, domain, candidate_id, source_revision in rows:
+        label = f"activity domain cache {cache_id}"
+        _weekly_require(isinstance(title, str), f"{label} title")
+        _weekly_require(
+            isinstance(domain, str) and domain in contracts.DOMAINS,
+            f"{label} domain",
+        )
+        _weekly_require(
+            isinstance(candidate_id, str) and bool(candidate_id),
+            f"{label} candidate",
+        )
+        _weekly_require(
+            type(content_version) is int and content_version >= 1
+            and type(source_revision) is int
+            and source_revision == content_version,
+            f"{label} version",
+        )
+        daily = daily_contents.get((daily_plan_id, content_id))
+        _weekly_require(
+            daily is not None and daily["version"] == content_version,
+            f"{label} daily content",
+        )
+        _weekly_require(
+            daily["profile_id"] == profile_id,
+            f"{label} daily owner",
+        )
+        activity = daily["adopted"].get("group_activity") or {}
+        from app.local import weekly_plan_sources
+
+        raw_title = contracts.domain_cache_title(activity.get("theme"))
+        projected_title = contracts.domain_cache_title(
+            weekly_plan_sources.activity_title_for_week(activity.get("theme"))
+        )
+        _weekly_require(
+            bool(raw_title)
+            and title in {raw_title, projected_title},
+            f"{label} daily title",
+        )
+        # A cached judgement only exists for a title that lacked its domain.
+        _weekly_require(
+            contracts.explicit_domain(title) is None,
+            f"{label} explicit domain",
+        )
+        candidate = connection.execute(
+            "SELECT profile_id, source_kind, source_id, daily_plan_id, input_id, "
+            "task_id, execution_id, task_type, raw_candidate_json, "
+            "candidate_hash, schema_version, contract_version "
+            "FROM local_ai_candidates WHERE id=?",
+            (candidate_id,),
+        ).fetchone()
+        _weekly_require(candidate is not None, f"{label} candidate row")
+        (
+            candidate_profile, candidate_source_kind, candidate_source_id,
+            candidate_daily_plan_id, input_id, task_id, execution_id,
+            candidate_task_type, raw_candidate_json, candidate_hash,
+            candidate_schema_version, candidate_contract_version,
+        ) = candidate
+        _weekly_require(
+            candidate_profile == profile_id
+            and candidate_source_kind == "daily_plan"
+            and candidate_source_id == daily_plan_id
+            and candidate_daily_plan_id == daily_plan_id
+            and candidate_task_type == contracts.TASK_TYPE,
+            f"{label} candidate binding",
+        )
+        _weekly_require(
+            candidate_schema_version == contracts.INPUT_SCHEMA_VERSION,
+            f"{label} candidate schema",
+        )
+        task = connection.execute(
+            "SELECT profile_id, source_kind, source_id, daily_plan_id, "
+            "task_type, input_id, status, current_execution_id, generation "
+            "FROM local_ai_tasks WHERE id=?",
+            (task_id,),
+        ).fetchone()
+        _weekly_require(task is not None, f"{label} task row")
+        (
+            task_profile, task_source_kind, task_source_id, task_daily_plan_id,
+            task_type, task_input_id, task_status, current_execution_id,
+            task_generation,
+        ) = task
+        _weekly_require(
+            task_profile == profile_id and task_source_kind == "daily_plan"
+            and task_source_id == daily_plan_id
+            and task_daily_plan_id == daily_plan_id
+            and task_type == contracts.TASK_TYPE
+            and task_input_id == input_id
+            and task_status == "succeeded"
+            and current_execution_id == execution_id,
+            f"{label} succeeded task",
+        )
+        execution = connection.execute(
+            "SELECT task_id, profile_id, source_kind, source_id, daily_plan_id, "
+            "input_id, task_type, state, contract_version, generation "
+            "FROM local_ai_executions WHERE id=?",
+            (execution_id,),
+        ).fetchone()
+        _weekly_require(execution is not None, f"{label} execution row")
+        (
+            execution_task_id, execution_profile, execution_source_kind,
+            execution_source_id, execution_daily_plan_id, execution_input_id,
+            execution_task_type, execution_state, execution_contract_version,
+            execution_generation,
+        ) = execution
+        _weekly_require(
+            execution_task_id == task_id and execution_profile == profile_id
+            and execution_source_kind == "daily_plan"
+            and execution_source_id == daily_plan_id
+            and execution_daily_plan_id == daily_plan_id
+            and execution_input_id == input_id
+            and execution_task_type == contracts.TASK_TYPE
+            and execution_state == "succeeded"
+            and execution_contract_version == candidate_contract_version
+            and type(execution_generation) is int
+            and execution_generation >= 1
+            and task_generation == execution_generation,
+            f"{label} succeeded execution",
+        )
+        input_row = connection.execute(
+            "SELECT profile_id, source_kind, source_id, daily_plan_id, "
+            "content_id, content_version, task_type, target_grade, "
+            "input_schema_version, payload_json, dependencies_json, "
+            "dependency_hash, target_hashes_json, create_operation_id, "
+            "source_revision FROM local_ai_inputs WHERE id=?",
+            (input_id,),
+        ).fetchone()
+        _weekly_require(input_row is not None, f"{label} input row")
+        (
+            input_profile, input_source_kind, input_source_id,
+            input_daily_plan_id, input_content_id, input_content_version,
+            input_task_type, input_grade, input_schema_version, payload_json,
+            dependencies_json, dependency_hash, target_hashes_json,
+            create_operation_id, input_source_revision,
+        ) = input_row
+        _weekly_require(
+            input_profile == profile_id and input_source_kind == "daily_plan"
+            and input_source_id == daily_plan_id
+            and input_daily_plan_id == daily_plan_id
+            and input_content_id == content_id
+            and input_content_version == content_version
+            and input_task_type == contracts.TASK_TYPE
+            and input_schema_version == contracts.INPUT_SCHEMA_VERSION
+            and create_operation_id is None
+            and input_source_revision is None,
+            f"{label} input binding",
+        )
+        try:
+            payload = contracts.validate_input(
+                _weekly_json(payload_json, f"{label} payload")
+            )
+            dependencies = _weekly_json(
+                dependencies_json, f"{label} dependencies"
+            )
+            target_hashes = _weekly_json(
+                target_hashes_json, f"{label} target hashes"
+            )
+            raw_candidate = _weekly_json(
+                raw_candidate_json, f"{label} candidate"
+            )
+            validated = contracts.validate_candidate(raw_candidate)
+            expected_context = contracts.validate_input(
+                {
+                    "title": title,
+                    "objectives": activity.get("objectives"),
+                    "process": activity.get("process"),
+                    "grade": input_grade,
+                }
+            )
+        except Exception as exc:  # noqa: BLE001 - pure contract refusal
+            raise BackupValidationError(
+                "BACKUP_DB_LOGICAL_INVALID",
+                "备份数据库活动领域缓存无法规范化",
+            ) from exc
+        _weekly_require(
+            isinstance(dependencies, dict)
+            and _weekly_canonical(dependencies) == _weekly_canonical(payload)
+            and dependency_hash == _weekly_hash(dependencies),
+            f"{label} dependencies",
+        )
+        _weekly_require(
+            isinstance(target_hashes, dict) and target_hashes == {},
+            f"{label} target hashes",
+        )
+        _weekly_require(
+            _weekly_canonical(payload) == _weekly_canonical(expected_context),
+            f"{label} input context",
+        )
+        _weekly_require(
+            _weekly_canonical(validated) == _weekly_canonical(raw_candidate)
+            and validated["domain"] == domain
+            and candidate_hash == _weekly_hash(validated),
+            f"{label} candidate domain",
+        )
+        cache[
+            (profile_id, daily_plan_id, content_id, content_version, title)
+        ] = domain
+    return cache
+
+
+def _weekly_frozen_domains(
+    snapshot: dict,
+    plan: dict,
+    domain_cache: dict[tuple[str, str, str, int, str], str],
+) -> None:
+    """A frozen confirmation domain must be backed by its current source cache."""
+    from app.local import weekly_activity_domain_contracts as contracts
+
+    by_date = {
+        row.get("date"): row
+        for row in snapshot["content"].get("deterministic") or []
+        if isinstance(row, dict)
+    }
+    for column in snapshot.get("columns") or []:
+        if not isinstance(column, dict):
+            continue
+        frozen = column.get("group_activity_domain")
+        if frozen is None:
+            continue
+        date_text = column.get("date")
+        _weekly_require(
+            column.get("day_state") == "teaching",
+            "confirmation frozen domain day",
+        )
+        row = by_date.get(date_text)
+        _weekly_require(
+            row is not None and row.get("day_state") == "teaching",
+            "confirmation frozen domain content",
+        )
+        override = row.get("override") or {}
+        _weekly_require(
+            override.get("group_activity_theme") is None,
+            "confirmation frozen domain override",
+        )
+        source = row.get("source")
+        _weekly_require(
+            isinstance(source, dict),
+            "confirmation frozen domain source",
+        )
+        title = source.get("group_activity_theme")
+        _weekly_require(
+            isinstance(title, str) and bool(title.strip()),
+            "confirmation frozen domain title",
+        )
+        _weekly_require(
+            contracts.explicit_domain(title) is None,
+            "confirmation frozen domain explicit title",
+        )
+        key = (
+            plan["profile_id"],
+            source.get("daily_plan_id"),
+            source.get("content_id"),
+            source.get("content_version"),
+            contracts.domain_cache_title(title),
+        )
+        _weekly_require(
+            key in domain_cache and domain_cache[key] == frozen,
+            "confirmation frozen domain cache",
+        )
+
+
 def _weekly_checks(connection: sqlite3.Connection) -> None:
     """Strict historical weekly validation, including real daily history."""
     daily_contents = _daily_contents(connection)
+    domain_cache = _activity_domain_checks(connection, daily_contents)
     try:
         rows = connection.execute(
             "SELECT id, week_anchor_date, term_start_date, term_end_date, "
@@ -3156,6 +3451,7 @@ def _weekly_checks(connection: sqlite3.Connection) -> None:
         _weekly_require(snapshot.get("facts") == facts, "confirmation facts copy")
         _weekly_require(_weekly_hash(snapshot) == row[7], "snapshot hash")
         _weekly_require(_weekly_hash(facts) == row[9], "facts hash")
+        _weekly_frozen_domains(snapshot, plans[plan_id], domain_cache)
         confirmations[(plan_id, confirmation_id)] = row[2]
         confirmation_hashes[(plan_id, confirmation_id)] = row[7]
         confirmation_rows[(plan_id, confirmation_id)] = {

@@ -348,6 +348,205 @@ class WeeklyExportTests(LocalTestCase):
             snapshots.snapshot_hash(old_snapshot),
         )
 
+    def test_domain_history_word_uses_each_frozen_confirmation(self) -> None:
+        from app.local import ai_config_service, ai_task_service
+        from app.local.base import utc_now
+
+        adopted = _adopted()
+        adopted["group_activity"] = {
+            "theme": "美好的礼貌用语",
+            "process": "讨论同伴交往。",
+        }
+        daily_plan_service.create_or_open(
+            self.session,
+            plan_date=PLAN_DATE,
+            raw_lesson_plan=None,
+            adopted_content=adopted,
+        )
+        preview = weekly_plan_service.create_preview(
+            self.session,
+            runtime=self.runtime,
+            profile_id=self.profile.id,
+            launch_id=self.manager.launch_id,
+            session_scope_hash=self.manager.session_scope_hash,
+            term_id=self.term.id,
+            week_anchor_date=ANCHOR,
+        )
+        result, _created = weekly_plan_service.create_or_open(
+            self.session,
+            runtime=self.runtime,
+            profile_id=self.profile.id,
+            launch_id=self.manager.launch_id,
+            session_scope_hash=self.manager.session_scope_hash,
+            request_id=str(uuid.uuid4()),
+            term_id=self.term.id,
+            week_anchor_date=ANCHOR,
+            expected_config_version=self.settings.config_version,
+            context_token=preview["create_token"],
+        )
+        plan_id = result["weekly_plan_id"]
+        detail = weekly_plan_service.get_detail(
+            self.session, profile_id=self.profile.id, plan_id=plan_id
+        )
+        saved = weekly_plan_service.save_draft(
+            self.session,
+            profile_id=self.profile.id,
+            request_id=str(uuid.uuid4()),
+            plan_id=plan_id,
+            expected_draft_version=detail["draft"]["version"],
+            patch={
+                "theme": "历史题名",
+                "deterministic_overrides": {
+                    PLAN_DATE.isoformat(): {
+                        "morning_talk_topic": "教师手填晨谈",
+                    }
+                },
+            },
+        )
+        draft_version = saved["draft"]["version"]
+        target = weekly_plan_service.confirmation_preview(
+            self.session,
+            runtime=self.runtime,
+            profile_id=self.profile.id,
+            launch_id=self.manager.launch_id,
+            session_scope_hash=self.manager.session_scope_hash,
+            plan_id=plan_id,
+            expected_draft_version=draft_version,
+        )
+        self.assertFalse(
+            any(
+                column.get("group_activity_domain")
+                for column in target["target"]["columns"]
+            )
+        )
+        old = weekly_plan_service.confirm(
+            self.session,
+            runtime=self.runtime,
+            profile_id=self.profile.id,
+            launch_id=self.manager.launch_id,
+            session_scope_hash=self.manager.session_scope_hash,
+            request_id=str(uuid.uuid4()),
+            plan_id=plan_id,
+            expected_draft_version=draft_version,
+            context_token=target["preview_token"],
+            ack_missing=True,
+            ack_stale=True,
+        )
+        old_id = old["confirmation"]["id"]
+        old_row = self.session.get(LocalWeeklyPlanConfirmation, old_id)
+        old_snapshot = copy.deepcopy(old_row.snapshot_json)
+        old_hash = old_row.snapshot_hash
+        old_source = next(
+            row["source"]
+            for row in old_snapshot["content"]["deterministic"]
+            if row["date"] == PLAN_DATE.isoformat()
+        )
+
+        ai_config_service.patch_config(
+            self.session,
+            expected_ai_config_version=0,
+            base_url="https://api.example.com/v1",
+            model="test-model",
+            secret="test-secret",
+            secret_provided=True,
+            request_id=str(uuid.uuid4()),
+            credential_root=self.runtime.credential_root,
+        )
+        self.session.commit()
+        requested = weekly_plan_service.resolve_activity_domain(
+            self.session,
+            runtime=self.runtime,
+            profile_id=self.profile.id,
+            plan_id=plan_id,
+            date_text=PLAN_DATE.isoformat(),
+            request_id=str(uuid.uuid4()),
+        )
+        self.assertEqual(requested["status"], "created")
+        claim = ai_task_service.claim_next(
+            self.runtime, now=utc_now(), started_ticks=12
+        )
+        self.assertIsNotNone(claim)
+        self.assertTrue(
+            ai_task_service.commit_dispatch_mark(self.session, claim, utc_now())
+        )
+        self.assertTrue(
+            ai_task_service.finalize_success(
+                self.session,
+                claim,
+                {
+                    "kind": "success",
+                    "sent": True,
+                    "candidate_text": json.dumps(
+                        {"domain": "社会"}, ensure_ascii=False
+                    ),
+                },
+                utc_now(),
+            )
+        )
+
+        # The already-confirmed Word is rendered from its frozen snapshot even
+        # though a later successful judgement now exists in the live cache.
+        old_bytes = self._export_weekly_docx(plan_id, old_id)
+        old_text = _xml_text(_weekly_table(old_bytes)[0])
+        self.assertIn("美好的礼貌用语", old_text)
+        self.assertIn("教师手填晨谈", old_text)
+        self.assertNotIn("社会：美好的礼貌用语", old_text)
+
+        target = weekly_plan_service.confirmation_preview(
+            self.session,
+            runtime=self.runtime,
+            profile_id=self.profile.id,
+            launch_id=self.manager.launch_id,
+            session_scope_hash=self.manager.session_scope_hash,
+            plan_id=plan_id,
+            expected_draft_version=draft_version,
+        )
+        new = weekly_plan_service.confirm(
+            self.session,
+            runtime=self.runtime,
+            profile_id=self.profile.id,
+            launch_id=self.manager.launch_id,
+            session_scope_hash=self.manager.session_scope_hash,
+            request_id=str(uuid.uuid4()),
+            plan_id=plan_id,
+            expected_draft_version=draft_version,
+            context_token=target["preview_token"],
+            ack_missing=True,
+            ack_stale=True,
+        )
+        new_id = new["confirmation"]["id"]
+        new_snapshot = self.session.get(
+            LocalWeeklyPlanConfirmation, new_id
+        ).snapshot_json
+        frozen = {
+            column["date"]: column.get("group_activity_domain")
+            for column in new_snapshot["columns"]
+            if column.get("day_state") == "teaching"
+        }
+        self.assertEqual(frozen.get(PLAN_DATE.isoformat()), "社会")
+        new_source = next(
+            row["source"]
+            for row in new_snapshot["content"]["deterministic"]
+            if row["date"] == PLAN_DATE.isoformat()
+        )
+        self.assertEqual(new_source, old_source)
+        new_text = _xml_text(_weekly_table(
+            self._export_weekly_docx(plan_id, new_id)
+        )[0])
+        self.assertIn("社会：美好的礼貌用语", new_text)
+        self.assertIn("教师手填晨谈", new_text)
+
+        self.session.expire_all()
+        old_row = self.session.get(LocalWeeklyPlanConfirmation, old_id)
+        self.assertEqual(old_row.snapshot_json, old_snapshot)
+        self.assertEqual(old_row.snapshot_hash, old_hash)
+        self.assertFalse(
+            any(
+                column.get("group_activity_domain")
+                for column in old_row.snapshot_json["columns"]
+            )
+        )
+
     def test_create_content_attempt_and_replay(self) -> None:
         plan_id, confirmation_id, _version = self._make_confirmation()
         preview = export_service.preview_export(

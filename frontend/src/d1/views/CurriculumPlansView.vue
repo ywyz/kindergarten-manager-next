@@ -129,17 +129,11 @@ defineExpose({ reload: load, resetForContext })
         >
           返回工作台
         </el-button>
-        <el-button
-          type="primary"
-          data-d1="curriculum-create"
-          :disabled="!canNavigate"
-          @click="createNew"
-        >
-          新建课程审议
-        </el-button>
       </div>
     </div>
 
+    <div class="kgm-page-layout" data-d1="curriculum-list-layout">
+      <div class="kgm-page-main">
     <el-card shadow="never" class="block">
       <el-alert
         v-if="loadError"
@@ -182,6 +176,24 @@ defineExpose({ reload: load, resetForContext })
         </el-table-column>
       </el-table>
     </el-card>
+      </div>
+
+      <aside class="kgm-page-rail" data-d1="curriculum-list-page-rail" aria-label="课程审议列表操作">
+        <div class="kgm-rail-panel">
+          <h3 class="kgm-rail-title">列表操作</h3>
+          <el-button
+            type="primary"
+            class="kgm-primary-action"
+            data-d1="curriculum-create"
+            :disabled="!canNavigate"
+            @click="createNew"
+          >
+            新建课程审议
+          </el-button>
+          <p class="muted">按一次活动保存一份记录；同名活动按各自记录区分。</p>
+        </div>
+      </aside>
+    </div>
   </div>
 </template>
 

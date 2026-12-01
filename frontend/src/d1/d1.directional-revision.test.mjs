@@ -464,7 +464,8 @@ async function mountDialog({
   assert.equal(d.state.candidate.value.status, 'proposed')
   assert.equal(d.state.canAdopt.value, true)
   assert.equal(d.state.replacementPreview.value, '明天幼儿在美工区画了太阳。')
-  d.state.adopt()
+  // The normal success path applies the candidate directly; no second click.
+  assert.ok(session, 'normal success auto-applies through the shared callback')
   assert.equal(session.replacement, '明天')
   assert.equal(session.fieldAfter, '明天幼儿在美工区画了太阳。')
   assert.equal(session.snapshot.fieldText, '今天幼儿在美工区画了太阳。')
@@ -556,8 +557,8 @@ function candidateClient(candidate) {
   })
   d.state.instruction.value = '把今天改成明天'
   await d.state.submit()
-  await tick()
   assert.ok(d.state.candidate.value)
+  // Change the current field before the normal-success auto fill runs.
   d.props.fieldText = '老师已经改了当前正文。'
   await tick()
   assert.equal(d.state.stale.value, true)

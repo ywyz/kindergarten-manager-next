@@ -1889,29 +1889,33 @@ async function mountListeningDom(
   const actionsNode = elements.find((node) =>
     classText(node.props.class).includes('actions'),
   )
-  assert.ok(identityNode && actionsNode)
+  assert.ok(identityNode)
   assert.ok(topbarNode.children.includes(identityNode))
-  assert.ok(topbarNode.children.includes(actionsNode))
-  assert.ok(topbarNode.children.indexOf(identityNode) <
-    topbarNode.children.indexOf(actionsNode))
+  const pageActions = elements.find((node) =>
+    node.props?.['data-d1'] === 'listening-page-actions',
+  )
+  assert.ok(pageActions, 'page-level operations live in the right rail')
   const headerText = textOf(topbarNode)
   assert.ok(headerText.includes(longestName))
   assert.ok(headerText.includes('班级 中一班'))
   assert.ok(headerText.includes('记录年级 中班'))
-  const headerButtons = {
-    'listening-editor-back': '返回列表',
+  const railButtons = {
     'listening-editor-tasks': '任务',
     'listening-editor-export': '导出 Word',
     'listening-editor-save': '保存',
   }
-  for (const [marker, label] of Object.entries(headerButtons)) {
-    const button = walkElements(topbarNode).find(
+  for (const [marker, label] of Object.entries(railButtons)) {
+    const button = walkElements(pageActions).find(
       (node) => node.props['data-d1'] === marker,
     )
-    assert.ok(button, `${marker} stays in the header`)
+    assert.ok(button, `${marker} stays in the right page rail`)
     assert.equal(textOf(button).trim(), label)
     assert.equal(button.tag, 'button')
   }
+  const backButton = walkElements(topbarNode).find(
+    (node) => node.props['data-d1'] === 'listening-editor-back',
+  )
+  assert.ok(backButton, 'back stays with the record identity')
   // The duplicate in-editor settings entry is gone; settings stays reachable
   // from the shell navigation (2026-11-22 repair).
   assert.equal(
@@ -1926,7 +1930,7 @@ async function mountListeningDom(
     ),
   )
   assert.ok(
-    walkElements(actionsNode).some(
+    walkElements(pageActions).some(
       (node) => node.props['data-d1'] === 'listening-editor-save',
     ),
   )
@@ -2132,8 +2136,16 @@ async function mountListeningDom(
     (node) => node.props['data-d1'] === 'listening-operations-rail',
   )
   assert.ok(rail, 'operations rail renders')
-  const sectionNav = rail.children.find(
+  const leftNav = walkElements(mounted.root).find(
+    (node) => node.props['data-d1'] === 'listening-domain-nav',
+  )
+  assert.ok(leftNav, 'left domain navigation renders')
+  const sectionNav = walkElements(leftNav).find(
     (node) => node.props['data-d1'] === 'listening-section-nav',
+  )
+  assert.ok(sectionNav, 'section nav is in the left chapter column')
+  const pageActions = rail.children.find(
+    (node) => node.props['data-d1'] === 'listening-page-actions',
   )
   const batch = rail.children.find(
     (node) => node.props['data-d1'] === 'listening-batch-open',
@@ -2144,8 +2156,8 @@ async function mountListeningDom(
   const ai = rail.children.find(
     (node) => node.props['data-d1'] === 'listening-ai-stub',
   )
-  assert.ok(sectionNav && batch && entry && ai)
-  assert.ok(rail.children.indexOf(sectionNav) < rail.children.indexOf(batch))
+  assert.ok(pageActions && batch && entry && ai)
+  assert.ok(rail.children.indexOf(pageActions) < rail.children.indexOf(batch))
   assert.ok(rail.children.indexOf(batch) < rail.children.indexOf(entry))
   assert.ok(rail.children.indexOf(entry) < rail.children.indexOf(ai))
   const links = walkElements(sectionNav).filter(

@@ -647,6 +647,15 @@ class WeeklyCreateIn(BaseModel):
     )
 
 
+class WeeklyActivityDomainIn(BaseModel):
+    """One teaching day whose unlabelled collective-activity title is judged."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    date: str = Field(..., min_length=10, max_length=10)
+    request_id: str | None = None
+
+
 class WeeklySaveIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

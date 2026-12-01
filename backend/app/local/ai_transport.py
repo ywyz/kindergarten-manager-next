@@ -411,6 +411,7 @@ LISTENING_VISION_TASK_TYPES = frozenset(
     }
 )
 CONFIG_TEXT_TASK_TYPES = frozenset({"class_game_config_extract"})
+WEEKLY_DOMAIN_TEXT_TASK_TYPES = frozenset({"weekly_activity_domain"})
 CURRICULUM_TEXT_TASK_TYPES = frozenset(
     {"curriculum_split", "curriculum_review", "curriculum_edit"}
 )
@@ -549,6 +550,10 @@ def text_response_budget(
         return LISTENING_TEXT_RESPONSE_BUDGET
     if task_type in CONFIG_TEXT_TASK_TYPES:
         if source_kind is not None and source_kind != "class_game_config":
+            return None
+        return CONFIG_TEXT_RESPONSE_BUDGET
+    if task_type in WEEKLY_DOMAIN_TEXT_TASK_TYPES:
+        if source_kind is not None and source_kind != "daily_plan":
             return None
         return CONFIG_TEXT_RESPONSE_BUDGET
     if task_type in CURRICULUM_TEXT_TASK_TYPES:

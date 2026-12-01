@@ -57,6 +57,7 @@ let saveGate = null
 let getDelay = false
 let getGate = null
 let busyCount = 0
+let dirtyFlag = false
 let sessionValue = 2
 let mutateSessionOnPreview = false
 let progressExecution = 'e1'
@@ -67,7 +68,7 @@ const fakeController = {
   identity: () => 'p1:1',
   saveCurrent: async () => { if (saveGate) await saveGate; return saveMode },
   getContent: () => clone(detail().draft.content),
-  isDirty: () => false,
+  isDirty: () => dirtyFlag,
   savedDraftRef: () => ({ id: 'd1', version: 8, content_hash: 'h8' }),
   snapshot: () => ({ identity: 'p1:1', input_revision: 1, sequence: 1 }),
   beginExternalBusy: () => { busyCount += 1; return () => { busyCount -= 1 } },
@@ -917,6 +918,50 @@ await panelState.refreshBatch()
   ok('an HTTP 200 receipt without draft keeps the pending ticket')
 }
 
+
+
+{
+  const props = vue.shallowReactive({ controller: fakeController, planId: "p1", detail: detail(), disabled: false, profileEpoch: 1, sessionEpoch: 2 })
+  const panel = mod.exports.default.setup(props, { expose() {}, emit: () => {} })
+  await panel.refreshBatch()
+  const adopts = () => calls.filter((item) => item.kind === "adopt").length
+  const baseline = adopts()
+  await panel.create("columns", ["habit_culture"])
+  panel.tasks.value = [{ ...task, status: "succeeded", target: "key_week_focus" }]
+  await panel.autoAdoptCompletedBatch()
+  assert.equal(adopts(), baseline, "an in-flight batch is never auto-adopted")
+  dirtyFlag = true
+  panel.tasks.value = [{ ...task, status: "succeeded" }]
+  panel.autoAdoptRequest.value = { requestId: panel.batch.value.request_id }
+  await panel.autoAdoptCompletedBatch()
+  assert.equal(adopts(), baseline, "an unsaved later edit stops auto adoption")
+  dirtyFlag = false
+  const baselineAfter = adopts()
+  await panel.autoAdoptCompletedBatch()
+  assert.equal(adopts(), baselineAfter, "a candidate set that is not the whole batch is kept for review")
+}
+ok("auto adoption adds no extra preview step and never runs while final states are missing")
+
+{
+  const props = vue.shallowReactive({ controller: fakeController, planId: "p1", detail: detail(), disabled: false, profileEpoch: 1, sessionEpoch: 2 })
+  const panel = mod.exports.default.setup(props, { expose() {}, emit: () => {} })
+  await panel.refreshBatch()
+  const before = calls.filter((item) => item.kind === "adopt").length
+  await panel.create("columns", ["key_week_focus"])
+  assert.ok(panel.batch.value, "the teacher-started batch is known")
+  assert.equal(panel.batch.value.tasks.length, 1, "the batch is scoped to its own tasks")
+  const batchRequest = panel.batch.value.request_id
+  const succeededTask = { ...task, task_id: "t-success", status: "succeeded", target: "key_week_focus" }
+  panel.batch.value = { ...panel.batch.value, tasks: [{ target: "key_week_focus", task_id: "t-success" }] }
+  panel.tasks.value = [succeededTask]
+  panel.candidates.value = [{ ...candidate, candidate_id: "c-success", task_id: "t-success", target: "key_week_focus", available_targets: ["key_week_focus"], data: { text: "生成栏目" }, create_operation_id: "op-1" }]
+  panel.autoAdoptRequest.value = { requestId: batchRequest }
+  await panel.autoAdoptCompletedBatch()
+  assert.equal(calls.filter((item) => item.kind === "adopt").length, before + 1)
+  assert.equal(panel.autoAdoptRequest.value, null)
+}
+ok("a fully successful teacher-started batch is adopted into the draft once")
+
 {
   const props = vue.shallowReactive({ controller: fakeController, planId: 'p1', detail: detail(), disabled: false, profileEpoch: 1, sessionEpoch: 2 })
   const panel = mod.exports.default.setup(props, { expose() {}, emit: () => {} })
@@ -945,6 +990,16 @@ assert.match(editorSource, /weekly-focus-materials/)
 assert.match(editorSource, /data-d1="weekly-ai-materials"/)
 assert.match(compiled, /materialsFocusReady/)
 ok('materials form explains suggested materials when no focus and keeps the optional focus-area action')
+
+assert.match(editorSource, /data-d1="weekly-overview-import-focus"/)
+assert.match(editorSource, /weekly-overview-import-\$\{slot\}/)
+assert.match(editorSource, /\.framework-grid \{\s*display: grid;\s*grid-template-columns: minmax\(0, 1fr\);/, 'overview cards share one full-width column')
+ok('overview cards are equal width and only unambiguous sources offer one-click import')
+assert.match(editorSource, /data-d1="weekly-overview-import-block"/)
+assert.match(editorSource, /function importOverviewSources/)
+assert.match(editorSource, /weeklyTitleWithDomain/)
+assert.match(editorSource, /requestMissingDomains/)
+ok('the whole games/focus card imports available sources in one click and judges unlabelled titles')
 
 assert.equal(source.includes('v-html'), false)
 assert.equal(source.includes('JSON.stringify'), false)

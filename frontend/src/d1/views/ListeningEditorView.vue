@@ -2549,40 +2549,6 @@ defineExpose({
           </p>
         </div>
       </div>
-      <div class="actions">
-        <el-button
-          data-d1="listening-editor-tasks"
-          :disabled="!canMutate || state.unknown"
-          @click="tasksOpen = true"
-        >
-          任务
-        </el-button>
-        <el-button
-          data-d1="listening-editor-export"
-          :disabled="!canMutate || state.unknown"
-          @click="openExport"
-        >
-          导出 Word
-        </el-button>
-        <el-button
-          type="primary"
-          data-d1="listening-editor-save"
-          :loading="actionBusy"
-          :disabled="!canMutate"
-          @click="manualSave"
-        >
-          保存
-        </el-button>
-        <el-button
-          type="danger"
-          plain
-          :disabled="!canMutate || !!state.unknown"
-          data-d1="listening-clear-content"
-          @click="clearCurrentListening"
-        >
-          清空当前倾听正文
-        </el-button>
-      </div>
     </div>
 
     <el-alert
@@ -2657,35 +2623,75 @@ defineExpose({
             >
               {{ DOMAIN_LABELS[domain] }}
             </el-button>
+            <div
+              class="rail-card section-nav left-section-nav"
+              data-d1="listening-section-nav"
+              aria-label="倾听分栏"
+            >
+              <div class="rail-head">
+                <strong>阅读与编辑分栏</strong>
+                <span class="muted">总览或单栏；内容仍在同一记录草稿中。</span>
+              </div>
+              <div class="section-links">
+                <el-button
+                  v-for="section in listeningSectionLinks"
+                  :key="section.id"
+                  size="small"
+                  class="section-link"
+                  :type="activeListeningSection === section.id ? 'primary' : 'default'"
+                  :data-d1="`listening-section-${section.id}`"
+                  @click="selectListeningSection(section.id)"
+                >
+                  {{ section.label }}
+                </el-button>
+              </div>
+            </div>
           </nav>
         </Teleport>
 
         <div class="listening-content">
           <div class="listening-workspace">
         <aside class="listening-rail" data-d1="listening-operations-rail">
-          <nav
-            class="rail-card section-nav"
-            data-d1="listening-section-nav"
-            aria-label="倾听分栏"
-          >
+          <div class="rail-card rail-page-actions" data-d1="listening-page-actions">
             <div class="rail-head">
-              <strong>阅读与编辑分栏</strong>
-              <span class="muted">总览或单栏；内容仍在同一记录草稿中。</span>
+              <strong>本页操作</strong>
+              <span class="muted">保存、导出和任务针对当前记录。</span>
             </div>
-            <div class="section-links">
+            <div class="rail-actions">
               <el-button
-                v-for="section in listeningSectionLinks"
-                :key="section.id"
-                size="small"
-                class="section-link"
-                :type="activeListeningSection === section.id ? 'primary' : 'default'"
-                :data-d1="`listening-section-${section.id}`"
-                @click="selectListeningSection(section.id)"
+                data-d1="listening-editor-tasks"
+                :disabled="!canMutate || state.unknown"
+                @click="tasksOpen = true"
               >
-                {{ section.label }}
+                任务
+              </el-button>
+              <el-button
+                data-d1="listening-editor-export"
+                :disabled="!canMutate || state.unknown"
+                @click="openExport"
+              >
+                导出 Word
+              </el-button>
+              <el-button
+                type="primary"
+                data-d1="listening-editor-save"
+                :loading="actionBusy"
+                :disabled="!canMutate"
+                @click="manualSave"
+              >
+                保存
+              </el-button>
+              <el-button
+                type="danger"
+                plain
+                :disabled="!canMutate || !!state.unknown"
+                data-d1="listening-clear-content"
+                @click="clearCurrentListening"
+              >
+                清空当前倾听正文
               </el-button>
             </div>
-          </nav>
+          </div>
 
           <el-button
             class="rail-batch-button"
@@ -3161,7 +3167,10 @@ defineExpose({
                 </tr>
                 <tr class="group-content-row">
                   <td colspan="3" class="group-content-cell">
-                    <div class="group-reading-layout">
+                    <div
+                      class="group-reading-layout"
+                      :class="{ 'is-editing-text': inlineListeningField === `group:${group.group_id}` }"
+                    >
                       <div class="group-photo-panel group-photo-cell">
                         <div class="group-field-label">照片与方向</div>
                         <div
@@ -4618,6 +4627,16 @@ defineExpose({
   flex: 1 1 240px;
   min-width: 0;
   max-width: 100%;
+}
+.group-reading-layout.is-editing-text .group-text-panel {
+  flex-basis: 100%;
+  width: 100%;
+}
+.group-reading-layout.is-editing-text :deep(.el-textarea__inner) {
+  width: 100%;
+  min-height: 9rem;
+  font-size: 0.95rem;
+  line-height: 1.6;
 }
 .group-field-label {
   margin-bottom: 6px;

@@ -46,10 +46,11 @@ class ObservationBundleContractTests(unittest.TestCase):
                 "curriculum_split",
                 "curriculum_review",
                 "curriculum_edit",
+                "weekly_activity_domain",
                 "directional_revision",
             },
         )
-        self.assertEqual(len(prompt_bundles.REGISTERED_TASK_TYPES), 21)
+        self.assertEqual(len(prompt_bundles.REGISTERED_TASK_TYPES), 22)
         self.assertIn(
             "game_observation_generate", prompt_bundles._OUTPUT_MODELS
         )

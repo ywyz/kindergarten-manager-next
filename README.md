@@ -2,7 +2,7 @@
 
 面向幼儿园教师的本地教育工作支持应用，支持每日活动计划、游戏观察记录和周计划。项目由个人维护，原创内容采用 MIT 许可，暂无商业发行计划。
 
-默认分支 `main` 保存稳定源码，开发集成使用 `dev/0.1`，`docs` 用于文档维护。11 月 30 日的教师测试覆盖周计划、日计划、待办同步和个人数据清空。[当前任务](docs/tasks/current.md) · [本轮复验记录](docs/bootstrap/desktop-feedback-20261130-review.md)
+默认分支 `main` 保存稳定源码，开发集成使用 `dev/0.1`，`docs` 用于文档维护。12 月 1 日的教师反馈覆盖一日反思、周计划、AI 结果入稿和各模块的编辑区。[当前任务](docs/tasks/current.md) · [本轮复验记录](docs/bootstrap/desktop-feedback-20261201-review.md)
 
 Windows 11 x64 预览版提供签名安装程序和应用内更新。打开对应预览版本，下载 `KGNext-Win11-x64-Preview-Setup.exe`。[下载签名安装包](https://github.com/ywyz/kindergarten-manager-next/releases/download/v0.1.0-listening-test.20261201/KGNext-Win11-x64-Preview-Setup.exe) · [发行说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0-listening-test.20261201)
 
@@ -10,9 +10,9 @@ This Windows desktop application helps kindergarten teachers prepare daily and w
 
 ## 当前可以做什么
 
-- 从工作台日期打开日计划。拆分原教案后预览原过程与适龄过程的差异，选择采用或继续修改。默认每五分钟保存可保存的编辑。[日计划说明](docs/modules/daily-plans.md)
-- 使用本人的日计划和手填内容制作周计划，分别选择生成游戏、栏目或材料候选，预览后决定是否采用；保存并确认后可导出指定版本的 Word。详见[周计划规格](docs/specs/desktop-weekly-plan.md)。
-- 在日计划、一对一倾听、周计划、游戏观察和课程审议编辑页右下方查看 AI 生成进度。首次确认失败后自动再试一次，第二次失败可手动重试。教师预览候选并决定是否采用。
+- 从工作台日期打开日计划，拆分原教案、调整活动过程或编辑其它栏目。当天活动各栏填好后，在「今日活动状况」写一句观察或下一步设想即可生成反思。生成后自动保存并定位到「一日反思」。[日计划说明](docs/modules/daily-plans.md)
+- 使用本人的日计划和手填内容制作周计划，一次带入周游戏与重点区域。缺少领域的集体活动可由 AI 判断。游戏、栏目和材料可以分别生成，结果直接进入相应草稿。选定确认版本后可导出 Word。[周计划规格](docs/specs/desktop-weekly-plan.md)
+- 在日计划、一对一倾听、周计划、游戏观察和课程审议编辑页右下方查看 AI 进度。成功结果带入教师发起生成时选定的内容。教师在等待期间改写的文字得以保留。首次确认失败后自动再试一次，第二次失败可手动重试。
 - 在「设置 → 备份与更新」使用本地文件夹、WebDAV 或 Nextcloud，手动创建完整或增量备份，也可按小时间隔自动备份。创建加密备份时可选择携带供应商 AI 配置和密钥，供换机恢复。[备份与恢复说明](docs/specs/desktop-backup-restore.md)
 - 整理游戏观察记录的文字、照片、保存历史和 Word 导出；指定观察 Word 的工程页检与教师回执见[另机测试收口](docs/bootstrap/desktop-weekly-target-test-closeout.md)。
 - 使用本地教师档案、班级及学期配置，无需旧版账号注册和管理员分班。

@@ -1361,9 +1361,31 @@ def _focus_view(focus: Any) -> dict | None:
     }
 
 
+def _display_theme(domain: str | None, text: str | None) -> str:
+    """The teacher-facing title: an explicit domain stays as the teacher wrote it."""
+    value = (text or "").strip()
+    if not value or not domain:
+        return text or ""
+    from app.local import weekly_activity_domain_contracts as domain_contracts
+
+    if domain_contracts.explicit_domain(value) is not None:
+        return value
+    return f"{domain}：{value}"
+
+
+def _frozen_display(item: dict) -> dict[str, str]:
+    """The display domain frozen into this confirmation at confirm time."""
+    return {
+        column["date"]: column["group_activity_domain"]
+        for column in item.get("columns") or []
+        if isinstance(column, dict) and column.get("group_activity_domain")
+    }
+
+
 def _view_from_item(item: dict) -> dict:
     content = item["content"]
     creation = item["creation_context"]
+    display = _frozen_display(item)
     by_date = {
         row["date"]: row
         for row in content.get("deterministic") or []
@@ -1385,7 +1407,9 @@ def _view_from_item(item: dict) -> dict:
                     "holiday": False,
                     "outside_term": False,
                     "morning_talk_topic": effective.get("morning_talk_topic") or "",
-                    "group_activity_theme": effective.get("group_activity_theme") or "",
+                    "group_activity_theme": _display_theme(
+                        display.get(frozen["date"]), effective.get("group_activity_theme")
+                    ),
                     "plan_state": row.get("plan_state"),
                     "source_missing": source.get("daily_plan_id") is None,
                 }
@@ -1435,6 +1459,7 @@ def _view_from_item(item: dict) -> dict:
         "warnings": list(item["facts"].get("warnings") or []),
     }
 def _generate_docx(manifest: dict) -> bytes:
+    # Every item already froze its display domain at confirmation time.
     views = [_view_from_item(item) for item in manifest["items"]]
     data = generate_weekly_export_docx(views)
     if not data or len(data) > MAX_DOCX_BYTES:

@@ -8,6 +8,7 @@ import {
   formatFrozenWeeklyTarget,
   formatWeeklyFact,
   weeklyFrozenSourceDates,
+  newWeeklyRequestId,
   projectWeeklyError,
   weeklyErrorFieldLabel,
   type ConfirmationSnapshotV1,
@@ -27,6 +28,9 @@ import {
   type WeeklySlot,
   type WeeklySourceCandidate,
   type WeeklyColumnKey,
+  type WeeklyActivityDomain,
+  weeklyTitleDomain,
+  weeklyTitleWithDomain,
 } from '../weekly'
 import { WEEKLY_AI_COLUMNS, type WeeklyAiColumn } from '../weekly-ai'
 import {
@@ -694,7 +698,27 @@ function dailyCellStateLabel(row: WeeklyDay, field: 'morning_talk_topic' | 'grou
 function updateThemeValue(value: string): void {
   updateTheme(value)
 }
+/**
+ * A typed title is the teacher's own text, never the automatic prefix.
+ *
+ * The input shows `projectedGroupTitle(...)`; when the teacher edits it the
+ * same automatic domain prefix is stripped before the value becomes an explicit
+ * override, so the stored text stays the title the teacher wrote while the cell
+ * keeps showing the projected domain.
+ */
+function stripProjectedDomain(day: WeeklyDay, value: string): string {
+  const state = activityDomainState.value[day.date]
+  const domain = state?.domain
+  if (!domain) return value
+  const prefix = `${domain}：`
+  return value.startsWith(prefix) ? value.slice(prefix.length) : value
+}
 function updateDayValue(index: number, field: 'morning_talk_topic' | 'group_activity_theme', value: string): void {
+  if (field === 'group_activity_theme') {
+    const day = content.value?.deterministic[index]
+    updateOverride(index, field, day ? stripProjectedDomain(day, value) : value)
+    return
+  }
   updateOverride(index, field, value)
 }
 function followDayValue(index: number, field: 'morning_talk_topic' | 'group_activity_theme'): void {
@@ -886,6 +910,76 @@ function autoFillUniqueSources(next: WeeklyDetail, current: WeeklyEditorControll
   return changed
 }
 
+/**
+ * Domain state per teaching day for titles that omit their domain.
+ *
+ * A day whose title already carries a domain never appears here.  A cached
+ * judgement is applied to the draft at once; a pending day starts exactly one
+ * model judgement for that stable source, so reopening or re-importing the
+ * same day never pays twice.
+ */
+const activityDomainState = ref<Record<string, WeeklyActivityDomain>>({})
+const activityDomainRequested = new Set<string>()
+let activityDomainGeneration = 0
+
+function syncActivityDomains(next: WeeklyDetail): void {
+  const rows = next.activity_domains ?? []
+  const state: Record<string, WeeklyActivityDomain> = {}
+  for (const row of rows) state[row.date] = row
+  activityDomainState.value = state
+}
+
+/**
+ * Display title for one day. The judged domain is a projection of that day source,
+ * never a permanent teacher override, so a later change of the daily title
+ * follows its new content instead of pinning the old name.
+ */
+function projectedGroupTitle(day: WeeklyDay, cell: string): string {
+  const state = activityDomainState.value[day.date]
+  if (!state?.domain) return cell
+  if (weeklyTitleDomain(cell)) return cell
+  return weeklyTitleWithDomain(cell, state.domain)
+}
+
+/** Ask the model once per stable source for each unlabelled title. */
+async function requestMissingDomains(planId: string): Promise<void> {
+  const generation = activityDomainGeneration
+  for (const row of Object.values(activityDomainState.value)) {
+    if (row.status !== "pending" || row.domain !== null) continue
+    // A teacher-cleared or hand-written title never triggers a paid judgement.
+    const day = content.value?.deterministic.find((item) => item.date === row.date)
+    if (!day || day.override.group_activity_theme !== null) continue
+    const key = [row.daily_plan_id, row.content_id, row.content_version, row.content_hash, row.title].join("|")
+    if (activityDomainRequested.has(key)) continue
+    activityDomainRequested.add(key)
+    try {
+      await api.activityDomain(planId, { date: row.date, request_id: newWeeklyRequestId() })
+    } catch {
+      activityDomainRequested.delete(key)
+      return
+    }
+    if (!alive || generation !== activityDomainGeneration || props.planId !== planId) return
+  }
+}
+
+/** Re-read domain state after a judgement; the projection updates itself. */
+async function settleRequestedDomains(planId: string): Promise<void> {
+  const generation = activityDomainGeneration
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    const pending = Object.values(activityDomainState.value).filter((row) => row.status === "pending")
+    if (!pending.length) return
+    await new Promise((resolve) => setTimeout(resolve, 1500))
+    if (!alive || generation !== activityDomainGeneration || props.planId !== planId) return
+    try {
+      const next = await api.get(planId)
+      if (!alive || generation !== activityDomainGeneration || props.planId !== planId) return
+      syncActivityDomains(next)
+    } catch {
+      return
+    }
+  }
+}
+
 async function load(): Promise<void> {
   if (!alive) return
   const epoch = ++loadEpoch
@@ -906,12 +1000,16 @@ async function load(): Promise<void> {
     })
     unsubscribe = controller.subscribe(syncState)
     const autoFilled = autoFillUniqueSources(next, controller)
+    syncActivityDomains(next)
     registerBridge()
     if (autoFilled) {
       syncState()
       scheduleDraftAutoSave()
       notice.value = '已自动带入可识别的本人日来源，正在自动保存；可核对或修改文本。'
     }
+    // Unlabelled titles are judged by the model as part of the normal import.
+    // Cached results were already applied; only truly unjudged days are sent.
+    void requestMissingDomains(next.plan.id).then(() => settleRequestedDomains(next.plan.id))
   } catch (error) {
     if (alive && epoch === loadEpoch) loadError.value = projectWeeklyError(error).message
   } finally {
@@ -1360,6 +1458,84 @@ function inlineGameCandidates(slot: WeeklySlot): WeeklySourceCandidate[] {
     return true
   })
 }
+
+function overviewGameAssignments(): Array<{ slot: WeeklySlot; candidate: WeeklySourceCandidate }> {
+  const draft = content.value
+  if (!draft) return []
+  const usedNames = new Set<string>()
+  for (const slot of WEEKLY_GAME_SLOTS) {
+    const name = (draft.outdoor_game_slots[slot]?.name ?? "").trim().toLocaleLowerCase()
+    if (name) usedNames.add(name)
+  }
+  const assignments: Array<{ slot: WeeklySlot; candidate: WeeklySourceCandidate }> = []
+  for (const slot of ["collective_1", "collective_2"] as const) {
+    if (draft.outdoor_game_slots[slot]) continue
+    const candidate = distinctSourceCandidates(sourceCandidates.value, "collective")
+      .find((item) => !usedNames.has((item.name ?? "").trim().toLocaleLowerCase()))
+    if (!candidate) continue
+    usedNames.add((candidate.name ?? "").trim().toLocaleLowerCase())
+    assignments.push({ slot, candidate })
+  }
+  if (!draft.outdoor_game_slots.free_choice_1) {
+    const freeChoices = distinctSourceCandidates(sourceCandidates.value, "free_choice")
+      .filter((item) => !usedNames.has((item.name ?? "").trim().toLocaleLowerCase()))
+    if (freeChoices.length === 1) assignments.push({ slot: "free_choice_1", candidate: freeChoices[0] })
+  }
+  return assignments
+}
+/** The candidate the single per-slot button would import for this slot. */
+function overviewSlotCandidate(slot: WeeklySlot): WeeklySourceCandidate | null {
+  return overviewGameAssignments().find((item) => item.slot === slot)?.candidate ?? null
+}
+function overviewFocusCandidate(): WeeklySourceCandidate | null {
+  if (content.value?.focus_area) return null
+  const focuses = focusCandidates().slice().sort((left, right) =>
+    left.date.localeCompare(right.date)
+    || left.group_id.localeCompare(right.group_id)
+    || left.game_id.localeCompare(right.game_id))
+  const signatures = new Set(focuses.map((item) =>
+    [item.context_kind ?? "", item.area ?? "", item.name.trim()].join("|")))
+  return focuses.length > 0 && signatures.size === 1 ? focuses[0] : null
+}
+
+
+/** Which slots/focus the block-level import would fill right now. */
+const overviewImportPlan = computed(() => {
+  const draft = content.value
+  if (!draft) return { games: [] as WeeklySlot[], focus: false, assignments: [] }
+  const assignments = overviewGameAssignments()
+  return {
+    games: assignments.map((item) => item.slot),
+    focus: Boolean(overviewFocusCandidate()),
+    assignments,
+  }
+})
+
+/**
+ * One-click block import for the whole "周游戏与重点区域" card.
+ *
+ * Only empty slots are filled, and only when a single unambiguous source
+ * exists for them; manual/AI/selected content and explicit clears keep the
+ * existing protection rules and are never overwritten.
+ */
+function importOverviewSources(): void {
+  if (props.disabled || busy.value) return
+  const plan = overviewImportPlan.value
+  if (!plan.assignments.length && !plan.focus) return
+  const chosen = new Map<WeeklySlot, WeeklySourceCandidate>()
+  for (const { slot, candidate } of plan.assignments) chosen.set(slot, candidate)
+  const focus = plan.focus ? overviewFocusCandidate() : null
+  edit((draft) => {
+    for (const [slot, candidate] of chosen) {
+      const game = candidateGame(candidate)
+      if (game && !draft.outdoor_game_slots[slot]) draft.outdoor_game_slots[slot] = game
+    }
+    const focusValue = focus ? candidateFocus(focus) : null
+    if (focusValue && !draft.focus_area) draft.focus_area = focusValue
+  })
+  notice.value = `已带入 ${chosen.size + (focus ? 1 : 0)} 项本周可用来源；其余仍可从各栏候选选择或手工填写。`
+}
+
 function importGameCandidate(slot: WeeklySlot, candidate: WeeklySourceCandidate): void {
   const game = candidateGame(candidate)
   if (!game) return
@@ -1869,29 +2045,7 @@ defineExpose({ resetForContext })
           已存 v{{ detail.plan.current_draft_version }} · 已确认 v{{ detail.plan.current_confirmed_version ?? '—' }}
         </p>
       </div>
-      <div class="actions">
-        <el-button data-d1="weekly-save" :disabled="disabled || busy" @click="save">保存</el-button>
-        <el-popconfirm
-          title="清空当前这份周计划的全部正文并保存为新草稿版本？已确认版本、来源历史与其它周不会删除。"
-          confirm-button-text="清空并保存"
-          cancel-button-text="取消"
-          width="320"
-          @confirm="clearCurrentWeekly"
-        >
-          <template #reference>
-            <el-button type="danger" plain :disabled="disabled || busy" data-d1="weekly-clear-current">清空当前周计划</el-button>
-          </template>
-        </el-popconfirm>
-        <el-button data-d1="weekly-back" :disabled="disabled" @click="emit('back')">返回</el-button>
-        <el-button
-          data-d1="weekly-shared-open"
-          :disabled="disabled || loading || !detail"
-          @click="sharedOpen = true"
-        >
-          查看共享周计划
-        </el-button>
-        <el-button data-d1="weekly-export" type="primary" :disabled="disabled || busy || !controller" @click="openExport">导出</el-button>
-      </div>
+      <p class="muted topbar-hint">本页操作在右侧；保存后仍可继续修改并再次保存。</p>
     </header>
     <el-alert v-if="loading" title="正在读取周计划" type="info" :closable="false" />
     <el-alert v-if="loadError" :title="loadError" type="error" :closable="false" />
@@ -2041,7 +2195,7 @@ defineExpose({ resetForContext })
                   <span class="day-table-cell">
                     <template v-if="!disabled && day.day_state === 'teaching'">
                       <el-input
-                        :model-value="dailyCellValue(day, 'group_activity_theme')"
+                        :model-value="projectedGroupTitle(day, dailyCellValue(day, 'group_activity_theme'))"
                         size="small"
                         :data-d1="`weekly-day-group-${day.date}`"
                         placeholder="集体活动"
@@ -2070,16 +2224,51 @@ defineExpose({ resetForContext })
               <section class="framework-block" data-d1="weekly-framework-games">
                 <div class="card-head">
                   <h4>周游戏与重点区域</h4>
+                  <div class="actions">
+                    <el-button
+                      type="primary"
+                      size="small"
+                      data-d1="weekly-overview-import-block"
+                      :disabled="disabled || busy || (!overviewImportPlan.games.length && !overviewImportPlan.focus)"
+                      @click="importOverviewSources"
+                    >
+                      一键带入可用来源
+                    </el-button>
+                  </div>
                 </div>
                 <div v-for="slot in WEEKLY_GAME_SLOTS" :key="slot" class="framework-row">
                   <span class="framework-label">{{ WEEKLY_SLOT_LABELS[slot] }}</span>
                   <span class="framework-value" :title="frameworkGameSummary(slot)">{{ frameworkGameSummary(slot) }}</span>
-                  <el-button text size="small" :disabled="disabled || busy" @click="openSectionModal(slot, $event)">编辑</el-button>
+                  <span class="framework-actions">
+                    <el-button
+                      v-if="overviewSlotCandidate(slot)"
+                      text
+                      size="small"
+                      :disabled="disabled || busy"
+                      :data-d1="`weekly-overview-import-${slot}`"
+                      @click="importGameCandidate(slot, overviewSlotCandidate(slot)!)"
+                    >
+                      带入来源
+                    </el-button>
+                    <el-button text size="small" :disabled="disabled || busy" @click="openSectionModal(slot, $event)">编辑</el-button>
+                  </span>
                 </div>
                 <div class="framework-row">
                   <span class="framework-label">重点区域</span>
                   <span class="framework-value" :title="frameworkFocusSummary()">{{ frameworkFocusSummary() }}</span>
-                  <el-button text size="small" :disabled="disabled || busy" @click="openSectionModal('focus', $event)">编辑</el-button>
+                  <span class="framework-actions">
+                    <el-button
+                      v-if="overviewFocusCandidate()"
+                      text
+                      size="small"
+                      :disabled="disabled || busy"
+                      data-d1="weekly-overview-import-focus"
+                      @click="importFocusCandidate(overviewFocusCandidate()!)"
+                    >
+                      带入来源
+                    </el-button>
+                    <el-button text size="small" :disabled="disabled || busy" @click="openSectionModal('focus', $event)">编辑</el-button>
+                  </span>
                 </div>
                 <section class="framework-materials" data-d1="weekly-framework-materials">
                   <div class="card-head">
@@ -2449,6 +2638,39 @@ defineExpose({ resetForContext })
             />
           </div>
         </article>
+        <aside class="operations-rail" data-d1="weekly-operations-rail" aria-label="周计划操作">
+          <div class="rail-card">
+            <h3>保存与导出</h3>
+            <el-button type="primary" data-d1="weekly-save" :disabled="disabled || busy" @click="save">保存</el-button>
+            <el-button data-d1="weekly-export" :disabled="disabled || busy || !controller" @click="openExport">导出</el-button>
+          </div>
+          <div class="rail-card">
+            <h3>返回</h3>
+            <el-button data-d1="weekly-back" :disabled="disabled" @click="emit('back')">返回</el-button>
+            <el-button
+              data-d1="weekly-shared-open"
+              :disabled="disabled || loading || !detail"
+              @click="sharedOpen = true"
+            >
+              查看共享周计划
+            </el-button>
+          </div>
+          <div class="rail-card">
+            <h3>清空</h3>
+            <p class="muted">只清空本周草稿；已确认版本、来源历史与其它周保留。</p>
+            <el-popconfirm
+              title="清空当前这份周计划的全部正文并保存为新草稿版本？已确认版本、来源历史与其它周不会删除。"
+              confirm-button-text="清空并保存"
+              cancel-button-text="取消"
+              width="320"
+              @confirm="clearCurrentWeekly"
+            >
+              <template #reference>
+                <el-button type="danger" plain :disabled="disabled || busy" data-d1="weekly-clear-current">清空当前周计划</el-button>
+              </template>
+            </el-popconfirm>
+          </div>
+        </aside>
       </div>
 
       <div v-if="busy" class="muted">正在处理保存/刷新/AI/确认/导出；仍可继续编辑表单。</div>
@@ -2697,7 +2919,7 @@ defineExpose({ resetForContext })
 .pane-head-actions { display: flex; gap: 0.4rem; flex-wrap: wrap; }
 .framework-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  grid-template-columns: minmax(0, 1fr);
   gap: 0.5rem;
   margin-top: 0.5rem;
 }
@@ -2718,13 +2940,13 @@ defineExpose({ resetForContext })
   border-top: 1px dashed var(--kgm-border);
 }
 .framework-label { color: var(--kgm-muted); font-size: 0.75rem; line-height: 1.25; }
+.framework-actions { display: flex; flex-wrap: wrap; gap: 0.2rem; justify-content: flex-end; }
 .framework-value {
   margin: 0;
   min-width: 0;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  line-height: 1.3;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
 }
 .framework-block :deep(.el-button) {
   min-height: 24px;
@@ -2790,15 +3012,35 @@ defineExpose({ resetForContext })
   .day-table-row { grid-template-columns: 1fr; gap: 0.25rem; }
   .day-table-cell .read-text { white-space: normal; }
 }
+/* Left sub-pages, a wide middle editor and a separate right action rail. */
 .weekly-workspace {
   display: grid;
-  grid-template-columns: 260px minmax(0, 1fr);
+  grid-template-columns: 240px minmax(0, 1fr) 220px;
   gap: 20px;
   align-items: start;
 }
 .weekly-workspace-teleported {
-  grid-template-columns: minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) 220px;
 }
+.operations-rail {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  position: sticky;
+  top: 0.5rem;
+}
+.rail-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  padding: 0.8rem 0.9rem;
+  border: 1px solid var(--kgm-border);
+  border-radius: 12px;
+  background: var(--kgm-surface);
+}
+.rail-card h3 { margin: 0; font-size: 0.92rem; }
+.rail-card .muted { margin: 0; font-size: 0.78rem; }
+.rail-card :deep(.el-button) { margin-left: 0; }
 .section-nav {
   display: flex;
   flex-direction: column;
@@ -2918,6 +3160,10 @@ defineExpose({ resetForContext })
 .ai-inline { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; margin-top: 0.5rem; }
 .ai-inline :deep(.el-checkbox-group) { display: flex; gap: 0.35rem; flex-wrap: wrap; }
 .slot { margin-top: 0.5rem; }
+@media (max-width: 1200px) {
+  .weekly-workspace { grid-template-columns: 200px minmax(0, 1fr) 180px; }
+  .weekly-workspace-teleported { grid-template-columns: minmax(0, 1fr) 180px; }
+}
 @media (max-width: 900px) {
   .weekly-workspace {
     grid-template-columns: clamp(180px, 30vw, 230px) minmax(0, 1fr);
@@ -2925,6 +3171,7 @@ defineExpose({ resetForContext })
   .weekly-workspace-teleported {
     grid-template-columns: minmax(0, 1fr);
   }
+  .operations-rail { grid-column: 1 / -1; position: static; }
   .section-nav {
     flex-direction: column;
     max-height: calc(100vh - 2rem);

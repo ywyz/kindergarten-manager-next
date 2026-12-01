@@ -648,14 +648,26 @@ function assertMonthGrid(section, month) {
   ok('calendar CSS keeps seven fixed columns with horizontal scrolling and a narrow-window breakpoint')
 }
 
-// The daily calendar exposes visible previous / next / today month controls.
+// The daily calendar keeps one clear return-to-today action in the right rail;
+// the compatibility marker is embedded in that same clickable control.
 {
   assert.match(source, /data-d1="month-previous"[^>]*@click="previousMonth"/)
   assert.match(source, /data-d1="month-next"[^>]*@click="nextMonth"/)
-  assert.match(source, /data-d1="month-today"[^>]*@click="returnToToday"/)
+  assert.match(source, /data-d1="term-all"[^>]*@click="returnToToday"/)
+  assert.match(source, /data-d1="month-today"/)
+  assert.doesNotMatch(
+    source,
+    /<el-button[^>]*data-d1="month-today"[^>]*@click="returnToToday"/,
+    'the old in-calendar duplicate today button is removed',
+  )
+  assert.equal(
+    (source.match(/@click="returnToToday"/g) ?? []).length,
+    1,
+    'only one return-to-today button remains in the daily module',
+  )
   assert.match(source, /上一月/)
   assert.match(source, /下一月/)
-  ok('daily calendar renders visible previous / next / today month controls')
+  ok('daily calendar keeps one right-rail return-to-today control and its compatibility marker')
 }
 
 // Stepping the month keeps the term, crosses year boundaries, and reloads.

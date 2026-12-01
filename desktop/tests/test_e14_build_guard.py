@@ -988,9 +988,13 @@ def test_migration_chain_covers_full_linear_history_and_has_one_head():
         "20261129_0024_local_daily_activity_sources.py",
         "20261129_0025_local_feedback_history.py",
         "20261129_0026_local_desktop_preferences.py",
+        "20261129_0027_local_reset_receipts.py",
+        "20261129_0028_local_reset_pending.py",
+        "20261129_0029_local_collaboration_hint.py",
+        "20261201_0030_local_weekly_domain.py",
     ]
-    assert chain["head_revision"] == "20261129_0026_local_desktop_preferences"
-    assert chain["head_file"] == "20261129_0026_local_desktop_preferences.py"
+    assert chain["head_revision"] == "20261201_0030_local_weekly_domain"
+    assert chain["head_file"] == "20261201_0030_local_weekly_domain.py"
     assert chain["revisions"][-1] == chain["head_revision"]
     source_files = verify_e14_package.source_migration_files(
         build_e14.MIGRATIONS_DIR
@@ -999,7 +1003,7 @@ def test_migration_chain_covers_full_linear_history_and_has_one_head():
         "env.py",
         *[f"versions/{name}" for name in chain["files"]],
     ]
-    assert len(source_files) == 27
+    assert len(source_files) == 31
 
 
 def test_source_freeze_contains_every_migration_and_env():
@@ -1207,14 +1211,14 @@ def test_directory_checks_reject_wrong_identity_version_channel_and_head(tmp_pat
     assert identity["uuid"] is True
     assert identity["not_source_id"] is False
     assert identity["valid"] is False
-    assert head == "20261129_0026_local_desktop_preferences"
+    assert head == "20261201_0030_local_weekly_domain"
     chain = verify_e14_package.discover_migration_chain(
         build_e14.MIGRATIONS_DIR
     )
     assert chain["revisions"][-3:] == [
-        "20261129_0024_local_daily_activity_sources",
-        "20261129_0025_local_feedback_history",
-        "20261129_0026_local_desktop_preferences",
+        "20261129_0028_local_reset_pending",
+        "20261129_0029_local_collaboration_hint",
+        "20261201_0030_local_weekly_domain",
     ]
 
 
@@ -1826,13 +1830,12 @@ def test_missing_listening_template_fails_before_any_build(tmp_path, monkeypatch
 
 def test_e14_current_head_listening_and_weekly_modules_are_real_requirements():
     chain = verify_e14_package.discover_migration_chain(build_e14.MIGRATIONS_DIR)
-    # The 2026-11-29 desktop-preferences migration is the current
-    # forward-only head (20261129_0026_local_desktop_preferences), after the
-    # daily activity sources and local feedback history additions.
-    assert chain["head_revision"] == "20261129_0026_local_desktop_preferences"
-    assert chain["head_file"] == "20261129_0026_local_desktop_preferences.py"
-    assert len(chain["files"]) == 26
-    assert len(verify_e14_package.source_migration_files(build_e14.MIGRATIONS_DIR)) == 27
+    # The 2026-12-01 weekly-domain migration is the current forward-only head,
+    # after the reset receipts/pending and collaboration-hint migrations.
+    assert chain["head_revision"] == "20261201_0030_local_weekly_domain"
+    assert chain["head_file"] == "20261201_0030_local_weekly_domain.py"
+    assert len(chain["files"]) == 30
+    assert len(verify_e14_package.source_migration_files(build_e14.MIGRATIONS_DIR)) == 31
     new_modules = {
         "weekly_ai_adoption", "weekly_ai_api", "weekly_ai_candidates",
         "weekly_ai_contracts", "weekly_ai_inputs", "weekly_ai_service",
@@ -1876,9 +1879,15 @@ def test_e14_current_head_listening_and_weekly_modules_are_real_requirements():
         assert relative in verify_e14_package.LISTENING_TEMPLATE_REQUIRED_FILES
     assert verify_e14_portable_archive.discover_migration_chain(
         verify_e14_portable_archive.SOURCE_MIGRATIONS
-    )["head_revision"] == "20261129_0026_local_desktop_preferences"
+    )["head_revision"] == "20261201_0030_local_weekly_domain"
     freeze = build_e14.source_freeze()
     paths = {item["path"] for item in freeze["files"]}
+    # The new weekly-domain contracts/service are imported by the task service
+    # and must remain in the source freeze even though their task type is newer
+    # than the original archive module list.
+    for name in ("weekly_activity_domain_contracts", "weekly_activity_domain_service"):
+        assert (REPO / "backend" / "app" / "local" / f"{name}.py").is_file(), name
+        assert f"backend/app/local/{name}.py" in paths
     for name in new_modules:
         assert f"backend/app/local/{name}.py" in paths
     for relative in build_e14.LISTENING_TEMPLATE_REQUIRED_FILES:
@@ -1892,5 +1901,9 @@ def test_e14_current_head_listening_and_weekly_modules_are_real_requirements():
         "20261129_0024_local_daily_activity_sources.py",
         "20261129_0025_local_feedback_history.py",
         "20261129_0026_local_desktop_preferences.py",
+        "20261129_0027_local_reset_receipts.py",
+        "20261129_0028_local_reset_pending.py",
+        "20261129_0029_local_collaboration_hint.py",
+        "20261201_0030_local_weekly_domain.py",
     ):
         assert f"backend/migrations_local/versions/{filename}" in paths

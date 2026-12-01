@@ -1585,14 +1585,13 @@ const exportPreview = {
     '🙂a🙂b 改',
   )
   assert.equal(d.state.candidate.value.reason_suggestion, '独立理由')
-  d.state.adoptCandidate('patch')
-  d.state.adoptCandidate('reason')
+  await tick()
   const adoptEmits = d.emitted.filter((args) => args[0] === 'adopt')
-  assert.equal(adoptEmits.length, 2)
-  assert.equal(adoptEmits[0][1].mode, 'patch')
-  assert.equal(adoptEmits[1][1].mode, 'reason')
-  assert.equal(adoptEmits[1][1].reasonSuggestion, '独立理由')
-  ok('AI edit submits exact emoji UTF-16 selection and keeps reason separate')
+  assert.equal(adoptEmits.length, 1, 'a successful teacher-started edit auto-applies once')
+  assert.equal(adoptEmits[0][1].mode, 'both')
+  assert.equal(adoptEmits[0][1].patch.process_original, '🙂a🙂b 改')
+  assert.equal(adoptEmits[0][1].reasonSuggestion, '独立理由')
+  ok('AI edit submits exact emoji UTF-16 selection and auto-applies patch with its reason')
 }
 // Unknown acceptance keeps the requester and only explicit same-id retry runs.
 {

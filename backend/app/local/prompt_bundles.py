@@ -50,6 +50,7 @@ from app.local import (
     config_ai_contracts,
     curriculum_ai_contracts,
     directional_revision_contracts,
+    weekly_activity_domain_contracts,
 )
 from app.local.base import utc_now
 from app.local.errors import (
@@ -107,6 +108,12 @@ CURRICULUM_TASK_TYPES: tuple[str, ...] = curriculum_ai_contracts.TASK_TYPES
 DIRECTIONAL_TASK_TYPES: tuple[str, ...] = (
     directional_revision_contracts.TASK_TYPE,
 )
+# Purpose-built weekly task: judge the five-domain label of an unlabelled
+# collective-activity title.  Registered so the formal lifecycle can pin and
+# validate it; its own contract module owns the schema and guidance.
+WEEKLY_DOMAIN_TASK_TYPES: tuple[str, ...] = (
+    weekly_activity_domain_contracts.TASK_TYPE,
+)
 NEW_TASK_TYPES: tuple[str, ...] = (
     OBSERVATION_TASK_TYPES
     + WEEKLY_TASK_TYPES
@@ -114,6 +121,7 @@ NEW_TASK_TYPES: tuple[str, ...] = (
     + CONFIG_TASK_TYPES
     + CURRICULUM_TASK_TYPES
     + DIRECTIONAL_TASK_TYPES
+    + WEEKLY_DOMAIN_TASK_TYPES
 )
 REGISTERED_TASK_TYPES: tuple[str, ...] = TASK_TYPES + NEW_TASK_TYPES
 # Missing personal heads are backfilled for these newly added task types only.
@@ -149,9 +157,11 @@ PACKAGE_LISTENING_HANDWRITING_DEFAULT_REVISION = 3
 PACKAGE_LISTENING_EVIDENCE_DEFAULT_REVISION = 2
 PACKAGE_DIRECTIONAL_QUOTE_DEFAULT_REVISION = 2
 PACKAGE_DIRECTIONAL_CURRENT_FORM_DEFAULT_REVISION = 3
-# Reflection is local-only (not in PACKAGE_TASK_TYPES), so its r2 text can ship
-# independently without changing a remotely publishable identity.
+# Reflection is local-only (not in PACKAGE_TASK_TYPES), so a newer text revision
+# can ship independently without changing a remotely publishable identity.
 PACKAGE_REFLECTION_DEFAULT_REVISION = 2
+# r3 changes only the reflection wording/voice (r1/r2 stay frozen for archives).
+PACKAGE_REFLECTION_R3_DEFAULT_REVISION = 3
 # Exact known historical hashes for a key whose content was validly shipped by
 # an earlier build but differs from this build's manifest (for example the
 # 0007 synthetic archive's one-character "不伪造/不虚构" wording).  Only these
@@ -665,6 +675,13 @@ _REFLECTION_GUIDANCE = {
 _REFLECTION_GUIDANCE_R2 = {
     "reflection": "根据教师提供的活动实施材料写一段可直接使用的活动反思。implementation_materials 是唯一的实施事实来源，已保存日计划只表示原定安排；不得把计划步骤写成已经发生的事实，不得编造材料没有提到的幼儿反应、对话、结果、困难或时间。以自然段落书写，围绕今日亮点、存在问题、调整策略，篇幅约100～200字；不单列“一、二、三”标题，不使用 Markdown 或列表编号。材料不足时只写材料能支持的内容，并明确还需要教师补充观察。"
 }
+# r3 keeps every fact rule of r2 and changes only the output shape/voice: the
+# teacher often writes just one sentence (for example trying a new format), and
+# the earlier "point out missing observations" wording made the model answer
+# with a long disclaimer instead of something the teacher can act on.
+_REFLECTION_GUIDANCE_R3 = {
+    "reflection": "根据教师提供的活动实施材料写一段可直接使用的活动反思。implementation_materials 是唯一的实施事实来源，已保存日计划只表示原定安排；不得把计划步骤写成已经发生的事实，不得编造材料没有提到的幼儿反应、对话、结果、困难或时间，也不得虚构幼儿的发言表现。篇幅按材料多少决定：材料完整（有多条实施情况）时约100～200字；教师只写一句话时，直接围绕这句话写出简短、能落地的一日反思或下一步设想，约50～150字，用将来语气（例如“下次可以……”“接下来尝试……”），以自然段落书写，不单列标题或编号。不要输出“材料不足”“还需要教师补充观察”“信息不足”“无法判断”等说明，也不要要求教师补充材料；只写材料支持的内容并给出可执行的下一步。"
+}
 
 # Observation bundles are registered as data for E06/E07.  They are not added
 # to the daily input/output models or prompt editor in this slice.  The schema
@@ -1149,6 +1166,13 @@ PROMPT_BUNDLE_MANIFEST: tuple[dict, ...] = (
         _REFLECTION_GUIDANCE_R2,
         default_revision=PACKAGE_REFLECTION_DEFAULT_REVISION,
     ),
+    _bundle(
+        "daily_reflection_generate",
+        _REFLECTION_INPUT_SCHEMA,
+        _REFLECTION_OUTPUT_SCHEMA,
+        _REFLECTION_GUIDANCE_R3,
+        default_revision=PACKAGE_REFLECTION_R3_DEFAULT_REVISION,
+    ),
     # Observation data foundation only: fixed package bundles, no editor and no
     # claimable execution in this slice.
     _bundle(
@@ -1324,6 +1348,20 @@ def _listening_bundle_manifest() -> tuple[dict, ...]:
     return tuple(items)
 
 
+def _weekly_domain_bundle_manifest() -> tuple[dict, ...]:
+    return tuple(
+        _bundle(
+            item["task_type"],
+            item["input_schema_json"],
+            item["output_schema_json"],
+            dict(item["guidance_defaults_json"]),
+            contract_version=item["contract_version"],
+            default_revision=item["default_revision"],
+        )
+        for item in weekly_activity_domain_contracts.bundle_definitions()
+    )
+
+
 def _curriculum_bundle_manifest() -> tuple[dict, ...]:
     return tuple(
         _bundle(
@@ -1385,6 +1423,7 @@ def _directional_bundle_manifest() -> tuple[dict, ...]:
 PROMPT_BUNDLE_MANIFEST = (
     PROMPT_BUNDLE_MANIFEST
     + _weekly_bundle_manifest()
+    + _weekly_domain_bundle_manifest()
     + _listening_bundle_manifest()
     + _curriculum_bundle_manifest()
     + _directional_bundle_manifest()

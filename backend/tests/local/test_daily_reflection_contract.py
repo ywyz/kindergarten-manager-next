@@ -55,7 +55,7 @@ class ReflectionContractTests(unittest.TestCase):
             for bundle in prompt_bundles.PROMPT_BUNDLE_MANIFEST
             if bundle["task_type"] == "daily_reflection_generate"
         }
-        self.assertEqual(set(reflection), {1, 2})
+        self.assertEqual(set(reflection), {1, 2, 3})
         for revision, bundle in reflection.items():
             with self.subTest(revision=revision):
                 self.assertEqual(bundle["contract_version"], 1)
@@ -69,6 +69,20 @@ class ReflectionContractTests(unittest.TestCase):
         )
         self.assertIn(
             "唯一的实施事实来源",
+            reflection[2]["guidance_defaults_json"]["reflection"],
+        )
+        self.assertIn(
+            "唯一的实施事实来源",
+            reflection[3]["guidance_defaults_json"]["reflection"],
+        )
+        self.assertNotIn(
+            "材料不足时只写材料能支持的内容，并明确还需要教师补充观察",
+            reflection[3]["guidance_defaults_json"]["reflection"],
+        )
+        self.assertIn("将来语气", reflection[3]["guidance_defaults_json"]["reflection"])
+        # The frozen earlier revisions keep their published wording.
+        self.assertIn(
+            "明确还需要教师补充观察",
             reflection[2]["guidance_defaults_json"]["reflection"],
         )
 

@@ -1330,6 +1330,9 @@ def _encode_bootstrap(
     ) or (
         claim.source_kind == "class_game_config"
         and claim.task_type == "class_game_config_extract"
+    ) or (
+        claim.source_kind == "daily_plan"
+        and claim.task_type == "weekly_activity_domain"
     )
     if not text_source_authorized or claim.vision_authorized:
         raise ValueError("text_bootstrap_not_authorized")

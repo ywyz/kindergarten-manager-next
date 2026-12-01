@@ -3005,7 +3005,7 @@ async function main() {
     assert.ok(byD1(mountEl, 'obs-candidate'))
     assert.equal(byD1(mountEl, 'obs-candidate-dialog'), null)
     assert.match(nodeText(byD1(mountEl, 'obs-child-quote-note')), /可依据照片/)
-    assert.match(nodeText(byD1(mountEl, 'obs-child-quote-note')), /可编辑候选/)
+    assert.match(nodeText(byD1(mountEl, 'obs-child-quote-note')), /生成结果直接填入当前草稿/)
     assert.match(nodeText(byD1(mountEl, 'obs-candidate-original-label')), /生成前已保存原文/)
     assert.match(nodeText(byD1(mountEl, 'obs-candidate-original-source')), /教师已保存原话/)
     assert.match(nodeText(byD1(mountEl, 'obs-candidate-original-source')), /我们一起搭桥/)
@@ -3673,6 +3673,268 @@ async function main() {
     harness.unmount()
     await settle()
     ok('R08 terminal task clears busy and loads candidates without progress')
+  }
+
+
+  // -- 2026-12-01: a successful teacher-started observation adopts itself ----
+  {
+    let current = currentFixture()
+    const targets = [
+      'observation_goal',
+      'observation_process',
+      'analysis_evaluation',
+      'support_strategy',
+    ]
+    const detail = {
+      id: 'c1',
+      candidate_hash: 'c'.repeat(64),
+      task_type: 'game_observation_generate',
+      available_targets: targets,
+      adoption_state: 'eligible',
+      review_warning: { code: 'AI_SUPPLEMENT', message: 'AI 拟写，待教师核对' },
+      review_fragments: [],
+      raw_candidate: {
+        observation_goal: '候选目标',
+        observation_process: '候选记录',
+        analysis_evaluation: {
+          health: '',
+          language: '',
+          social: '',
+          science: '',
+          arts: '',
+        },
+        support_strategy: '候选策略',
+      },
+    }
+    const harness = new Harness({
+      fetchImpl: router({
+        'GET /api/observations/o1': () => jsonResponse(200, current),
+        'PATCH /api/observations/o1': () =>
+          jsonResponse(200, savedFixture({ revision: 4 })),
+        'GET /api/observations/o1/ai-tasks': () =>
+          jsonResponse(200, { items: [], next_cursor: null }),
+        'POST /api/observations/o1/ai-tasks': () =>
+          jsonResponse(202, { id: 't1' }),
+        'GET /api/observations/o1/ai-tasks/t1': () =>
+          jsonResponse(200, {
+            id: 't1',
+            status: 'succeeded',
+            reason: null,
+            candidate_id: 'c1',
+            execution: { id: 'e1', attempt_no: 1 },
+          }),
+        'GET /api/observations/o1/ai-tasks/t1/progress': () =>
+          apiError(404, 'NOT_FOUND', '无进度'),
+        'GET /api/observations/o1/ai-candidates': () =>
+          jsonResponse(200, {
+            items: [
+              {
+                id: 'c1',
+                task_type: 'game_observation_generate',
+                created_at: '2026-09-15T10:00:00',
+              },
+            ],
+            next_cursor: null,
+          }),
+        'GET /api/observations/o1/ai-candidates/c1': () =>
+          jsonResponse(200, detail),
+        'POST /api/observations/o1/ai-candidates/c1/preview-adoption': () =>
+          jsonResponse(200, {
+            adoption_token: 'auto-token',
+            expires_at: '2026-09-15T10:10:00',
+            candidate_id: 'c1',
+            candidate_hash: 'c'.repeat(64),
+            draft_revision: 3,
+            draft_hash: 'a'.repeat(64),
+            selected_targets: targets,
+            before: current.payload,
+            after: { ...current.payload, observation_goal: '候选目标' },
+            changed: true,
+            source_state: 'unchanged',
+            requires_review_decision: false,
+            allowed_review_decisions: [],
+            diff: { changed: targets },
+            warning: null,
+            fragments: [],
+          }),
+        'POST /api/observations/o1/ai-candidates/c1/adopt': () => {
+          current = currentFixture({
+            revision: 4,
+            payload_hash: 'b'.repeat(64),
+            payload: {
+              ...payload(),
+              observation_goal: '候选目标',
+              observation_process: '候选记录',
+              support_strategy: '候选策略',
+            },
+            current_version: 2,
+            latest_version_hash: 'b'.repeat(64),
+          })
+          return jsonResponse(200, {
+            candidate_id: 'c1',
+            changed: true,
+            revision: 4,
+            payload_hash: 'b'.repeat(64),
+            current_version: 2,
+            result_version: 2,
+            selected_targets: targets,
+          })
+        },
+      }),
+    })
+    const view = harness.setup('views/ObservationEditorView.vue', {
+      context,
+      observationId: 'o1',
+      frozen: false,
+    })
+    harness.runMounted()
+    await settle()
+    const hook = harness.window.__d1ObservationEditor
+    // The page may have opened an older candidate on mount; starting a new
+    // task is a new explicit target, so close that read-only preview first.
+    hook.cancelCandidateEdit()
+    await hook.createGenerateTask()
+    await settle()
+    assert.equal(hook.revision(), 4)
+    assert.equal(hook.form().observation_goal, '候选目标')
+    assert.equal(hook.form().support_strategy, '候选策略')
+    assert.match(hook.autoAdoptNotice(), /AI 拟写，待教师核对/)
+    assert.equal(hook.candidateOpen(), false, 'the normal success path has no preview stop')
+    assert.equal(hook.aiBusy(), false)
+    harness.unmount()
+    await settle()
+    ok('a successful teacher-started observation auto-adopts without a preview stop')
+  }
+
+
+  // -- 2026-12-01: a non-warning observation result also auto-adopts --------
+  {
+    let current = currentFixture()
+    const targets = [
+      'observation_goal',
+      'observation_process',
+      'analysis_evaluation',
+      'support_strategy',
+    ]
+    const detail = {
+      id: 'c1',
+      candidate_hash: 'c'.repeat(64),
+      task_type: 'game_observation_generate',
+      available_targets: targets,
+      adoption_state: 'eligible',
+      review_warning: null,
+      review_fragments: [],
+      raw_candidate: {
+        observation_goal: '候选目标',
+        observation_process: '候选记录',
+        analysis_evaluation: {
+          health: '',
+          language: '',
+          social: '',
+          science: '',
+          arts: '',
+        },
+        support_strategy: '候选策略',
+      },
+    }
+    const harness = new Harness({
+      fetchImpl: router({
+        'GET /api/observations/o1': () => jsonResponse(200, current),
+        'PATCH /api/observations/o1': () =>
+          jsonResponse(200, savedFixture({ revision: 4 })),
+        'GET /api/observations/o1/ai-tasks': () =>
+          jsonResponse(200, { items: [], next_cursor: null }),
+        'POST /api/observations/o1/ai-tasks': () =>
+          jsonResponse(202, { id: 't1' }),
+        'GET /api/observations/o1/ai-tasks/t1': () =>
+          jsonResponse(200, {
+            id: 't1',
+            status: 'succeeded',
+            reason: null,
+            candidate_id: 'c1',
+            execution: { id: 'e1', attempt_no: 1 },
+          }),
+        'GET /api/observations/o1/ai-tasks/t1/progress': () =>
+          apiError(404, 'NOT_FOUND', '无进度'),
+        'GET /api/observations/o1/ai-candidates': () =>
+          jsonResponse(200, {
+            items: [
+              {
+                id: 'c1',
+                task_type: 'game_observation_generate',
+                created_at: '2026-09-15T10:00:00',
+              },
+            ],
+            next_cursor: null,
+          }),
+        'GET /api/observations/o1/ai-candidates/c1': () =>
+          jsonResponse(200, detail),
+        'POST /api/observations/o1/ai-candidates/c1/preview-adoption': () =>
+          jsonResponse(200, {
+            adoption_token: 'auto-token',
+            expires_at: '2026-09-15T10:10:00',
+            candidate_id: 'c1',
+            candidate_hash: 'c'.repeat(64),
+            draft_revision: 3,
+            draft_hash: 'a'.repeat(64),
+            selected_targets: targets,
+            before: current.payload,
+            after: { ...current.payload, observation_goal: '候选目标' },
+            changed: true,
+            source_state: 'unchanged',
+            requires_review_decision: false,
+            allowed_review_decisions: [],
+            diff: { changed: targets },
+            warning: null,
+            fragments: [],
+          }),
+        'POST /api/observations/o1/ai-candidates/c1/adopt': () => {
+          current = currentFixture({
+            revision: 4,
+            payload_hash: 'b'.repeat(64),
+            payload: {
+              ...payload(),
+              observation_goal: '候选目标',
+              observation_process: '候选记录',
+              support_strategy: '候选策略',
+            },
+            current_version: 2,
+            latest_version_hash: 'b'.repeat(64),
+          })
+          return jsonResponse(200, {
+            candidate_id: 'c1',
+            changed: true,
+            revision: 4,
+            payload_hash: 'b'.repeat(64),
+            current_version: 2,
+            result_version: 2,
+            selected_targets: targets,
+          })
+        },
+      }),
+    })
+    const view = harness.setup('views/ObservationEditorView.vue', {
+      context,
+      observationId: 'o1',
+      frozen: false,
+    })
+    harness.runMounted()
+    await settle()
+    const hook = harness.window.__d1ObservationEditor
+    // The page may have opened an older candidate on mount; starting a new
+    // task is a new explicit target, so close that read-only preview first.
+    hook.cancelCandidateEdit()
+    await hook.createGenerateTask()
+    await settle()
+    assert.equal(hook.revision(), 4)
+    assert.equal(hook.form().observation_goal, '候选目标')
+    assert.equal(hook.form().support_strategy, '候选策略')
+    assert.match(hook.autoAdoptNotice(), /自动填入当前草稿/)
+    assert.equal(hook.candidateOpen(), false, 'the normal success path has no preview stop')
+    assert.equal(hook.aiBusy(), false)
+    harness.unmount()
+    await settle()
+    ok('a non-warning observation result auto-adopts without a preview stop')
   }
 
 

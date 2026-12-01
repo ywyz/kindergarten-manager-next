@@ -2229,3 +2229,18 @@ for (const [code, message, noticePattern] of [
 }
 
 console.log(`weekly-ui: ${passed} checks passed`)
+
+assert.match(editor.source, /function overviewGameAssignments/)
+assert.match(editor.source, /for \(const slot of \[\"collective_1\", \"collective_2\"\] as const\)/)
+assert.match(editor.source, /distinctSourceCandidates\(sourceCandidates\.value, \"collective\"\)/)
+assert.match(editor.source, /usedNames/)
+assert.match(editor.source, /data-d1=\"weekly-overview-import-block\"/)
+assert.match(editor.source, /projectedGroupTitle/)
+assert.doesNotMatch(editor.source, /target\.override\.group_activity_theme = weeklyTitleWithDomain/)
+ok("the block import assigns two distinct collective sources by date and never pins a judged domain as an override")
+
+assert.match(editor.source, /function stripProjectedDomain/)
+assert.match(editor.source, /projectedGroupTitle\(day, dailyCellValue\(day, 'group_activity_theme'\)\)/)
+assert.doesNotMatch(editor.source, /weekly-day-group-edit-/)
+assert.match(editor.source, /day\.override\.group_activity_theme !== null\) continue/)
+ok('the group cell is a direct input whose typed text never keeps the automatic prefix')

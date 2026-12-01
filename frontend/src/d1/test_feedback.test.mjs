@@ -354,8 +354,8 @@ assert.match(
 )
 assert.match(
   workbench,
-  /v-if="activePanel === 'home'"\s*\n\s*data-d1="workbench-open-feedback"/,
-  'the workbench feedback entry is resident on the workbench home page',
+  /data-d1="workbench-home-page-rail"[\s\S]{0,1200}data-d1="workbench-open-feedback"/,
+  'the workbench feedback entry sits in the home page right rail',
 )
 assert.match(
   workbench,

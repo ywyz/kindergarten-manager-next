@@ -310,7 +310,8 @@ class PromptReadTests(PromptCase):
         self.assertEqual(seed["daily_lesson_split"]["default_revision"], 2)
         self.assertEqual(seed["daily_process_adapt"]["default_revision"], 3)
         self.assertEqual(seed["daily_other_activities"]["default_revision"], 3)
-        self.assertEqual(seed["daily_reflection_generate"]["default_revision"], 2)
+        # r3 only changes the reflection wording/voice; r1/r2 stay frozen.
+        self.assertEqual(seed["daily_reflection_generate"]["default_revision"], 3)
         self.assertEqual(seed["game_observation_generate"]["default_revision"], 3)
         self.assertEqual(seed["game_observation_rewrite"]["default_revision"], 3)
         self.assertIn(

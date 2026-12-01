@@ -121,7 +121,7 @@ watch(() => props.detail, syncMaterialFromActual, { immediate: true })
 watch(() => props.planId, () => {
   refreshGeneration += 1
   stopTaskPoll()
-  batch.value = null; tasks.value = []; candidates.value = []; selectedKeys.value = []; candidateEdits.value = {}; candidateEditBaselines.value = {}; regenerateInstructions.value = {}; regeneratedNotice.value = ''; preview.value = null; pendingCreate.value = null; pendingAdopt.value = null; adoptCommitted.value = null; pendingAction.value = null; releaseAdoptGate(); progress.value = {}; error.value = ''; readError.value = ''; batchReadPending.value = false; notice.value = ''; directionalOpen.value = false; directionalBusy.value = false; directionalRequest.value = null; directionalSelections.value = {}; directionalNotice.value = ''; directionalNoticeCandidateId.value = ''
+  batch.value = null; tasks.value = []; candidates.value = []; selectedKeys.value = []; candidateEdits.value = {}; candidateEditBaselines.value = {}; regenerateInstructions.value = {}; regeneratedNotice.value = ''; preview.value = null; pendingCreate.value = null; pendingAdopt.value = null; adoptCommitted.value = null; pendingAction.value = null; autoAdoptRequest.value = null; autoAdoptFlight = false; releaseAdoptGate(); progress.value = {}; error.value = ''; readError.value = ''; batchReadPending.value = false; notice.value = ''; directionalOpen.value = false; directionalBusy.value = false; directionalRequest.value = null; directionalSelections.value = {}; directionalNotice.value = ''; directionalNoticeCandidateId.value = ''
   void refreshBatch()
 })
 function fail(errorValue: unknown) { const projected = projectWeeklyAiError(errorValue); error.value = projected.message; notice.value = ''; return projected }
@@ -656,6 +656,7 @@ async function refreshBatch(): Promise<void> {
     batchReadPending.value = false
     readError.value = ''
     scheduleTaskPoll()
+    await autoAdoptCompletedBatch()
   } catch {
     if (!currentEpoch(ctx) || !currentGeneration()) return
     readError.value = 'AI 任务与候选读取失败，请刷新后重试；原任务和候选不会被修改'
@@ -711,6 +712,7 @@ async function create(
     if (!currentEpoch(ctx)) { if (pendingCreate.value?.requestId === common.request_id) pendingCreate.value = null; return }
     activateBatch(response)
     pendingCreate.value = null
+    autoAdoptRequest.value = { requestId: response.request_id }
     await refreshBatch()
     if (!currentEpoch(ctx)) return
     notice.value = `已提交 ${batch.value?.tasks.length ?? 0} 个 AI 子任务`
@@ -742,6 +744,7 @@ async function retryCreate(): Promise<void> {
     if (!currentEpoch(pending.epoch)) return
     activateBatch(response, pending.preservePrevious)
     pendingCreate.value = null
+    autoAdoptRequest.value = { requestId: response.request_id }
     await refreshBatch()
   } catch (errorValue) {
     if (!currentEpoch(pending.epoch)) return
@@ -976,6 +979,7 @@ async function pollLiveTasks(): Promise<void> {
     })
     if (transitioned) {
       await refreshBatch()
+      await autoAdoptCompletedBatch()
       return
     }
     scheduleTaskPoll()
@@ -1298,7 +1302,7 @@ async function finishAdopt(pending: { body: Record<string, unknown>; planId: str
     preview.value = null
     error.value = 'AI 采用回包与当前草稿不一致，请核对；候选编辑仍保留'
   } else {
-    notice.value = 'AI 候选已采用'
+    notice.value = autoAdoptFlight ? 'AI 生成结果已采用并保存到当前草稿' : 'AI 候选已采用'
     adoptCommitted.value = null
     pendingAdopt.value = null
     releaseAdoptGate()
@@ -1380,6 +1384,48 @@ async function saveMaterials(): Promise<void> {
   if (await ensureSaved(ctx) && currentEpoch(ctx)) notice.value = '材料正文已保存'
 }
 function selectionKey(candidate: WeeklyAiCandidate, target: WeeklyAiSelection['target']): string { return `${candidate.candidate_id}:${target}` }
+
+/**
+ * Teacher-initiated column generation lands in the draft without a second
+ * confirmation.  It re-uses the exact manual adoption path (same preview,
+ * version check, source check and later-input protection), so an edit made
+ * while the task ran, a changed source or a cross-batch candidate set still
+ * stops and keeps the candidate for explicit review.
+ */
+let autoAdoptFlight = false
+/** Kind of the teacher-started batch that may still auto-adopt when it finishes. */
+const autoAdoptRequest = ref<{ requestId: string } | null>(null)
+
+/**
+ * Teacher-started generation lands in the draft without a second confirmation.
+ *
+ * It re-uses the normal adoption path (same preview, version check, source
+ * check and later-input protection), so an edit made while the task ran, a
+ * changed source or a cross-batch candidate set stops and keeps the candidate
+ * for explicit review instead of overwriting anything.
+ */
+async function autoAdoptCompletedBatch(): Promise<void> {
+  const pendingAuto = autoAdoptRequest.value
+  if (!pendingAuto || autoAdoptFlight || !alive || props.disabled) return
+  if (batch.value?.request_id !== pendingAuto.requestId) return
+  if (aiBusy.value || panelRequestFlight || pendingCreate.value || pendingAdopt.value || pendingAction.value || preview.value) return
+  const scope = new Set(batch.value.tasks.map((task) => task.task_id))
+  const rows = tasks.value.filter((task) => scope.has(task.task_id))
+  if (rows.length !== scope.size || rows.some((task) => task.status !== 'succeeded')) return
+  const chosen = visibleCandidates.value.filter(
+    (candidate) => scope.has(candidate.task_id) && candidate.eligibility === 'eligible',
+  )
+  if (chosen.length !== scope.size) return
+  const batchIds = new Set(chosen.map((candidate) => candidate.create_operation_id ?? '__none__'))
+  if (batchIds.size !== 1) return
+  autoAdoptRequest.value = null
+  autoAdoptFlight = true
+  try {
+    await adoptCandidates(chosen)
+  } finally {
+    autoAdoptFlight = false
+  }
+}
 const batchStatus = computed(() => groupStatus(tasks.value))
 const materialEditable = computed(() => Boolean(props.detail?.draft.content.materials_provenance))
 defineExpose({
@@ -1413,7 +1459,7 @@ defineExpose({
       <h3>AI 任务与候选</h3>
       <el-button size="small" :disabled="disabled || aiBusy" @click="refreshBatch">刷新候选与状态</el-button>
     </div>
-    <p class="muted">本栏只显示本计划的 AI 任务与候选；当前正文仍按各栏阅读和编辑，“采用并保存”后才更新草稿。版本历史见上方“版本历史”。生成与定向修改都由教师明确点击发起，不会自动连发。</p>
+    <p class="muted">本栏只显示本计划的 AI 任务与候选。由您发起并全部成功的生成会直接采用到对应草稿并保存；期间改过正文或来源变化时会停下来等您核对。“采用所选并保存”可处理需要自行挑选的候选。版本历史见上方“版本历史”。生成与定向修改都由教师明确点击发起，不会自动连发。</p>
     <el-alert v-if="error" :title="error" type="warning" :closable="false" />
     <el-alert v-if="readError" :title="readError" type="warning" :closable="false" />
     <div v-if="readError" class="actions"><el-button :disabled="disabled || aiBusy" @click="refreshBatch">重新读取任务与候选</el-button></div>

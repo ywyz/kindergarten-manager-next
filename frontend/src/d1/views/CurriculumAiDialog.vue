@@ -84,6 +84,8 @@ const pendingSubmit = ref<{
 } | null>(null)
 const lastTaskId = ref('')
 const lastKind = ref<CurriculumAiKind>('split')
+/** Only a task accepted by this mounted dialog may auto-apply its candidate. */
+const autoAdoptTaskId = ref('')
 /** Display-only progress for the exact accepted execution/attempt. */
 const progress = ref<AiTaskProgress | null>(null)
 const progressReceivedAt = ref(0)
@@ -183,7 +185,7 @@ const inlineItems = computed<AiInlineItem[]>(() => {
             : status === 'outcome_unknown'
               ? '无法确认供应商是否已处理；不会自动重发，请先核对任务。'
               : status === 'succeeded'
-                ? '候选已生成；可查看、编辑并采用，草稿不会自动覆盖。'
+                ? '候选已生成；正常成功路径会自动带入当前草稿，可在草稿中继续修改。'
                 : '',
       elapsedSeconds: progress.value ? progressElapsed.value : undefined,
       attemptNo: task.value?.execution?.attempt_no ?? null,
@@ -441,6 +443,7 @@ function reset(): void {
   candidateSnapshot.value = null
   pendingSubmit.value = null
   lastTaskId.value = ''
+  autoAdoptTaskId.value = ''
   lastKind.value = props.mode === 'edit' ? 'edit' : 'split'
   minimized.value = false
   resumeWithoutReset.value = false
@@ -605,6 +608,7 @@ async function submitTask(
       || (!props.open && !minimized.value && !retryingInline.value)
     ) return
     lastTaskId.value = result.id
+    autoAdoptTaskId.value = result.id
     inlineDismissed.value = false
     handleTask(result, kind, seq)
     // The request is accepted: close the configuration dialog and report the
@@ -727,7 +731,37 @@ function applySucceeded(
       ? '需要补充信息：候选保留，但当前不能采用'
       : next.status === 'no_change'
         ? '现文已符合意见，本次没有替换文字'
-        : '候选已生成：只作预览，明确采用后才进入保存'
+        : '候选已生成：正在自动带入当前草稿；无需预览确认。'
+  scheduleCandidateAutoAdopt(result)
+}
+
+/**
+ * 2026-12-01: a teacher-started generation applies its own candidate once the
+ * task succeeds instead of stopping at the preview confirmation. The snapshot
+ * captured at submit is still checked, so a mid-generation edit keeps the
+ * candidate for explicit review rather than overwriting newer input.
+ */
+function scheduleCandidateAutoAdopt(result: CurriculumAiTask): void {
+  if (autoAdoptTaskId.value !== result.id) return
+  const scheduled = candidate.value
+  setTimeout(() => {
+    if (unmounted || autoAdoptTaskId.value !== result.id) return
+    if (!candidate.value || candidate.value !== scheduled) return
+    autoAdoptTaskId.value = ''
+    if (!candidateSnapshot.value || !snapshotStillCurrent(candidateSnapshot.value)) {
+      infoText.value = '生成已完成，但当前输入已变化：候选保留，未自动覆盖，请重新生成或重新对照'
+      return
+    }
+    if (canAdoptBoth.value) {
+      adoptCandidate('both')
+      return
+    }
+    if (canAdoptPatch.value) {
+      adoptCandidate('patch')
+      return
+    }
+    infoText.value = '候选已生成，但当前不能自动采用；请核对候选后明确处理'
+  }, 0)
 }
 
 async function submitSplit(): Promise<void> {
@@ -906,6 +940,7 @@ function startOver(): void {
   candidateSnapshot.value = null
   pendingSubmit.value = null
   lastTaskId.value = ''
+  autoAdoptTaskId.value = ''
   lastSubmission.value = null
   retryingInline.value = false
   minimized.value = false
@@ -963,6 +998,8 @@ async function discardPending(): Promise<void> {
 }
 
 function adoptCandidate(mode: CurriculumAiAdoptMode): void {
+  // An explicit click always wins over the pending normal-success auto fill.
+  autoAdoptTaskId.value = ''
   if (!candidate.value || !candidateSnapshot.value) return
   if ((mode === 'reason' || mode === 'both') && props.mode !== 'edit') {
     return

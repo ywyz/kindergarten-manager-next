@@ -59,6 +59,7 @@ const pendingSubmit = ref<{
   body: DirectionalRevisionBody
 } | null>(null)
 const lastTaskId = ref('')
+const autoApplyTaskId = ref('')
 const minimized = ref(false)
 const resumeWithoutReset = ref(false)
 const inlineDismissed = ref(false)
@@ -179,7 +180,7 @@ const statusLine = computed(() => {
 const adoptTargetLabel = computed(() =>
   props.scope?.kind === 'listening_record'
     ? '当前表单（尚未保存）'
-    : '候选待采用区（仍需正式采用）',
+    : '当前草稿对应栏目',
 )
 
 const inlineItems = computed<AiInlineItem[]>(() => {
@@ -215,7 +216,7 @@ const inlineItems = computed<AiInlineItem[]>(() => {
             : status === 'outcome_unknown'
               ? '无法确认供应商是否已处理；不会自动重发，请先核对任务。'
               : status === 'succeeded'
-                ? '修改建议已生成；可查看并决定是否采用。'
+                ? '修改建议已生成并自动带入当前草稿；来源和修改前文字保留供核对。'
                 : '',
       actions,
       dismissible: ![
@@ -283,6 +284,7 @@ function reset(): void {
   submittedSnapshot.value = null
   pendingSubmit.value = null
   lastTaskId.value = ''
+  autoApplyTaskId.value = ''
   lastBody.value = null
   minimized.value = false
   resumeWithoutReset.value = false
@@ -370,6 +372,7 @@ async function submitTask(body: DirectionalRevisionBody): Promise<void> {
       || (!props.open && !minimized.value && !retryingInline.value)
     ) return
     lastTaskId.value = result.id
+    autoApplyTaskId.value = result.id
     inlineDismissed.value = false
     handleTask(result, seq)
     // Accepted work continues in the page-level inline card; the input modal
@@ -401,6 +404,29 @@ async function submitTask(body: DirectionalRevisionBody): Promise<void> {
   }
 }
 
+/**
+ * 2026-12-01: a teacher-started current-selection or whole-field revision is
+ * applied to the live draft on success. The submitted snapshot is still
+ * checked, so a record/field/version change during generation keeps the
+ * suggestion and its original context instead of overwriting newer input.
+ */
+function scheduleAutoApply(result: DirectionalTask): void {
+  if (autoApplyTaskId.value !== result.id) return
+  setTimeout(() => {
+    if (unmounted || autoApplyTaskId.value !== result.id) return
+    autoApplyTaskId.value = ''
+    if (
+      !candidate.value ||
+      candidate.value.status !== 'proposed' ||
+      replacement.value === null ||
+      stale.value ||
+      props.disabled ||
+      !props.applyAdoption
+    ) return
+    adopt()
+  }, 0)
+}
+
 function handleTask(result: DirectionalTask, seq: number): void {
   task.value = result
   lastTaskId.value = result.id
@@ -417,7 +443,8 @@ function handleTask(result: DirectionalTask, seq: number): void {
       return
     }
     candidate.value = result.candidate
-    infoText.value = '修改建议已生成：只作预览，明确采用后才写入'
+    infoText.value = '修改建议已生成：正在直接带入当前草稿；请核对后保存。'
+    scheduleAutoApply(result)
     return
   }
   if (result.status === 'outcome_unknown') {
@@ -492,6 +519,7 @@ function startOver(): void {
   submittedSnapshot.value = null
   pendingSubmit.value = null
   lastTaskId.value = ''
+  autoApplyTaskId.value = ''
   lastBody.value = null
   minimized.value = false
   resumeWithoutReset.value = false
@@ -551,6 +579,8 @@ async function discardPending(): Promise<void> {
 }
 
 function adopt(): void {
+  // An explicit click always wins over the pending normal-success auto fill.
+  autoApplyTaskId.value = ''
   if (
     !canAdopt.value ||
     !candidate.value ||
@@ -773,7 +803,7 @@ onBeforeUnmount(() => {
           <pre class="block">{{ props.fieldText || '（空）' }}</pre>
         </div>
         <p class="muted">
-          将写入：{{ adoptTargetLabel }}。采用后仍需核对并保存或正式采用。
+          将写入：{{ adoptTargetLabel }}。成功时直接带入当前草稿；若自动带入未完成，可在此明确采用。
         </p>
         <div class="actions">
           <el-button

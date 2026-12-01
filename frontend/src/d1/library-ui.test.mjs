@@ -377,6 +377,9 @@ async function testSplitModifyRevision() {
     candidate_id: 'split-cand',
     input_summary: { content_version: 1, target_grade: 'middle' },
   })
+  // A teacher edit while the adapt task is still running keeps the review
+  // open instead of auto-adopting over the newer process.
+  state.form.value.group_activity.process = `${initialProcess}\n教师查看时修改`
   await state.onAdaptUpdated({
     id: 'adapt-task',
     plan_id: 'p1',
@@ -392,6 +395,8 @@ async function testSplitModifyRevision() {
   })
   await settle()
   assert.equal(state.splitFlow.value.process, '拆分原过程第一段\n适龄调整后的第二段')
+  state.form.value.group_activity.process = initialProcess
+  await settle()
 
   state.aiTaskPanelRef.value = {
     continueAfterSplit: async (input, isCurrent) => {
@@ -1534,6 +1539,10 @@ async function testSplitAutofillAndAdaptComparison() {
     'no adapted comparison before the child task result',
   )
 
+  // A teacher edit made while the adapt task is still running must win: the
+  // normal-success auto-adopt is skipped and the manual accept stays stale.
+  state.form.value.group_activity.process = '教师回复后新过程'
+  await settle()
   await state.onAdaptUpdated({
     id: 'adapt-task',
     plan_id: 'p1',
@@ -1551,10 +1560,8 @@ async function testSplitAutofillAndAdaptComparison() {
   assert.equal(state.splitFlow.value.status, 'ready')
   assert.ok(state.splitAdaptDiff.value)
   assert.ok(state.splitAdaptDiff.value.after.some((segment) => segment.changed))
+  assert.equal(previews.length, 0, 'a mid-generation edit skips auto adoption')
 
-  // A teacher edit made after the response but before acceptance must win.
-  state.form.value.group_activity.process = '教师回复后新过程'
-  await settle()
   assert.equal(state.splitReviewStale.value, true)
   await state.adoptSplitAdaptInline()
   state.cancelSplitAdaptInline()

@@ -8,9 +8,9 @@
  *   for ALL FOUR boards in one click (no target_section picker); individual
  *   per-board selection stays inside 修改指定内容;
  * - 「生成一日活动反思」 issues the existing reflection task directly on one
- *   click when eligible, and routes to the implementation-materials editor
- *   when materials are missing; the all-activities gate stays enforced
- *   (backend re-checks on the API);
+ *   click when the day's activity context is present and the teacher's single
+ *   sentence is filled; the successful result is saved back into the day's
+ *   reflection and the page switches to that column;
  * - after a split the collective-activity dialog raises the goals /
  *   preparation / key-points / difficult-points textareas.
  *
@@ -199,6 +199,26 @@ function ok(name) {
     '下午户外',
   )
   ok('the reflection gate matches the per-board content rule')
+}
+
+// -- 2026-12-01: one sentence is the teacher's whole material input, and the
+// successful reflection is saved back into the same day's reflection --------
+{
+  const fillStart = editorSource.indexOf('async function fillReflectionResult')
+  const fillBlock = editorSource.slice(
+    fillStart,
+    editorSource.indexOf('async function fillPendingReflection', fillStart),
+  )
+  assert.match(fillBlock, /focusLayoutSection\('reflection'\)/, 'success switches to 一日反思')
+  assert.match(fillBlock, /await saveCurrent\(\)/, 'success persists through the normal guarded save')
+  assert.match(fillBlock, /反思已生成并保存到今日一日反思/)
+  assert.match(editorSource, /今日活动情况或调整设想（一句话即可/)
+  assert.match(editorSource, /不需要抄写完整活动过程/)
+  const generateStart = editorSource.indexOf('async function generateReflectionFromLayout')
+  const generateBlock = editorSource.slice(generateStart, editorSource.indexOf('// -- 修改指定内容', generateStart))
+  assert.match(generateBlock, /reflectionGateReady\.value/, 'the activity context gate stays')
+  assert.match(generateBlock, /layoutDraft\.value\.materials\.trim\(\) === ''/, 'one teacher sentence stays required')
+  ok('one sentence is enough after the activity context, and success saves the day reflection')
 }
 
 // -- split raises the collective-activity dialog textareas -------------------

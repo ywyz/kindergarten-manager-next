@@ -435,8 +435,26 @@ def validate_confirmation_snapshot(snapshot: Any) -> dict:
     if snapshot.get("date_range") != expected_range:
         _fail("确认快照 date_range 不一致")
     expected_columns = columns_for(content)
-    if snapshot.get("columns") != expected_columns:
+    actual_columns = snapshot.get("columns")
+    if not isinstance(actual_columns, list) or len(actual_columns) != len(expected_columns):
         _fail("确认快照 columns 不一致")
+    for actual, expected in zip(actual_columns, expected_columns):
+        # A frozen confirmation may additionally carry the judged display
+        # domain of its teaching day.  The date/day-state structure stays the
+        # exact derived value; only that one optional display key is allowed.
+        if not isinstance(actual, dict):
+            _fail("确认快照 columns 不一致")
+        extra = set(actual) - set(expected)
+        if extra - {"group_activity_domain"} or not set(expected) <= set(actual):
+            _fail("确认快照 columns 不一致")
+        for key, value in expected.items():
+            if actual.get(key) != value:
+                _fail("确认快照 columns 不一致")
+        domain = actual.get("group_activity_domain")
+        if domain is not None and domain not in ("健康", "语言", "社会", "科学", "艺术"):
+            _fail("确认快照 columns 领域不合法")
+        if domain is not None and expected.get("day_state") != "teaching":
+            _fail("确认快照 columns 领域不一致")
     facts = snapshot.get("facts")
     if not isinstance(facts, dict) or set(facts) != FACTS_KEYS:
         _fail("确认快照 facts 字段不完整")

@@ -366,6 +366,18 @@ const aiRetryUnknown = ref<AiRetryPending | null>(null)
 const aiRetryNotice = ref('')
 const aiAwaitingNewExecution = ref(false)
 const aiPreviousExecutionId = ref('')
+interface AiAutoAdoptOrigin {
+  taskId: string
+  observationId: string
+  taskType: 'game_observation_generate' | 'game_observation_rewrite'
+  epoch: number
+  revision: number
+  hash: string
+}
+const aiAutoAdoptOrigin = ref<AiAutoAdoptOrigin | null>(null)
+const aiAutoAdoptBusy = ref(false)
+const aiAutoAdoptHandled = new Set<string>()
+const autoAdoptNotice = ref('')
 const candidates = ref<{ id: string; task_type: string; created_at: string }[]>([])
 const candidateCursor = ref<string | null>(null)
 const candidateId = ref('')
@@ -1004,7 +1016,7 @@ const aiInlineItems = computed<AiInlineItem[]>(() => {
             : aiTaskStatus.value === 'outcome_unknown'
               ? '无法确认供应商是否已处理；不会自动重发，请先核对回执。'
               : aiTaskStatus.value === 'succeeded'
-                ? '候选已生成；可查看、编辑并采用，正文不会自动覆盖。'
+                ? '生成成功已自动填入当前草稿；任务和来源提示保留，请核对后保存。'
                 : '',
       elapsedSeconds: aiTaskElapsedMs.value
         ? Math.max(0, Math.round(aiTaskElapsedMs.value / 1000))
@@ -2484,6 +2496,7 @@ async function createAiTask(
   aiRetryState.value = null
   aiRetryAck.value = false
   aiRetryNotice.value = ''
+  autoAdoptNotice.value = ''
   aiInlineDismissed.value = false
   let taskToPoll: string | null = null
   try {
@@ -2498,6 +2511,12 @@ async function createAiTask(
       return
     }
     const requestId = crypto.randomUUID()
+    const autoOriginBase = {
+      observationId: props.observationId,
+      epoch: epoch.value,
+      revision: current.value.revision,
+      hash: current.value.payload_hash,
+    }
     const body: Record<string, unknown> = {
       request_id: requestId,
       task_type: taskType,
@@ -2524,6 +2543,11 @@ async function createAiTask(
     taskListSeq += 1
     clearAwaitingNewExecution()
     aiTaskId.value = task.id
+    aiAutoAdoptOrigin.value = {
+      ...autoOriginBase,
+      taskId: task.id,
+      taskType,
+    }
     taskToPoll = task.id
   } catch (err) {
     aiSubmitBusy.value = false
@@ -2687,6 +2711,163 @@ function setAiRetryState(task: ObservationAiTask): void {
       : ''
 }
 
+/**
+ * 2026-12-01: the exact teacher-initiated observation task adopts its own
+ * candidate once on success, without the preview dialog. Every identity and
+ * live-draft guard is rechecked before and after the candidate read; a record
+ * switch, mid-generation edit or source review requirement leaves the
+ * candidate available instead of overwriting newer input.
+ */
+async function autoAdoptSucceededTask(task: ObservationAiTask): Promise<'applied' | 'skipped' | 'none'> {
+  const origin = aiAutoAdoptOrigin.value
+  if (
+    !origin
+    || origin.taskId !== task.id
+    || origin.observationId !== props.observationId
+    || task.status !== 'succeeded'
+    || !task.candidate_id
+  ) return 'none'
+  const candidateIdAtStart = task.candidate_id
+  if (aiAutoAdoptHandled.has(candidateIdAtStart)) return 'skipped'
+  const stillCurrent = (): boolean =>
+    editorAlive
+    && !!current.value
+    && props.observationId === origin.observationId
+    && epoch.value === origin.epoch
+    && current.value.revision === origin.revision
+    && current.value.payload_hash === origin.hash
+    && !needsSave.value
+    && !adoptBusy.value
+    && !adoptionFlowBusy.value
+    && !adoptUnknown.value
+    && !adoptCommitted.value
+    && phase.value === 'ready'
+    && !candidateEditDirty.value
+    && !restoreLocked.value
+    && !props.frozen
+  if (!stillCurrent()) {
+    aiAutoAdoptOrigin.value = null
+    ElMessage.warning(
+      '生成已完成，但期间有新输入、记录或页面状态变化：未自动覆盖当前正文，可查看候选核对',
+    )
+    return 'skipped'
+  }
+  aiAutoAdoptHandled.add(candidateIdAtStart)
+  aiAutoAdoptBusy.value = true
+  try {
+    const detail = await apiGet<CandidateDetail>(
+      `/api/observations/${pathSegment(origin.observationId)}/ai-candidates/${pathSegment(candidateIdAtStart)}`,
+    )
+    if (!stillCurrent() || !current.value) return 'skipped'
+    if (
+      detail.id !== candidateIdAtStart
+      || detail.task_type !== origin.taskType
+      || detail.adoption_state !== 'eligible'
+      || (detail.source?.source_revision != null
+        && detail.source.source_revision !== origin.revision)
+    ) {
+      aiAutoAdoptOrigin.value = null
+      ElMessage.warning('生成结果与本次任务或当前正文不一致：未自动填入，可查看候选核对')
+      return 'skipped'
+    }
+    const targets = availableTargets(detail.task_type, detail.raw_candidate)
+    if (targets.length === 0) {
+      aiAutoAdoptOrigin.value = null
+      ElMessage.warning('本次没有可采用的观察内容：当前正文保持不变')
+      return 'skipped'
+    }
+    const edit = candidateEditFromRaw(
+      detail.task_type,
+      detail.raw_candidate,
+      detail.available_targets,
+    )
+    const edited = editedCandidateFromEdit(
+      detail.task_type,
+      detail.raw_candidate,
+      edit,
+    )
+    if (!edited) {
+      aiAutoAdoptOrigin.value = null
+      ElMessage.warning('生成结果结构不完整：未自动填入，可查看候选核对')
+      return 'skipped'
+    }
+    const expectedRevision = current.value.revision
+    const expectedHash = current.value.payload_hash
+    const preview = await apiPost<AdoptionPreview>(
+      `/api/observations/${pathSegment(origin.observationId)}/ai-candidates/${pathSegment(candidateIdAtStart)}/preview-adoption`,
+      {
+        request_id: crypto.randomUUID(),
+        expected_revision: expectedRevision,
+        expected_hash: expectedHash,
+        selected_targets: targets,
+        edited_candidate: edited,
+      },
+    )
+    if (
+      !stillCurrent()
+      || !current.value
+      || current.value.revision !== expectedRevision
+      || current.value.payload_hash !== expectedHash
+    ) return 'skipped'
+    if (preview.requires_review_decision) {
+      aiAutoAdoptOrigin.value = null
+      ElMessage.warning('来源有变化，需要教师核对后才能采用；生成结果已保留为候选')
+      return 'skipped'
+    }
+    const adoptTargets = preview.selected_targets.filter(
+      (target): target is ObservationTarget => targets.includes(target as ObservationTarget),
+    )
+    if (adoptTargets.length !== targets.length) {
+      aiAutoAdoptOrigin.value = null
+      ElMessage.warning('采用预览的目标与本次生成不一致：未自动填入，可查看候选核对')
+      return 'skipped'
+    }
+    const result = await apiPost<{
+      candidate_id?: string
+      changed: boolean
+      revision: number
+      payload_hash: string
+      current_version: number | null
+      result_version: number
+      selected_targets: string[]
+    }>(
+      `/api/observations/${pathSegment(origin.observationId)}/ai-candidates/${pathSegment(candidateIdAtStart)}/adopt`,
+      {
+        request_id: crypto.randomUUID(),
+        expected_revision: expectedRevision,
+        expected_hash: expectedHash,
+        selected_targets: adoptTargets,
+        preview_token: preview.adoption_token,
+        review_decision: null,
+      },
+    )
+    if (!adoptResultMatches(result, candidateIdAtStart, adoptTargets)) {
+      ElMessage.warning('采用回执与当前生成不一致：请查看候选核对，不会重复写入')
+      return 'skipped'
+    }
+    aiAutoAdoptOrigin.value = null
+    const warningText = detail.review_warning?.message
+      || (detail.review_warning?.code === 'AI_SUPPLEMENT'
+        ? '候选包含 AI 补写的幼儿原话，请逐字核对'
+        : '')
+    autoAdoptNotice.value = warningText
+      ? `AI 拟写，待教师核对：${warningText}`
+      : 'AI 生成内容已自动填入当前草稿；请核对后继续修改。'
+    await applyAdoptResult(result, epoch.value, candidateIdAtStart)
+    return 'applied'
+  } catch (err) {
+    if (!editorAlive) return 'skipped'
+    ElMessage.warning(
+      err instanceof ApiError
+        ? `自动采用未完成：${err.message}；生成结果已保留为候选`
+        : '自动采用未完成：生成结果已保留为候选',
+    )
+    return 'skipped'
+  } finally {
+    aiAutoAdoptBusy.value = false
+  }
+}
+
 async function pollTask(taskId: string): Promise<void> {
   while (editorAlive) {
     await sleep(700)
@@ -2779,7 +2960,12 @@ async function pollTask(taskId: string): Promise<void> {
           }
           return
         }
-        await loadCandidates(task.candidate_id, true)
+        const autoAdoption = await autoAdoptSucceededTask(task)
+        await loadCandidates(
+          task.candidate_id,
+          true,
+          autoAdoption === 'none',
+        )
         return
       }
       if (['failed', 'outcome_unknown', 'paused'].includes(task.status)) {
@@ -2857,6 +3043,14 @@ async function retryAiTask(): Promise<void> {
       return
     }
     const requestId = crypto.randomUUID()
+    const autoOriginBase = current.value
+      ? {
+          observationId: props.observationId,
+          epoch: epoch.value,
+          revision: current.value.revision,
+          hash: current.value.payload_hash,
+        }
+      : null
     const body = {
       request_id: requestId,
       expected_execution_id: state.executionId,
@@ -2876,6 +3070,13 @@ async function retryAiTask(): Promise<void> {
       aiTaskId.value = task.id
       aiTaskStatus.value = 'pending'
       aiTaskReason.value = ''
+      if (autoOriginBase) {
+        aiAutoAdoptOrigin.value = {
+          ...autoOriginBase,
+          taskId: task.id,
+          taskType: state.taskType,
+        }
+      }
       beginAwaitingNewExecution(state.executionId)
       taskListSeq += 1
       aiBusy.value = true
@@ -2922,6 +3123,15 @@ async function retryAiTask(): Promise<void> {
 async function resubmitAiRetry(): Promise<void> {
   const pending = aiRetryUnknown.value
   if (!pending || aiRetryBusy.value) return
+  const retryType = aiRetryState.value?.taskType
+  const autoOriginBase = current.value && retryType
+    ? {
+        observationId: props.observationId,
+        epoch: epoch.value,
+        revision: current.value.revision,
+        hash: current.value.payload_hash,
+      }
+    : null
   aiRetryBusy.value = true
   try {
     const task = await apiPost<ObservationAiTask>(
@@ -2940,6 +3150,13 @@ async function resubmitAiRetry(): Promise<void> {
     aiTaskId.value = task.id
     aiTaskStatus.value = 'pending'
     aiTaskReason.value = ''
+    if (autoOriginBase && retryType) {
+      aiAutoAdoptOrigin.value = {
+        ...autoOriginBase,
+        taskId: task.id,
+        taskType: retryType,
+      }
+    }
     beginAwaitingNewExecution(pending.executionId)
     taskListSeq += 1
     aiBusy.value = true
@@ -4259,6 +4476,7 @@ onMounted(() => {
       loadCandidates(preferred, reset, openAfter),
     candidateOpen: () => candidateOpen.value,
     candidateId: () => candidateId.value,
+    autoAdoptNotice: () => autoAdoptNotice.value,
     openCandidate: (id: string) => openCandidate(id),
     candidateDetailLoading: () => candidateDetailLoading.value,
     candidateDetailError: () => candidateDetailError.value,
@@ -4489,39 +4707,8 @@ onBeforeUnmount(() => {
         </p>
       </div>
       <div class="actions">
-        <el-button size="small" :disabled="props.frozen" data-d1="obs-open-tasks" @click="openHistory">
-          任务
-        </el-button>
         <el-button size="small" :disabled="props.frozen" data-d1="obs-back-list" @click="backToList">
           返回列表
-        </el-button>
-        <el-button
-          size="small"
-          :disabled="props.frozen || externalBusy"
-          data-d1="obs-export"
-          @click="exportCurrent"
-        >
-          导出 Word
-        </el-button>
-        <el-button
-          type="primary"
-          size="small"
-          :loading="phase === 'saving'"
-          :disabled="editDisabled"
-          data-d1="obs-save"
-          @click="manualSave"
-        >
-          保存
-        </el-button>
-        <el-button
-          type="danger"
-          plain
-          size="small"
-          :disabled="editDisabled"
-          data-d1="obs-clear-content"
-          @click="requestClearCurrentObservation"
-        >
-          清空当前观察正文
         </el-button>
       </div>
     </div>
@@ -4883,11 +5070,63 @@ onBeforeUnmount(() => {
         </section>
 
         <aside class="ops-rail" data-d1="obs-rail" aria-label="生成与操作">
+          <section class="rail-card rail-page-actions" data-d1="obs-page-actions">
+            <header class="rail-head">
+              <h3>本页操作</h3>
+              <span class="muted">保存、导出和任务针对当前观察记录。</span>
+            </header>
+            <div class="rail-actions">
+              <el-button
+                class="rail-action"
+                :disabled="props.frozen || externalBusy"
+                data-d1="obs-export"
+                @click="exportCurrent"
+              >
+                导出 Word
+              </el-button>
+              <el-button
+                type="primary"
+                class="rail-action"
+                :loading="phase === 'saving'"
+                :disabled="editDisabled"
+                data-d1="obs-save"
+                @click="manualSave"
+              >
+                保存
+              </el-button>
+              <el-button
+                class="rail-action"
+                :disabled="props.frozen"
+                data-d1="obs-open-tasks"
+                @click="openHistory"
+              >
+                任务
+              </el-button>
+              <el-button
+                type="danger"
+                plain
+                class="rail-action"
+                :disabled="editDisabled"
+                data-d1="obs-clear-content"
+                @click="requestClearCurrentObservation"
+              >
+                清空当前观察正文
+              </el-button>
+            </div>
+          </section>
           <section class="rail-card" data-d1="obs-ai">
             <header class="rail-head">
               <h3>生成与操作</h3>
-              <p class="muted">生成只产生候选；采用仍走核对和保存。</p>
+              <p class="muted">生成成功直接填入当前草稿；任务和来源提示保留，请核对后保存。</p>
             </header>
+            <el-alert
+              v-if="autoAdoptNotice"
+              type="warning"
+              :closable="false"
+              class="block rail-alert"
+              data-d1="obs-auto-adopt-notice"
+              :title="autoAdoptNotice"
+            />
             <el-alert
               v-if="aiMinimumMissing.length"
               type="info"
@@ -4923,7 +5162,7 @@ onBeforeUnmount(() => {
               </el-button>
             </div>
             <p class="muted" data-d1="obs-child-quote-note">
-              可依据照片、观察情境和已存文字拟写少量幼儿原话；先作为可编辑候选供核对，采用后才保存，不冒充录音或已采集事实。
+              可依据照片、观察情境和已存文字拟写少量幼儿原话；生成结果直接填入当前草稿，AI 拟写内容会保留来源提示，请逐字核对，不冒充录音或已采集事实。
             </p>
             <p v-if="aiTaskStatus" class="muted" data-d1="obs-task-status">
               任务状态：{{ aiTaskStatusLabel }}<template v-if="aiTaskPhase"> · {{ aiTaskPhase }}</template>

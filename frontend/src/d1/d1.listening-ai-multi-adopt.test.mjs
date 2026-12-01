@@ -430,6 +430,7 @@ async function mount(options) {
     revision: 5,
     disabled: false,
     profileEpoch: 1,
+
     ensureSaved: async () => 5,
   })
   const state = component.setup(props, {
@@ -445,6 +446,9 @@ async function mount(options) {
         ? 'listening_goal_suggest'
         : 'listening_domain_evaluate',
   )
+  // These checks cover the reopened/historical candidate review path, where no
+  // locally accepted task origin exists and adoption remains explicit.
+  state.autoAdoptOrigin.value = null
   await tick()
   state.activeTaskId.value = 'task-1'
   await state.pollTask()

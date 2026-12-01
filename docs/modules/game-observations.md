@@ -1,5 +1,7 @@
 # 游戏观察记录 Contract
 
+2026-12-01 教师反馈调整了生成后的操作。由教师在当前记录发起的生成或重写，结果直接填入对应草稿。生成期间记录、材料或目标字段变化时保留教师的修改。对 AI 补写的儿童话语，页面应在正文旁提示教师核对，保留其生成来源。布局和本轮复验见[桌面模块版式](../specs/desktop-module-layouts.md)和[12 月 1 日复验](../bootstrap/desktop-feedback-20261201-review.md)。
+
 本 Contract 对应游戏观察 C1–C33 及 E13。页面、三模板 Word 与宿主交付见[导出核查](../bootstrap/desktop-game-observation-export-review.md)，另机指定观察 Word 与教师回执见[目标收口](../bootstrap/desktop-weekly-target-test-closeout.md)。完整 A01–A22 与其它环境仍按各报告的覆盖范围记录。
 
 产品依据为[游戏观察C1–C33](../specs/desktop-game-observation.md)，工程依据为[E01–E14](../specs/desktop-game-observation-engineering.md)。本文记录数据归属及各片合同；各项实际范围以独立核查报告为准，日计划原Contract及既有验收身份保持。

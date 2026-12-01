@@ -256,8 +256,8 @@ const candidateInlineTarget = ref<HTMLElement | null>(null)
  * 任务 entry — operations are not repeated inside the reading document.
  */
 const aiTaskPanelRef = ref<{
-  trigger?: (taskType: TaskType, options?: { instruction?: string }) => Promise<void>
-  triggerOtherSection?: (section: OtherSection, instruction?: string) => Promise<void>
+  trigger?: (taskType: TaskType, options?: { instruction?: string }) => Promise<AiTask | null>
+  triggerOtherSection?: (section: OtherSection, instruction?: string) => Promise<AiTask | null>
   continueAfterSplit?: (input: SplitAdaptContinuation, isCurrent: () => boolean) => Promise<AiTask | null>
   observeReflectionTask?: (task: AiTask) => boolean
 } | null>(null)
@@ -301,12 +301,30 @@ const splitAdoptPending = ref<SplitAdoptPending | null>(null)
 const splitAdoptBusy = ref(false)
 const splitAdoptError = ref('')
 let splitAdoptInFlight: Promise<void> | null = null
+const splitAutoAdoptHandled = new Set<string>()
 const splitStartGuard = ref<{
   planId: string
   version: number
   epoch: number
   content: string
 } | null>(null)
+/**
+ * 2026-12-01: a teacher-initiated 修改指定内容 → 集体活动 process adaptation
+ * fills the generated process back into the live draft once. The exact task,
+ * plan version and untouched draft are pinned before the request, so a task
+ * that succeeds after a record switch or a mid-generation edit is never
+ * applied over the newer input.
+ */
+const genericAdaptAuto = ref<{
+  taskId: string
+  planId: string
+  version: number
+  epoch: number
+  content: string
+  instruction: string
+} | null>(null)
+const genericAdaptFillBusy = ref(false)
+const genericAdaptHandled = new Set<string>()
 /** The four independent other-activity generation entries. */
 const SECTION_AI: Array<{
   key: OtherSection
@@ -1970,9 +1988,9 @@ const splitApplied = computed(() => {
 const splitFieldRows = computed(() => (splitApplied.value ? 6 : 2))
 
 /**
- * 「生成一日活动反思」的前端门槛：当日所有活动栏目均有内容才可发起。
- * 与后端 create_task 的反思门槛使用同一栏目判定；任一栏缺失时给出具体
- * 栏目提示，而不是允许生成一段编造完整一日活动的反思。
+ * 「生成一日活动反思」的前端门槛：当天各活动栏目先有内容，教师再只写一句
+ * 活动情况或下一次想尝试的环节。banner/boards 仍决定是否具备生成依据；没有
+ * 教师这一句时不发起，避免把原计划当成已经发生的课堂事实。
  */
 const reflectionMissingBoard = computed<string>(() => {
   const groupsHaveContent = (
@@ -2420,8 +2438,30 @@ async function fillReflectionResult(task: AiTask, automatic: boolean): Promise<v
     }
     form.value.reflection = detail.raw_candidate.reflection
     editEpoch.value += 1
-    reflectionGenerated.value = { state: 'applied', message: '反思已填入当前草稿，可直接修改并保存。' }
-    ElMessage.success('反思已填入草稿，请核对后保存')
+    // 2026-12-01: the successful reflection is the teacher's result now, not a
+    // preview. Fill it, switch to 一日反思 and persist it as the plan's current
+    // reflection. A failed save keeps the text in the draft for repair.
+    focusLayoutSection('reflection')
+    reflectionGenerated.value = {
+      state: 'applied',
+      message: '反思已生成，正在自动保存到今日一日反思…',
+    }
+    const outcome = await saveCurrent()
+    if (!editorAlive) return
+    if (outcome === 'saved' || outcome === 'unchanged') {
+      reflectionGenerated.value = {
+        state: 'applied',
+        message: '反思已生成并保存到今日一日反思；已切换到该栏，可继续修改。',
+      }
+      ElMessage.success('反思已生成并保存到今日一日反思')
+    } else {
+      reflectionGenerated.value = {
+        state: 'applied',
+        message:
+          '反思已填入今日一日反思，但自动保存未完成：内容仍在草稿中，请按保存提示处理后保存。',
+      }
+      ElMessage.warning('反思已填入今日一日反思，自动保存未完成，请手动保存')
+    }
   } catch {
     if (pageMatches()) pending('反思结果读取失败：当前内容已保留，可再次读取并填入。')
   } finally {
@@ -2875,7 +2915,7 @@ function reflectionStatusText(): string {
   if (task.status === 'outcome_unknown') {
     return '反思生成结果未知：当前反思与已保存版本已保留，未自动重发；可查询原任务。'
   }
-  return '正在生成反思；任务阶段与回执可在右下角或“任务”入口查看；完成后直接填入草稿。'
+  return '正在生成反思；任务阶段与回执可在右下角或“任务”入口查看；完成后直接保存到今日一日反思并切换到该栏。'
 }
 
 async function submitReflectionBody(
@@ -2938,7 +2978,7 @@ async function createReflectionTask(instruction = ''): Promise<void> {
   }
   const materials = reflectionMaterials.value.trim()
   if (materials === '') {
-    reflectionError.value = '请先填写活动实施材料：没有实施材料时不生成，避免编造已发生的课堂'
+    reflectionError.value = '请先写一句今日活动情况或调整设想：没有教师输入时不生成，避免把未观察的内容当作事实'
     return
   }
   const planAtStart = plan.value.id
@@ -3445,9 +3485,108 @@ async function reconstructSplitFlow(
   }
 }
 
+/**
+ * Fill one teacher-initiated generic process adaptation into the live draft.
+ * It is deliberately local-only: the normal save/version guards remain in
+ * charge, and a changed draft or record relationship keeps the candidate for
+ * explicit review instead of overwriting newer input.
+ */
+async function fillGenericAdaptCandidate(task: AiTask): Promise<void> {
+  const origin = genericAdaptAuto.value
+  if (
+    !origin
+    || origin.taskId !== task.id
+    || !plan.value
+    || plan.value.id !== origin.planId
+    || task.task_type !== 'daily_process_adapt'
+    || task.status !== 'succeeded'
+    || !task.candidate_id
+    || genericAdaptHandled.has(task.id)
+  ) return
+  genericAdaptHandled.add(task.id)
+  const planId = origin.planId
+  const editorKeyAtStart = editorKey.value
+  const sessionEpochAtStart = getSessionEpoch()
+  const safeToFill = (): boolean =>
+    editorAlive
+    && !!plan.value
+    && plan.value.id === planId
+    && plan.value.current_content_version === origin.version
+    && editorKey.value === editorKeyAtStart
+    && getSessionEpoch() === sessionEpochAtStart
+    && editEpoch.value === origin.epoch
+    && contentProjection(form.value) === origin.content
+    && !dirty.value
+    && !locked.value
+    && !props.frozen
+    && phase.value === 'ready'
+    && !layoutEditing.value
+    && !candidateOpen.value
+    && !candidateDraftActive.value
+    && !historyRestoreBlocked.value
+  if (!safeToFill()) {
+    if (plan.value?.id === planId) {
+      ElMessage.warning(
+        '生成已完成，但期间有新输入、版本或页面状态变化：未自动覆盖当前草稿，可查看候选后手动采用',
+      )
+    }
+    genericAdaptAuto.value = null
+    return
+  }
+  genericAdaptFillBusy.value = true
+  try {
+    const detail = await apiGet<CandidateDetail>(
+      `/api/daily-plans/${pathSegment(planId)}/ai-candidates/${pathSegment(task.candidate_id)}`,
+    )
+    if (!safeToFill() || !plan.value) return
+    if (
+      detail.task_type !== 'daily_process_adapt'
+      || detail.plan_id !== planId
+      || detail.id !== task.candidate_id
+      || detail.task_id !== task.id
+      || (task.execution?.id !== undefined
+        && task.execution?.id !== null
+        && detail.execution_id !== task.execution.id)
+      || detail.adoption_state !== 'eligible'
+      || (detail.source.content_version !== null
+        && detail.source.content_version !== origin.version)
+      || typeof detail.raw_candidate.process !== 'string'
+      || !detail.raw_candidate.process.trim()
+    ) {
+      ElMessage.warning('生成结果与本次修改或保存版本不一致：未填入草稿，请重新生成')
+      genericAdaptAuto.value = null
+      return
+    }
+    form.value = {
+      ...form.value,
+      group_activity: {
+        ...form.value.group_activity,
+        process: detail.raw_candidate.process,
+      },
+    }
+    editEpoch.value += 1
+    focusLayoutSection('group')
+    genericAdaptAuto.value = null
+    ElMessage.success('修改结果已自动填入集体活动草稿；请核对后保存')
+  } catch (err) {
+    if (!editorAlive) return
+    ElMessage.warning(
+      err instanceof ApiError
+        ? `生成结果读取失败：${err.message}；当前草稿未覆盖`
+        : '生成结果读取失败：当前草稿未覆盖',
+    )
+  } finally {
+    genericAdaptFillBusy.value = false
+  }
+}
+
 /** An adapt task accepted by this page; only the one bound to the live split
  * candidate may populate the split review, and only after receipt validation. */
 async function onAdaptUpdated(task: AiTask): Promise<void> {
+  if (!splitFlow.value) {
+    await fillGenericAdaptCandidate(task)
+    return
+  }
   const flow = splitFlow.value
   if (
     !flow
@@ -3539,6 +3678,35 @@ async function onAdaptUpdated(task: AiTask): Promise<void> {
       status: 'ready',
       process,
       message: '已按拆分原过程自动接续一次适龄调整。',
+    }
+    // 2026-12-01: a successful teacher-initiated split/adapt chain is applied
+    // to the correct draft automatically. The existing adoption path still
+    // writes the confirmed version and keeps the normal source/version guards;
+    // a mid-generation edit leaves the review for an explicit choice.
+    if (!current.historical && !splitAutoAdoptHandled.has(current.splitCandidateId)) {
+      splitAutoAdoptHandled.add(current.splitCandidateId)
+      await nextTick()
+      if (
+        editorAlive
+        && splitFlow.value?.splitCandidateId === current.splitCandidateId
+        && splitFlow.value.status === 'ready'
+        && !splitFlow.value.cancelled
+        && !splitFlow.value.applied
+      ) {
+        await adoptSplitAdaptInline()
+        if (
+          splitFlow.value?.splitCandidateId === current.splitCandidateId
+          && splitFlow.value.status === 'ready'
+          && !splitFlow.value.applied
+          && !splitFlow.value.cancelled
+        ) {
+          splitFlow.value = {
+            ...splitFlow.value,
+            message:
+              '适龄结果已生成，但期间有新的编辑或操作状态变化：未自动覆盖，请核对后手动同意。',
+          }
+        }
+      }
     }
   } catch (err) {
     if (seq !== splitAdaptLoadSeq) return
@@ -4095,9 +4263,13 @@ function canGenerateReflectionFromLayout(): boolean {
 
 function layoutReflectionGenerateTitle(): string {
   if (!plan.value) return '草稿尚未保存：请先保存并创建日计划后再生成反思'
-  if (!reflectionGateReady.value) return `当日活动未填写完整：缺少${reflectionMissingBoard.value}`
-  if (layoutDraft.value.materials.trim() === '') return '请先填写活动实施材料（只写实际发生的活动情况）'
-  return '保存当前草稿后，直接生成一日活动反思；进度显示在页面右下角'
+  if (!reflectionGateReady.value) {
+    return `当天活动尚未填写完整：缺少${reflectionMissingBoard.value}；补齐后只写一句即可`
+  }
+  if (layoutDraft.value.materials.trim() === '') {
+    return '请先写一句今日活动情况或调整设想（不需要抄写完整活动过程）'
+  }
+  return '保存当前草稿后，直接生成并保存到今日一日反思；进度显示在页面右下角'
 }
 
 async function generateReflectionFromLayout(): Promise<void> {
@@ -4107,17 +4279,17 @@ async function generateReflectionFromLayout(): Promise<void> {
     return
   }
   if (!reflectionGateReady.value) {
-    ElMessage.warning(`当日活动未填写完整：缺少${reflectionMissingBoard.value}`)
+    ElMessage.warning(`当天活动尚未填写完整：缺少${reflectionMissingBoard.value}`)
     return
   }
   if (layoutDraft.value.materials.trim() === '') {
     ElMessage.warning(
-      '请先填写活动实施材料（实际发生的活动情况）：没有材料时不生成，避免编造已发生的课堂',
+      '请先写一句今日活动情况或调整设想：没有教师输入时不生成，避免把未观察的内容当作事实',
     )
     return
   }
   // Fill the modal copy back into the live draft first, so the task uses the
-  // materials the teacher just typed (and the current reflection text).
+  // sentence the teacher just typed (and the current reflection text).
   await confirmLayoutEdit()
   if (layoutEditing.value) return
   await createReflectionTask(reflectionLayoutInstruction.value)
@@ -4240,7 +4412,7 @@ function submitModifyEdit(): void {
  * with the requirement typed in this dialog. No second "AI 生成 / 定向修改"
  * chooser is opened; progress stays in the page-level inline card.
  */
-function submitModifyRequest(): void {
+async function submitModifyRequest(): Promise<void> {
   const meta = modifyAiMeta.value
   if (!meta || !plan.value || props.frozen) return
   const instruction = modifyInstruction.value.trim()
@@ -4249,7 +4421,7 @@ function submitModifyRequest(): void {
     focusLayoutSection('reflection')
     reflectionLayoutInstruction.value = instruction
     openLayoutEditor('reflection')
-    ElMessage.warning('请先填写活动实施材料；没有材料时不生成，避免编造已发生的课堂')
+    ElMessage.warning('请先写一句今日活动情况或调整设想；没有教师输入时不生成，避免把未观察的内容当作事实')
     return
   }
   if (meta.kind === 'adapt') {
@@ -4297,7 +4469,21 @@ function submitModifyRequest(): void {
     return
   }
   focusLayoutSection('group')
-  void aiTaskPanelRef.value?.trigger?.('daily_process_adapt', { instruction })
+  const task = await aiTaskPanelRef.value?.trigger?.('daily_process_adapt', { instruction })
+  if (!task || !editorAlive || !plan.value) return
+  if (
+    task.plan_id !== plan.value.id
+    || task.task_type !== 'daily_process_adapt'
+  ) return
+  genericAdaptAuto.value = {
+    taskId: task.id,
+    planId: plan.value.id,
+    version: plan.value.current_content_version,
+    epoch: editEpoch.value,
+    content: contentProjection(form.value),
+    instruction,
+  }
+  if (task.status === 'succeeded') void onAdaptUpdated(task)
 }
 
 // -- 任务: the auxiliary entry for AI tasks + version history -----------------
@@ -5585,12 +5771,12 @@ onBeforeUnmount(() => {
             <p v-else class="read-value">（未填写反思）</p>
             <div class="reflection-ai" data-d1="reflection-ai">
               <div class="read-field">
-                <span class="read-label">活动实施材料（实际发生的活动情况）</span>
+                <span class="read-label">今日活动情况或调整设想（教师输入）</span>
                 <pre v-if="reflectionMaterials.trim()" class="read-pre" data-d1="read-reflection-materials">{{ reflectionMaterials }}</pre>
-                <p v-else class="muted">（未填写实施材料；没有材料时不会发起生成）</p>
+                <p v-else class="muted">（尚未记录今日情况；只写一句实际发生或下一步想做的即可发起）</p>
               </div>
               <p class="muted reflection-hint">
-                已保存的日计划只作为原定安排；没有填写实施材料时不会发起生成，也不会编造已经发生的课堂。生成与定向修改入口在主操作「修改指定内容」。
+                已保存的日计划只作为原定安排；反思只依据教师写下的情况或设想，不把未观察的原话、儿童表现或原计划当作事实。生成成功后直接保存到本日一日反思并切换到该栏。
               </p>
               <div class="row">
                 <template v-if="reflectionPending">
@@ -6124,14 +6310,14 @@ onBeforeUnmount(() => {
             />
           </div>
           <div class="field">
-            <label>活动实施材料（必填：只写实际发生的活动情况）</label>
+            <label>今日活动情况或调整设想（一句话即可，只写实际发生或下一步想做的）</label>
             <el-input
               v-model="layoutDraft.materials"
               type="textarea"
-              :rows="5"
+              :rows="4"
               maxlength="5000"
               show-word-limit
-              placeholder="例如：幼儿分成四组，用纸杯搭桥；两组成功，一组反复倒塌后改用宽底座；教师提示后大部分幼儿能说出“底座要稳”。"
+              placeholder="例如：今天集体活动时间偏紧，搭建游戏只进行了一轮；下次想先分组再交换。"
               :disabled="editDisabled"
               data-d1="reflection-materials"
             />

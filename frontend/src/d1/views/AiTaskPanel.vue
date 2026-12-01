@@ -944,25 +944,25 @@ interface TriggerOptions {
 async function trigger(
   taskType: TaskType,
   options: TriggerOptions = {},
-): Promise<void> {
+): Promise<AiTask | null> {
   // The teacher clicked a visible generation entry: expose its section/state
   // before any await so a slow save, blocked reason or async error stays in
   // context. This is a UI notification only; guards and callbacks are unchanged.
   otherSection.value = options.targetSection ?? null
   otherInstruction.value = options.instruction ?? ''
   emit('action-start', taskType)
-  if (creating.value[taskType]) return
+  if (creating.value[taskType]) return null
   if (pendingCreates.value[taskType]) {
     createError.value = {
       ...createError.value,
       [taskType]: '存在未决提交：请先查询提交结果，或重试原提交（同一请求 ID 与请求体）',
     }
-    return
+    return null
   }
   const blocked = blockedReason(taskType, options.targetSection ?? null)
   if (blocked) {
     createError.value = { ...createError.value, [taskType]: blocked }
-    return
+    return null
   }
   const planAtStart = props.planId
   const createSeq = ++operationSeq
@@ -970,24 +970,24 @@ async function trigger(
   createError.value = { ...createError.value, [taskType]: '' }
   try {
     const outcome = await props.saveCurrent()
-    if (createSeq !== operationSeq) return
+    if (createSeq !== operationSeq) return null
     if (props.frozen) {
       createError.value = { ...createError.value, [taskType]: '窗口正在关闭：未发起 AI 任务' }
-      return
+      return null
     }
-    if (props.planId !== planAtStart) return
+    if (props.planId !== planAtStart) return null
     if (outcome !== 'saved' && outcome !== 'unchanged') {
       createError.value = {
         ...createError.value,
         [taskType]: '正文未保存成功：未发起 AI 任务，请先处理保存结果',
       }
-      return
+      return null
     }
     await nextTick()
-    if (createSeq !== operationSeq) return
+    if (createSeq !== operationSeq) return null
     if (props.frozen || props.planId !== planAtStart) {
       createError.value = { ...createError.value, [taskType]: '窗口正在关闭：未发起 AI 任务' }
-      return
+      return null
     }
     if (formStillDirty()) {
       createError.value = {
@@ -995,7 +995,7 @@ async function trigger(
         [taskType]:
           '保存完成时仍有新的未保存输入：本次未发起 AI 任务，当前输入已保留；请先保存后再生成',
       }
-      return
+      return null
     }
     const rid = requestId()
     const body: Record<string, unknown> = {
@@ -1010,7 +1010,7 @@ async function trigger(
     if (options.instruction?.trim()) {
       body.revision_instruction = options.instruction.trim()
     }
-    await submitCreate(taskType, rid, body)
+    return await submitCreate(taskType, rid, body)
   } finally {
     creating.value = { ...creating.value, [taskType]: false }
   }
@@ -1019,8 +1019,8 @@ async function trigger(
 async function triggerOtherSection(
   section: OtherSection,
   instruction = '',
-): Promise<void> {
-  await trigger('daily_other_activities', {
+): Promise<AiTask | null> {
+  return await trigger('daily_other_activities', {
     targetSection: section,
     instruction,
   })

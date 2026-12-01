@@ -776,7 +776,19 @@ async function reflectionFillSetup({ detailGate, unknown = false, failedReads = 
       if (unknown) throw new ApiError(0, 'unknown', 'NETWORK')
       return clone(accepted)
     },
-    patch: async () => { throw new Error('direct fill must not save') },
+    patch: async (requestPath, body) => {
+      if (requestPath !== '/api/daily-plans/p1') {
+        throw new Error(`unexpected PATCH ${requestPath}`)
+      }
+      saved.current_content_version = body.expected_content_version + 1
+      saved.content = {
+        ...saved.content,
+        version: saved.current_content_version,
+        adopted_content: clone(body.adopted_content ?? {}),
+        raw_lesson_plan: body.raw_lesson_plan ?? '',
+      }
+      return clone(saved)
+    },
   })
   api.client.getSessionEpoch = () => sessionEpoch
   const editor = createEditor({ initialMode: 'open', planId: 'p1', api })
@@ -797,8 +809,13 @@ async function reflectionFillSetup({ detailGate, unknown = false, failedReads = 
   assert.equal(state.form.value.reflection, detail.raw_candidate.reflection)
   assert.equal(state.form.value.group_activity.theme, '保留主题')
   assert.equal(state.form.value.group_activity.process, '保留过程')
-  assert.equal(state.plan.value.content.adopted_content.reflection, '原有反思')
-  assert.equal(state.dirty.value, true)
+  assert.equal(
+    state.plan.value.content.adopted_content.reflection,
+    detail.raw_candidate.reflection,
+    'the generated reflection is persisted to the day plan',
+  )
+  assert.equal(state.dirty.value, false)
+  assert.equal(state.plan.value.current_content_version, 2)
   assert.equal(state.candidateOpen.value, false)
   assert.equal(state.reflectionGenerated.value.state, 'applied')
   state.form.value.reflection = '老师继续修改'
@@ -807,8 +824,8 @@ async function reflectionFillSetup({ detailGate, unknown = false, failedReads = 
   assert.equal(state.form.value.reflection, '老师继续修改')
   assert.equal(api.calls.filter((call) => call.path.includes('/ai-candidates/')).length, 1)
   assert.equal(api.calls.filter((call) => call.method === 'POST').length, 1)
-  assert.equal(patches(api.calls).length, 0)
-  ok('reflection enters shared progress immediately and fills only its draft field once, without candidate review or save')
+  assert.equal(patches(api.calls).length, 1)
+  ok('reflection enters shared progress immediately, fills and saves its draft field once, without candidate review')
 }
 
 {
@@ -900,8 +917,8 @@ async function reflectionFillSetup({ detailGate, unknown = false, failedReads = 
   await x.state.fillPendingReflection()
   assert.equal(x.state.form.value.reflection, x.detail.raw_candidate.reflection)
   assert.equal(x.api.calls.filter((call) => call.method === 'POST').length, 1)
-  assert.equal(patches(x.api.calls).length, 0)
-  ok('unknown create keeps the original ticket and text, then permits explicit direct fill after read-only receipt recovery')
+  assert.equal(patches(x.api.calls).length, 1, 'explicit recovery persists the generated reflection')
+  ok('unknown create keeps the original ticket and text, then permits explicit fill and save after read-only receipt recovery')
 }
 
 {

@@ -826,6 +826,52 @@ def test_validate_stored_input_rejects_payload_forgery_and_shape_changes():
         _assert_input_rejected(task, wrong_task, projected.dependencies, content, plan_identity=plan, marker=marker)
 
 
+def _sparse_snapshot() -> dict:
+    snapshot = make_snapshot()
+    day = snapshot["days"][0]
+    day["morning_groups"][0]["guidance_points"] = None
+    day["morning_groups"][1]["focus_guidance"] = None
+    day["post_group_groups"][0]["support_strategy"] = None
+    return snapshot
+
+@pytest.mark.parametrize("task", [
+    "weekly_habit_culture", "weekly_home_cooperation",
+    "weekly_key_week_focus", "weekly_games_select",
+    "weekly_environment_setup", "weekly_materials_generate",
+])
+def test_sparse_source_optional_texts_roundtrip_for_every_weekly_task(task):
+    snapshot = _sparse_snapshot()
+    _, content = selected_content(snapshot)
+    projected = inputs.project_weekly_input(task, make_raw(snapshot, content), content)
+    plan = projected.server_manifest["plan"]
+    validated = inputs.validate_stored_weekly_input(
+        task, projected.payload, projected.dependencies, content, plan_identity=plan,
+    )
+    assert validated.payload == projected.payload
+    assert validated.dependency_hash == projected.dependency_hash
+
+
+def test_sparse_source_still_rejects_forged_optional_text():
+    marker = "SYNTH_SPARSE_FORGERY_5d1"
+    snapshot = _sparse_snapshot()
+    content = w.new_content(snapshot)
+    projected = inputs.project_weekly_input("weekly_habit_culture", make_raw(snapshot, content), content)
+    plan = projected.server_manifest["plan"]
+    forged = copy.deepcopy(projected.payload)
+    forged["days"][0]["morning_groups"][0]["guidance_points"] = marker
+    _assert_input_rejected(
+        "weekly_habit_culture", forged, projected.dependencies, content,
+        plan_identity=plan, marker=marker,
+    )
+    trailing = copy.deepcopy(projected.payload)
+    trailing["days"][0]["post_support"][0]["support_strategy"] = "额外支持"
+    _assert_input_rejected(
+        "weekly_habit_culture", trailing, projected.dependencies, content,
+        plan_identity=plan,
+    )
+
+
+
 def test_validate_stored_input_rejects_habit_inner_extra_and_text_change():
     marker = "SYNTH_STORED_HABIT_MARKER_8c2"
     snapshot = make_snapshot()
@@ -1434,3 +1480,25 @@ def test_minimal_candidate_value_hides_local_source_identity():
     }
     material_minimal = inputs.minimal_candidate_value("materials", materials)
     assert material_minimal == {"items": [{"text": "材料", "origin": "extracted"}]}
+
+def test_sparse_source_tolerates_only_null_and_empty_text():
+    snapshot = _sparse_snapshot()
+    content = w.new_content(snapshot)
+    raw = make_raw(snapshot, content)
+    projected = inputs.project_weekly_input("weekly_habit_culture", raw, content)
+    plan = projected.server_manifest["plan"]
+    empty = copy.deepcopy(projected.payload)
+    empty["days"][0]["morning_groups"][0]["guidance_points"] = ""
+    validated = inputs.validate_stored_weekly_input(
+        "weekly_habit_culture", empty, projected.dependencies,
+        content, plan_identity=plan,
+    )
+    assert validated.payload == empty
+    for forged in (0, False, 1.0, "x"):
+        tampered = copy.deepcopy(projected.payload)
+        tampered["days"][0]["morning_groups"][0]["guidance_points"] = forged
+        with pytest.raises(contracts.WeeklyAIContractError):
+            inputs.validate_stored_weekly_input(
+                "weekly_habit_culture", tampered, projected.dependencies,
+                content, plan_identity=plan,
+            )

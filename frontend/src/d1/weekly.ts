@@ -362,6 +362,19 @@ export interface WeeklyDetail {
   source_candidates: WeeklySourceCandidate[]
   source_context_hash: string
   facts: WeeklyFacts
+  /** Unlabelled titles for teaching days, with a cached or pending domain. */
+  activity_domains?: WeeklyActivityDomain[]
+}
+
+export interface WeeklyActivityDomain {
+  date: ISODate
+  daily_plan_id: string
+  content_id: string
+  content_version: number
+  content_hash: string
+  title: string
+  domain: string | null
+  status: 'cached' | 'pending'
 }
 
 export interface WeeklyFacts {
@@ -536,6 +549,29 @@ export function weeklySourceStateLabel(value: WeeklySourceState | string): strin
 }
 export function weeklyContextKindLabel(value: WeeklyFocusArea['context_kind'] | string): string {
   return value === 'area' ? '区域' : value === 'outdoor' ? '户外' : '专用室'
+}
+
+const WEEKLY_DOMAINS = ['健康', '语言', '社会', '科学', '艺术'] as const
+
+/** The domain already written in a title ("语言：牵牛花"), if any. */
+export function weeklyTitleDomain(title: string | null | undefined): string | null {
+  const text = (title ?? '').trim()
+  for (const separator of ['：', ':']) {
+    const index = text.indexOf(separator)
+    if (index <= 0) continue
+    const head = text.slice(0, index).trim()
+    const rest = text.slice(index + 1).trim()
+    if ((WEEKLY_DOMAINS as readonly string[]).includes(head) && rest) return head
+  }
+  return null
+}
+
+/** "语言：牵牛花" from a title plus the judged/known domain; never double-prefixes. */
+export function weeklyTitleWithDomain(title: string | null | undefined, domain: string | null | undefined): string {
+  const text = (title ?? '').trim()
+  if (!text || !domain) return text
+  if (weeklyTitleDomain(text)) return text
+  return `${domain}：${text}`
 }
 
 export function weeklyFrozenSourceDates(content: WeeklyDraftContent): WeeklySourceDateMap {
@@ -794,6 +830,16 @@ export interface WeeklyApi {
   listConfirmations(planId: string): Promise<{ items: WeeklyConfirmationSummary[] }>
   getConfirmation(planId: string, confirmationId: string): Promise<WeeklyConfirmationHistory>
   getBusinessOperation(requestId: string): Promise<WeeklyWriteResult>
+  activityDomain(planId: string, input: {
+    date: ISODate
+    request_id: string
+  }): Promise<WeeklyActivityDomainResult>
+}
+
+export interface WeeklyActivityDomainResult {
+  status: 'cached' | 'pending' | 'created'
+  domain: string | null
+  task_id: string | null
 }
 
 export interface WeeklyExportApi {
@@ -878,6 +924,8 @@ export function createWeeklyApi(): WeeklyApi {
       ),
     getBusinessOperation: (requestId) =>
       apiGet(`/api/weekly-plans/operations/${pathSegment(requestId)}`),
+    activityDomain: (planId, input) =>
+      apiPost(`/api/weekly-plans/${pathSegment(planId)}/activity-domain`, input),
   }
 }
 

@@ -403,14 +403,9 @@ onMounted(async () => { await loadTerms(); await load(true) })
       </div>
     </header>
 
-    <div class="action-bar">
-      <el-button type="primary" :disabled="disabled" data-d1="weekly-create" @click="openCreate">
-        新建周计划
-      </el-button>
-      <span class="muted">新建前会先预览班级表头、日期和来源候选，确认后再创建。</span>
-    </div>
-
-    <div class="filters">
+    <div class="weekly-plans-body">
+      <div class="weekly-plans-main">
+        <div class="filters">
       <label>
         <span>学期</span>
         <el-select v-model="termId" clearable placeholder="全部学期" data-d1="weekly-term-filter" @change="onTermChange">
@@ -423,10 +418,10 @@ onMounted(async () => { await loadTerms(); await load(true) })
           <el-option label="全部周次" value="" />
           <el-option v-for="week in weekOptions" :key="week" :label="`第 ${week} 周`" :value="week" />
         </el-select>
-      </label>
-    </div>
+          </label>
+        </div>
 
-    <el-alert v-if="loadError" :title="loadError" type="error" :closable="false" />
+        <el-alert v-if="loadError" :title="loadError" type="error" :closable="false" />
 
     <div v-loading="loading" class="list">
       <article
@@ -467,10 +462,26 @@ onMounted(async () => { await loadTerms(); await load(true) })
       </article>
       <el-empty v-if="!loading && !items.length" description="没有周计划" />
     </div>
-    <div v-if="cursor" class="load-more">
-      <el-button :disabled="loading" @click="load(false)">加载更多</el-button>
-    </div>
+        <div v-if="cursor" class="load-more">
+          <el-button :disabled="loading" @click="load(false)">加载更多</el-button>
+        </div>
+      </div>
 
+      <aside class="weekly-plans-rail" data-d1="weekly-plans-actions" aria-label="周计划页级操作">
+        <div class="rail-card">
+          <h3>新建周计划</h3>
+          <p class="muted">先预览班级表头、日期和来源候选，确认后再创建。</p>
+          <el-button type="primary" :disabled="disabled" data-d1="weekly-create" @click="openCreate">
+            新建周计划
+          </el-button>
+        </div>
+        <div class="rail-card">
+          <h3>查看</h3>
+          <p class="muted">按学期和周次筛选后，从左侧列表打开已有周计划。</p>
+          <el-button :disabled="disabled || loading" data-d1="weekly-refresh" @click="load(true)">刷新列表</el-button>
+        </div>
+      </aside>
+    </div>
 
     <el-dialog v-model="createOpen" title="新建/打开周计划" width="760px" @close="onCreateDialogClose">
       <el-form label-width="90px">
@@ -549,6 +560,36 @@ onMounted(async () => { await loadTerms(); await load(true) })
 }
 .filters label { display: flex; align-items: center; gap: 0.5rem; font-size: 0.85rem; color: var(--kgm-muted); }
 .filters :deep(.el-select) { min-width: 12rem; }
+/*
+ * Page-level actions live in their own right rail, never in the flow that
+ * holds the week cards: the previous in-flow "新建周计划" bar overlapped the
+ * first card body at 1230x850.
+ */
+.weekly-plans-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 240px;
+  gap: 20px;
+  align-items: start;
+}
+.weekly-plans-main { min-width: 0; }
+.weekly-plans-rail {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  position: sticky;
+  top: 0.5rem;
+}
+.rail-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.8rem 0.9rem;
+  border: 1px solid var(--kgm-border);
+  border-radius: 12px;
+  background: var(--kgm-surface);
+}
+.rail-card h3 { margin: 0; font-size: 0.95rem; }
+.rail-card .muted { margin: 0; font-size: 0.8rem; }
 .list {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -580,6 +621,10 @@ onMounted(async () => { await loadTerms(); await load(true) })
 }
 .load-more { margin-top: 1rem; }
 .muted { color: var(--kgm-muted); }
+@media (max-width: 1100px) {
+  .weekly-plans-body { grid-template-columns: minmax(0, 1fr); }
+  .weekly-plans-rail { position: static; }
+}
 @media (max-width: 900px) {
   .list { grid-template-columns: minmax(0, 1fr); }
   .weekly-plans { padding: 1rem; }

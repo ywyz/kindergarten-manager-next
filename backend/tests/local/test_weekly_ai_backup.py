@@ -27,6 +27,15 @@ DEFAULT_HEAD_TARGET_REVISIONS = {
     "game_observation_rewrite": 3,
 }
 DEFAULT_HEAD_BUMP_TASKS = set(DEFAULT_HEAD_TARGET_REVISIONS)
+# The six original weekly generation tasks plus the later activity-domain
+# judgement task.  Keep this explicit so a new/removed task cannot silently
+# change what an old archive is expected to register.
+WEEKLY_TASK_TYPES = {
+    "weekly_games_select", "weekly_key_week_focus",
+    "weekly_environment_setup", "weekly_habit_culture",
+    "weekly_home_cooperation", "weekly_materials_generate",
+    "weekly_activity_domain",
+}
 HEAD_KEY_COLUMNS = ("profile_id", "task_type")
 # Original 0007 archive/fidelity and plaintext/password restore tests use
 # create_old_0007_fixture() with its default frozen rows.  Current-build weekly
@@ -284,11 +293,19 @@ def test_0007_original_archive_accepts_known_historical_other_activities(
             assert connection.execute(
                 "SELECT COUNT(*) FROM local_prompt_bundles "
                 "WHERE task_type LIKE 'weekly_%'"
-            ).fetchone()[0] == 6
-            assert connection.execute(
-                "SELECT COUNT(*) FROM local_personal_prompt_heads "
-                "WHERE task_type LIKE 'weekly_%'"
-            ).fetchone()[0] >= 6
+            ).fetchone()[0] == len(WEEKLY_TASK_TYPES)
+            assert {
+                row[0] for row in connection.execute(
+                    "SELECT task_type FROM local_prompt_bundles "
+                    "WHERE task_type LIKE 'weekly_%'"
+                )
+            } == WEEKLY_TASK_TYPES
+            assert {
+                row[0] for row in connection.execute(
+                    "SELECT task_type FROM local_personal_prompt_heads "
+                    "WHERE task_type LIKE 'weekly_%'"
+                )
+            } >= WEEKLY_TASK_TYPES
         finally:
             connection.close()
     finally:
@@ -337,11 +354,7 @@ def test_0007_aligned_runtime_sync_registers_weekly_prompts_and_default_heads(tm
         before["tables"]["local_personal_prompt_heads"]["rows"]
     )
 
-    weekly_types = {
-        "weekly_games_select", "weekly_key_week_focus",
-        "weekly_environment_setup", "weekly_habit_culture",
-        "weekly_home_cooperation", "weekly_materials_generate",
-    }
+    weekly_types = set(WEEKLY_TASK_TYPES)
     con = sqlite3.connect(str(runtime_data / "kindergarten.db"))
     try:
         bundles = {

@@ -34,6 +34,7 @@ from app.local.errors import (
     LocalWeeklyVersionConflict,
 )
 from app.local.models import (
+    LocalDailyPlanContent,
     LocalSettings,
     LocalTerm,
     LocalWeeklyPlan,
@@ -271,6 +272,50 @@ def _candidates(snapshot: dict) -> list[dict]:
     return _content_call(_content_module().build_source_candidates, snapshot)
 
 
+def _activity_domains(
+    session: Session, plan: LocalWeeklyPlan, snapshot: dict
+) -> list[dict]:
+    """Per teaching day, the title shown in the week and its domain state.
+
+    A title that already carries a domain needs nothing; an unlabelled one is
+    reported with its cached domain (if judged before) or as ``pending``, which
+    is what the normal import flow turns into one model judgement.
+    """
+    from app.local import weekly_activity_domain_service as domain_services
+    from app.local import weekly_activity_domain_contracts as domain_contracts
+
+    rows: list[dict] = []
+    for day in snapshot["days"]:
+        source = day["source"]
+        if day["day_state"] != "teaching" or source is None:
+            continue
+        title = source.get("group_activity_theme")
+        domain = domain_contracts.explicit_domain(title)
+        if domain is not None or not (title or "").strip():
+            continue
+        cached = domain_services.cached_domain(
+            session,
+            profile_id=plan.profile_id,
+            daily_plan_id=source["daily_plan_id"],
+            content_id=source["content_id"],
+            content_version=source["content_version"],
+            title=domain_contracts.domain_cache_title(title),
+        )
+        rows.append(
+            {
+                "date": day["date"],
+                "daily_plan_id": source["daily_plan_id"],
+                "content_id": source["content_id"],
+                "content_version": source["content_version"],
+                "content_hash": source["content_hash"],
+                "title": title,
+                "domain": cached,
+                "status": "cached" if cached else "pending",
+            }
+        )
+    return rows
+
+
 def _followed_content(content: LocalWeeklyPlanContent, snapshot: dict) -> dict:
     """Read-only daily-follow projection for the current saved week.
 
@@ -327,6 +372,66 @@ def _followed_content(content: LocalWeeklyPlanContent, snapshot: dict) -> dict:
     _content_call(module.validate_content, followed)
     return followed
 
+
+def _domain_projection(
+    session: Session, plan: LocalWeeklyPlan, followed: dict
+) -> dict[str, str]:
+    """Per-date display domain for an unlabelled collective-activity title.
+
+    The judged domain is a projection of the daily source, not a teacher
+    override and not stored content: the same value is applied to the ordinary
+    read, the confirmation snapshot and the Word export, while the source
+    identity and its hashes stay untouched. A changed source has its own key.
+    """
+    from app.local import weekly_activity_domain_contracts as domain_contracts
+    from app.local import weekly_activity_domain_service as domain_service
+
+    projection: dict[str, str] = {}
+    for row in followed.get("deterministic") or []:
+        if row.get("day_state") != "teaching":
+            continue
+        source = row.get("source")
+        if not isinstance(source, dict):
+            continue
+        title = source.get("group_activity_theme")
+        if domain_contracts.explicit_domain(title) is not None:
+            continue
+        if not (title or "").strip():
+            continue
+        domain = domain_service.cached_domain(
+            session,
+            profile_id=plan.profile_id,
+            daily_plan_id=source["daily_plan_id"],
+            content_id=source["content_id"],
+            content_version=source["content_version"],
+            title=domain_contracts.domain_cache_title(title),
+        )
+        if domain:
+            projection[row["date"]] = domain
+    return projection
+
+
+def _apply_domain_projection(followed: dict, projection: dict[str, str]) -> dict:
+    """Apply the display-domain projection to followed content in place.
+
+    This is the single place the domain becomes visible: only a teaching day
+    that follows its daily source and has no teacher override gets the prefix.
+    """
+    if not projection:
+        return followed
+    for row in followed.get("deterministic") or []:
+        domain = projection.get(row.get("date", ""))
+        if not domain or row.get("day_state") != "teaching":
+            continue
+        override = row.get("override") or {}
+        if override.get("group_activity_theme") is not None:
+            continue
+        effective = row.get("effective") or {}
+        text = (effective.get("group_activity_theme") or "").strip()
+        if not text:
+            continue
+        effective["group_activity_theme"] = f"{domain}：{text}"
+    return followed
 
 def _new_content(snapshot: dict, *, theme: str = "") -> dict:
     return _content_call(_content_module().new_content, snapshot, theme=theme)
@@ -994,7 +1099,11 @@ def get_detail(session: Session, *, profile_id: str, plan_id: str) -> dict:
         plan = _plan_or_404(session, profile_id, plan_id)
         content = _current_content(session, plan)
         snapshot = _live_snapshot(session, plan)
-        followed = _followed_content(content, snapshot)
+        unprojected = _followed_content(content, snapshot)
+        followed = _apply_domain_projection(
+            copy.deepcopy(unprojected),
+            _domain_projection(session, plan, unprojected),
+        )
         confirmation = None
         if plan.current_confirmed_id:
             row = session.get(
@@ -1015,7 +1124,8 @@ def get_detail(session: Session, *, profile_id: str, plan_id: str) -> dict:
             "confirmed": confirmation,
             "source_candidates": _candidates(snapshot),
             "source_context_hash": snapshot["source_context_hash"],
-            "facts": _facts(session, plan, followed, snapshot),
+            "facts": _facts(session, plan, unprojected, snapshot),
+            "activity_domains": _activity_domains(session, plan, snapshot),
         }
 
 
@@ -1403,6 +1513,7 @@ def confirmation_preview(
                 followed=followed,
                 draft_id=projected_id,
                 draft_version=projected_version,
+                domains=_domain_projection(session, plan, followed),
             )
             target_hash = confirmation_schema.snapshot_hash(target)
             facts_hash = _hash(facts)
@@ -1438,6 +1549,7 @@ def _confirmation_snapshot(
     followed: dict | None = None,
     draft_id: str | None = None,
     draft_version: int | None = None,
+    domains: dict[str, str] | None = None,
 ) -> dict:
     body = content.content_json if followed is None else followed
     content_hash = (
@@ -1445,7 +1557,7 @@ def _confirmation_snapshot(
         if followed is None
         else _content_call(_content_module().content_hash, body)
     )
-    return confirmation_schema.build_confirmation_snapshot(
+    snapshot = confirmation_schema.build_confirmation_snapshot(
         weekly_plan_id=plan.id,
         profile_id=plan.profile_id,
         class_id=plan.class_id,
@@ -1465,6 +1577,18 @@ def _confirmation_snapshot(
         facts=facts,
         term_name=term_name,
     )
+    if domains:
+        # Freeze the judged display domain into the immutable snapshot at
+        # confirmation time: the historical Word must not follow a later cache
+        # change, and the stored draft still keeps no override.
+        columns = [dict(column) for column in snapshot["columns"]]
+        for column in columns:
+            domain = domains.get(column.get("date", ""))
+            if domain and column.get("day_state") == "teaching":
+                column["group_activity_domain"] = domain
+        snapshot["columns"] = columns
+        snapshot = confirmation_schema.validate_confirmation_snapshot(snapshot)
+    return snapshot
 
 
 def confirm(
@@ -1549,6 +1673,7 @@ def confirm(
             facts = _facts(session, plan, followed, live)
             facts_hash = _hash(facts)
             source_context_hash = live["source_context_hash"]
+
             payload = tokens.verify_token(
                 runtime,
                 context_token,
@@ -1581,6 +1706,7 @@ def confirm(
                     followed=followed,
                     draft_id=token_draft_id,
                     draft_version=token_draft_version,
+                    domains=_domain_projection(session, plan, followed),
                 )
                 snapshot_hash = confirmation_schema.snapshot_hash(
                     snapshot_json
@@ -1605,7 +1731,11 @@ def confirm(
                     row_id=token_draft_id,
                 )
                 materialized = _confirmation_snapshot(
-                    plan, content, facts, term_name=term_name
+                    plan,
+                    content,
+                    facts,
+                    term_name=term_name,
+                    domains=_domain_projection(session, plan, followed),
                 )
                 if (
                     confirmation_schema.snapshot_hash(materialized)
@@ -1622,7 +1752,13 @@ def confirm(
                 ):
                     raise LocalWeeklyPreviewStale()
                 snapshot_json = _confirmation_snapshot(
-                    plan, content, facts, term_name=term_name
+                    plan,
+                    content,
+                    facts,
+                    term_name=term_name,
+                    domains=_domain_projection(
+                        session, plan, _followed_content(content, live)
+                    ),
                 )
                 snapshot_hash = confirmation_schema.snapshot_hash(
                     snapshot_json
@@ -1783,6 +1919,72 @@ def get_operation(
         if row is None:
             raise LocalWeeklyOperationNotFound()
         return dict(row.result_json)
+
+
+def resolve_activity_domain(
+    session: Session,
+    *,
+    runtime: Any,
+    profile_id: str,
+    plan_id: str,
+    date_text: object,
+    request_id: object,
+) -> dict:
+    plan = _plan_or_404(session, profile_id, plan_id)
+    if not isinstance(date_text, str) or not date_text:
+        raise LocalValidationError("date 不合法")
+    with read_scope(session):
+        snapshot = _live_snapshot(session, plan)
+        day = next(
+            (item for item in snapshot["days"] if item["date"] == date_text),
+            None,
+        )
+        if day is None or day["source"] is None:
+            raise LocalValidationError("该日期没有本人日计划来源")
+        source = day["source"]
+        title = source.get("group_activity_theme")
+        from app.local import weekly_activity_domain_contracts as domain_contracts
+        from app.local import weekly_activity_domain_service as domain_service
+
+        if domain_contracts.explicit_domain(title) is not None:
+            raise LocalValidationError("该题名已有领域，无需判断")
+        if not (title or "").strip():
+            raise LocalValidationError("该集体活动没有题名")
+        grade = snapshot["header"]["grade"]
+        content = session.get(
+            LocalDailyPlanContent, source["content_id"], populate_existing=True
+        )
+        if content is None or content.daily_plan_id != source["daily_plan_id"]:
+            raise LocalStorageError("日计划内容指针不一致")
+        try:
+            context_values = domain_service.daily_title_and_context(content)
+        except Exception:
+            raise LocalStorageError("日计划内容持久数据损坏") from None
+        objectives = context_values["objectives"]
+        process = context_values["process"]
+
+    import uuid
+
+    rid = (
+        request_id
+        if isinstance(request_id, str) and request_id
+        else str(uuid.uuid4())
+    )
+    return domain_service.request_domain(
+        session,
+        runtime=runtime,
+        profile_id=profile_id,
+        daily_plan_id=source["daily_plan_id"],
+        content_id=source["content_id"],
+        content_version=source["content_version"],
+        title=domain_contracts.domain_cache_title(title),
+        objectives=objectives,
+        process=process,
+        grade=grade,
+        request_id=rid,
+    )
+
+
 
 
 def get_business_operation(

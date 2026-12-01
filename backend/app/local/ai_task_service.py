@@ -84,6 +84,7 @@ from app.local.models import (
     LocalWeeklyPlanContent,
 )
 from app.local import config_ai_contracts
+from app.local import weekly_activity_domain_contracts
 from app.local.prompt_bundles import (
     PACKAGE_CONTRACT_VERSION,
     TASK_TYPES,
@@ -135,6 +136,7 @@ def _supports_task_contract(task_type: object, contract_version: object) -> bool
         or task_type in OBSERVATION_TASK_TYPES
         or task_type in LISTENING_TASK_TYPES
         or task_type in config_ai_contracts.TASK_TYPES
+        or task_type in weekly_activity_domain_contracts.TASK_TYPES
     ):
         return (
             type(contract_version) is int
@@ -1843,6 +1845,14 @@ def _revalidate_source(session: Session, task: LocalAITask) -> bool:
         plan, content = _load_plan_and_content(session, task.daily_plan_id)
     except (LocalStorageError, LocalAiNotFound):
         return False
+    if task.task_type == weekly_activity_domain_contracts.TASK_TYPE:
+        # The judgement is bound to one exact title/context of the daily
+        # content; the generic daily dependency view has no such task type.
+        from app.local import weekly_activity_domain_service as domain_services
+
+        return domain_services.source_still_matches(
+            content, inp
+        )
     return ai_inputs.dependency_matches(
         session, plan=plan, content=content, input_row=inp
     )
@@ -2338,7 +2348,8 @@ def _render_system_text(
             "若输入同时含 current_reflection，它是教师当前已保存的反思原稿，只用于本次定向修改；不得把原稿当作新增实施事实，也不得在普通生成路径复制它。",
             "计划中的活动步骤不能改写成已经实施的事实；材料没有提到的幼儿反应、对话、结果、困难或时间不得补写。",
             "只输出一段可直接编辑的反思正文，以自然段落书写，围绕今日亮点、存在问题、调整策略，篇幅约100～200字；不输出标题、列表编号、审核说明或候选元数据。",
-            "材料不足以支持具体判断时，只写材料能够支持的内容，并明确还需教师补充观察；不要用计划内容替代实施事实，也不要声称已经发生的课堂。",
+            "篇幅按输入材料多少决定：材料完整（有多条实施情况）时约 100～200 字；教师只写一句话（例如只写了想尝试的做法或一句活动情况）时，直接据此写简短、能落地的下一步，约 50～150 字，以将来语气写“下次可以……”“接下来尝试……”，紧扣教师这一句，不虚构幼儿的发言表现。",
+            "不得输出“材料不足”“还需要教师补充观察”“信息不足”“无法判断”等说明，也不得要求教师补充材料或另写长篇评语；只写材料能够支持的内容并给出可执行的下一步，不要用计划内容替代实施事实，也不要声称已经发生的课堂。",
             "保留材料中的教师原意、活动名称、人数、材料名称和关键细节；不引入未提供的姓名、班级或家庭信息。",
         ],
         "class_game_config_extract": [
@@ -2367,6 +2378,7 @@ def _render_system_text(
         "weekly_habit_culture": [
             "只依据输入中的 theme、日期和 daily_sources 写生活习惯培养建议，不把计划内容说成已经发生的课堂事实。",
             _weekly_column_rule("weekly_habit_culture"),
+            "每条必须是可仿写的做法，以“分类：做法”的短句写清教师和幼儿怎么做，例如“卫生：户外活动后按步骤洗手”“进餐：按需盛饭，吃完再添”。分类可使用卫生、进餐、午睡、整理等常见生活习惯；分类和做法都从本周主题与日来源取依据，不套用与本周活动无关的固定例子。",
             "旧个人指导中与上述固定条数冲突的写法不适用于本栏目，以本固定条数为准。",
         ],
         "weekly_home_cooperation": [
@@ -3359,6 +3371,14 @@ def finalize_success(session: Session, claim: Claim, result: dict[str, Any], now
                     text, task_type=claim.task_type
                 )
                 _assert_weekly_column_count(claim.task_type, validated)
+        elif claim.task_type == "weekly_activity_domain":
+            from app.local import weekly_activity_domain_contracts as domain_contracts
+
+            parsed = ai_transport.parse_strict_json_object(text)
+            try:
+                validated = domain_contracts.validate_candidate(parsed)
+            except Exception as exc:  # noqa: BLE001 - map all candidate failures
+                raise CandidateInvalid(str(exc)) from None
         elif claim.source_kind == "class_game_config":
             from app.local import config_service
 
@@ -3481,6 +3501,18 @@ def finalize_success(session: Session, claim: Claim, result: dict[str, Any], now
 
             store_candidate_review_metadata(session, candidate, validated)
             session.flush()
+        if claim.task_type == weekly_activity_domain_contracts.TASK_TYPE and inp is not None:
+            # A paid judgement is cached in the same transaction as its
+            # candidate, so reopening the week reads it without a new request.
+            from app.local import weekly_activity_domain_service as domain_services
+
+            domain_services.commit_candidate_domain(
+                session,
+                profile_id=task.profile_id,
+                input_row=inp,
+                candidate_id=candidate.id,
+                domain=str(validated.get("domain") or ""),
+            )
         _finish_attempt(attempt, "succeeded", result, now)
         meta = _meta(CERTAINTY_RESPONSE)
         _close_execution(execution, "succeeded", meta, now)

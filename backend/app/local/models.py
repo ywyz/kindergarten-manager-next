@@ -920,7 +920,7 @@ class LocalPromptBundle(LocalBase):
             "'listening_goal_suggest', 'class_game_config_extract', "
             "'daily_reflection_generate', 'curriculum_split', "
             "'curriculum_review', 'curriculum_edit', "
-            "'directional_revision')",
+            "'weekly_activity_domain', 'directional_revision')",
             name="ck_local_prompt_bundles_task_type",
         ),
         CheckConstraint(
@@ -1111,7 +1111,7 @@ class LocalAIInput(LocalBase):
             "'listening_goal_suggest', 'class_game_config_extract', "
             "'daily_reflection_generate', 'curriculum_split', "
             "'curriculum_review', 'curriculum_edit', "
-            "'directional_revision')",
+            "'weekly_activity_domain', 'directional_revision')",
             name="ck_local_ai_inputs_task_type",
         ),
         CheckConstraint(
@@ -1121,7 +1121,7 @@ class LocalAIInput(LocalBase):
         CheckConstraint(
             "(source_kind = 'daily_plan' "
             "AND task_type IN ('daily_lesson_split', 'daily_process_adapt', "
-            "'daily_other_activities', 'daily_reflection_generate') "
+            "'daily_other_activities', 'daily_reflection_generate', 'weekly_activity_domain') "
             "AND daily_plan_id IS NOT NULL "
             "AND content_id IS NOT NULL "
             "AND content_version IS NOT NULL "
@@ -1356,7 +1356,7 @@ class LocalAITask(LocalBase):
         CheckConstraint(
             "(source_kind = 'daily_plan' "
             "AND task_type IN ('daily_lesson_split', 'daily_process_adapt', "
-            "'daily_other_activities', 'daily_reflection_generate') "
+            "'daily_other_activities', 'daily_reflection_generate', 'weekly_activity_domain') "
             "AND daily_plan_id IS NOT NULL "
             "AND observation_id IS NULL "
             "AND weekly_plan_id IS NULL "
@@ -1661,7 +1661,7 @@ class LocalAIExecution(LocalBase):
         CheckConstraint(
             "(source_kind = 'daily_plan' "
             "AND task_type IN ('daily_lesson_split', 'daily_process_adapt', "
-            "'daily_other_activities', 'daily_reflection_generate') "
+            "'daily_other_activities', 'daily_reflection_generate', 'weekly_activity_domain') "
             "AND daily_plan_id IS NOT NULL "
             "AND observation_id IS NULL "
             "AND weekly_plan_id IS NULL "
@@ -1934,7 +1934,7 @@ class LocalAICandidate(LocalBase):
         CheckConstraint(
             "(source_kind = 'daily_plan' "
             "AND task_type IN ('daily_lesson_split', 'daily_process_adapt', "
-            "'daily_other_activities', 'daily_reflection_generate') "
+            "'daily_other_activities', 'daily_reflection_generate', 'weekly_activity_domain') "
             "AND daily_plan_id IS NOT NULL "
             "AND observation_id IS NULL "
             "AND weekly_plan_id IS NULL "
@@ -3128,6 +3128,43 @@ class LocalWeeklyPlanContent(LocalBase):
     content_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
     content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     editor_profile_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=False), default=utc_now, nullable=False
+    )
+
+
+class LocalActivityDomainJudgement(LocalBase):
+    """Cached five-domain judgement for an unlabelled weekly activity title.
+
+    Identity is the exact daily content plus the title, so an unchanged
+    source is free and any later edit asks for its own judgement."""
+
+    __tablename__ = "local_activity_domain_judgement"
+    __table_args__ = (
+        CheckConstraint(
+            "domain IN ('健康', '语言', '社会', '科学', '艺术')",
+            name="ck_local_activity_domain_value",
+        ),
+        CheckConstraint(
+            "typeof(source_revision) = 'integer' AND source_revision >= 1",
+            name="ck_local_activity_domain_version",
+        ),
+        UniqueConstraint(
+            "profile_id", "daily_plan_id", "content_id",
+            "content_version", "title",
+            name="uq_local_activity_domain_source",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    profile_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    daily_plan_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    content_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    content_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    title: Mapped[str] = mapped_column(String(120), nullable=False)
+    domain: Mapped[str] = mapped_column(String(4), nullable=False)
+    candidate_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    source_revision: Mapped[int] = mapped_column(Integer, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=False), default=utc_now, nullable=False
     )

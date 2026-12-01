@@ -425,16 +425,11 @@ defineExpose({ reload: load, resetForContext })
         <el-button class="d1-page-back" data-d1="listening-back" :disabled="!canNavigate" @click="emit('back')">
           返回工作台
         </el-button>
-        <el-button
-          data-d1="listening-domain-export"
-          :disabled="!canNavigate || !termId"
-          @click="openDomainExport"
-        >
-          按领域导出合册
-        </el-button>
       </div>
     </div>
 
+    <div class="kgm-page-layout" data-d1="listening-list-layout">
+      <div class="kgm-page-main">
     <el-card shadow="never" class="block list-shell">
       <div class="filters">
         <span class="muted">学期</span>
@@ -463,17 +458,6 @@ defineExpose({ reload: load, resetForContext })
       >
         <el-button size="small" @click="load">重试</el-button>
       </el-alert>
-
-      <div class="list-toolbar">
-        <el-button
-          type="primary"
-          data-d1="listening-create"
-          :disabled="!canNavigate"
-          @click="startCreate"
-        >
-          新建倾听记录
-        </el-button>
-      </div>
 
       <div v-loading="loading" class="records-area">
         <div
@@ -549,6 +533,31 @@ defineExpose({ reload: load, resetForContext })
         </div>
       </div>
     </el-card>
+      </div>
+
+      <aside class="kgm-page-rail" data-d1="listening-list-page-rail" aria-label="一对一倾听列表操作">
+        <div class="kgm-rail-panel">
+          <h3 class="kgm-rail-title">列表操作</h3>
+          <el-button
+            type="primary"
+            class="kgm-primary-action"
+            data-d1="listening-create"
+            :disabled="!canNavigate"
+            @click="startCreate"
+          >
+            新建倾听记录
+          </el-button>
+          <el-button
+            data-d1="listening-domain-export"
+            :disabled="!canNavigate || !termId"
+            @click="openDomainExport"
+          >
+            按领域导出合册
+          </el-button>
+          <p class="muted">按学期查看本班记录；旧学期可继续填写。</p>
+        </div>
+      </aside>
+    </div>
 
     <el-dialog
       v-model="createOpen"

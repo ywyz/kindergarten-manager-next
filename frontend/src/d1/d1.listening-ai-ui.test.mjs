@@ -105,7 +105,8 @@ assert.match(source, /使用当前表单（含未保存修改）/)
 assert.match(source, /候选不会自动写入 Word/)
 assert.match(source, /只说明本次输入没有正文/)
 assert.match(source, /AI 可依据图文补写少量幼儿原话/)
-assert.match(source, /仅作候选；请教师核对/)
+assert.match(source, /生成结果直接进入当前草稿/)
+assert.match(source, /请核对来源标记/)
 assert.match(source, /不能当作现场实际听到的记录/)
 assert.match(source, /已有原文（非 AI 新增）/)
 assert.match(source, /当前无已存原文/)
@@ -359,6 +360,7 @@ const props = vue.reactive({
   revision: 5,
   disabled: false,
   profileEpoch: 1,
+
   ensureSaved: async () => ensureSavedResult,
 })
 const state = component.setup(props, {
@@ -381,6 +383,9 @@ await state.startTask('listening_domain_evaluate')
 assert.equal(calls.create.length, 1)
 assert.equal(calls.create[0].expectedRevision, 5)
 assert.equal(calls.create[0].domain, 'health')
+// This part exercises the reopened/historical candidate path: without the
+// locally accepted task origin, a candidate must still be reviewed manually.
+state.autoAdoptOrigin.value = null
 await tick()
 state.activeTaskId.value = 'task-1'
 await state.pollTask()
@@ -470,6 +475,7 @@ const props2 = vue.reactive({
   revision: 5,
   disabled: false,
   profileEpoch: 1,
+
   ensureSaved: async () => ensureSavedResult,
 })
 const state2 = component.setup(props2, {
@@ -480,6 +486,7 @@ await tick()
 await tick()
 ensureSavedResult = 5
 await state2.startTask('listening_domain_evaluate')
+state2.autoAdoptOrigin.value = null
 await tick()
 state2.activeTaskId.value = 'task-1'
 await state2.pollTask()
@@ -556,6 +563,7 @@ assert.equal(calls.list.at(-1)[1], 'science')
     revision: 5,
     disabled: false,
     profileEpoch: 1,
+
     ensureSaved: async () => ensureSavedResult,
   })
   const state3 = component.setup(props3, {
@@ -600,6 +608,7 @@ async function mountNotePanel(groups) {
     revision: 5,
     disabled: false,
     profileEpoch: 1,
+
     ensureSaved: async () => ensureSavedResult,
   })
   const state = component.setup(props, {
@@ -692,6 +701,7 @@ async function mountCandidatePanel(groups) {
     revision: 5,
     disabled: false,
     profileEpoch: 1,
+
     ensureSaved: async () => 5,
   })
   const state = component.setup(props, {
@@ -701,6 +711,80 @@ async function mountCandidatePanel(groups) {
   await tick()
   await tick()
   return { state, props }
+}
+
+// A normal single task auto-adopts its own candidate once; a revision change
+// during generation keeps the candidate available without overwriting.
+{
+  adoptedTargets.clear()
+  previewAfterAdopt = null
+  adoptError = null
+  const emittedAuto = []
+  const propsAuto = vue.reactive({
+    recordId: 'record-1',
+    domain: 'health',
+    groups: [{ group_id: 'group-1', position: 0 }],
+    revision: 5,
+    disabled: false,
+    profileEpoch: 1,
+    ensureSaved: async () => 5,
+  })
+  const stateAuto = component.setup(propsAuto, {
+    expose: () => undefined,
+    emit: (...args) => emittedAuto.push(args),
+  })
+  await tick()
+  await tick()
+  adoptResponse = {
+    request_id: 'auto-adopt',
+    operation_kind: 'listening_ai_adopt',
+    listening_record_id: 'record-1',
+    domain: 'health',
+    group_id: null,
+    revision_after: 6,
+    adopted: [
+      { target: 'overall_evaluation', value: '综合评价建议' },
+      { target: 'support_strategy', value: '支持策略建议' },
+      { target: 'health_1', stars: 2 },
+    ],
+    replayed: false,
+  }
+  const adoptsBefore = calls.adopt.length
+  await stateAuto.startTask('listening_domain_evaluate')
+  await tick()
+  stateAuto.activeTaskId.value = 'task-1'
+  await stateAuto.pollTask()
+  await tick()
+  await tick()
+  assert.equal(
+    calls.adopt.length,
+    adoptsBefore + 1,
+    'one normal successful request auto-adopts its candidate',
+  )
+  assert.ok(
+    emittedAuto.some(([event]) => event === 'adopted'),
+    'the adopted event reaches the record exactly through the normal path',
+  )
+  assert.equal(stateAuto.preview.value.target_states.support_strategy, 'adopted')
+  assert.equal(stateAuto.draft.value, false)
+
+  adoptedTargets.clear()
+  previewAfterAdopt = null
+  stateAuto.autoAdoptHandled.clear()
+  await stateAuto.startTask('listening_domain_evaluate')
+  await tick()
+  const adoptsAfterStart = calls.adopt.length
+  propsAuto.revision = 6
+  stateAuto.activeTaskId.value = 'task-1'
+  await stateAuto.pollTask()
+  await tick()
+  assert.equal(
+    calls.adopt.length,
+    adoptsAfterStart,
+    'a revision change during generation is never overwritten',
+  )
+  assert.match(stateAuto.error.value, /未自动写入/)
+  assert.ok(stateAuto.candidate.value, 'the candidate stays for explicit review')
 }
 
 // Note-draft candidate: AI may draft quotes, existing text is separate, and
@@ -764,6 +848,82 @@ async function mountCandidatePanel(groups) {
   assert.equal(state.draft.value, false)
   assert.equal(props.groups[0].listening_text, savedText)
   assert.equal(calls.adopt.length, adopts)
+}
+
+// A photo-only AI note is still adopted into the draft; its provenance
+// warning remains visible beside the adopted result instead of forcing a
+// candidate confirmation.
+{
+  const savedText = '已有真实原话'
+  const noteTask = {
+    ...task,
+    task_type: 'listening_note_draft',
+    listening_group_id: 'group-0',
+  }
+  ai.getListeningAICandidate = async () => ({
+    task: noteTask,
+    candidate_id: 'note-cand',
+    candidate: {},
+    candidate_hash: 'a'.repeat(64),
+    input_id: 'input-note',
+  })
+  ai.previewListeningAICandidate = async () => ({
+    preview_token: 'note-token',
+    expires_at: '2026-11-07T00:10:00',
+    record_id: 'record-1',
+    domain: 'health',
+    group_id: 'group-0',
+    task_type: 'listening_note_draft',
+    candidate_id: 'note-cand',
+    candidate_hash: 'a'.repeat(64),
+    targets: ['listening_text'],
+    target_states: { listening_text: 'eligible' },
+    proposed: {
+      listening_text: 'AI 拟写候选原话',
+      uncertainties: ['provenance:ai_draft'],
+      photo_only: true,
+      current: savedText,
+    },
+    revision: 5,
+  })
+  const { state } = await mountCandidatePanel([
+    {
+      group_id: 'group-0',
+      position: 0,
+      asset_id: 'asset-0',
+      listening_text: savedText,
+    },
+  ])
+  state.activeTaskId.value = 'task-1'
+  await state.pollTask()
+  await tick()
+  const before = calls.adopt.length
+  adoptResponse = {
+    request_id: 'auto-note-adopt',
+    operation_kind: 'listening_ai_adopt',
+    listening_record_id: 'record-1',
+    domain: 'health',
+    group_id: 'group-0',
+    revision_after: 6,
+    adopted: [{ target: 'listening_text', value: 'AI 拟写候选原话' }],
+    replayed: false,
+  }
+  state.autoAdoptHandled.clear()
+  state.autoAdoptOrigin.value = {
+    recordId: 'record-1',
+    domain: 'health',
+    taskId: 'task-1',
+    taskType: 'listening_note_draft',
+    revision: 5,
+    formKey: JSON.stringify(state.currentFormSnapshot('health')),
+    groupId: 'group-0',
+    photoPositions: '',
+  }
+  await state.maybeAutoAdoptCandidate('task-1', state.candidate.value)
+  await tick()
+  assert.equal(calls.adopt.length, before + 1, 'the AI-draft note still auto-adopts')
+  assert.match(state.adoptedMessage.value, /没有可辨字迹/)
+  assert.equal(state.draft.value, false)
 }
 
 // Whole-domain group-note candidate: same notice path, existing original
@@ -985,6 +1145,7 @@ async function mountCandidatePanel(groups) {
       revision: 5,
       disabled: false,
       profileEpoch: 1,
+
       ensureSaved: async () => 5,
     })
     const state = component.setup(props, {
@@ -1103,7 +1264,8 @@ async function mountCandidatePanel(groups) {
   assert.doesNotMatch(unclearLabel, /拟写/)
   const draftLabel = state.noteProvenanceLabel(['provenance:ai_draft'])
   assert.match(draftLabel, /没有可辨字迹/)
-  assert.match(draftLabel, /AI 建议/)
+  assert.match(draftLabel, /AI 拟写/)
+  assert.match(draftLabel, /待教师核对/)
   assert.match(draftLabel, /不是已采集原话或事实/)
   // A legacy candidate with no marker never gets a guessed label; the neutral
   // photo-only alert keeps both possibilities open.

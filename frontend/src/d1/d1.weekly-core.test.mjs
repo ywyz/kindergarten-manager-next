@@ -1494,3 +1494,9 @@ function leaveBridge(controller) {
   assert.equal(controller.getDetail().plan.current_confirmed_version, 3)
   ok('reissue confirm keeps the current saved draft version while source snapshot v1 stays historical')
 }
+
+assert.equal(weekly.weeklyTitleDomain("语言：牵牛花"), "语言")
+assert.equal(weekly.weeklyTitleDomain("美好的礼貌用语"), null)
+assert.equal(weekly.weeklyTitleWithDomain("美好的礼貌用语", "社会"), "社会：美好的礼貌用语")
+assert.equal(weekly.weeklyTitleWithDomain("语言：牵牛花", "社会"), "语言：牵牛花")
+ok("weekly activity titles keep an existing domain and never keyword-guess one")

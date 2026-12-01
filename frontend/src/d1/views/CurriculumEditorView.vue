@@ -118,6 +118,27 @@ const lastSelections = ref<Record<string, CurriculumAiSelection>>({})
 const lastSelectionModalToken = ref<Record<string, string>>({})
 const lastSelectionField = ref('')
 const wholeField = ref('lesson_original')
+const INLINE_CURRICULUM_SOURCES: Partial<
+  Record<keyof CurriculumContent, keyof CurriculumContent>
+> = {
+  lesson_revised: 'lesson_original',
+  goals_adjustment: 'goals_original',
+  preparation_adjustment: 'preparation_original',
+  process_adjustment: 'process_original',
+  reason: 'process_adjustment',
+}
+const inlineCurriculumSource = computed<keyof CurriculumContent | null>(() => {
+  const field = inlineCurriculumField.value
+  return field ? INLINE_CURRICULUM_SOURCES[field] ?? null : null
+})
+const inlineCurriculumSourceText = computed(() => {
+  const field = inlineCurriculumSource.value
+  return field ? String(form.value[field] ?? '') : ''
+})
+const inlineCurriculumRows = computed(() => {
+  const field = inlineCurriculumField.value
+  return field ? curriculumModalFieldRows(field) : 5
+})
 const composing = ref(false)
 let compositionWaiters: Array<() => void> = []
 
@@ -1031,11 +1052,12 @@ function editInlineCurriculumField(field: keyof CurriculumContent): void {
   inlineCurriculumField.value = field
   void nextTick().then(() => {
     const host = globalThis.document?.querySelector(
-      `[data-d1="curriculum-inline-${field}"]`,
+      '[data-d1="curriculum-inline-wide-input"]',
     ) as HTMLElement | null
     const input = host?.matches('textarea,input')
       ? host
       : host?.querySelector('textarea,input') as HTMLElement | null
+    host?.scrollIntoView?.({ block: 'nearest' })
     input?.focus()
   })
 }
@@ -1813,47 +1835,6 @@ defineExpose({
           最近保存 {{ formatCurriculumUpdatedAt(updatedAt) || '—' }}
         </p>
       </div>
-      <div class="actions">
-        <el-button
-          data-d1="curriculum-tasks-open"
-          :disabled="!loaded"
-          @click="tasksOpen = true"
-        >
-          任务
-        </el-button>
-        <el-button
-          data-d1="curriculum-back"
-          :disabled="pageBusy"
-          @click="emit('back')"
-        >
-          返回列表
-        </el-button>
-        <el-button
-          data-d1="curriculum-save"
-          :loading="savePromise !== null"
-          :disabled="!canMutate"
-          @click="manualSave"
-        >
-          保存
-        </el-button>
-        <el-button
-          type="danger"
-          plain
-          :disabled="!canMutate"
-          data-d1="curriculum-clear-content"
-          @click="clearCurrentCurriculum"
-        >
-          清空当前课程审议
-        </el-button>
-        <el-button
-          type="primary"
-          data-d1="curriculum-export"
-          :disabled="!canMutate || !loaded"
-          @click="startExport"
-        >
-          导出 Word
-        </el-button>
-      </div>
     </div>
 
     <el-alert
@@ -2061,6 +2042,34 @@ defineExpose({
           {{ form.activity_name || '课程审议' }} · 课程审议
         </div>
         <p class="muted">正文可直接点击修改，失焦后自动保存；含状态、日期等非文本控件的栏目仍用“编辑”按钮打开。</p>
+        <div
+          v-if="inlineCurriculumField && inlineCurriculumField !== 'lesson_revised'"
+          class="curriculum-inline-wide"
+          data-d1="curriculum-inline-wide"
+        >
+          <div class="curriculum-inline-wide-head">
+            <strong>正在编辑：{{ curriculumFieldLabel(inlineCurriculumField) }}</strong>
+            <span class="muted">失焦后自动保存；Esc 结束编辑。</span>
+          </div>
+          <div
+            v-if="inlineCurriculumSource && inlineCurriculumSourceText.trim()"
+            class="curriculum-inline-reference"
+            data-d1="curriculum-inline-reference"
+          >
+            <span>参考原稿：{{ curriculumFieldLabel(inlineCurriculumSource) }}</span>
+            <pre>{{ inlineCurriculumSourceText }}</pre>
+          </div>
+          <el-input
+            :model-value="form[inlineCurriculumField]"
+            type="textarea"
+            :rows="inlineCurriculumRows"
+            :disabled="!canMutate"
+            data-d1="curriculum-inline-wide-input"
+            @input="(value: string) => setInlineCurriculumValue(inlineCurriculumField!, value)"
+            @blur="finishInlineCurriculumField"
+            @keydown.esc.prevent="inlineCurriculumField = null"
+          />
+        </div>
         <div class="table-scroll">
           <table class="read-table curriculum-preview-table">
             <thead>
@@ -2372,8 +2381,60 @@ defineExpose({
             <span class="muted">拆分、核对、审议建议与局部修改</span>
           </div>
         </template>
+        <div class="curriculum-page-actions" data-d1="curriculum-page-actions">
+          <div class="rail-head">
+            <strong>本页操作</strong>
+            <span class="muted">保存、导出和任务针对当前审议记录。</span>
+          </div>
+          <div class="rail-actions">
+            <el-button
+              data-d1="curriculum-tasks-open"
+              :disabled="!loaded"
+              @click="tasksOpen = true"
+            >
+              任务
+            </el-button>
+            <el-button
+              type="primary"
+              data-d1="curriculum-save"
+              :loading="savePromise !== null"
+              :disabled="!canMutate"
+              @click="manualSave"
+            >
+              保存
+            </el-button>
+            <el-button
+              data-d1="curriculum-export"
+              :disabled="!canMutate || !loaded"
+              @click="startExport"
+            >
+              导出 Word
+            </el-button>
+            <el-button
+              data-d1="curriculum-back"
+              :disabled="pageBusy"
+              @click="emit('back')"
+            >
+              返回列表
+            </el-button>
+            <el-button
+              type="danger"
+              plain
+              :disabled="!canMutate"
+              data-d1="curriculum-clear-content"
+              @click="clearCurrentCurriculum"
+            >
+              清空当前课程审议
+            </el-button>
+          </div>
+        </div>
+        <el-divider />
+        <div class="rail-head">
+          <strong>生成与修改</strong>
+          <span class="muted">拆分、核对、审议建议与局部修改</span>
+        </div>
         <p class="muted">
-          按需拆分、核对原稿后生成审议建议或局部修改。候选只作预览，明确采用后才进入保存；未知受理不会自动重发。
+          生成成功后直接带入当前草稿；任务、来源和修改前内容保留供核对。未知受理不会自动重发。
         </p>
         <el-button
           type="primary"
@@ -2400,18 +2461,20 @@ defineExpose({
           </span>
         </div>
         <div class="ai-selection-row">
-          <el-select
+          <select
             v-model="wholeField"
-            class="rail-field-select"
+            class="rail-field-select curriculum-native-select"
             data-d1="curriculum-ai-whole-field"
+            :disabled="!canMutate"
           >
-            <el-option
+            <option
               v-for="item in CURRICULUM_AI_EDIT_FIELDS"
               :key="item.field"
-              :label="item.label"
               :value="item.field"
-            />
-          </el-select>
+            >
+              {{ item.label }}
+            </option>
+          </select>
           <el-button
             size="small"
             data-d1="curriculum-ai-edit-whole"
@@ -2427,6 +2490,34 @@ defineExpose({
           class="preview-section curriculum-sheet curriculum-sheet-bottom"
           data-d1="curriculum-lesson-revised-card"
         >
+        <div
+          v-if="inlineCurriculumField === 'lesson_revised'"
+          class="curriculum-inline-wide"
+          data-d1="curriculum-inline-wide"
+        >
+          <div class="curriculum-inline-wide-head">
+            <strong>正在编辑：二次修改</strong>
+            <span class="muted">失焦后自动保存；Esc 结束编辑。</span>
+          </div>
+          <div
+            v-if="inlineCurriculumSourceText.trim()"
+            class="curriculum-inline-reference"
+            data-d1="curriculum-inline-reference"
+          >
+            <span>参考原稿：{{ curriculumFieldLabel(inlineCurriculumSource || 'lesson_original') }}</span>
+            <pre>{{ inlineCurriculumSourceText }}</pre>
+          </div>
+          <el-input
+            :model-value="form.lesson_revised"
+            type="textarea"
+            :rows="inlineCurriculumRows"
+            :disabled="!canMutate"
+            data-d1="curriculum-inline-wide-input"
+            @input="(value: string) => setInlineCurriculumValue('lesson_revised', value)"
+            @blur="finishInlineCurriculumField"
+            @keydown.esc.prevent="inlineCurriculumField = null"
+          />
+        </div>
         <div class="table-scroll">
           <table class="read-table curriculum-preview-table">
             <tbody>
@@ -3265,6 +3356,48 @@ defineExpose({
   min-width: 0;
   table-layout: fixed;
 }
+.curriculum-preview-table :deep([data-d1^="curriculum-inline-"]) {
+  display: none;
+}
+.curriculum-inline-wide {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 14px 0;
+  padding: 14px;
+  border: 1px solid var(--kgm-accent);
+  border-radius: 10px;
+  background: var(--kgm-bg);
+}
+.curriculum-inline-wide-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.curriculum-inline-reference {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: var(--kgm-muted);
+  font-size: 0.86rem;
+}
+.curriculum-inline-reference pre {
+  margin: 0;
+  max-height: 11rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--kgm-text);
+  font-family: inherit;
+}
+.curriculum-inline-wide :deep(.el-textarea__inner) {
+  width: 100%;
+  min-height: 11rem;
+  font-size: 0.95rem;
+  line-height: 1.6;
+}
 .curriculum-preview-table th:first-child {
   width: 112px;
 }
@@ -3287,6 +3420,20 @@ defineExpose({
   flex-direction: column;
   gap: 4px;
 }
+.curriculum-page-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.curriculum-page-actions .rail-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.curriculum-page-actions .el-button {
+  margin-left: 0;
+  width: 100%;
+}
 .curriculum-rail .ai-selection-row {
   flex-direction: column;
   align-items: stretch;
@@ -3294,6 +3441,20 @@ defineExpose({
 }
 .curriculum-rail .rail-field-select {
   width: 100%;
+}
+.curriculum-native-select {
+  width: 100%;
+  min-height: 34px;
+  padding: 4px 8px;
+  border: 1px solid var(--kgm-border);
+  border-radius: 6px;
+  background: var(--kgm-surface);
+  color: var(--kgm-text);
+  font: inherit;
+}
+.curriculum-native-select:focus-visible {
+  outline: 2px solid var(--kgm-focus);
+  outline-offset: 1px;
 }
 .curriculum-rail :deep(.el-button) {
   width: 100%;

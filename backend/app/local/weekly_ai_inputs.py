@@ -2660,6 +2660,66 @@ def _stored_selected_handles(
     return mapping, config
 
 
+# Optional day/game texts are stored as null by one projection and as "" by the
+# dependency basis (the basis normalizes absent text to an empty string).  Both
+# mean "no text", so a stored payload may differ from its rebuild only in that
+# exact null/"" equivalence at these declared optional leaves.  Keys, counts,
+# ids and every other value are still compared exactly, so a forged or edited
+# payload is still refused.
+_NULLABLE_TEXT_KEYS = frozenset(
+    {
+        "morning_talk_topic",
+        "group_activity_theme",
+        "group_activity_objectives",
+        "group_activity_process",
+        "shared_objectives",
+        "guidance_points",
+        "focus_guidance",
+        "area",
+        "objectives",
+        "guidance",
+        "support_strategy",
+    }
+)
+
+
+def _stored_optional_text_equal(actual: Any, expected: Any) -> bool:
+    """Only null and the empty string of the same declared leaf may agree.
+
+    Everything else — booleans, numbers, different numeric spellings, non-empty
+    text — keeps the original strict canonical-JSON identity, so this narrow
+    compatibility rule can never relax a real value comparison.
+    """
+    for value in (actual, expected):
+        if value is not None and not isinstance(value, str):
+            return False
+        if isinstance(value, str) and value != "":
+            return False
+    return True
+
+
+def _stored_payload_equal(
+    actual: Any, expected: Any, *, key: str | None = None
+) -> bool:
+    if isinstance(actual, Mapping) and isinstance(expected, Mapping):
+        if set(actual) != set(expected):
+            return False
+        return all(
+            _stored_payload_equal(actual[item], expected[item], key=item)
+            for item in actual
+        )
+    if isinstance(actual, list) and isinstance(expected, list):
+        if len(actual) != len(expected):
+            return False
+        return all(
+            _stored_payload_equal(left, right, key=key)
+            for left, right in zip(actual, expected)
+        )
+    if key in _NULLABLE_TEXT_KEYS and _stored_optional_text_equal(actual, expected):
+        return True
+    return _canonical(actual) == _canonical(expected)
+
+
 def _stored_payload_compare(
     *,
     task_type: str,
@@ -2721,7 +2781,7 @@ def _stored_payload_compare(
         return shapes
 
     for shape in _accepted_shapes(expected_copy):
-        if _canonical(actual) == _canonical(shape):
+        if _stored_payload_equal(actual, shape):
             # Return what was stored, so receipt and candidate chain comparisons
             # stay identical to the snapshot the teacher already paid for.
             return copy.deepcopy(actual)

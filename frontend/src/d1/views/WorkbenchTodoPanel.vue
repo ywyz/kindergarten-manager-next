@@ -451,6 +451,8 @@ defineExpose({
       </el-radio-group>
     </template>
 
+    <div class="kgm-page-layout" data-d1="todos-page-layout">
+      <div class="kgm-page-main">
     <div class="todo-quick" data-d1="todo-quick-create">
       <el-input
         v-model="quickTitle"
@@ -466,14 +468,6 @@ defineExpose({
       <span class="muted">回车只提交一次；完整编辑可点“新建待办”。</span>
     </div>
     <div class="todo-toolbar">
-      <el-button
-        type="primary"
-        data-d1="todo-new"
-        :disabled="writeDisabled"
-        @click="openCreateEditor"
-      >
-        新建待办
-      </el-button>
       <el-button
         v-if="state.conflict || !!state.error"
         :disabled="state.saving"
@@ -578,24 +572,6 @@ defineExpose({
       <span class="muted" data-d1="todo-selected-count">
         已选 {{ selectedCount }} 项
       </span>
-      <el-button
-        v-if="!state.showArchived"
-        size="small"
-        :disabled="writeDisabled || !selectedCount"
-        data-d1="todo-batch-archive"
-        @click="archiveSelected"
-      >
-        归档所选（{{ selectedCount }}）
-      </el-button>
-      <el-button
-        size="small"
-        type="danger"
-        :disabled="writeDisabled || !selectedCount"
-        data-d1="todo-batch-delete"
-        @click="deleteSelected"
-      >
-        删除所选（{{ selectedCount }}）
-      </el-button>
       <el-button
         v-if="selectedCount"
         size="small"
@@ -706,6 +682,40 @@ defineExpose({
         </table>
       </div>
     </div>
+      </div>
+      <aside class="kgm-page-rail" data-d1="todos-page-rail" aria-label="个人待办操作">
+        <div class="kgm-rail-panel">
+          <h3 class="kgm-rail-title">待办操作</h3>
+          <el-button
+            type="primary"
+            class="kgm-primary-action"
+            data-d1="todo-new"
+            :disabled="writeDisabled"
+            @click="openCreateEditor"
+          >
+            新建待办
+          </el-button>
+          <el-button
+            v-if="!state.showArchived"
+            data-d1="todo-batch-archive"
+            :disabled="writeDisabled || !selectedCount"
+            @click="archiveSelected"
+          >
+            归档所选（{{ selectedCount }}）
+          </el-button>
+          <el-button
+            type="danger"
+            data-d1="todo-batch-delete"
+            :disabled="writeDisabled || !selectedCount"
+            @click="deleteSelected"
+          >
+            删除所选（{{ selectedCount }}）
+          </el-button>
+          <p class="muted">先勾选列表中的待办，再归档或删除所选。</p>
+        </div>
+      </aside>
+    </div>
+
     <el-dialog
       :model-value="editorOpen"
       :title="editorMode === 'edit' ? '编辑待办' : '新建待办'"

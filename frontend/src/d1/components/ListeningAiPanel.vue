@@ -128,6 +128,19 @@ const groupNoteTexts = ref<Record<string, string>>({})
 const candidateLoading = ref(false)
 const adopting = ref(false)
 const adoptRequestId = ref('')
+interface ListeningAutoAdoptOrigin {
+  recordId: string
+  domain: ListeningDomain
+  taskId: string
+  taskType: ListeningAITaskType
+  revision: number
+  formKey: string
+  groupId: string | null
+  photoPositions: string
+}
+const autoAdoptOrigin = ref<ListeningAutoAdoptOrigin | null>(null)
+const autoAdoptHandled = new Set<string>()
+const autoAdoptBusy = ref(false)
 const frozenAdoptSelections = ref<Array<Record<string, unknown>>>([])
 const frozenAdoptToken = ref('')
 const frozenAdoptRevision = ref(0)
@@ -201,7 +214,7 @@ const LISTENING_PROVENANCE_LABELS: Record<ListeningProvenanceFlag, string> = {
   'provenance:unclear':
     '照片字迹部分不清：可辨部分为识读原文，不清处未猜写，请逐字核对。',
   'provenance:ai_draft':
-    '本组没有可辨字迹：候选是按画面拟写的 AI 建议，不是已采集原话或事实，请核对。',
+    'AI 拟写，待教师核对：本组没有可辨字迹，候选是按画面拟写的建议，不是已采集原话或事实。',
 }
 
 /**
@@ -630,6 +643,9 @@ function reset(): void {
   // state or a deferred adopt tail would strand the new domain as busy.
   generation += 1
   stopPolling()
+  autoAdoptOrigin.value = null
+  autoAdoptHandled.clear()
+  autoAdoptBusy.value = false
   clearPhaseFlags()
   clearTransient()
   pendingCreate.value = null
@@ -787,6 +803,7 @@ async function loadCandidate(taskId: string): Promise<void> {
     consumedTargets.value = {}
     edited.value = false
     updateDraft()
+    await maybeAutoAdoptCandidate(taskId, envelope)
   } catch (exc) {
     if (epoch === generation) {
       error.value = exc instanceof Error ? exc.message : String(exc)
@@ -876,6 +893,16 @@ async function startTask(taskType: ListeningAITaskType): Promise<void> {
     pendingCreate.value = null
     updateDraft()
     activeTaskId.value = result.task_id
+    autoAdoptOrigin.value = {
+      recordId: request.recordId,
+      domain: request.domain,
+      taskId: result.task_id,
+      taskType: request.taskType,
+      revision: request.expectedRevision,
+      formKey: JSON.stringify(request.currentForm),
+      groupId: request.groupId,
+      photoPositions: captured.photoPositions ?? '',
+    }
     inlineTaskIds.value = { ...inlineTaskIds.value, [result.task_id]: true }
     inlineDismissed.value = { ...inlineDismissed.value, [result.task_id]: false }
     await loadTasks()
@@ -1467,6 +1494,103 @@ function candidateEditsDiffer(): boolean {
     if (value !== (baseline[itemId] ?? null)) return true
   }
   return false
+}
+
+function autoAdoptTargets(current: ListeningAIAdoptionPreview): string[] {
+  const eligible = (target: string): boolean =>
+    current.target_states[target] === 'eligible'
+  if (current.task_type === 'listening_note_draft') {
+    return eligible('listening_text') ? ['listening_text'] : []
+  }
+  if (current.task_type === 'listening_group_notes') {
+    return groupNotes.value
+      .map((note) => note.target)
+      .filter((target) => eligible(target))
+  }
+  if (current.task_type === 'listening_goal_suggest') {
+    return eligible('goal') ? ['goal'] : []
+  }
+  const targets: string[] = []
+  if (eligible('overall_evaluation')) targets.push('overall_evaluation')
+  if (eligible('support_strategy')) targets.push('support_strategy')
+  for (const item of (current.proposed.items as Array<Record<string, unknown>>) || []) {
+    const itemId = String(item.item_id)
+    if (eligible(itemId)) targets.push(itemId)
+  }
+  return targets
+}
+
+function candidateProvenanceNotice(
+  current: ListeningAIAdoptionPreview,
+): string {
+  if (current.task_type === 'listening_group_notes') {
+    const labels = groupNotes.value
+      .map((note) => noteProvenanceLabel(note.uncertainties))
+      .filter((label) => label !== '')
+    return [...new Set(labels)].join('；')
+  }
+  return noteProvenanceLabel(current.proposed.uncertainties)
+}
+
+/**
+ * 2026-12-01: one successful teacher-initiated task adopts its own candidate
+ * into the matching record draft without a preview confirmation. The exact
+ * task, record, domain, revision and untouched form are pinned; an edit or
+ * switch keeps the candidate for review. AI-drafted photo notes are adopted
+ * too, but their provenance warning stays visible next to the adopted result so
+ * the teacher can verify the wording instead of treating it as observed fact.
+ */
+async function maybeAutoAdoptCandidate(
+  taskId: string,
+  envelope: ListeningAICandidateEnvelope,
+): Promise<void> {
+  const origin = autoAdoptOrigin.value
+  if (!origin || origin.taskId !== taskId) return
+  autoAdoptOrigin.value = null
+  if (autoAdoptHandled.has(taskId)) return
+  if (
+    origin.recordId !== props.recordId
+    || origin.domain !== props.domain
+    || envelope.task.listening_domain !== origin.domain
+    || envelope.task.task_type !== origin.taskType
+    || (envelope.task.listening_group_id ?? null) !== origin.groupId
+    || (origin.taskType === 'listening_group_notes'
+      && photoPositionsKey.value !== origin.photoPositions)
+    || !preview.value
+    || preview.value.task_type !== origin.taskType
+  ) {
+    return
+  }
+  if (
+    props.disabled
+    || pendingCreate.value
+    || adoptRequestId.value
+    || directionalBusy.value
+    || batchRunning.value
+    || props.revision !== origin.revision
+    || JSON.stringify(currentFormSnapshot(origin.domain)) !== origin.formKey
+  ) {
+    error.value =
+      '生成已完成，但期间领域、记录、版本或输入已变化：未自动写入，候选保留供核对。'
+    return
+  }
+  const targets = autoAdoptTargets(preview.value)
+  if (targets.length === 0) {
+    error.value = '本次生成没有可直接采用的栏目：候选保留，请核对后处理。'
+    return
+  }
+  const provenanceNotice = candidateProvenanceNotice(preview.value)
+  autoAdoptHandled.add(taskId)
+  autoAdoptBusy.value = true
+  selectedTargets.value = targets
+  try {
+    await adopt()
+    if (adoptedMessage.value && provenanceNotice) {
+      adoptedMessage.value = `${adoptedMessage.value}；${provenanceNotice}`
+    }
+  } finally {
+    autoAdoptBusy.value = false
+  }
 }
 
 async function adopt(): Promise<void> {
@@ -2237,7 +2361,7 @@ defineExpose({
         :closable="false"
         class="block"
         data-d1="listening-ai-note-ai-notice"
-        title="AI 可依据图文补写少量幼儿原话，仅作候选；请教师核对，不能当作现场实际听到的记录。"
+        title="AI 可依据图文补写少量幼儿原话；生成结果直接进入当前草稿，请核对来源标记，不能当作现场实际听到的记录。"
       />
       <el-alert
         v-if="preview.task_type === 'listening_note_draft' && preview.proposed.photo_only"
