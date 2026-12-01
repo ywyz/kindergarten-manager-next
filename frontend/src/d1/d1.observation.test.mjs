@@ -223,6 +223,23 @@ async function waitUntil(condition, what = 'condition') {
   throw new Error(`timed out waiting for ${what}`)
 }
 
+async function bounded(promise, ms = 5000, label = 'operation') {
+  let timer
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`${label} exceeded ${ms}ms`)),
+          ms,
+        )
+      }),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
 function jsonResponse(status, body) {
   return {
     ok: status >= 200 && status < 300,
@@ -529,6 +546,7 @@ const DomCheckboxStub = {
   props: { modelValue: Boolean, disabled: Boolean },
   emits: ['update:modelValue', 'change'],
   setup(props, { slots, emit, attrs }) {
+    const inst = vue.getCurrentInstance()
     return () =>
       vue.h('label', {}, [
         vue.h('input', {
@@ -604,6 +622,9 @@ function closestMatch(node, selector) {
         if (current.props?.['data-d1'] === value) return current
       }
       if (part.startsWith('.') && String(current.props?.class ?? '').includes(part.slice(1))) {
+        return current
+      }
+      if (part.includes('input[type="checkbox"]') && current.tag === 'input' && current.props?.type === 'checkbox') {
         return current
       }
     }
@@ -1004,6 +1025,258 @@ async function main() {
     ok('late input during a save is never overwritten and stays dirty')
   }
 
+  // -- R03: auto save keeps typing controls and live normalized text --------
+  {
+    let current = currentFixture()
+    const patches = []
+    const firstStarted = deferred()
+    const firstReply = deferred()
+    const { app, mountEl, harness } = await mountEditorDom({
+      routes: {
+        'GET /api/observations/o1': () => jsonResponse(200, current),
+        'PATCH /api/observations/o1': ({ body }) => {
+          patches.push(body)
+          firstStarted.resolve()
+          return firstReply.promise
+        },
+      },
+    })
+    const hook = harness.window.__d1ObservationEditor
+    // The body is read mode by default: the full reading table is mounted,
+    // no body textarea exists, and the section modal owns the independent copy.
+    assert.equal(byD1(mountEl, 'obs-goal'), null)
+    assert.ok(byD1(mountEl, 'obs-read-table'))
+    assert.ok(byD1(mountEl, 'obs-goal-read'))
+    assert.ok(byD1(mountEl, 'obs-process-read'))
+    hook.setSubject(0, 'Synthetic child ')
+    hook.setField('environment', 'Synthetic area ')
+    hook.cancelAutoSave()
+    const saving = hook.saveNow('auto')
+    await firstStarted.promise
+    assert.equal(patches.length, 1)
+    assert.equal(patches[0].save_reason, 'auto')
+    assert.equal(patches[0].payload.subjects[0].name, 'Synthetic child')
+    assert.equal(patches[0].payload.environment, 'Synthetic area ')
+    assert.equal(hook.editDisabled(), true)
+    // Automatic saves never disable body typing; the modal copy follows the
+    // same rule and stays editable while the save is in flight.
+    assert.equal(hook.typingDisabled(), false)
+
+    current = currentFixture({
+      revision: 4,
+      payload_hash: 'b'.repeat(64),
+      payload: {
+        ...current.payload,
+        subjects: [{ name: 'Synthetic child' }],
+        environment: 'Synthetic area',
+      },
+      latest_version_hash: 'b'.repeat(64),
+    })
+    firstReply.resolve(
+      jsonResponse(
+        200,
+        savedFixture({ revision: 4, payload_hash: 'b'.repeat(64) }),
+      ),
+    )
+    assert.equal(await saving, 'saved')
+    await waitUntil(
+      () => hook.payload().environment === 'Synthetic area',
+      'canonical auto-save readback',
+    )
+    assert.equal(hook.form().environment, 'Synthetic area ')
+    assert.equal(hook.form().subjects[0], 'Synthetic child ')
+    assert.equal(hook.dirty(), false)
+    assert.equal(hook.autoSavePending(), false)
+    assert.equal(patches.length, 1)
+    assert.equal(hook.editDisabled(), false)
+    hook.openSectionEditor('subjects')
+    await settle()
+    assert.equal(byD1(mountEl, 'obs-subject-0').props.disabled, false)
+    assert.equal(byD1(mountEl, 'obs-environment').props.disabled, false)
+    hook.cancelSectionEditor()
+    app.unmount()
+    await settle()
+    ok('R03 auto save keeps typing controls and canonical-only whitespace')
+  }
+
+  // -- R03: late input during auto save is retained and scheduled -----------
+  {
+    let current = currentFixture()
+    const patches = []
+    const firstStarted = deferred()
+    const firstReply = deferred()
+    const secondStarted = deferred()
+    const secondReply = deferred()
+    const { app, mountEl, harness } = await mountEditorDom({
+      routes: {
+        'GET /api/observations/o1': () => jsonResponse(200, current),
+        'PATCH /api/observations/o1': ({ body }) => {
+          patches.push(body)
+          if (patches.length === 1) {
+            firstStarted.resolve()
+            return firstReply.promise
+          }
+          secondStarted.resolve()
+          return secondReply.promise
+        },
+      },
+    })
+    const hook = harness.window.__d1ObservationEditor
+    hook.setField('environment', 'First ')
+    hook.cancelAutoSave()
+    const first = hook.saveNow('auto')
+    await firstStarted.promise
+    assert.equal(hook.typingDisabled(), false)
+    const editor = byD1(mountEl, 'obs-editor')
+    dispatchDomEvent(editor, 'compositionstart')
+    hook.setField('environment', 'Late ')
+    hook.setSubject(0, 'Late child ')
+    current = currentFixture({
+      revision: 4,
+      payload_hash: 'b'.repeat(64),
+      payload: {
+        ...current.payload,
+        subjects: [{ name: 'First' }],
+        environment: 'First',
+      },
+      latest_version_hash: 'b'.repeat(64),
+    })
+    firstReply.resolve(
+      jsonResponse(
+        200,
+        savedFixture({ revision: 4, payload_hash: 'b'.repeat(64) }),
+      ),
+    )
+    assert.equal(await first, 'saved')
+    await settle()
+    dispatchDomEvent(editor, 'compositionend')
+    assert.equal(hook.form().environment, 'Late ')
+    assert.equal(hook.form().subjects[0], 'Late child ')
+    assert.equal(hook.dirty(), true)
+    assert.equal(hook.autoSavePending(), true)
+    assert.equal(patches.length, 1)
+
+    hook.cancelAutoSave()
+    assert.equal(hook.autoSavePending(), false)
+    const second = hook.saveNow('auto')
+    await secondStarted.promise
+    assert.equal(patches.length, 2)
+    assert.equal(patches[1].expected_revision, 4)
+    assert.equal(patches[1].save_reason, 'auto')
+    assert.equal(patches[1].payload.subjects[0].name, 'Late child')
+    assert.equal(patches[1].payload.environment, 'Late ')
+    current = currentFixture({
+      revision: 5,
+      payload_hash: 'c'.repeat(64),
+      payload: {
+        ...current.payload,
+        subjects: [{ name: 'Late child' }],
+        environment: 'Late',
+      },
+      latest_version_hash: 'c'.repeat(64),
+    })
+    secondReply.resolve(
+      jsonResponse(
+        200,
+        savedFixture({ revision: 5, payload_hash: 'c'.repeat(64) }),
+      ),
+    )
+    assert.equal(await second, 'saved')
+    await waitUntil(
+      () => hook.payload().environment === 'Late',
+      'late auto-save readback',
+    )
+    assert.equal(hook.form().environment, 'Late ')
+    assert.equal(hook.form().subjects[0], 'Late child ')
+    assert.equal(hook.dirty(), false)
+    assert.equal(hook.autoSavePending(), false)
+    assert.equal(patches.length, 2)
+    app.unmount()
+    await settle()
+    ok('R03 auto save retains late input and schedules it without a duplicate write')
+  }
+
+  // -- R03: auto save waits for composition already in progress -------------
+  {
+    const patches = []
+    const harness = new Harness({
+      fetchImpl: router({
+        'GET /api/observations/o1': () => jsonResponse(200, currentFixture()),
+        'PATCH /api/observations/o1': ({ body }) => {
+          patches.push(body)
+          return jsonResponse(200, savedFixture({ revision: 4 }))
+        },
+      }),
+    })
+    const view = harness.setup('views/ObservationEditorView.vue', {
+      context,
+      observationId: 'o1',
+      frozen: false,
+    })
+    harness.runMounted()
+    await settle()
+    const hook = harness.window.__d1ObservationEditor
+    hook.setField('observation_goal', '组合中的目标')
+    hook.cancelAutoSave()
+    view.state.composing.value = true
+    const saving = hook.saveNow('auto')
+    await settle()
+    assert.equal(patches.length, 0)
+    view.state.composing.value = false
+    assert.equal(await saving, 'saved')
+    assert.equal(patches.length, 1)
+    assert.equal(patches[0].save_reason, 'auto')
+    assert.equal(patches[0].payload.observation_goal, '组合中的目标')
+    harness.unmount()
+    await settle()
+    ok('R03 auto save waits for an in-progress composition before sending')
+  }
+
+  // -- R03: explicit replay of an automatic save keeps the input lock -------
+  {
+    const requests = []
+    const replayStarted = deferred()
+    const replayReply = deferred()
+    const { app, mountEl, harness } = await mountEditorDom({
+      routes: {
+        'GET /api/observations/o1': () => jsonResponse(200, currentFixture()),
+        'PATCH /api/observations/o1': ({ body }) => {
+          requests.push(body)
+          if (requests.length === 1) {
+            throw new TypeError('synthetic lost auto reply')
+          }
+          replayStarted.resolve()
+          return replayReply.promise
+        },
+      },
+    })
+    const hook = harness.window.__d1ObservationEditor
+    hook.setField('environment', 'Synthetic area')
+    hook.cancelAutoSave()
+    assert.equal(await hook.saveNow('auto'), 'indeterminate')
+    assert.equal(hook.indeterminateActive(), true)
+    const replay = hook.retryIndeterminate()
+    await replayStarted.promise
+    await settle()
+    assert.equal(requests.length, 2)
+    assert.equal(requests[1].request_id, requests[0].request_id)
+    assert.equal(requests[1].expected_revision, requests[0].expected_revision)
+    assert.equal(requests[1].save_reason, 'auto')
+    assert.deepEqual(plain(requests[1].payload), plain(requests[0].payload))
+    // The unresolved receipt locks body typing; the read pane offers no input
+    // and the modal cannot be opened while the receipt is pending.
+    assert.equal(byD1(mountEl, 'obs-environment'), null)
+    assert.equal(hook.typingDisabled(), true)
+    assert.equal(hook.editDisabled(), true)
+    replayReply.resolve(jsonResponse(200, savedFixture({ revision: 4 })))
+    assert.equal(await replay, undefined)
+    await settle()
+    assert.equal(hook.editDisabled(), false)
+    app.unmount()
+    await settle()
+    ok('R03 explicit replay of an automatic save keeps the manual input lock')
+  }
+
   // -- editor: conflict, discard and overwrite ------------------------------
   {
     let current = currentFixture()
@@ -1190,9 +1463,11 @@ async function main() {
         'POST /api/observations/o1/ai-candidates/c1/adopt': () => {
           current = currentFixture({
             revision: 5,
+            payload_hash: 'd'.repeat(64),
             payload: { ...current.payload, observation_goal: '候选目标' },
           })
           return jsonResponse(200, {
+            candidate_id: 'c1',
             changed: true,
             revision: 5,
             payload_hash: 'd'.repeat(64),
@@ -1240,6 +1515,28 @@ async function main() {
         'GET /api/observations/o1': () => jsonResponse(200, current),
         'PATCH /api/observations/o1': ({ body }) =>
           jsonResponse(200, savedFixture({ revision: current.revision + 1 })),
+        'GET /api/local/ai/observation-tasks': () =>
+          jsonResponse(200, {
+            items: [
+              {
+                id: 't1',
+                task_type: 'game_observation_generate',
+                status: 'succeeded',
+                reason: null,
+                candidate_id: 'c1',
+                created_at: '2026-09-15T09:00:00',
+              },
+              {
+                id: 't2',
+                task_type: 'game_observation_rewrite',
+                status: 'failed',
+                reason: 'provider_error',
+                candidate_id: null,
+                created_at: '2026-09-15T09:30:00',
+              },
+            ],
+            next_cursor: null,
+          }),
         'GET /api/observations/o1/history': () =>
           jsonResponse(200, [
             {
@@ -1312,6 +1609,13 @@ async function main() {
     await hook.openHistory()
     await settle()
     assert.equal(hook.historyOpen(), true)
+    // The single 任务 dialog carries this record's AI task list read-only.
+    assert.equal(hook.aiTaskListError(), '')
+    assert.equal(hook.aiTaskRows().length, 2)
+    assert.equal(hook.aiTaskRows()[0].id, 't1')
+    assert.equal(hook.aiTaskRows()[0].task_type, 'game_observation_generate')
+    assert.equal(hook.aiTaskRows()[0].status, 'succeeded')
+    assert.equal(hook.aiTaskRows()[1].status, 'failed')
     await hook.selectHistory(1)
     await settle()
     assert.equal(hook.historyDetail().payload.observation_goal, '观察合作')
@@ -1330,6 +1634,82 @@ async function main() {
     ok('history preview protects the draft and restores a new version')
   }
 
+  // -- reissue a historical version under the current term name -------------
+  {
+    let current = currentFixture()
+    const bodies = []
+    const reissueContext = { ...context, term: context.terms[0] }
+    const harness = new Harness({
+      fetchImpl: router({
+        'GET /api/observations/o1': () => jsonResponse(200, current),
+        'GET /api/observations/o1/history': () => jsonResponse(200, [{
+          version: 1, id: 'v1', payload_hash: 'a'.repeat(64),
+          source_kind: 'manual', created_at: '2026-09-15T10:00:00', is_current: false,
+        }]),
+        'GET /api/observations/o1/history/1': () => jsonResponse(200, {
+          version: 1, id: 'v1',
+          payload: payload({ term_id: 't2', observation_process: '旧学期正文' }),
+          payload_hash: 'a'.repeat(64), photos: [], source_kind: 'manual',
+          created_at: '2026-09-15T10:00:00',
+        }),
+        'POST /api/observations/o1/history/preview-restore': ({ body }) => {
+          bodies.push(body)
+          return jsonResponse(200, {
+            restore_token: 'reissue-token', source_version: 1,
+            base_draft_revision: 4, base_draft_hash: 'b'.repeat(64),
+            effective_payload_hash: 'e'.repeat(64), effective_term_id: 't2',
+            source_term_name: '春季学期', target_term_name: '秋季学期',
+            effective_payload: payload({ term_id: 't2', observation_process: '旧学期正文' }),
+            photos: [], expires_at: '2026-09-15T10:15:00', warnings: [],
+          })
+        },
+        'POST /api/observations/o1/history/restore': ({ body }) => {
+          bodies.push(body)
+          current = currentFixture({
+            revision: 5,
+            payload: payload({ term_id: 't2', observation_process: '旧学期正文' }),
+          })
+          return jsonResponse(200, {
+            changed: true, revision: 5, payload_hash: 'e'.repeat(64),
+            current_version: 2, result_version: 2, source_version: 1,
+          })
+        },
+      }),
+    })
+    harness.setup('views/ObservationEditorView.vue', {
+      context: reissueContext,
+      observationId: 'o1',
+      frozen: false,
+    })
+    harness.runMounted()
+    await settle()
+    const hook = harness.window.__d1ObservationEditor
+    await hook.openHistory()
+    await settle()
+    await hook.selectHistory(1)
+    await settle()
+    const revisionAtPreview = hook.revision()
+    hook.setRestoreTermDecision('assign_selected')
+    hook.setRestoreTermId('')
+    hook.setRestoreUseCurrentTermName(true)
+    await hook.previewRestore()
+    await settle()
+    assert.equal(bodies[0].use_current_term_name, true)
+    assert.equal(bodies[0].term_decision, 'keep_history')
+    assert.equal(bodies[0].source_version, 1)
+    assert.equal(bodies[0].base_draft_revision, revisionAtPreview)
+    assert.equal(hook.restorePreview().source_term_name, '春季学期')
+    assert.equal(hook.restorePreview().target_term_name, '秋季学期')
+    await hook.confirmRestore()
+    await settle()
+    assert.equal(bodies[1].use_current_term_name, true)
+    assert.equal(bodies[1].term_decision, 'keep_history')
+    assert.equal(bodies[1].restore_token, 'reissue-token')
+    assert.equal(bodies[1].request_id, bodies[0].request_id)
+    assert.equal(hook.form().observation_process, '旧学期正文')
+    harness.unmount()
+    ok('history reissue sends current-term-name on preview and restore with one request')
+  }
   // -- R09/R15: rewrite text and safe numeric parsing ----------------------
   {
     const harness = new Harness()
@@ -2090,6 +2470,7 @@ async function main() {
         'POST /api/observations/o1/ai-candidates/c1/adopt': () => {
           current = currentFixture({
             revision: 5,
+            payload_hash: 'd'.repeat(64),
             payload: payload({ observation_goal: '候选目标' }),
           })
           throw new StubApiError(0, '网络中断')
@@ -2097,6 +2478,7 @@ async function main() {
         'GET /api/observations/o1/operations/*': () =>
           jsonResponse(200, {
             result: {
+              candidate_id: 'c1',
               changed: true,
               revision: 5,
               payload_hash: 'd'.repeat(64),
@@ -2205,6 +2587,9 @@ async function main() {
     await settle()
     assert.equal(hook.restoreUnknownActive(), true)
     assert.ok(hook.blockingDraft() !== null)
+    await hook.selectHistory(2)
+    await settle()
+    assert.equal(hook.historyDetail().version, 1)
     await hook.reconcileRestore()
     await settle()
     assert.equal(hook.restoreUnknownActive(), false)
@@ -2498,6 +2883,7 @@ async function main() {
           payload: payload({ observation_goal: '候选目标' }),
         })
         return jsonResponse(200, {
+          candidate_id: 'c1',
           changed: true,
           revision: 5,
           payload_hash: 'd'.repeat(64),
@@ -2509,8 +2895,20 @@ async function main() {
     }
     const { mountEl, harness } = await mountEditorDom({ routes })
     const hook = harness.window.__d1ObservationEditor
+    // 2026-11-15: AI candidates live in the dedicated read-pane section.
+    hook.selectSection('ai')
+    await settle()
     await hook.openCandidate('c1')
     await settle()
+    const candidateText = byD1(mountEl, 'obs-candidate-text-observation_goal')
+    assert.ok(candidateText, 'candidate edit field must render in the candidate panel')
+    const epochBefore = hook.editEpoch()
+    const dirtyBefore = hook.dirty()
+    dispatchDomEvent(candidateText, 'input', '手改候选目标')
+    await settle()
+    assert.equal(hook.dirty(), dirtyBefore, 'candidate editing must not dirty the body draft')
+    assert.equal(hook.editEpoch(), epochBefore, 'candidate editing must not advance the body epoch')
+    assert.equal(hook.candidateEditDirty(), true)
     hook.setTargets(['observation_goal'])
     await hook.previewAdoption()
     await settle()
@@ -2539,6 +2937,433 @@ async function main() {
     harness.unmount()
     await settle()
     ok('R04/R15 DOM checkbox change keeps the preview and submits the reviewed adopt')
+  }
+
+  // -- candidate source comparison: frozen teacher text vs editable AI draft --
+  {
+    const generatedDetail = {
+      id: 'c1',
+      candidate_hash: 'c'.repeat(64),
+      task_type: 'game_observation_generate',
+      available_targets: ['observation_goal', 'observation_process', 'analysis_evaluation', 'support_strategy'],
+      adoption_state: 'eligible',
+      review_warning: null,
+      review_fragments: [
+        { target: 'observation_process', text: '我们一起搭桥。', start: 0, end: 7 },
+        { target: 'observation_process', text: '桥要倒了。', start: 20, end: 25 },
+      ],
+      source: {
+        source_revision: 3,
+        dependencies: {
+          observation_process: '教师已保存原话：“我们一起搭桥。”',
+        },
+      },
+      raw_candidate: {
+        observation_goal: '候选目标',
+        observation_process: '候选补充：“桥要倒了。”',
+        analysis_evaluation: { health: '', language: '', social: '', science: '', arts: '' },
+        support_strategy: '候选策略',
+      },
+    }
+    const rewriteDetail = {
+      id: 'c2',
+      candidate_hash: 'd'.repeat(64),
+      task_type: 'game_observation_rewrite',
+      available_targets: ['observation_process'],
+      adoption_state: 'eligible',
+      review_warning: null,
+      review_fragments: [],
+      source: {
+        source_revision: 3,
+        dependencies: {
+          target: 'observation_process',
+          rewrite_source: '教师已保存原文：“我们一起搭桥。”',
+        },
+      },
+      raw_candidate: {
+        target: 'observation_process',
+        text: 'AI 拟写候选：“桥要倒了。”',
+      },
+    }
+    const { mountEl, harness } = await mountEditorDom({
+      routes: {
+        'GET /api/observations/o1': () => jsonResponse(200, currentFixture()),
+        'GET /api/observations/o1/ai-tasks*': () => jsonResponse(200, { items: [] }),
+        'GET /api/observations/o1/ai-candidates': () => jsonResponse(200, {
+          items: [
+            { id: 'c1', task_type: 'game_observation_generate', created_at: '2026-09-15T10:00:00' },
+            { id: 'c2', task_type: 'game_observation_rewrite', created_at: '2026-09-15T10:01:00' },
+          ],
+        }),
+        'GET /api/observations/o1/ai-candidates/c1': () => jsonResponse(200, generatedDetail),
+        'GET /api/observations/o1/ai-candidates/c2': () => jsonResponse(200, rewriteDetail),
+      },
+    })
+    const hook = harness.window.__d1ObservationEditor
+    await hook.openCandidate('c1')
+    await settle()
+    assert.ok(byD1(mountEl, 'obs-candidate'))
+    assert.equal(byD1(mountEl, 'obs-candidate-dialog'), null)
+    assert.match(nodeText(byD1(mountEl, 'obs-child-quote-note')), /可依据照片/)
+    assert.match(nodeText(byD1(mountEl, 'obs-child-quote-note')), /生成结果直接填入当前草稿/)
+    assert.match(nodeText(byD1(mountEl, 'obs-candidate-original-label')), /生成前已保存原文/)
+    assert.match(nodeText(byD1(mountEl, 'obs-candidate-original-source')), /教师已保存原话/)
+    assert.match(nodeText(byD1(mountEl, 'obs-candidate-original-source')), /我们一起搭桥/)
+    assert.match(nodeText(byD1(mountEl, 'obs-candidate-editable')), /AI 候选/)
+    assert.match(nodeText(byD1(mountEl, 'obs-candidate-editable')), /可编辑/)
+    const fragmentText = nodeText(byD1(mountEl, 'obs-candidate-fragments'))
+    assert.match(fragmentText, /需核对的对话片段/)
+    assert.match(fragmentText, /不判断哪些来自教师已存原话/)
+    assert.match(fragmentText, /我们一起搭桥/)
+    assert.match(fragmentText, /桥要倒了/)
+    assert.equal(byD1(mountEl, 'obs-candidate-text-observation_process').props.value, '候选补充：“桥要倒了。”')
+
+    await hook.openCandidate('c2')
+    await settle()
+    assert.match(nodeText(byD1(mountEl, 'obs-candidate-original-label')), /单栏重写来源/)
+    assert.match(nodeText(byD1(mountEl, 'obs-candidate-original-source')), /教师已保存原文/)
+    assert.equal(byD1(mountEl, 'obs-candidate-text-observation_process').props.value, 'AI 拟写候选：“桥要倒了。”')
+    const beforeCancel = hook.form().observation_process
+    hook.setCandidateText('observation_process', '取消后不应写入')
+    hook.cancelCandidateEdit()
+    await settle()
+    assert.equal(hook.form().observation_process, beforeCancel)
+    harness.unmount()
+    await settle()
+    ok('candidate source comparison freezes teacher text and keeps the AI draft editable')
+  }
+
+  // -- candidate detail load failure stays inline and does not trap edits ---
+  {
+    const detail = {
+      id: 'c1',
+      candidate_hash: 'c'.repeat(64),
+      task_type: 'game_observation_generate',
+      available_targets: ['observation_goal'],
+      adoption_state: 'eligible',
+      review_warning: null,
+      review_fragments: [],
+      source_change: null,
+      source: null,
+      raw_candidate: {
+        observation_goal: '候选目标',
+        observation_process: '候选记录',
+        analysis_evaluation: { health: '', language: '', social: '', science: '', arts: '' },
+        support_strategy: '候选策略',
+      },
+    }
+    let fail = true
+    let detailGets = 0
+    const preview = {
+      adoption_token: 'tok',
+      expires_at: '2026-09-15T10:10:00',
+      candidate_id: 'c1',
+      candidate_hash: 'c'.repeat(64),
+      draft_revision: 3,
+      draft_hash: 'a'.repeat(64),
+      selected_targets: ['observation_goal'],
+      before: { observation_goal: '观察合作' },
+      after: { observation_goal: '候选目标' },
+      changed: true,
+      source_state: 'source_changed',
+      requires_review_decision: true,
+      allowed_review_decisions: ['adopt_reviewed'],
+      diff: { observation_goal: '候选目标' },
+      warning: null,
+      fragments: [],
+    }
+    const { mountEl, harness } = await mountEditorDom({
+      routes: {
+        'GET /api/observations/o1': () => jsonResponse(200, currentFixture()),
+        'GET /api/observations/o1/ai-tasks*': () => jsonResponse(200, { items: [] }),
+        'GET /api/observations/o1/ai-candidates': () => jsonResponse(200, {
+          items: [{ id: 'c1', task_type: 'game_observation_generate', created_at: '2026-09-15T10:00:00' }],
+        }),
+        'GET /api/observations/o1/ai-candidates/c1': () => {
+          detailGets += 1
+          return fail
+            ? apiError(500, 'OBS_AI_CANDIDATE_FAILED', '合成候选读取失败')
+            : jsonResponse(200, detail)
+        },
+        'POST /api/observations/o1/ai-candidates/c1/preview-adoption': () => jsonResponse(200, preview),
+      },
+    })
+    const hook = harness.window.__d1ObservationEditor
+    const calls = harness.fetchImpl.calls
+    // The one listed candidate is opened by the real page restoration path;
+    // fall back to the same action if a fixture does not auto-open it.
+    if (!hook.candidateOpen()) await hook.openCandidate('c1')
+    await settle()
+    const firstGets = detailGets
+    assert.ok(firstGets >= 1)
+    assert.equal(hook.candidateOpen(), true)
+    assert.equal(hook.candidateDetail(), null)
+    assert.equal(byD1(mountEl, 'obs-candidate'), null)
+    assert.equal(byD1(mountEl, 'obs-candidate-dialog'), null)
+    assert.ok(byD1(mountEl, 'obs-candidate-failure'))
+    assert.ok(byD1(mountEl, 'obs-candidate-retry'))
+    assert.ok(byD1(mountEl, 'obs-candidate-close'))
+    assert.ok(byD1(mountEl, 'obs-read-table'))
+    assert.equal(byD1(mountEl, 'obs-section-edit-body').props.disabled, false)
+    assert.equal(hook.dirty(), false)
+    assert.ok(harness.messages.some((message) => String(message).includes('候选读取失败')))
+    // The main table remains editable while the failed candidate has no panel.
+    hook.openSectionEditor('body')
+    assert.equal(hook.sectionOpen(), true)
+    hook.cancelSectionEditor()
+    // The explicit rendered retry control performs the read; it is not a hook call.
+    fail = false
+    const writesBeforeRetry = calls.filter((call) => call.method !== 'GET').length
+    const retry = byD1(mountEl, 'obs-candidate-retry')
+    assert.equal(retry.props.disabled, false)
+    retry.props.onClick({ currentTarget: retry })
+    await waitUntil(() => detailGets === firstGets + 1, 'candidate retry GET')
+    await settle()
+    assert.equal(calls.filter((call) => call.method !== 'GET').length, writesBeforeRetry)
+    assert.equal(byD1(mountEl, 'obs-candidate-failure'), null)
+    assert.ok(byD1(mountEl, 'obs-candidate'))
+    assert.equal(hook.candidateDetail().id, 'c1')
+    assert.equal(hook.candidateDetailLoading(), false)
+    assert.equal(hook.candidateDetailError(), '')
+    assert.equal(byD1(mountEl, 'obs-candidate-dialog'), null)
+    // Review is restored after retry.
+    hook.setTargets(['observation_goal'])
+    await hook.previewAdoption()
+    await settle()
+    assert.equal(hook.previewActive(), true)
+    assert.ok(byD1(mountEl, 'obs-review-checked'))
+    harness.unmount()
+    await settle()
+    ok('rendered retry control recovers one-candidate detail failure without a modal')
+  }
+
+  // -- candidate retry loading disables repeat and ignores a late response --
+  {
+    const detail = {
+      id: 'c1',
+      candidate_hash: 'c'.repeat(64),
+      task_type: 'game_observation_generate',
+      available_targets: ['observation_goal'],
+      adoption_state: 'eligible',
+      review_warning: null,
+      review_fragments: [],
+      source_change: null,
+      source: null,
+      raw_candidate: {
+        observation_goal: '候选目标',
+        observation_process: '候选记录',
+        analysis_evaluation: { health: '', language: '', social: '', science: '', arts: '' },
+        support_strategy: '候选策略',
+      },
+    }
+    let mode = 'fail'
+    let detailGets = 0
+    const pendingRetry = deferred()
+    const { mountEl, harness } = await mountEditorDom({
+      routes: {
+        'GET /api/observations/o1': () => jsonResponse(200, currentFixture()),
+        'GET /api/observations/o1/ai-tasks*': () => jsonResponse(200, { items: [] }),
+        'GET /api/observations/o1/ai-candidates': () => jsonResponse(200, {
+          items: [{ id: 'c1', task_type: 'game_observation_generate', created_at: '2026-09-15T10:00:00' }],
+        }),
+        'GET /api/observations/o1/ai-candidates/c1': () => {
+          detailGets += 1
+          if (mode === 'fail') return apiError(500, 'OBS_AI_CANDIDATE_FAILED', '合成候选读取失败')
+          if (mode === 'pending') return pendingRetry.promise
+          return jsonResponse(200, detail)
+        },
+      },
+    })
+    const hook = harness.window.__d1ObservationEditor
+    if (!hook.candidateOpen()) await hook.openCandidate('c1')
+    await settle()
+    assert.ok(byD1(mountEl, 'obs-candidate-failure'))
+    const firstGets = detailGets
+    mode = 'pending'
+    const retry = byD1(mountEl, 'obs-candidate-retry')
+    assert.equal(retry.props.disabled, false)
+    retry.props.onClick({ currentTarget: retry })
+    await settle()
+    assert.equal(hook.candidateDetailLoading(), true)
+    assert.equal(byD1(mountEl, 'obs-candidate-retry').props.disabled, true)
+    assert.match(nodeText(byD1(mountEl, 'obs-candidate-failure-message')), /正在读取候选正文/)
+    const close = byD1(mountEl, 'obs-candidate-close')
+    assert.equal(close.props.disabled, false)
+    close.props.onClick({ currentTarget: close })
+    await settle()
+    assert.equal(hook.candidateOpen(), false)
+    assert.equal(hook.candidateDetail(), null)
+    assert.equal(hook.candidateDetailLoading(), false)
+    pendingRetry.resolve(jsonResponse(200, detail))
+    await settle()
+    assert.equal(detailGets, firstGets + 1)
+    assert.equal(byD1(mountEl, 'obs-candidate'), null)
+    assert.equal(byD1(mountEl, 'obs-candidate-failure'), null)
+    assert.equal(hook.candidateDetail(), null)
+    harness.unmount()
+    await settle()
+    ok('candidate retry loading disables repeats and a late response cannot reopen a closed candidate')
+  }
+
+  // -- unknown adopt recovery is accessible in the inline candidate panel --
+  {
+    const detail = {
+      id: 'c1',
+      candidate_hash: 'c'.repeat(64),
+      task_type: 'game_observation_generate',
+      available_targets: ['observation_goal'],
+      adoption_state: 'eligible',
+      review_warning: null,
+      review_fragments: [],
+      source_change: null,
+      source: null,
+      raw_candidate: {
+        observation_goal: '候选目标',
+        observation_process: '候选记录',
+        analysis_evaluation: { health: '', language: '', social: '', science: '', arts: '' },
+        support_strategy: '候选策略',
+      },
+    }
+    const preview = {
+      adoption_token: 'tok',
+      expires_at: '2026-09-15T10:10:00',
+      candidate_id: 'c1',
+      candidate_hash: 'c'.repeat(64),
+      draft_revision: 3,
+      draft_hash: 'a'.repeat(64),
+      selected_targets: ['observation_goal'],
+      before: { observation_goal: '观察合作' },
+      after: { observation_goal: '候选目标' },
+      changed: true,
+      source_state: 'eligible',
+      requires_review_decision: false,
+      allowed_review_decisions: [],
+      diff: {},
+      warning: null,
+      fragments: [],
+    }
+    const { mountEl, harness } = await mountEditorDom({
+      routes: {
+        'GET /api/observations/o1': () => jsonResponse(200, currentFixture()),
+        'GET /api/observations/o1/ai-tasks*': () => jsonResponse(200, { items: [] }),
+        'GET /api/observations/o1/ai-candidates': () => jsonResponse(200, {
+          items: [{ id: 'c1', task_type: 'game_observation_generate', created_at: '2026-09-15T10:00:00' }],
+        }),
+        'GET /api/observations/o1/ai-candidates/c1': () => jsonResponse(200, detail),
+        'POST /api/observations/o1/ai-candidates/c1/preview-adoption': () => jsonResponse(200, preview),
+        'POST /api/observations/o1/ai-candidates/c1/adopt': () => { throw new StubApiError(0, '网络中断') },
+      },
+    })
+    const hook = harness.window.__d1ObservationEditor
+    await hook.openCandidate('c1')
+    await settle()
+    hook.setTargets(['observation_goal'])
+    await hook.previewAdoption()
+    await settle()
+    await hook.adopt()
+    await settle()
+    assert.equal(hook.adoptUnknownActive(), true)
+    assert.ok(byD1(mountEl, 'obs-adopt-reconcile'))
+    assert.ok(byD1(mountEl, 'obs-adopt-retry'))
+    assert.ok(byD1(mountEl, 'obs-candidate'))
+    assert.equal(byD1(mountEl, 'obs-candidate-dialog'), null)
+    assert.equal(hook.previewActive(), true)
+    harness.unmount()
+    await settle()
+    ok('unknown adopt keeps query/retry recovery accessible without a modal backdrop')
+  }
+
+  // -- committed adopt body reload failure is recoverable inline ------------
+  {
+    const detail = {
+      id: 'c1',
+      candidate_hash: 'c'.repeat(64),
+      task_type: 'game_observation_generate',
+      available_targets: ['observation_goal'],
+      adoption_state: 'eligible',
+      review_warning: null,
+      review_fragments: [],
+      source_change: null,
+      source: null,
+      raw_candidate: {
+        observation_goal: '候选目标',
+        observation_process: '候选记录',
+        analysis_evaluation: { health: '', language: '', social: '', science: '', arts: '' },
+        support_strategy: '候选策略',
+      },
+    }
+    const preview = {
+      adoption_token: 'tok',
+      expires_at: '2026-09-15T10:10:00',
+      candidate_id: 'c1',
+      candidate_hash: 'c'.repeat(64),
+      draft_revision: 3,
+      draft_hash: 'a'.repeat(64),
+      selected_targets: ['observation_goal'],
+      before: { observation_goal: '观察合作' },
+      after: { observation_goal: '候选目标' },
+      changed: true,
+      source_state: 'eligible',
+      requires_review_decision: false,
+      allowed_review_decisions: [],
+      diff: {},
+      warning: null,
+      fragments: [],
+    }
+    let current = currentFixture()
+    let failRead = false
+    const { mountEl, harness } = await mountEditorDom({
+      routes: {
+        'GET /api/observations/o1': () => (
+          failRead ? apiError(503, 'LOCAL_STORAGE_ERROR', '合成读取失败') : jsonResponse(200, current)
+        ),
+        'GET /api/observations/o1/ai-tasks*': () => jsonResponse(200, { items: [] }),
+        'GET /api/observations/o1/ai-candidates': () => jsonResponse(200, {
+          items: [{ id: 'c1', task_type: 'game_observation_generate', created_at: '2026-09-15T10:00:00' }],
+        }),
+        'GET /api/observations/o1/ai-candidates/c1': () => jsonResponse(200, detail),
+        'POST /api/observations/o1/ai-candidates/c1/preview-adoption': () => jsonResponse(200, preview),
+        'POST /api/observations/o1/ai-candidates/c1/adopt': () => {
+          failRead = true
+          current = currentFixture({
+            revision: 5,
+            payload: payload({ observation_goal: '候选目标' }),
+            payload_hash: 'd'.repeat(64),
+          })
+          return jsonResponse(200, {
+            candidate_id: 'c1',
+            changed: true,
+            revision: 5,
+            payload_hash: 'd'.repeat(64),
+            current_version: 2,
+            result_version: 2,
+            selected_targets: ['observation_goal'],
+          })
+        },
+      },
+    })
+    const hook = harness.window.__d1ObservationEditor
+    await hook.openCandidate('c1')
+    await settle()
+    hook.setTargets(['observation_goal'])
+    await hook.previewAdoption()
+    await settle()
+    await hook.adopt()
+    await settle()
+    assert.equal(hook.adoptCommittedActive(), true)
+    assert.ok(byD1(mountEl, 'obs-adopt-committed'))
+    assert.ok(byD1(mountEl, 'obs-adopt-read-retry'))
+    assert.ok(byD1(mountEl, 'obs-candidate'))
+    assert.equal(byD1(mountEl, 'obs-candidate-dialog'), null)
+    failRead = false
+    await hook.retryAdoptRead()
+    await settle()
+    assert.equal(hook.adoptCommittedActive(), false)
+    assert.equal(hook.form().observation_goal, '候选目标')
+    assert.equal(byD1(mountEl, 'obs-adopt-committed'), null)
+    harness.unmount()
+    await settle()
+    ok('committed adopt body reload failure keeps its recovery controls inline')
   }
 
 
@@ -2738,13 +3563,12 @@ async function main() {
     await new Promise((resolve) => setTimeout(resolve, 1700))
     await settle()
     assert.equal(hook.aiTaskReason(), '')
-    assert.equal(hook.aiThinking(), '当前执行思考')
+    assert.equal(hook.aiTaskPhase(), 'thinking')
     assert.equal(hook.aiTaskElapsedMs(), 2000)
     assert.equal(hook.aiTaskSeq(), 1)
-    assert.equal(hook.aiThinkingOpen(), true)
     harness.unmount()
     await settle()
-    ok('R07/R08 stale execution progress is ignored and thinking is visible')
+    ok('R07/R08 stale execution progress is ignored and only the stage is visible')
   }
 
 
@@ -2849,6 +3673,268 @@ async function main() {
     harness.unmount()
     await settle()
     ok('R08 terminal task clears busy and loads candidates without progress')
+  }
+
+
+  // -- 2026-12-01: a successful teacher-started observation adopts itself ----
+  {
+    let current = currentFixture()
+    const targets = [
+      'observation_goal',
+      'observation_process',
+      'analysis_evaluation',
+      'support_strategy',
+    ]
+    const detail = {
+      id: 'c1',
+      candidate_hash: 'c'.repeat(64),
+      task_type: 'game_observation_generate',
+      available_targets: targets,
+      adoption_state: 'eligible',
+      review_warning: { code: 'AI_SUPPLEMENT', message: 'AI 拟写，待教师核对' },
+      review_fragments: [],
+      raw_candidate: {
+        observation_goal: '候选目标',
+        observation_process: '候选记录',
+        analysis_evaluation: {
+          health: '',
+          language: '',
+          social: '',
+          science: '',
+          arts: '',
+        },
+        support_strategy: '候选策略',
+      },
+    }
+    const harness = new Harness({
+      fetchImpl: router({
+        'GET /api/observations/o1': () => jsonResponse(200, current),
+        'PATCH /api/observations/o1': () =>
+          jsonResponse(200, savedFixture({ revision: 4 })),
+        'GET /api/observations/o1/ai-tasks': () =>
+          jsonResponse(200, { items: [], next_cursor: null }),
+        'POST /api/observations/o1/ai-tasks': () =>
+          jsonResponse(202, { id: 't1' }),
+        'GET /api/observations/o1/ai-tasks/t1': () =>
+          jsonResponse(200, {
+            id: 't1',
+            status: 'succeeded',
+            reason: null,
+            candidate_id: 'c1',
+            execution: { id: 'e1', attempt_no: 1 },
+          }),
+        'GET /api/observations/o1/ai-tasks/t1/progress': () =>
+          apiError(404, 'NOT_FOUND', '无进度'),
+        'GET /api/observations/o1/ai-candidates': () =>
+          jsonResponse(200, {
+            items: [
+              {
+                id: 'c1',
+                task_type: 'game_observation_generate',
+                created_at: '2026-09-15T10:00:00',
+              },
+            ],
+            next_cursor: null,
+          }),
+        'GET /api/observations/o1/ai-candidates/c1': () =>
+          jsonResponse(200, detail),
+        'POST /api/observations/o1/ai-candidates/c1/preview-adoption': () =>
+          jsonResponse(200, {
+            adoption_token: 'auto-token',
+            expires_at: '2026-09-15T10:10:00',
+            candidate_id: 'c1',
+            candidate_hash: 'c'.repeat(64),
+            draft_revision: 3,
+            draft_hash: 'a'.repeat(64),
+            selected_targets: targets,
+            before: current.payload,
+            after: { ...current.payload, observation_goal: '候选目标' },
+            changed: true,
+            source_state: 'unchanged',
+            requires_review_decision: false,
+            allowed_review_decisions: [],
+            diff: { changed: targets },
+            warning: null,
+            fragments: [],
+          }),
+        'POST /api/observations/o1/ai-candidates/c1/adopt': () => {
+          current = currentFixture({
+            revision: 4,
+            payload_hash: 'b'.repeat(64),
+            payload: {
+              ...payload(),
+              observation_goal: '候选目标',
+              observation_process: '候选记录',
+              support_strategy: '候选策略',
+            },
+            current_version: 2,
+            latest_version_hash: 'b'.repeat(64),
+          })
+          return jsonResponse(200, {
+            candidate_id: 'c1',
+            changed: true,
+            revision: 4,
+            payload_hash: 'b'.repeat(64),
+            current_version: 2,
+            result_version: 2,
+            selected_targets: targets,
+          })
+        },
+      }),
+    })
+    const view = harness.setup('views/ObservationEditorView.vue', {
+      context,
+      observationId: 'o1',
+      frozen: false,
+    })
+    harness.runMounted()
+    await settle()
+    const hook = harness.window.__d1ObservationEditor
+    // The page may have opened an older candidate on mount; starting a new
+    // task is a new explicit target, so close that read-only preview first.
+    hook.cancelCandidateEdit()
+    await hook.createGenerateTask()
+    await settle()
+    assert.equal(hook.revision(), 4)
+    assert.equal(hook.form().observation_goal, '候选目标')
+    assert.equal(hook.form().support_strategy, '候选策略')
+    assert.match(hook.autoAdoptNotice(), /AI 拟写，待教师核对/)
+    assert.equal(hook.candidateOpen(), false, 'the normal success path has no preview stop')
+    assert.equal(hook.aiBusy(), false)
+    harness.unmount()
+    await settle()
+    ok('a successful teacher-started observation auto-adopts without a preview stop')
+  }
+
+
+  // -- 2026-12-01: a non-warning observation result also auto-adopts --------
+  {
+    let current = currentFixture()
+    const targets = [
+      'observation_goal',
+      'observation_process',
+      'analysis_evaluation',
+      'support_strategy',
+    ]
+    const detail = {
+      id: 'c1',
+      candidate_hash: 'c'.repeat(64),
+      task_type: 'game_observation_generate',
+      available_targets: targets,
+      adoption_state: 'eligible',
+      review_warning: null,
+      review_fragments: [],
+      raw_candidate: {
+        observation_goal: '候选目标',
+        observation_process: '候选记录',
+        analysis_evaluation: {
+          health: '',
+          language: '',
+          social: '',
+          science: '',
+          arts: '',
+        },
+        support_strategy: '候选策略',
+      },
+    }
+    const harness = new Harness({
+      fetchImpl: router({
+        'GET /api/observations/o1': () => jsonResponse(200, current),
+        'PATCH /api/observations/o1': () =>
+          jsonResponse(200, savedFixture({ revision: 4 })),
+        'GET /api/observations/o1/ai-tasks': () =>
+          jsonResponse(200, { items: [], next_cursor: null }),
+        'POST /api/observations/o1/ai-tasks': () =>
+          jsonResponse(202, { id: 't1' }),
+        'GET /api/observations/o1/ai-tasks/t1': () =>
+          jsonResponse(200, {
+            id: 't1',
+            status: 'succeeded',
+            reason: null,
+            candidate_id: 'c1',
+            execution: { id: 'e1', attempt_no: 1 },
+          }),
+        'GET /api/observations/o1/ai-tasks/t1/progress': () =>
+          apiError(404, 'NOT_FOUND', '无进度'),
+        'GET /api/observations/o1/ai-candidates': () =>
+          jsonResponse(200, {
+            items: [
+              {
+                id: 'c1',
+                task_type: 'game_observation_generate',
+                created_at: '2026-09-15T10:00:00',
+              },
+            ],
+            next_cursor: null,
+          }),
+        'GET /api/observations/o1/ai-candidates/c1': () =>
+          jsonResponse(200, detail),
+        'POST /api/observations/o1/ai-candidates/c1/preview-adoption': () =>
+          jsonResponse(200, {
+            adoption_token: 'auto-token',
+            expires_at: '2026-09-15T10:10:00',
+            candidate_id: 'c1',
+            candidate_hash: 'c'.repeat(64),
+            draft_revision: 3,
+            draft_hash: 'a'.repeat(64),
+            selected_targets: targets,
+            before: current.payload,
+            after: { ...current.payload, observation_goal: '候选目标' },
+            changed: true,
+            source_state: 'unchanged',
+            requires_review_decision: false,
+            allowed_review_decisions: [],
+            diff: { changed: targets },
+            warning: null,
+            fragments: [],
+          }),
+        'POST /api/observations/o1/ai-candidates/c1/adopt': () => {
+          current = currentFixture({
+            revision: 4,
+            payload_hash: 'b'.repeat(64),
+            payload: {
+              ...payload(),
+              observation_goal: '候选目标',
+              observation_process: '候选记录',
+              support_strategy: '候选策略',
+            },
+            current_version: 2,
+            latest_version_hash: 'b'.repeat(64),
+          })
+          return jsonResponse(200, {
+            candidate_id: 'c1',
+            changed: true,
+            revision: 4,
+            payload_hash: 'b'.repeat(64),
+            current_version: 2,
+            result_version: 2,
+            selected_targets: targets,
+          })
+        },
+      }),
+    })
+    const view = harness.setup('views/ObservationEditorView.vue', {
+      context,
+      observationId: 'o1',
+      frozen: false,
+    })
+    harness.runMounted()
+    await settle()
+    const hook = harness.window.__d1ObservationEditor
+    // The page may have opened an older candidate on mount; starting a new
+    // task is a new explicit target, so close that read-only preview first.
+    hook.cancelCandidateEdit()
+    await hook.createGenerateTask()
+    await settle()
+    assert.equal(hook.revision(), 4)
+    assert.equal(hook.form().observation_goal, '候选目标')
+    assert.equal(hook.form().support_strategy, '候选策略')
+    assert.match(hook.autoAdoptNotice(), /自动填入当前草稿/)
+    assert.equal(hook.candidateOpen(), false, 'the normal success path has no preview stop')
+    assert.equal(hook.aiBusy(), false)
+    harness.unmount()
+    await settle()
+    ok('a non-warning observation result auto-adopts without a preview stop')
   }
 
 
@@ -3197,6 +4283,10 @@ async function main() {
     }
     const { mountEl, harness } = await mountEditorDom({ routes })
     const hook = harness.window.__d1ObservationEditor
+    // 2026-11-15: candidate editing (five domains included) renders in the
+    // dedicated AI section read pane.
+    hook.selectSection('ai')
+    await settle()
     await hook.openCandidate('c1')
     await settle()
     hook.setTargets(['analysis_evaluation'])
@@ -3206,9 +4296,12 @@ async function main() {
     for (const label of ['健康', '语言', '社会', '科学', '艺术']) {
       assert.ok(text.includes(label), `${label} label missing`)
     }
-    assert.ok(text.includes('当前健康原文'))
-    assert.ok(text.includes('当前艺术第一行\n当前艺术第二行'))
-    assert.ok(text.includes('（空）'))
+    const edit = hook.candidateEdit()
+    assert.equal(edit.analysis_evaluation.health, '候选健康')
+    assert.equal(edit.analysis_evaluation.language, '')
+    assert.equal(edit.analysis_evaluation.social, '候选社会')
+    assert.equal(edit.analysis_evaluation.science, '候选科学')
+    assert.equal(text.includes('当前健康原文'), false)
     assert.equal(text.includes('health'), false)
     assert.equal(text.includes('language'), false)
     assert.equal(text.includes('social'), false)
@@ -3220,7 +4313,7 @@ async function main() {
     assert.equal(text.includes('来源资料'), false)
     harness.unmount()
     await settle()
-    ok('R04/R15 evaluation comparison keeps five Chinese domains and labels')
+    ok('R04/R15 evaluation editor keeps five Chinese domains and candidate values')
   }
 
   // -- D4 E11 cross-page selection / stable order -------------------------
@@ -4170,7 +5263,6 @@ async function main() {
     assert.equal(posts[0].expected_execution_id, 'e1')
     assert.equal(typeof posts[0].request_id, 'string')
     assert.equal(hook.aiTaskStatus(), 'pending')
-    assert.equal(hook.aiThinking(), '')
     harness.unmount()
     await settle()
     ok('R16 observation unknown requires ack and one manual retry only')
@@ -4344,7 +5436,6 @@ async function main() {
     await settle()
     assert.equal(posts.length, 1)
     assert.equal(hook.aiTaskStatus(), 'pending')
-    assert.equal(hook.aiThinking(), '')
     assert.equal(hook.aiTaskElapsedMs(), 0)
 
     // A claimed new execution still receives a late old progress frame.
@@ -4352,7 +5443,6 @@ async function main() {
     execution = { id: 'new-e2', attempt_no: 2 }
     await new Promise((resolve) => setTimeout(resolve, 850))
     await settle()
-    assert.equal(hook.aiThinking(), '')
     assert.equal(hook.aiTaskElapsedMs(), 0)
 
     // A genuinely new progress frame is displayed.
@@ -4366,7 +5456,7 @@ async function main() {
     }
     await new Promise((resolve) => setTimeout(resolve, 850))
     await settle()
-    assert.equal(hook.aiThinking(), 'NEW_EXECUTION_REASONING')
+    assert.equal(hook.aiTaskPhase(), 'thinking')
     assert.equal(hook.aiTaskElapsedMs(), 1000)
     assert.equal(hook.aiTaskSeq(), 5)
 
@@ -4374,7 +5464,7 @@ async function main() {
     progress = { ...progress, reasoning: 'SEQ_REGRESSION', seq: 3 }
     await new Promise((resolve) => setTimeout(resolve, 850))
     await settle()
-    assert.equal(hook.aiThinking(), 'NEW_EXECUTION_REASONING')
+    assert.equal(hook.aiTaskPhase(), 'thinking')
     execution = { id: 'new-e2', attempt_no: 3 }
     progress = {
       phase: 'thinking',
@@ -4386,7 +5476,6 @@ async function main() {
     }
     await new Promise((resolve) => setTimeout(resolve, 850))
     await settle()
-    assert.equal(hook.aiThinking(), '')
     assert.equal(hook.aiTaskElapsedMs(), 0)
 
     progress = {
@@ -4399,7 +5488,7 @@ async function main() {
     }
     await new Promise((resolve) => setTimeout(resolve, 850))
     await settle()
-    assert.equal(hook.aiThinking(), 'CURRENT_ATTEMPT')
+    assert.equal(hook.aiTaskPhase(), 'thinking')
     assert.equal(hook.aiTaskElapsedMs(), 3000)
     harness.unmount()
     await settle()
@@ -4645,6 +5734,1299 @@ async function main() {
     harness.unmount()
     await settle()
     ok('R23 paused tasks use pause guidance without an unknown-cost claim')
+  }
+
+  // -- R24: #17/#30 transport and unusable-result reasons stay distinct ----
+  {
+    const cases = [
+      ['response_header_timeout', /响应头/, /不确定/, /不会自动重发/],
+      ['incomplete_transfer', /传输中断/, /不确定/, /不会自动重发/],
+      ['reasoning_only', /思考过程/, /四栏/],
+      ['output_length', /长度上限/, /截断/, /四栏/],
+      ['candidate_contract_invalid', /四栏结构校验/, /完整/],
+    ]
+    const labels = new Set()
+    for (const [reason, ...patterns] of cases) {
+      const task = {
+        id: 't1',
+        task_type: 'game_observation_generate',
+        status: 'failed',
+        reason,
+        candidate_id: null,
+        retry_requires_ack: false,
+        execution: { id: 'e1', attempt_no: 1 },
+      }
+      const harness = new Harness({
+        fetchImpl: router({
+          'GET /api/observations/o1': () => jsonResponse(200, currentFixture()),
+          'GET /api/observations/o1/ai-tasks': () =>
+            jsonResponse(200, { items: [task], next_cursor: null }),
+          'GET /api/observations/o1/ai-tasks/t1': () => jsonResponse(200, task),
+          'GET /api/observations/o1/ai-candidates*': () =>
+            jsonResponse(200, { items: [], next_cursor: null }),
+        }),
+      })
+      const view = harness.setup('views/ObservationEditorView.vue', {
+        context,
+        observationId: 'o1',
+        frozen: false,
+      })
+      harness.runMounted()
+      await waitUntil(
+        () => harness.window.__d1ObservationEditor?.aiTaskReason() === reason,
+        `observation reason ${reason}`,
+      )
+      await settle()
+      const hook = harness.window.__d1ObservationEditor
+      for (const pattern of patterns) assert.match(hook.aiTaskReasonLabel(), pattern)
+      assert.equal(hook.aiRetryReasonLabel(), hook.aiTaskReasonLabel())
+      assert.equal(hook.aiRetryState().reason, reason)
+      labels.add(hook.aiTaskReasonLabel())
+      harness.unmount()
+      await settle()
+    }
+    assert.equal(labels.size, cases.length)
+    ok('R24 observation reasons distinguish header wait, uncertain transfer, reasoning-only, truncation and four-column validation')
+  }
+
+
+  // -- #29 ordinary photo file drag/drop (source-level) --------------------
+  {
+    const h = observationHelpers
+    assert.equal(h.isSupportedObservationPhoto({ name: 'A.JPG', type: '' }), true)
+    assert.equal(h.isSupportedObservationPhoto({ name: 'a.jpeg', type: 'image/jpeg' }), true)
+    assert.equal(h.isSupportedObservationPhoto({ name: 'a.png', type: 'image/png' }), true)
+    assert.equal(h.isSupportedObservationPhoto({ name: 'a.webp', type: 'image/webp' }), true)
+    assert.equal(h.isSupportedObservationPhoto({ name: 'a.gif', type: 'image/gif' }), true)
+    assert.equal(h.isSupportedObservationPhoto({ name: 'a.bmp', type: 'image/bmp' }), true)
+    assert.equal(h.isSupportedObservationPhoto({ name: 'a.png', type: 'text/plain' }), false)
+    assert.equal(h.isSupportedObservationPhoto({ name: 'a.svg', type: 'image/svg+xml' }), false)
+    assert.equal(h.isSupportedObservationPhoto({ name: 'folder', type: '' }), false)
+    assert.equal(h.isSupportedObservationPhoto({ name: 'notes.txt', type: 'text/plain' }), false)
+
+    let current = currentFixture()
+    let uploadSeq = 0
+    let failUpload = false
+    const uploads = []
+    const harness = new Harness({
+      fetchImpl: router({
+        'GET /api/observations/o1': () => jsonResponse(200, current),
+        'GET /api/observations/o1/ai-tasks*': () => jsonResponse(200, { items: [], next_cursor: null }),
+        'GET /api/observations/o1/ai-candidates*': () => jsonResponse(200, { items: [], next_cursor: null }),
+        'PATCH /api/observations/o1': () => {
+          current = { ...current, revision: current.revision + 1, payload_hash: 'c'.repeat(64) }
+          return jsonResponse(200, savedFixture({ revision: current.revision, photos: current.photos }))
+        },
+        'POST /api/observations/o1/photos': ({ body }) => {
+          if (failUpload) throw new StubApiError(0, '网络中断')
+          uploadSeq += 1
+          const displayName = body.get('display_name')
+          const photo = {
+            asset_id: `a${uploadSeq}`,
+            content_hash: 'a'.repeat(64),
+            format: displayName.endsWith('.png') ? 'png' : 'jpeg',
+            width: 2,
+            height: 2,
+            orientation: null,
+            sort_order: uploadSeq - 1,
+            caption: null,
+          }
+          current = {
+            ...current,
+            revision: current.revision + 1,
+            payload_hash: 'b'.repeat(64),
+            photos: [...current.photos, photo],
+          }
+          uploads.push({ displayName, requestId: body.get('request_id'), revision: body.get('expected_revision') })
+          return jsonResponse(200, {
+            ...savedFixture({ revision: current.revision, photos: current.photos, current_version: 1 }),
+            asset_id: photo.asset_id,
+          })
+        },
+        'GET /api/observations/o1/photos/*/derivatives/ai/content': () => jsonResponse(200, {}),
+      }),
+    })
+    const view = harness.setup('views/ObservationEditorView.vue', {
+      context,
+      observationId: 'o1',
+      frozen: false,
+    })
+    harness.runMounted()
+    await settle()
+    const hook = harness.window.__d1ObservationEditor
+    const dropEvent = (files, { types = ['Files'], items = [], target = { tagName: 'DIV' } } = {}) => {
+      const event = {
+        target,
+        dataTransfer: {
+          files,
+          types,
+          items,
+          dropEffect: 'none',
+        },
+        defaultPrevented: false,
+        preventDefault() { event.defaultPrevented = true },
+      }
+      return event
+    }
+
+    const first = new File([new Uint8Array([1, 2, 3])], 'one.png', { type: 'image/png' })
+    const second = new File([new Uint8Array([4, 5])], 'two.jpg', { type: 'image/jpeg' })
+    const supported = dropEvent(
+      [first, second],
+      { items: [{ webkitGetAsEntry: () => ({ isDirectory: false, isFile: true }) }, { webkitGetAsEntry: () => ({ isDirectory: false, isFile: true }) }] },
+    )
+    await hook.onPhotoDrop(supported)
+    await settle()
+    assert.equal(supported.defaultPrevented, true)
+    assert.equal(uploads.length, 2)
+    assert.deepEqual(uploads.map((item) => item.displayName), ['one.png', 'two.jpg'])
+    assert.equal(hook.photos().length, 2)
+    assert.equal(hook.photoDragActive(), false)
+
+    const text = dropEvent([], { types: ['text/plain'] })
+    await hook.onPhotoDrop(text)
+    assert.equal(text.defaultPrevented, true)
+    assert.equal(uploads.length, 2)
+    assert.ok(harness.messages.some((message) => String(message).includes('文本或链接')))
+
+    const link = dropEvent([], { types: ['text/uri-list'] })
+    await hook.onPhotoDrop(link)
+    assert.equal(uploads.length, 2)
+    assert.ok(harness.messages.some((message) => String(message).includes('文本或链接')))
+
+    const directory = dropEvent(
+      [new File([], 'folder', { type: '' })],
+      { items: [{ webkitGetAsEntry: () => ({ isDirectory: true, isFile: false }) }] },
+    )
+    await hook.onPhotoDrop(directory)
+    assert.equal(uploads.length, 2)
+    assert.ok(harness.messages.some((message) => String(message).includes('不支持拖入文件夹')))
+
+    const unsupported = dropEvent(
+      [new File(['hello'], 'notes.txt', { type: 'text/plain' })],
+      { items: [{ webkitGetAsEntry: () => ({ isDirectory: false, isFile: true }) }] },
+    )
+    await hook.onPhotoDrop(unsupported)
+    assert.equal(uploads.length, 2)
+    assert.ok(harness.messages.some((message) => String(message).includes('仅支持 JPG')))
+
+    const mixed = dropEvent(
+      [new File([new Uint8Array([9])], 'three.webp', { type: 'image/webp' }), new File(['x'], 'readme.txt', { type: 'text/plain' })],
+      { items: [{ webkitGetAsEntry: () => ({ isDirectory: false, isFile: true }) }, { webkitGetAsEntry: () => ({ isDirectory: false, isFile: true }) }] },
+    )
+    await hook.onPhotoDrop(mixed)
+    await settle()
+    assert.equal(uploads.length, 3)
+    assert.equal(uploads[2].displayName, 'three.webp')
+    assert.equal(hook.photos().length, 3)
+    assert.ok(harness.messages.some((message) => String(message).includes('已忽略不支持的来源')))
+
+    const editableText = dropEvent([], { types: ['text/plain'], target: { tagName: 'INPUT' } })
+    await hook.onPhotoDrop(editableText)
+    assert.equal(editableText.defaultPrevented, false)
+    assert.equal(uploads.length, 3)
+
+    failUpload = true
+    const unknown = dropEvent(
+      [new File([new Uint8Array([8])], 'unknown.png', { type: 'image/png' })],
+      { items: [{ webkitGetAsEntry: () => ({ isDirectory: false, isFile: true }) }] },
+    )
+    await hook.onPhotoDrop(unknown)
+    await settle()
+    assert.equal(hook.pendingMaterialActive(), true)
+    assert.equal(hook.uploadBusy(), false)
+    assert.ok(harness.messages.some((message) => String(message).includes('结果未知')))
+    harness.unmount()
+    ok('#29 ordinary file drop reuses the photo upload path, rejects non-photo sources and preserves unknown receipt behavior')
+  }
+
+  // -- #16 one-click edited candidate adoption and zero-write cancel -------
+  {
+    let current = currentFixture()
+    const patches = []
+    const previewBodies = []
+    const adoptBodies = []
+    const detail = {
+      id: 'c1',
+      candidate_hash: 'c'.repeat(64),
+      task_type: 'game_observation_generate',
+      available_targets: [
+        'observation_goal',
+        'observation_process',
+        'analysis_evaluation',
+        'support_strategy',
+      ],
+      adoption_state: 'eligible',
+      review_warning: null,
+      review_fragments: [],
+      source: { source_revision: 3, internal_context: { missing_fields: [], warnings: [] } },
+      raw_candidate: {
+        observation_goal: '候选目标',
+        observation_process: '候选记录',
+        analysis_evaluation: { health: '候选健康', language: '', social: '', science: '', arts: '' },
+        support_strategy: '候选策略',
+      },
+    }
+    const harness = new Harness({
+      fetchImpl: router({
+        'GET /api/observations/o1': () => jsonResponse(200, current),
+        'PATCH /api/observations/o1': ({ body }) => {
+          patches.push(body)
+          current = currentFixture({ revision: 4 })
+          return jsonResponse(200, savedFixture({ revision: 4 }))
+        },
+        'GET /api/observations/o1/ai-tasks*': () => jsonResponse(200, { items: [] }),
+        'GET /api/observations/o1/ai-candidates': () =>
+          jsonResponse(200, {
+            items: [{ id: 'c1', task_type: 'game_observation_generate', created_at: '2026-09-15T10:00:00' }],
+            next_cursor: null,
+          }),
+        'GET /api/observations/o1/ai-candidates/c1': () => jsonResponse(200, detail),
+        'POST /api/observations/o1/ai-candidates/c1/preview-adoption': ({ body }) => {
+          previewBodies.push(body)
+          return jsonResponse(200, {
+            adoption_token: 'tok-edit',
+            expires_at: '2026-09-15T10:10:00',
+            candidate_id: 'c1',
+            candidate_hash: 'c'.repeat(64),
+            draft_revision: 4,
+            draft_hash: 'b'.repeat(64),
+            selected_targets: body.selected_targets,
+            before: {},
+            after: {},
+            changed: true,
+            source_state: 'eligible',
+            requires_review_decision: false,
+            allowed_review_decisions: [],
+            diff: {},
+            warning: null,
+            fragments: [],
+          })
+        },
+        'POST /api/observations/o1/ai-candidates/c1/adopt': ({ body }) => {
+          adoptBodies.push(body)
+          current = currentFixture({
+            revision: 5,
+            payload_hash: 'e'.repeat(64),
+            payload: payload({
+              observation_goal: '编辑后的目标',
+              analysis_evaluation: { health: '编辑健康', language: '', social: '', science: '', arts: '' },
+            }),
+          })
+          return jsonResponse(200, {
+            candidate_id: 'c1',
+            changed: true,
+            revision: 5,
+            payload_hash: 'e'.repeat(64),
+            current_version: 2,
+            result_version: 2,
+            selected_targets: body.selected_targets,
+          })
+        },
+      }),
+    })
+    const view = harness.setup('views/ObservationEditorView.vue', {
+      context,
+      observationId: 'o1',
+      frozen: false,
+    })
+    harness.runMounted()
+    await settle()
+    const hook = harness.window.__d1ObservationEditor
+    hook.setField('observation_goal', '正文先保存')
+    await hook.openCandidate('c1')
+    await settle()
+    assert.equal(hook.candidateEditDirty(), false)
+    hook.setCandidateText('observation_goal', '编辑后的目标')
+    hook.setCandidateEvaluation('health', '编辑健康')
+    assert.equal(hook.candidateEditDirty(), true)
+    await hook.adoptOrReview()
+    await settle()
+    assert.equal(patches.length, 1)
+    assert.equal(previewBodies.length, 1)
+    assert.equal(previewBodies[0].edited_candidate.observation_goal, '编辑后的目标')
+    assert.equal(previewBodies[0].edited_candidate.analysis_evaluation.health, '编辑健康')
+    assert.equal(adoptBodies.length, 1)
+    assert.equal(hook.revision(), 5)
+    assert.equal(hook.form().observation_goal, '编辑后的目标')
+    assert.equal(hook.candidateOpen(), false)
+    assert.equal(hook.candidateEditDirty(), false)
+
+    await hook.openCandidate('c1')
+    await settle()
+    hook.setCandidateText('observation_process', '不采用的本地编辑')
+    assert.equal(hook.candidateEditDirty(), true)
+    hook.cancelCandidateEdit()
+    await settle()
+    assert.equal(hook.candidateOpen(), false)
+    assert.equal(hook.candidateId(), '')
+    assert.equal(hook.candidateEditDirty(), false)
+    assert.equal(patches.length, 1, 'cancel must not write the body')
+    assert.equal(previewBodies.length, 1, 'cancel must not request a preview')
+    assert.equal(adoptBodies.length, 1, 'cancel must not adopt')
+    await hook.openCandidate('c1')
+    await settle()
+    assert.equal(hook.candidateOpen(), true)
+    assert.equal(hook.candidateDetail().id, 'c1')
+    harness.unmount()
+    ok('#16 one click adopts the edited four-column candidate and cancel writes nothing')
+  }
+
+  // -- #16 source change keeps the explicit review decision ----------------
+  {
+    let current = currentFixture()
+    const adoptBodies = []
+    const detail = {
+      id: 'c1',
+      candidate_hash: 'c'.repeat(64),
+      task_type: 'game_observation_generate',
+      available_targets: ['observation_goal'],
+      adoption_state: 'source_changed',
+      review_warning: null,
+      review_fragments: [],
+      source: { source_revision: 3, internal_context: { missing_fields: [], warnings: [] } },
+      raw_candidate: { observation_goal: '候选目标' },
+    }
+    const harness = new Harness({
+      fetchImpl: router({
+        'GET /api/observations/o1': () => jsonResponse(200, current),
+        'GET /api/observations/o1/ai-tasks*': () => jsonResponse(200, { items: [] }),
+        'GET /api/observations/o1/ai-candidates': () =>
+          jsonResponse(200, {
+            items: [{ id: 'c1', task_type: 'game_observation_generate', created_at: '2026-09-15T10:00:00' }],
+            next_cursor: null,
+          }),
+        'GET /api/observations/o1/ai-candidates/c1': () => jsonResponse(200, detail),
+        'POST /api/observations/o1/ai-candidates/c1/preview-adoption': () =>
+          jsonResponse(200, {
+            adoption_token: 'tok-review',
+            expires_at: '2026-09-15T10:10:00',
+            candidate_id: 'c1',
+            candidate_hash: 'c'.repeat(64),
+            draft_revision: 3,
+            draft_hash: 'a'.repeat(64),
+            selected_targets: ['observation_goal'],
+            before: {},
+            after: {},
+            changed: true,
+            source_state: 'source_changed',
+            requires_review_decision: true,
+            allowed_review_decisions: ['adopt_reviewed'],
+            diff: { changed_fields: ['observation_process'] },
+            warning: null,
+            fragments: [],
+          }),
+        'POST /api/observations/o1/ai-candidates/c1/adopt': ({ body }) => {
+          adoptBodies.push(body)
+          current = currentFixture({
+            revision: 4,
+            payload_hash: 'f'.repeat(64),
+            payload: payload({ observation_goal: '候选目标' }),
+          })
+          return jsonResponse(200, {
+            candidate_id: 'c1',
+            changed: true,
+            revision: 4,
+            payload_hash: 'f'.repeat(64),
+            current_version: 2,
+            result_version: 2,
+            selected_targets: ['observation_goal'],
+          })
+        },
+      }),
+    })
+    const view = harness.setup('views/ObservationEditorView.vue', {
+      context,
+      observationId: 'o1',
+      frozen: false,
+    })
+    harness.runMounted()
+    await settle()
+    const hook = harness.window.__d1ObservationEditor
+    await hook.openCandidate('c1')
+    await settle()
+    hook.setTargets(['observation_goal'])
+    await hook.adoptOrReview()
+    await settle()
+    assert.equal(adoptBodies.length, 0, 'source-changed candidate must wait for review')
+    assert.equal(hook.adoptionPreview().requires_review_decision, true)
+    hook.setReviewChecked(true)
+    await hook.adopt()
+    await settle()
+    assert.equal(adoptBodies.length, 1)
+    assert.equal(adoptBodies[0].review_decision, 'adopt_reviewed')
+    harness.unmount()
+    ok('#16 source change cannot bypass the explicit review decision')
+  }
+
+  // -- #16 regenerate binds the original candidate and instruction ---------
+  {
+    let current = currentFixture()
+    let listVersion = 1
+    const taskBodies = []
+    const detail = {
+      id: 'c1',
+      candidate_hash: 'c'.repeat(64),
+      task_type: 'game_observation_generate',
+      available_targets: ['observation_goal', 'observation_process', 'analysis_evaluation', 'support_strategy'],
+      adoption_state: 'eligible',
+      review_warning: null,
+      review_fragments: [],
+      source: { source_revision: 3, internal_context: { missing_fields: [], warnings: [] } },
+      raw_candidate: {
+        observation_goal: '候选目标',
+        observation_process: '候选记录',
+        analysis_evaluation: { health: '候选健康', language: '', social: '', science: '', arts: '' },
+        support_strategy: '候选策略',
+      },
+    }
+    const harness = new Harness({
+      fetchImpl: router({
+        'GET /api/observations/o1': () => jsonResponse(200, current),
+        'GET /api/observations/o1/ai-tasks': () => jsonResponse(200, { items: [] }),
+        'GET /api/observations/o1/ai-candidates': () =>
+          jsonResponse(200, {
+            items: listVersion === 1
+              ? [{ id: 'c1', task_type: 'game_observation_generate', created_at: '2026-09-15T10:00:00' }]
+              : [
+                  { id: 'c1', task_type: 'game_observation_generate', created_at: '2026-09-15T10:00:00' },
+                  { id: 'c2', task_type: 'game_observation_generate', created_at: '2026-09-15T10:05:00' },
+                ],
+            next_cursor: null,
+          }),
+        'GET /api/observations/o1/ai-candidates/c1': () => jsonResponse(200, detail),
+        'POST /api/observations/o1/ai-tasks': ({ body }) => {
+          taskBodies.push(body)
+          listVersion = 2
+          return jsonResponse(202, {
+            id: 't1',
+            status: 'succeeded',
+            candidate_id: 'c2',
+            task_type: 'game_observation_generate',
+            reason: null,
+            execution: { id: 'e1' },
+          })
+        },
+        'GET /api/observations/o1/ai-tasks/t1': () =>
+          jsonResponse(200, {
+            id: 't1',
+            status: 'succeeded',
+            candidate_id: 'c2',
+            task_type: 'game_observation_generate',
+            reason: null,
+            execution: { id: 'e1' },
+          }),
+      }),
+    })
+    const view = harness.setup('views/ObservationEditorView.vue', {
+      context,
+      observationId: 'o1',
+      frozen: false,
+    })
+    harness.runMounted()
+    await settle()
+    const hook = harness.window.__d1ObservationEditor
+    await hook.openCandidate('c1')
+    await settle()
+    hook.setRegenerateInstruction('  请更简洁  ')
+    await bounded(hook.regenerateCandidate(), 5000, 'regenerate')
+    await settle()
+    assert.equal(taskBodies.length, 1)
+    assert.equal(taskBodies[0].base_candidate_id, 'c1')
+    assert.equal(taskBodies[0].revision_instruction, '请更简洁')
+    assert.equal(taskBodies[0].task_type, 'game_observation_generate')
+    assert.equal(taskBodies[0].expected_revision, 3)
+    assert.equal(hook.regeneratedCandidateId(), 'c2')
+    assert.equal(hook.candidateDetail().id, 'c1')
+    assert.equal(hook.candidateOpen(), true)
+    assert.ok(hook.candidates().some((item) => item.id === 'c2'))
+    assert.ok(harness.messages.some((message) => String(message).includes('新候选已生成')))
+    harness.unmount()
+    ok('#16 regeneration binds the saved revision, original candidate and instruction')
+  }
+
+  // -- #16 failed regeneration keeps the old candidate and local edit ------
+  {
+    let current = currentFixture()
+    const detail = {
+      id: 'c1',
+      candidate_hash: 'c'.repeat(64),
+      task_type: 'game_observation_generate',
+      available_targets: ['observation_goal', 'observation_process', 'analysis_evaluation', 'support_strategy'],
+      adoption_state: 'eligible',
+      review_warning: null,
+      review_fragments: [],
+      source: { source_revision: 3, internal_context: { missing_fields: [], warnings: [] } },
+      raw_candidate: {
+        observation_goal: '候选目标',
+        observation_process: '候选记录',
+        analysis_evaluation: { health: '候选健康', language: '', social: '', science: '', arts: '' },
+        support_strategy: '候选策略',
+      },
+    }
+    const harness = new Harness({
+      fetchImpl: router({
+        'GET /api/observations/o1': () => jsonResponse(200, current),
+        'GET /api/observations/o1/ai-tasks': () => jsonResponse(200, { items: [] }),
+        'GET /api/observations/o1/ai-candidates': () =>
+          jsonResponse(200, {
+            items: [{ id: 'c1', task_type: 'game_observation_generate', created_at: '2026-09-15T10:00:00' }],
+            next_cursor: null,
+          }),
+        'GET /api/observations/o1/ai-candidates/c1': () => jsonResponse(200, detail),
+        'POST /api/observations/o1/ai-tasks': () =>
+          jsonResponse(202, {
+            id: 't2',
+            status: 'pending',
+            candidate_id: null,
+            task_type: 'game_observation_generate',
+            reason: null,
+            execution: { id: 'e2' },
+          }),
+        'GET /api/observations/o1/ai-tasks/t2': () =>
+          jsonResponse(200, {
+            id: 't2',
+            status: 'failed',
+            candidate_id: null,
+            task_type: 'game_observation_generate',
+            reason: 'candidate_contract_invalid',
+            execution: { id: 'e2' },
+          }),
+      }),
+    })
+    const view = harness.setup('views/ObservationEditorView.vue', {
+      context,
+      observationId: 'o1',
+      frozen: false,
+    })
+    harness.runMounted()
+    await settle()
+    const hook = harness.window.__d1ObservationEditor
+    await hook.openCandidate('c1')
+    await settle()
+    hook.setCandidateText('observation_goal', '本地未采用编辑')
+    await bounded(hook.regenerateCandidate(), 5000, 'failed regenerate')
+    await settle()
+    assert.equal(hook.candidateDetail().id, 'c1')
+    assert.equal(hook.candidateEdit().observation_goal, '本地未采用编辑')
+    assert.equal(hook.candidateOpen(), true)
+    assert.equal(hook.regeneratedCandidateId(), '')
+    assert.ok(harness.messages.some((message) => String(message).includes('重新生成失败')))
+    harness.unmount()
+    ok('#16 failed regeneration keeps the old candidate and the local edit')
+  }
+
+  // -- #16 committed adopt survives a read failure and only re-reads ------
+  {
+    let current = currentFixture()
+    let failRead = false
+    const adoptBodies = []
+    const detail = {
+      id: 'c1',
+      candidate_hash: 'c'.repeat(64),
+      task_type: 'game_observation_generate',
+      available_targets: ['observation_goal'],
+      adoption_state: 'eligible',
+      review_warning: null,
+      review_fragments: [],
+      source: { source_revision: 3, internal_context: { missing_fields: [], warnings: [] } },
+      raw_candidate: { observation_goal: '候选目标' },
+    }
+    const harness = new Harness({
+      fetchImpl: router({
+        'GET /api/observations/o1': () =>
+          failRead
+            ? apiError(503, 'LOCAL_STORAGE_ERROR', '正文读取失败')
+            : jsonResponse(200, current),
+        'GET /api/observations/o1/ai-tasks': () => jsonResponse(200, { items: [] }),
+        'GET /api/observations/o1/ai-candidates': () =>
+          jsonResponse(200, {
+            items: [{ id: 'c1', task_type: 'game_observation_generate', created_at: '2026-09-15T10:00:00' }],
+            next_cursor: null,
+          }),
+        'GET /api/observations/o1/ai-candidates/c1': () => jsonResponse(200, detail),
+        'POST /api/observations/o1/ai-candidates/c1/preview-adoption': () =>
+          jsonResponse(200, {
+            adoption_token: 'tok-read',
+            expires_at: '2026-09-15T10:10:00',
+            candidate_id: 'c1',
+            candidate_hash: 'c'.repeat(64),
+            draft_revision: 3,
+            draft_hash: 'a'.repeat(64),
+            selected_targets: ['observation_goal'],
+            before: {},
+            after: {},
+            changed: true,
+            source_state: 'eligible',
+            requires_review_decision: false,
+            allowed_review_decisions: [],
+            diff: {},
+            warning: null,
+            fragments: [],
+          }),
+        'POST /api/observations/o1/ai-candidates/c1/adopt': ({ body }) => {
+          adoptBodies.push(body)
+          failRead = true
+          current = currentFixture({
+            revision: 4,
+            payload_hash: 'd'.repeat(64),
+            payload: payload({ observation_goal: '候选目标' }),
+          })
+          return jsonResponse(200, {
+            candidate_id: 'c1',
+            changed: true,
+            revision: 4,
+            payload_hash: 'd'.repeat(64),
+            current_version: 2,
+            result_version: 2,
+            selected_targets: ['observation_goal'],
+          })
+        },
+      }),
+    })
+    const view = harness.setup('views/ObservationEditorView.vue', {
+      context,
+      observationId: 'o1',
+      frozen: false,
+    })
+    harness.runMounted()
+    await settle()
+    const hook = harness.window.__d1ObservationEditor
+    await hook.openCandidate('c1')
+    await settle()
+    hook.setTargets(['observation_goal'])
+    await hook.adoptOrReview()
+    await settle()
+    assert.equal(adoptBodies.length, 1)
+    assert.equal(hook.adoptCommittedActive(), true)
+    assert.equal(hook.adoptUnknownActive(), false)
+    assert.equal(hook.candidateOpen(), true)
+    assert.equal(hook.candidateId(), 'c1')
+    assert.equal(hook.revision(), 3)
+    assert.equal(hook.previewActive(), true)
+    assert.ok(hook.blockingDraft() !== null)
+    failRead = false
+    await hook.retryAdoptRead()
+    await settle()
+    assert.equal(adoptBodies.length, 1, 'retry must only re-read, never re-adopt')
+    assert.equal(hook.adoptCommittedActive(), false)
+    assert.equal(hook.revision(), 4)
+    assert.equal(hook.form().observation_goal, '候选目标')
+    assert.equal(hook.candidateOpen(), false)
+    assert.equal(hook.candidateId(), '')
+    assert.equal(hook.blockingDraft(), null)
+    harness.unmount()
+    ok('#16 committed adopt read failure keeps the candidate and retries read only')
+  }
+
+  // -- #16 committed read blocks ordinary auto/manual saves -----------------
+  {
+    let current = currentFixture()
+    let failRead = false
+    const patches = []
+    const detail = {
+      id: 'c1',
+      candidate_hash: 'c'.repeat(64),
+      task_type: 'game_observation_generate',
+      available_targets: ['observation_goal'],
+      adoption_state: 'eligible',
+      review_warning: null,
+      review_fragments: [],
+      source: { source_revision: 3, internal_context: { missing_fields: [], warnings: [] } },
+      raw_candidate: { observation_goal: '候选目标' },
+    }
+    const harness = new Harness({
+      fetchImpl: router({
+        'GET /api/observations/o1': () =>
+          failRead
+            ? apiError(503, 'LOCAL_STORAGE_ERROR', '正文读取失败')
+            : jsonResponse(200, current),
+        'PATCH /api/observations/o1': ({ body }) => {
+          patches.push(body)
+          return jsonResponse(200, savedFixture({ revision: 4 }))
+        },
+        'GET /api/observations/o1/ai-tasks': () => jsonResponse(200, { items: [] }),
+        'GET /api/observations/o1/ai-candidates': () =>
+          jsonResponse(200, {
+            items: [{ id: 'c1', task_type: 'game_observation_generate', created_at: '2026-09-15T10:00:00' }],
+            next_cursor: null,
+          }),
+        'GET /api/observations/o1/ai-candidates/c1': () => jsonResponse(200, detail),
+        'POST /api/observations/o1/ai-candidates/c1/preview-adoption': () =>
+          jsonResponse(200, {
+            adoption_token: 'tok-block',
+            expires_at: '2026-09-15T10:10:00',
+            candidate_id: 'c1',
+            candidate_hash: 'c'.repeat(64),
+            draft_revision: 3,
+            draft_hash: 'a'.repeat(64),
+            selected_targets: ['observation_goal'],
+            before: {},
+            after: {},
+            changed: true,
+            source_state: 'eligible',
+            requires_review_decision: false,
+            allowed_review_decisions: [],
+            diff: {},
+            warning: null,
+            fragments: [],
+          }),
+        'POST /api/observations/o1/ai-candidates/c1/adopt': () => {
+          failRead = true
+          current = currentFixture({
+            revision: 4,
+            payload_hash: 'd'.repeat(64),
+            payload: payload({ observation_goal: '候选目标' }),
+          })
+          return jsonResponse(200, {
+            candidate_id: 'c1',
+            changed: true,
+            revision: 4,
+            payload_hash: 'd'.repeat(64),
+            current_version: 2,
+            result_version: 2,
+            selected_targets: ['observation_goal'],
+          })
+        },
+      }),
+    })
+    const view = harness.setup('views/ObservationEditorView.vue', {
+      context,
+      observationId: 'o1',
+      frozen: false,
+    })
+    harness.runMounted()
+    await settle()
+    const hook = harness.window.__d1ObservationEditor
+    await hook.openCandidate('c1')
+    await settle()
+    hook.setTargets(['observation_goal'])
+    await hook.adoptOrReview()
+    await settle()
+    assert.equal(hook.adoptCommittedActive(), true)
+    assert.equal(hook.revision(), 3)
+
+    hook.setField('observation_goal', '已提交后的晚输入')
+    await settle()
+    assert.equal(hook.autoSavePending(), false, 'committed read must not schedule an auto save')
+    const save = await hook.saveNow('auto')
+    assert.equal(save, 'failed')
+    assert.equal(patches.length, 0, 'committed read must block the old draft PATCH')
+
+    failRead = false
+    await hook.retryAdoptRead()
+    await settle()
+    assert.equal(hook.adoptCommittedActive(), false)
+    assert.equal(hook.conflictActive(), true, 'late input is kept by the conflict path')
+    assert.equal(hook.form().observation_goal, '已提交后的晚输入')
+    assert.equal(patches.length, 0)
+    harness.unmount()
+    ok('#16 a committed read blocks old-draft saves and keeps late input')
+  }
+
+  // -- #16 duplicate or wrong-candidate receipts do not resolve unknowns ---
+  {
+    let current = currentFixture()
+    let receipt = null
+    const detail = {
+      id: 'c1',
+      candidate_hash: 'c'.repeat(64),
+      task_type: 'game_observation_generate',
+      available_targets: ['observation_goal', 'support_strategy'],
+      adoption_state: 'eligible',
+      review_warning: null,
+      review_fragments: [],
+      source: { source_revision: 3, internal_context: { missing_fields: [], warnings: [] } },
+      raw_candidate: { observation_goal: '候选目标', support_strategy: '候选策略' },
+    }
+    const harness = new Harness({
+      fetchImpl: router({
+        'GET /api/observations/o1': () => jsonResponse(200, current),
+        'GET /api/observations/o1/ai-tasks': () => jsonResponse(200, { items: [] }),
+        'GET /api/observations/o1/ai-candidates': () =>
+          jsonResponse(200, {
+            items: [{ id: 'c1', task_type: 'game_observation_generate', created_at: '2026-09-15T10:00:00' }],
+            next_cursor: null,
+          }),
+        'GET /api/observations/o1/ai-candidates/c1': () => jsonResponse(200, detail),
+        'POST /api/observations/o1/ai-candidates/c1/preview-adoption': () =>
+          jsonResponse(200, {
+            adoption_token: 'tok-strict',
+            expires_at: '2026-09-15T10:10:00',
+            candidate_id: 'c1',
+            candidate_hash: 'c'.repeat(64),
+            draft_revision: 3,
+            draft_hash: 'a'.repeat(64),
+            selected_targets: ['observation_goal', 'support_strategy'],
+            before: {},
+            after: {},
+            changed: true,
+            source_state: 'eligible',
+            requires_review_decision: false,
+            allowed_review_decisions: [],
+            diff: {},
+            warning: null,
+            fragments: [],
+          }),
+        'POST /api/observations/o1/ai-candidates/c1/adopt': () => {
+          current = currentFixture({
+            revision: 4,
+            payload_hash: 'd'.repeat(64),
+            payload: payload({ observation_goal: '候选目标', support_strategy: '候选策略' }),
+          })
+          return apiError(503, 'LOCAL_STORAGE_ERROR', '服务暂时不可用')
+        },
+        'GET /api/observations/o1/operations/*': () =>
+          jsonResponse(200, { result: receipt }),
+      }),
+    })
+    const view = harness.setup('views/ObservationEditorView.vue', {
+      context,
+      observationId: 'o1',
+      frozen: false,
+    })
+    harness.runMounted()
+    await settle()
+    const hook = harness.window.__d1ObservationEditor
+    await hook.openCandidate('c1')
+    await settle()
+    hook.setTargets(['observation_goal', 'support_strategy'])
+    await hook.previewAdoption()
+    await hook.adopt()
+    await settle()
+    assert.equal(hook.adoptUnknownActive(), true)
+
+    receipt = {
+      candidate_id: 'c1',
+      changed: true,
+      revision: 4,
+      payload_hash: 'd'.repeat(64),
+      current_version: 2,
+      result_version: 2,
+      selected_targets: ['observation_goal', 'observation_goal'],
+    }
+    await hook.reconcileAdopt()
+    await settle()
+    assert.equal(hook.adoptUnknownActive(), true, 'duplicate targets must not resolve')
+    assert.equal(hook.revision(), 3)
+
+    receipt = {
+      candidate_id: 'c2',
+      changed: true,
+      revision: 4,
+      payload_hash: 'd'.repeat(64),
+      current_version: 2,
+      result_version: 2,
+      selected_targets: ['observation_goal', 'support_strategy'],
+    }
+    await hook.reconcileAdopt()
+    await settle()
+    assert.equal(hook.adoptUnknownActive(), true, 'wrong candidate must not resolve')
+    assert.equal(hook.revision(), 3)
+
+    receipt = {
+      candidate_id: 'c1',
+      changed: true,
+      revision: 4,
+      payload_hash: 'd'.repeat(64),
+      current_version: 2,
+      result_version: 2,
+      selected_targets: ['observation_goal', 'support_strategy'],
+    }
+    await hook.reconcileAdopt()
+    await settle()
+    assert.equal(hook.adoptUnknownActive(), false)
+    assert.equal(hook.revision(), 4)
+    harness.unmount()
+    ok('#16 receipt recovery requires the exact candidate and unique ordered targets')
+  }
+
+  // -- #16 a slow pre-save cannot retarget the original click --------------
+  {
+    let current = currentFixture()
+    const saveDeferred = deferred()
+    const previewBodies = []
+    const adoptBodies = []
+    const patches = []
+    const detail = (id, goal) => ({
+      id,
+      candidate_hash: (id === 'c1' ? 'c' : 'd').repeat(64),
+      task_type: 'game_observation_generate',
+      available_targets: ['observation_goal'],
+      adoption_state: 'eligible',
+      review_warning: null,
+      review_fragments: [],
+      source: { source_revision: 3, internal_context: { missing_fields: [], warnings: [] } },
+      raw_candidate: { observation_goal: goal },
+    })
+    const harness = new Harness({
+      fetchImpl: router({
+        'GET /api/observations/o1': () => jsonResponse(200, current),
+        'PATCH /api/observations/o1': ({ body }) => {
+          patches.push(body)
+          return saveDeferred.promise
+        },
+        'GET /api/observations/o1/ai-tasks': () => jsonResponse(200, { items: [] }),
+        'GET /api/observations/o1/ai-candidates': () =>
+          jsonResponse(200, {
+            items: [
+              { id: 'c1', task_type: 'game_observation_generate', created_at: '2026-09-15T10:00:00' },
+              { id: 'c2', task_type: 'game_observation_generate', created_at: '2026-09-15T10:05:00' },
+            ],
+            next_cursor: null,
+          }),
+        'GET /api/observations/o1/ai-candidates/c1': () => jsonResponse(200, detail('c1', '候选一')),
+        'GET /api/observations/o1/ai-candidates/c2': () => jsonResponse(200, detail('c2', '候选二')),
+        'POST /api/observations/o1/ai-candidates/c1/preview-adoption': ({ body }) => {
+          previewBodies.push({ candidate: 'c1', body })
+          return jsonResponse(200, {
+            adoption_token: 'tok-c1',
+            expires_at: '2026-09-15T10:10:00',
+            candidate_id: 'c1',
+            candidate_hash: 'c'.repeat(64),
+            draft_revision: 4,
+            draft_hash: 'b'.repeat(64),
+            selected_targets: ['observation_goal'],
+            before: {},
+            after: {},
+            changed: true,
+            source_state: 'eligible',
+            requires_review_decision: false,
+            allowed_review_decisions: [],
+            diff: {},
+            warning: null,
+            fragments: [],
+          })
+        },
+        'POST /api/observations/o1/ai-candidates/c2/preview-adoption': ({ body }) => {
+          previewBodies.push({ candidate: 'c2', body })
+          return jsonResponse(200, {
+            adoption_token: 'tok-c2',
+            expires_at: '2026-09-15T10:10:00',
+            candidate_id: 'c2',
+            candidate_hash: 'd'.repeat(64),
+            draft_revision: 4,
+            draft_hash: 'b'.repeat(64),
+            selected_targets: ['observation_goal'],
+            before: {},
+            after: {},
+            changed: true,
+            source_state: 'eligible',
+            requires_review_decision: false,
+            allowed_review_decisions: [],
+            diff: {},
+            warning: null,
+            fragments: [],
+          })
+        },
+        'POST /api/observations/o1/ai-candidates/c1/adopt': ({ body }) => {
+          adoptBodies.push({ candidate: 'c1', body })
+          return jsonResponse(400, { error: { code: 'UNEXPECTED', message: 'must not adopt c1' } })
+        },
+        'POST /api/observations/o1/ai-candidates/c2/adopt': ({ body }) => {
+          adoptBodies.push({ candidate: 'c2', body })
+          return jsonResponse(400, { error: { code: 'UNEXPECTED', message: 'must not adopt c2' } })
+        },
+      }),
+    })
+    const view = harness.setup('views/ObservationEditorView.vue', {
+      context,
+      observationId: 'o1',
+      frozen: false,
+    })
+    harness.runMounted()
+    await settle()
+    const hook = harness.window.__d1ObservationEditor
+    hook.setField('observation_goal', '慢保存正文')
+    await hook.openCandidate('c1')
+    await settle()
+    hook.setTargets(['observation_goal'])
+    const flow = hook.adoptOrReview()
+    await settle()
+    assert.equal(patches.length, 1)
+    await hook.openCandidate('c2')
+    await settle()
+    assert.equal(hook.candidateDetail().id, 'c2')
+    current = currentFixture({ revision: 4, payload_hash: 'b'.repeat(64) })
+    saveDeferred.resolve(jsonResponse(200, savedFixture({ revision: 4 })))
+    await bounded(flow, 5000, 'slow save adopt')
+    await settle()
+    assert.equal(previewBodies.length, 0, 'the original click must not preview the switched candidate')
+    assert.equal(adoptBodies.length, 0)
+    assert.equal(hook.candidateDetail().id, 'c2')
+    assert.ok(harness.messages.some((message) => String(message).includes('已变化')))
+    harness.unmount()
+    ok('#16 a slow pre-save never retargets the original adopt click')
+  }
+
+  // -- #16 an indeterminate adopt POST keeps key/token/targets -------------
+  {
+    let current = currentFixture()
+    const adoptBodies = []
+    const detail = {
+      id: 'c1',
+      candidate_hash: 'c'.repeat(64),
+      task_type: 'game_observation_generate',
+      available_targets: ['observation_goal'],
+      adoption_state: 'eligible',
+      review_warning: null,
+      review_fragments: [],
+      source: { source_revision: 3, internal_context: { missing_fields: [], warnings: [] } },
+      raw_candidate: { observation_goal: '候选目标' },
+    }
+    const harness = new Harness({
+      fetchImpl: router({
+        'GET /api/observations/o1': () => jsonResponse(200, current),
+        'GET /api/observations/o1/ai-tasks': () => jsonResponse(200, { items: [] }),
+        'GET /api/observations/o1/ai-candidates': () =>
+          jsonResponse(200, {
+            items: [{ id: 'c1', task_type: 'game_observation_generate', created_at: '2026-09-15T10:00:00' }],
+            next_cursor: null,
+          }),
+        'GET /api/observations/o1/ai-candidates/c1': () => jsonResponse(200, detail),
+        'POST /api/observations/o1/ai-candidates/c1/preview-adoption': () =>
+          jsonResponse(200, {
+            adoption_token: 'tok-unknown',
+            expires_at: '2026-09-15T10:10:00',
+            candidate_id: 'c1',
+            candidate_hash: 'c'.repeat(64),
+            draft_revision: 3,
+            draft_hash: 'a'.repeat(64),
+            selected_targets: ['observation_goal'],
+            before: {},
+            after: {},
+            changed: true,
+            source_state: 'eligible',
+            requires_review_decision: false,
+            allowed_review_decisions: [],
+            diff: {},
+            warning: null,
+            fragments: [],
+          }),
+        'POST /api/observations/o1/ai-candidates/c1/adopt': ({ body }) => {
+          adoptBodies.push(body)
+          current = currentFixture({
+            revision: 4,
+            payload_hash: 'd'.repeat(64),
+            payload: payload({ observation_goal: '候选目标' }),
+          })
+          return apiError(503, 'LOCAL_STORAGE_ERROR', '服务暂时不可用')
+        },
+        'GET /api/observations/o1/operations/*': () =>
+          jsonResponse(200, {
+            result: {
+              candidate_id: 'c1',
+              changed: true,
+              revision: 4,
+              payload_hash: 'd'.repeat(64),
+              current_version: 2,
+              result_version: 2,
+              selected_targets: ['observation_goal'],
+            },
+          }),
+      }),
+    })
+    const view = harness.setup('views/ObservationEditorView.vue', {
+      context,
+      observationId: 'o1',
+      frozen: false,
+    })
+    harness.runMounted()
+    await settle()
+    const hook = harness.window.__d1ObservationEditor
+    await hook.openCandidate('c1')
+    await settle()
+    hook.setTargets(['observation_goal'])
+    await hook.previewAdoption()
+    await hook.adopt()
+    await settle()
+    assert.equal(adoptBodies.length, 1)
+    assert.equal(hook.adoptUnknownActive(), true)
+    assert.equal(hook.candidateOpen(), true)
+    assert.equal(hook.previewActive(), true)
+    assert.equal(hook.revision(), 3)
+    await hook.reconcileAdopt()
+    await settle()
+    assert.equal(adoptBodies.length, 1, 'receipt read must not re-adopt')
+    assert.equal(hook.adoptUnknownActive(), false)
+    assert.equal(hook.revision(), 4)
+    assert.equal(hook.form().observation_goal, '候选目标')
+    harness.unmount()
+    ok('#16 an indeterminate adopt POST keeps the original key, token and targets')
+  }
+
+  // -- R03: a deferred body auto-save resumes after modal/freeze clears -----
+  {
+    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+    const routesFor = (getCurrent, patches) => router({
+      'GET /api/observations/o1': () => jsonResponse(200, getCurrent()),
+      'PATCH /api/observations/o1': ({ body }) => {
+        patches.push(body)
+        return jsonResponse(200, savedFixture({ revision: 4 }))
+      },
+      'GET /api/observations/o1/ai-tasks*': () => jsonResponse(200, { items: [], next_cursor: null }),
+      'GET /api/observations/o1/ai-candidates*': () => jsonResponse(200, { items: [], next_cursor: null }),
+    })
+
+    // Exact regression: pending timer -> open modal -> freeze -> cancel ->
+    // unfreeze must resume the originally intended auto-save once.
+    {
+      let current = currentFixture()
+      const patches = []
+      const harness = new Harness({
+        fetchImpl: routesFor(() => current, patches),
+      })
+      const view = harness.setup('views/ObservationEditorView.vue', {
+        context,
+        observationId: 'o1',
+        frozen: false,
+      })
+      harness.runMounted()
+      await settle()
+      const hook = harness.window.__d1ObservationEditor
+      hook.setField('environment', '待恢复环境')
+      hook.openSectionEditor('body')
+      view.props.frozen = true
+      hook.cancelSectionEditor()
+      await settle()
+      await wait(1350)
+      assert.equal(patches.length, 0, 'frozen cancel must not save')
+      assert.equal(hook.dirty(), true)
+      assert.equal(hook.autoSavePending(), false)
+      view.props.frozen = false
+      await wait(1350)
+      await settle()
+      assert.equal(patches.length, 1)
+      assert.equal(patches[0].save_reason, 'auto')
+      assert.equal(patches[0].payload.environment, '待恢复环境')
+      assert.equal(hook.dirty(), false)
+      assert.equal(hook.autoSavePending(), false)
+      harness.unmount()
+    }
+
+    // Control: closing without the temporary freeze still saves once.
+    {
+      const current = currentFixture()
+      const patches = []
+      const harness = new Harness({
+        fetchImpl: routesFor(() => current, patches),
+      })
+      harness.setup('views/ObservationEditorView.vue', {
+        context,
+        observationId: 'o1',
+        frozen: false,
+      })
+      harness.runMounted()
+      await settle()
+      const hook = harness.window.__d1ObservationEditor
+      hook.setField('environment', '关闭后环境')
+      hook.openSectionEditor('body')
+      hook.cancelSectionEditor()
+      await wait(1350)
+      await settle()
+      assert.equal(patches.length, 1)
+      assert.equal(patches[0].payload.environment, '关闭后环境')
+      assert.equal(hook.dirty(), false)
+      harness.unmount()
+    }
+
+    // No timer is set while the modal remains open; cancel then resumes it.
+    {
+      const current = currentFixture()
+      const patches = []
+      const harness = new Harness({
+        fetchImpl: routesFor(() => current, patches),
+      })
+      harness.setup('views/ObservationEditorView.vue', {
+        context,
+        observationId: 'o1',
+        frozen: false,
+      })
+      harness.runMounted()
+      await settle()
+      const hook = harness.window.__d1ObservationEditor
+      hook.setField('environment', '弹窗打开期间')
+      hook.openSectionEditor('body')
+      await wait(1350)
+      assert.equal(patches.length, 0, 'modal-open must not schedule')
+      assert.equal(hook.autoSavePending(), false)
+      assert.equal(hook.dirty(), true)
+      hook.cancelSectionEditor()
+      await wait(1350)
+      await settle()
+      assert.equal(patches.length, 1)
+      assert.equal(patches[0].payload.environment, '弹窗打开期间')
+      harness.unmount()
+    }
+
+    // Unchanged content never gets an auto-save after modal/freeze cycles.
+    {
+      const current = currentFixture()
+      const patches = []
+      const harness = new Harness({
+        fetchImpl: routesFor(() => current, patches),
+      })
+      const view = harness.setup('views/ObservationEditorView.vue', {
+        context,
+        observationId: 'o1',
+        frozen: false,
+      })
+      harness.runMounted()
+      await settle()
+      const hook = harness.window.__d1ObservationEditor
+      hook.openSectionEditor('body')
+      view.props.frozen = true
+      hook.cancelSectionEditor()
+      view.props.frozen = false
+      await wait(1350)
+      await settle()
+      assert.equal(patches.length, 0)
+      assert.equal(hook.dirty(), false)
+      harness.unmount()
+    }
+
+    // A pending photo/material receipt keeps the deferred save blocked until
+    // the receipt guard clears; then it resumes once.
+    {
+      const current = currentFixture()
+      const patches = []
+      const harness = new Harness({
+        fetchImpl: routesFor(() => current, patches),
+      })
+      const view = harness.setup('views/ObservationEditorView.vue', {
+        context,
+        observationId: 'o1',
+        frozen: false,
+      })
+      harness.runMounted()
+      await settle()
+      const hook = harness.window.__d1ObservationEditor
+      hook.setField('environment', '回执恢复环境')
+      hook.openSectionEditor('body')
+      view.props.frozen = true
+      hook.cancelSectionEditor()
+      view.state.pendingMaterial.value = {
+        kind: 'import',
+        requestId: 'pending-autosave',
+        expectedRevision: 3,
+        assetId: 'asset-pending',
+        label: '合成照片',
+        body: {},
+      }
+      view.props.frozen = false
+      await wait(1350)
+      assert.equal(patches.length, 0, 'pending receipt must keep autosave deferred')
+      assert.equal(hook.autoSavePending(), false)
+      assert.equal(hook.dirty(), true)
+      view.state.pendingMaterial.value = null
+      await wait(1350)
+      await settle()
+      assert.equal(patches.length, 1)
+      assert.equal(patches[0].payload.environment, '回执恢复环境')
+      assert.equal(hook.dirty(), false)
+      harness.unmount()
+    }
+    ok('R03 deferred auto-save resumes after modal/freeze blockers clear without duplicates')
   }
 
   console.log(`\n${passed} observation page checks passed`)

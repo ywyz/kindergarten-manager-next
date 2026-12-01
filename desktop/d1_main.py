@@ -49,6 +49,16 @@ from d0_main import (  # noqa: E402
 )
 
 SELFTEST_DEADLINE_SECONDS = 240.0
+PRODUCT_TITLE = "幼儿园信息管理系统"
+
+# Application icon (2026-11-26 original artwork).  A frozen exe carries the
+# icon as its own resource and pywebview then extracts it automatically, so
+# only source runs need the explicit path.
+def _app_icon_path() -> str | None:
+    if d0_paths.is_frozen():
+        return None
+    candidate = d0_paths.APP_DIR / "assets" / "app_icon.ico"
+    return str(candidate) if candidate.is_file() else None
 
 # Optional startup diagnostics (verification only): when set, each startup
 # step appends one line to this file. Never writes elsewhere and is inert
@@ -123,6 +133,23 @@ H2_SPLIT_OUT = json.dumps(
         }
     },
     ensure_ascii=False,
+)
+# The controlled provider returns the exact field texts above.  The split
+# contract requires each factual field (including the multiline process) to be
+# present in the submitted raw lesson plan, so the selftest fixture must put
+# them there before the manual save that precedes the AI task.  The previous
+# fillAll-only fixture submitted "原始教案 历史v1", which is a valid manual
+# save but cannot support this mocked split candidate.
+H2_RAW_LESSON_PLAN = "\n".join(
+    json.loads(H2_SPLIT_OUT)["group_activity"][key]
+    for key in (
+        "theme",
+        "objectives",
+        "preparation",
+        "key_points",
+        "difficult_points",
+        "process",
+    )
 )
 
 # Verification-only page injection used by drive_d3_h2_ui. Kept as a module
@@ -387,6 +414,47 @@ def _source_verification_context(args) -> bool:
     )
 
 
+def _prompt_package_client_version(runtime) -> str | None:
+    """Read the actual stable/preview identity without inventing a version."""
+    try:
+        import update_identity
+
+        identity = update_identity.load_app_identity(
+            database_revision=runtime.current_revision or ""
+        )
+        return identity.version if identity is not None else None
+    except Exception:  # noqa: BLE001 - package version is not a launch gate
+        return None
+
+
+def _release_profile(runtime) -> str:
+    """Trusted packaged stable identity selects the plans-only profile.
+
+    The source checkout's default stable *version label* is deliberately not
+    enough: only a frozen package with a valid packaged build identity can
+    restrict modules.  No CLI flag or environment value participates.
+    """
+    from app.local import release_profile as profiles
+
+    frozen = bool(getattr(sys, "frozen", False))
+    identity = None
+    if frozen:
+        try:
+            import update_identity
+
+            identity = update_identity.load_app_identity(
+                database_revision=runtime.current_revision or "",
+                require_packaged=True,
+            )
+        except Exception:  # noqa: BLE001 - missing identity stays full/manual
+            identity = None
+    return profiles.resolve_release_profile(
+        frozen=frozen,
+        identity_valid=identity is not None,
+        channel=identity.channel if identity is not None else None,
+    )
+
+
 def build_runtime(args):
     """Create (service, host_api, runtime) for one window run."""
     _startup_log("build_runtime:start")
@@ -427,6 +495,16 @@ def build_runtime(args):
         # starts its cold-start classification, so recovery runs against a
         # ready database and before the API can accept a request.
         runtime.prepare()
+        # The verified package/cache and built-in fallback must be settled
+        # before the executor can claim a pending AI task.  This is
+        # synchronous and independent of the later background check.
+        prompt_version = _prompt_package_client_version(runtime)
+        runtime.app_version = prompt_version
+        from app.local.app import initialize_prompt_package
+
+        initialize_prompt_package(runtime, client_version=prompt_version)
+        release_profile = _release_profile(runtime)
+        runtime.release_profile = release_profile
         port = free_loopback_port()
         token = secrets.token_urlsafe(32)
         # One AI executor per application launch; it owns the coordinator
@@ -449,11 +527,19 @@ def build_runtime(args):
             session_token=token,
             frontend_dir=args.frontend,
             executor=executor,
+            prompt_package_client_version=prompt_version,
+            release_profile=release_profile,
         )
         _startup_log(f"build_runtime:app built port {port}")
         service = ServiceRun(app, port)
+        # The service app is needed later to wire the maintenance host's
+        # credential clearing into the local reset route.
+        service.app = app
         service.weekly_export_manager = getattr(
             app.state, "weekly_export_manager", None
+        )
+        service.listening_export_manager = getattr(
+            app.state, "listening_export_manager", None
         )
         import update_github
         import update_identity
@@ -489,11 +575,22 @@ def build_runtime(args):
                 raise RuntimeError("更新后的程序构建身份与安装计划不一致")
         source = None
         frozen = bool(getattr(sys, "frozen", False))
+        managed_root = None
+        managed_helper = None
+        if frozen:
+            app_dir = Path(sys.executable).parent
+            managed_root = update_paths.resolve_install_root(app_dir)
+            if managed_root is not None:
+                candidate_helper = update_paths.managed_layout(managed_root)[2]
+                if update_paths.is_safe_existing(candidate_helper):
+                    managed_helper = candidate_helper
         # GitHub version discovery is useful in a source run too; product
-        # install/replacement remains disabled unless the frozen identity is
-        # present.
+        # install/replacement remains disabled unless a frozen identity, a
+        # process-confirmed managed root and its independent helper are present.
         update_enabled = True
-        allow_install = frozen
+        allow_install = (
+            frozen and managed_root is not None and managed_helper is not None
+        )
         if u3_config is not None:
             source = update_u3_harness.release_source(u3_config)
             update_enabled = True
@@ -514,10 +611,34 @@ def build_runtime(args):
                 source = update_github.load_github_source()
             except update_trust.ReleaseConfigError:
                 source = None
+        install_block_reason = None
+        if u3_config is None:
+            if identity_unavailable:
+                install_block_reason = "UPDATE_INSTALL_IDENTITY_UNAVAILABLE"
+            elif not frozen:
+                install_block_reason = "UPDATE_INSTALL_SOURCE_RUN"
+            elif managed_root is None:
+                install_block_reason = "UPDATE_INSTALL_LAYOUT_UNSUPPORTED"
+            elif managed_helper is None:
+                install_block_reason = "UPDATE_INSTALL_HELPER_MISSING"
+            else:
+                install_block_reason = update_install.managed_helper_trust_error(
+                    managed_helper, source
+                )
+        if install_block_reason is not None:
+            allow_install = False
         # The embedded package config is the trust authority. The helper reads
         # its own fixed updater-directory copy; the check path never rewrites
         # either trust file.
         release_config_path = d1_paths.package_root() / "update_release.json"
+        if u3_config is not None:
+            staging_root = Path(u3_config["staging_root"])
+        elif managed_root is not None:
+            staging_root = update_paths.managed_layout(managed_root)[3]
+        else:
+            # Discovery-only copy: never borrow another install's registered
+            # root/staging area.
+            staging_root = update_paths.neutral_staging_root()
         update_manager = update_service.UpdateManager(
             identity,
             source=source,
@@ -529,10 +650,9 @@ def build_runtime(args):
             ),
             data_dir=runtime.data_dir,
             credential_root=runtime.credential_root,
-            staging_root=(
-                Path(u3_config["staging_root"]) if u3_config is not None else None
-            ),
+            staging_root=staging_root,
             allow_install=allow_install,
+            install_block_reason=install_block_reason,
         )
         install_coordinator = None
         if allow_install:
@@ -551,14 +671,14 @@ def build_runtime(args):
                         test_only=True,
                         new_app_command=list(u3_config["new_app_command"]),
                     )
-                else:
+                elif managed_root is not None and managed_helper is not None:
                     install_coordinator = update_install.InstallCoordinator(
                         identity=identity,
                         data_dir=runtime.data_dir,
                         credential_root=runtime.credential_root,
-                        install_root=update_paths.install_root(),
+                        install_root=managed_root,
                         app_dir=Path(sys.executable).parent,
-                        helper_command=[str(update_paths.updater_exe())],
+                        helper_command=[str(managed_helper)],
                         release_config=release_config_path,
                     )
             except Exception:
@@ -580,8 +700,12 @@ def build_runtime(args):
             install_coordinator=install_coordinator,
             ready_receipt=ready_receipt,
             service_port=port,
+            release_profile=release_profile,
             weekly_export_manager=getattr(
                 app.state, "weekly_export_manager", None
+            ),
+            listening_export_manager=getattr(
+                app.state, "listening_export_manager", None
             ),
         )
         _startup_log("build_runtime:done")
@@ -947,7 +1071,7 @@ def drive_d3_h2_ui(driver, args, summary, checks, host_api, port) -> None:
             + json.dumps(
                 {
                     "display_name": "H2教师",
-                    "class_name": "H2中一班",
+                    "class_number": 1,
                     "grade": "middle",
                     "term_name": "H2学期",
                     "start_date": args.term_start,
@@ -1004,6 +1128,18 @@ def drive_d3_h2_ui(driver, args, summary, checks, host_api, port) -> None:
 
     def save_initial():
         driver.eval("window.__d1Editor.fillAll('历史v1')")
+        # The real split task is submitted after this manual save.  Keep the
+        # historical UI tag, but give the raw lesson the exact H2 synthetic
+        # fields (including the original process) that the controlled provider
+        # returns.  This mirrors the strict excerpt contract rather than
+        # relying on fillAll's placeholder raw text.
+        driver.eval(
+            "window.__d1Editor.setText("
+            + json.dumps(H2_RAW_LESSON_PLAN, ensure_ascii=False)
+            + ", "
+            + json.dumps("反思 历史v1", ensure_ascii=False)
+            + ")"
+        )
         driver.wait_until("window.__d1Editor.dirty() === true", what="H2 初始内容变脏", timeout=15)
         driver.eval("window.__d1Editor.save()")
         driver.wait_until(
@@ -1776,7 +1912,7 @@ def drive_observation_ui(driver, args, summary, checks, host_api, port) -> None:
             + json.dumps(
                 {
                     "display_name": "OBS教师",
-                    "class_name": "OBS中一班",
+                    "class_number": 1,
                     "grade": "middle",
                     "term_name": "OBS学期",
                     "start_date": args.term_start,
@@ -2262,7 +2398,7 @@ def drive_selftest(window, host_api, args, summary: dict, port: int | None = Non
                 + json.dumps(
                     {
                         "display_name": "验证教师",
-                        "class_name": "验证中一班",
+                        "class_number": 1,
                         "grade": "middle",
                         "term_name": "验证学期",
                         "start_date": args.term_start,
@@ -5870,6 +6006,9 @@ def run_w6_resources(args) -> int:
                         end_date="2026-12-31",
                         school_name="W6园所",
                     ),
+                    prompt_package_builtin_only=bool(
+                        getattr(runtime, "prompt_package_builtin_only", False)
+                    ),
                 )
                 session.commit()
                 ai_config_service.patch_config(
@@ -6124,7 +6263,7 @@ def drive_w5_ui(driver, args, summary, checks, host_api, port) -> None:
             + json.dumps(
                 {
                     "display_name": "W5教师",
-                    "class_name": "W5中一班",
+                    "class_number": 1,
                     "grade": "middle",
                     "term_name": "W5学期",
                     "start_date": args.term_start,
@@ -6583,7 +6722,7 @@ def drive_w6_ui(driver, args, summary, checks, host_api, port) -> None:
             + json.dumps(
                 {
                     "display_name": "W6教师",
-                    "class_name": "W6中一班",
+                    "class_number": 1,
                     "grade": "middle",
                     "term_name": "W6学期",
                     "start_date": args.term_start,
@@ -6938,7 +7077,7 @@ def drive_g15_noexec(driver, args, summary, checks, host_api, port) -> None:
             + json.dumps(
                 {
                     "display_name": "G15教师",
-                    "class_name": "G15中一班",
+                    "class_number": 1,
                     "grade": "middle",
                     "term_name": "G15学期",
                     "start_date": args.term_start,
@@ -7155,6 +7294,9 @@ def run_selftest(args) -> int:
             weekly_export_manager=getattr(
                 service, "weekly_export_manager", None
             ),
+            listening_export_manager=getattr(
+                service, "listening_export_manager", None
+            ),
         )
         _startup_log("run_selftest:window created")
 
@@ -7207,7 +7349,7 @@ def run_selftest(args) -> int:
 
         threading.Thread(target=watchdog, daemon=True).start()
         _startup_log("run_selftest:webview.start begin")
-        webview.start(gui="edgechromium", func=driver_task)
+        webview.start(gui="edgechromium", func=driver_task, icon=_app_icon_path())
         _startup_log("run_selftest:webview.start returned")
         closing_finished.set()
         if args.phase == "w5-ui":
@@ -7365,6 +7507,7 @@ def _install_close_handlers(
     runtime=None,
     *,
     weekly_export_manager=None,
+    listening_export_manager=None,
     recovery_holder: dict | None = None,
 ) -> None:
     import d1_host_api
@@ -7375,6 +7518,9 @@ def _install_close_handlers(
     # current field later: after a restore reopen that field points at the
     # new generation, which this old window must not pause or resume.
     weekly_manager = weekly_export_manager
+    # The same fixed app-generation binding applies to listening export
+    # previews/generation; never look this up from runtime later.
+    listening_manager = listening_export_manager
     coordinator_holder: dict[str, object] = {}
     close_owner_lock = threading.Lock()
     close_owners: set[str] = set()
@@ -7399,6 +7545,14 @@ def _install_close_handlers(
             return False
         try:
             return not bool(weekly_manager.wait_idle(timeout=0.0))
+        except Exception:  # noqa: BLE001 - unknown work is not idle
+            return True
+
+    def listening_busy() -> bool:
+        if listening_manager is None:
+            return False
+        try:
+            return bool(listening_manager.has_active_work)
         except Exception:  # noqa: BLE001 - unknown work is not idle
             return True
 
@@ -7480,7 +7634,8 @@ def _install_close_handlers(
         busy_probe=lambda: host_api._save_in_progress()
         or host_api._page_busy_probe()
         or host_api._maintenance_busy_probe()
-        or weekly_busy(),
+        or weekly_busy()
+        or listening_busy(),
         # D2 §4.3: freeze AI on the close intent and require an explicit task
         # choice before releasing the window.
         task_snapshot=task_snapshot,
@@ -7609,11 +7764,36 @@ def _maintenance_busy(bundle) -> bool:
             weekly_busy = not bool(weekly_manager.wait_idle(timeout=0.0))
         except Exception:  # noqa: BLE001 - unknown work is not idle
             weekly_busy = True
+    listening_manager = getattr(
+        bundle.service, "listening_export_manager", None
+    )
+    listening_busy = False
+    if listening_manager is not None:
+        try:
+            listening_busy = bool(listening_manager.has_active_work)
+        except Exception:  # noqa: BLE001 - unknown work is not idle
+            listening_busy = True
+    ai_busy = False
+    runtime = getattr(bundle, "runtime", None)
+    if runtime is not None:
+        try:
+            from app.local import ai_task_service
+
+            session = runtime.session()
+            try:
+                counts = ai_task_service.active_task_snapshot(session)
+            finally:
+                session.close()
+            ai_busy = bool(counts.get("live")) or bool(counts.get("in_flight"))
+        except Exception:  # noqa: BLE001 - unknown work is not idle
+            ai_busy = True
     return bool(
         host._save_in_progress()
         or host._page_busy_probe()
         or host._update_busy_probe()
         or weekly_busy
+        or listening_busy
+        or ai_busy
     )
 
 
@@ -7660,7 +7840,59 @@ def _build_maintenance_host(args, runtime, lifecycle, bundle):
         source_identity=source,
         weekly_export_manager=weekly_export_manager,
     )
-    return maintenance_host.MaintenanceHost(
+    # WebDAV endpoint storage shares the injected credential root but lives in
+    # its own child directory, so different explicit roots never share a
+    # store and a restore never replaces it.  The private transport staging
+    # sits beside the credential root, away from the live data root.
+    webdav_store = None
+    webdav_work_root = None
+    nextcloud_store = None
+    schedule_store = None
+    schedule_secret_store = None
+    incremental_module = None
+    credential_root = getattr(runtime, "credential_root", None)
+    if credential_root is not None:
+        try:
+            from webdav_credentials import WebdavCredentialStore
+
+            webdav_store = WebdavCredentialStore(credential_root)
+            webdav_work_root = Path(credential_root).parent / "webdav-work"
+        except Exception:  # noqa: BLE001 - WebDAV degrades to unavailable
+            webdav_store = None
+            webdav_work_root = None
+        # The Nextcloud target is a second, independent remote store under the
+        # same credential root and transport protections; its failure only
+        # closes the Nextcloud entry, never the generic WebDAV one.
+        try:
+            from webdav_credentials import NextcloudCredentialStore
+
+            nextcloud_store = NextcloudCredentialStore(credential_root)
+            if webdav_work_root is None:
+                webdav_work_root = Path(credential_root).parent / "webdav-work"
+        except Exception:  # noqa: BLE001 - Nextcloud degrades to unavailable
+            nextcloud_store = None
+        # The automatic-backup schedule and its DPAPI-protected password live
+        # beside (never inside) the WebDAV/credential files.  Each store is
+        # independent: a failure keeps that one feature unavailable instead of
+        # disabling manual backup/restore.
+        try:
+            import backup_chain
+            import backup_schedule_secret
+
+            schedule_store = backup_chain.ScheduleStore(credential_root)
+            schedule_secret_store = backup_schedule_secret.ScheduleSecretStore(
+                credential_root
+            )
+        except Exception:  # noqa: BLE001 - schedule degrades to unavailable
+            schedule_store = None
+            schedule_secret_store = None
+        try:
+            from app.local import backup_incremental
+
+            incremental_module = backup_incremental
+        except Exception:  # noqa: BLE001 - incremental degrades to unavailable
+            incremental_module = None
+    host = maintenance_host.MaintenanceHost(
         backup_service=backup_service,
         restore_core=restore_core,
         hooks=hooks,
@@ -7669,7 +7901,22 @@ def _build_maintenance_host(args, runtime, lifecycle, bundle):
         reopen_host=reopen_host,
         before_reopen=before_reopen,
         weekly_export_manager=weekly_export_manager,
+        webdav_store=webdav_store,
+        webdav_work_root=webdav_work_root,
+        schedule_store=schedule_store,
+        schedule_secret_store=schedule_secret_store,
+        incremental_module=incremental_module,
+        nextcloud_store=nextcloud_store,
     )
+    # The scheduler thread belongs to this host and this runtime only.  A
+    # disabled or unconfigured schedule starts nothing; an enabled one wakes
+    # on its poll interval and merges a missed slot into one catch-up run.
+    if schedule_store is not None:
+        try:
+            host.start_schedule_worker()
+        except Exception:  # noqa: BLE001 - never block startup on the timer
+            pass
+    return host
 
 
 def _retire_destroy_window(bundle) -> None:
@@ -7746,6 +7993,15 @@ def _run_reopen_sequence(
         generation = lifecycle.next_generation()
         port = free_loopback_port()
         token = secrets.token_urlsafe(32)
+        # Restore/reopen must settle the verified cache (or real built-in
+        # fallback) before the new executor can claim anything.
+        prompt_version = _prompt_package_client_version(runtime)
+        runtime.app_version = prompt_version
+        from app.local.app import initialize_prompt_package
+
+        initialize_prompt_package(runtime, client_version=prompt_version)
+        release_profile = _release_profile(runtime)
+        runtime.release_profile = release_profile
         executor, reason, unconfirmed = _start_ai_executor(
             runtime, args, recovery_safe=recovery_mode
         )
@@ -7772,6 +8028,8 @@ def _run_reopen_sequence(
                 session_token=token,
                 frontend_dir=args.frontend,
                 executor=executor,
+                prompt_package_client_version=prompt_version,
+                release_profile=release_profile,
             )
             host_api = d1_host_api.D1HostApi(
                 launch_token=token,
@@ -7782,13 +8040,20 @@ def _run_reopen_sequence(
                 update_manager=getattr(old_bundle.host_api, "_update_manager", None),
                 install_coordinator=None,
                 maintenance_notice=notice,
+                release_profile=release_profile,
                 weekly_export_manager=getattr(
                     app.state, "weekly_export_manager", None
+                ),
+                listening_export_manager=getattr(
+                    app.state, "listening_export_manager", None
                 ),
             )
             service_run = ServiceRun(app, port)
             service_run.weekly_export_manager = getattr(
                 app.state, "weekly_export_manager", None
+            )
+            service_run.listening_export_manager = getattr(
+                app.state, "listening_export_manager", None
             )
         except Exception:
             # The new executor already exists but no LifecycleBundle could be
@@ -7809,7 +8074,7 @@ def _run_reopen_sequence(
         import webview
 
         window = webview.create_window(
-            "幼儿园教师工作台（本地）",
+            PRODUCT_TITLE,
             url=f"http://127.0.0.1:{bundle.service.port}/",
             js_api=bundle.host_api,
             width=1180,
@@ -7828,11 +8093,19 @@ def _run_reopen_sequence(
             weekly_export_manager=getattr(
                 bundle.service, "weekly_export_manager", None
             ),
+            listening_export_manager=getattr(
+                bundle.service, "listening_export_manager", None
+            ),
             recovery_holder=recovery_holder,
         )
         bundle.retire_destroy = lambda: _retire_destroy_window(bundle)
-        bundle.host_api._bind_maintenance(
-            _build_maintenance_host(args, runtime, lifecycle, bundle)
+        _maintenance = _build_maintenance_host(args, runtime, lifecycle, bundle)
+        bundle.host_api._bind_maintenance(_maintenance)
+        # The local "start over" route must clear this machine's managed
+        # credential files, not just the database rows.  The maintenance host owns
+        # those stores, so its clearing routine is wired into the service app.
+        bundle.service.app.state.forget_credentials = (
+            _maintenance.forget_credentials
         )
         _install_renderer_recovery(
             window,
@@ -7909,7 +8182,7 @@ def _run_interactive_session(args, state: dict) -> int:
     import webview
 
     window = webview.create_window(
-        "幼儿园教师工作台（本地）",
+        PRODUCT_TITLE,
         url=f"http://127.0.0.1:{service.port}/",
         js_api=host_api,
         width=1180,
@@ -7926,6 +8199,9 @@ def _run_interactive_session(args, state: dict) -> int:
         weekly_export_manager=getattr(
             service, "weekly_export_manager", None
         ),
+        listening_export_manager=getattr(
+            service, "listening_export_manager", None
+        ),
         recovery_holder=recovery_holder,
     )
     bundle = maintenance_lifecycle.LifecycleBundle(
@@ -7938,14 +8214,16 @@ def _run_interactive_session(args, state: dict) -> int:
     )
     lifecycle.install(bundle)
     bundle.retire_destroy = lambda: _retire_destroy_window(bundle)
-    host_api._bind_maintenance(
-        _build_maintenance_host(args, runtime, lifecycle, bundle)
-    )
+    _maintenance = _build_maintenance_host(args, runtime, lifecycle, bundle)
+    host_api._bind_maintenance(_maintenance)
+    # See the document-generation path: the reset must also clear the managed
+    # credential stores, which live with the maintenance host.
+    service.app.state.forget_credentials = _maintenance.forget_credentials
     _install_renderer_recovery(
         window, host_api, lifecycle, bundle, runtime, args, recovery_holder
     )
     try:
-        webview.start(gui="edgechromium")
+        webview.start(gui="edgechromium", icon=_app_icon_path())
     except Exception as exc:
         _stop_service(service)
         show_error("窗口失败", f"窗口启动失败：\n{exc}")
@@ -8021,6 +8299,18 @@ def _cleanup_interactive_state(state: dict) -> bool:
 
 
 def run_interactive(args) -> int:
+    # Healing our own shortcut is a start-up concern, and it must happen here
+    # (not in the updater): the previous release's updater cannot execute any
+    # of the new build's code, so an in-place update leaves the existing
+    # desktop/Start-menu shortcut pointing at a replaced file with a cached
+    # icon.  This refresh touches only shortcuts that already target this
+    # executable and preserves their arguments.
+    try:
+        import shortcut_refresh
+
+        shortcut_refresh.startup_refresh(sys.executable)
+    except Exception:  # noqa: BLE001 - startup must never fail on this
+        pass
     state = {
         "lifecycle": None,
         "service": None,
@@ -8179,8 +8469,21 @@ def main() -> int:
         default=None,
         help="w6-resources 阶段：待同源指纹的生产模块名 JSON 列表文件",
     )
+    parser.add_argument(
+        "--refresh-shortcut-only",
+        action="store_true",
+        help="安装器覆盖安装后调用：仅刷新本应用已有的快捷方式图标后退出",
+    )
     try:
         args = parser.parse_args()
+        if args.refresh_shortcut_only:
+            # The installer runs this before Windows starts the app, so an
+            # overwrite install re-points the existing shortcut immediately;
+            # only shortcuts already targeting this exe are touched.
+            import shortcut_refresh
+
+            shortcut_refresh.startup_refresh(sys.executable)
+            return 0
         if args.selftest:
             if args.phase == "w6-resources":
                 return run_w6_resources(args)

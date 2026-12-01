@@ -1,31 +1,38 @@
 # kindergarten-manager-next
 
-面向幼儿园教师的本地教育工作支持应用，支持每日活动计划、游戏观察记录和周计划。项目由个人维护，原创内容采用 MIT 许可，暂无商业发行计划。
+面向幼儿园教师的本地教育工作支持应用，Windows 11 正式版 0.1.0 开放日计划和周计划。项目由个人维护，原创内容采用 MIT 许可，暂无商业发行计划。
 
-默认 [`main`](https://github.com/ywyz/kindergarten-manager-next/tree/main) 保留已合并的桌面源码基线；一对一倾听开发在 [`codex/desktop-one-to-one-listening`](https://github.com/ywyz/kindergarten-manager-next/tree/codex/desktop-one-to-one-listening)。当前尚无稳定签名发行包。
+默认分支 `main` 保存稳定源码，开发集成使用 `dev/0.1`，`docs` 用于文档维护。12 月 1 日的教师反馈覆盖一日反思、周计划、AI 结果入稿和各模块的编辑区。[当前任务](docs/tasks/current.md) · [本轮复验记录](docs/bootstrap/desktop-feedback-20261201-review.md)
 
-English: A locally run Windows desktop application for kindergarten teachers, covering daily activity plans, game observation records, and weekly plans. Maintained by [ywyz](https://github.com/ywyz). Original project code and documentation are MIT licensed. The default [`main`](https://github.com/ywyz/kindergarten-manager-next/tree/main) branch contains the merged desktop baseline; one-to-one listening development continues on [`codex/desktop-one-to-one-listening`](https://github.com/ywyz/kindergarten-manager-next/tree/codex/desktop-one-to-one-listening). A stable signed desktop release is not available yet.
+Windows 11 x64 正式版的安装文件为 `KGNext-Win11-x64-Setup.exe`。[正式版安装包](https://github.com/ywyz/kindergarten-manager-next/releases/download/v0.1.0/KGNext-Win11-x64-Setup.exe) · [正式版发行说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0)
 
-## 当前可以做什么
+Windows 11 x64 预览版提供签名安装程序和应用内更新。打开对应预览版本，下载 `KGNext-Win11-x64-Preview-Setup.exe`。[下载签名安装包](https://github.com/ywyz/kindergarten-manager-next/releases/download/v0.1.0-listening-test.20261202/KGNext-Win11-x64-Preview-Setup.exe) · [发行说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0-listening-test.20261202)
 
-- 编写、保存和查阅每日活动计划，比较历史内容，导出 Word。
-- 使用本人的日计划和手填内容制作周计划，分别选择生成游戏、栏目或材料候选，预览后决定是否采用；保存并确认后可导出指定版本的 Word。详见[周计划规格](docs/specs/desktop-weekly-plan.md)。
-- 按教师主动发起的操作，使用 AI 生成候选内容、重写并选择采用；生成失败或结果不明时可手动重试。
-- 整理游戏观察记录的文字、照片、保存历史和 Word 导出；指定观察 Word 的工程页检与教师回执见[另机测试收口](docs/bootstrap/desktop-weekly-target-test-closeout.md)。
+The Windows 11 x64 stable edition supports daily and weekly planning for kindergarten teachers. The preview edition also includes game observation, one-to-one listening and curriculum discussion. Personal records stay on the teacher’s computer. Original code and documentation are MIT licensed. [Maintainer](https://github.com/ywyz)
+
+## 正式版功能
+
+- 从工作台日期打开日计划，拆分原教案、调整活动过程或编辑其它栏目。当天活动各栏填好后，在「今日活动状况」写一句观察或下一步设想即可生成反思。生成后自动保存并定位到「一日反思」。[日计划说明](docs/modules/daily-plans.md)
+- 使用本人的日计划和手填内容制作周计划，一次带入周游戏与重点区域。缺少领域的集体活动可由 AI 判断。游戏、栏目和材料可以分别生成，结果直接进入相应草稿。选定确认版本后可导出 Word。[周计划规格](docs/specs/desktop-weekly-plan.md)
+- 在日计划和周计划编辑页右下方查看 AI 进度。成功结果带入教师发起生成时选定的内容。教师在等待期间改写的文字得以保留。首次确认失败后自动再试一次，第二次失败可手动重试。
+- 在「设置 → 备份与更新」使用本地文件夹、WebDAV 或 Nextcloud，手动创建完整或增量备份，也可按小时间隔自动备份。创建加密备份时可选择携带供应商 AI 配置和密钥，供换机恢复。[备份与恢复说明](docs/specs/desktop-backup-restore.md)
 - 使用本地教师档案、班级及学期配置，无需旧版账号注册和管理员分班。
-- 从应用创建完整本地备份、校验预览并明确恢复；源码验证、内部包静态与目标机实际恢复的结果分别记录。
+- 在工作台或设置中打开问题反馈，查看本机提交的反馈、管理员答复和处理状态。[在线反馈说明](docs/specs/desktop-webdav-and-online-feedback.md)
+- 在「个人待办」输入标题后按回车即可创建，默认隐藏已完成项。连接自己的 Nextcloud 清单后，可设置自动同步间隔或手动同步。[待办同步](docs/adr/0006-optional-nextcloud-tasks.md)
+
+预览版另开放一对一倾听、游戏观察和课程审议。游戏观察支持整理文字、照片、版本历史和 Word 导出。[预览版复验](docs/bootstrap/desktop-feedback-20261201-review.md)
 
 首发面向 Windows 11。当前采用 Vue 3、TypeScript、Element Plus，Python/FastAPI、SQLAlchemy/Alembic、SQLite，以及 pywebview/WebView2。系统架构见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
 ## 开发状态
 
-当前桌面分支的关闭／恢复修复已在原 Windows 11 测试机用 `b657363` 同源候选验证。普通保存关闭、渲染器与浏览器故障后明确重开、独立冷启动读回已保存内容均通过。同一候选的渲染器故障提示也通过了 Enter／Escape 人工补验。具体制品、退出回执及仍待观测的内部行为见[测试机报告 §10](docs/bootstrap/desktop-windows11-white-concurrency-review.md#10-2026-11-06b657363-原-windows-11-关闭恢复增量)。
+2026-11-06 历史桌面候选的关闭／恢复修复已在原 Windows 11 测试机用 `b657363` 同源候选验证；结果按原候选身份保留。普通保存关闭、渲染器与浏览器故障后明确重开、独立冷启动读回已保存内容均通过。同一候选的渲染器故障提示也通过了 Enter／Escape 人工补验。具体制品、退出回执及仍待观测的内部行为见[测试机报告 §10](docs/bootstrap/desktop-windows11-white-concurrency-review.md#10-2026-11-06b657363-原-windows-11-关闭恢复增量)。
 
 周计划首片的指定 Word 和教师确认、后续周 AI 与材料的实际操作各有独立记录。旧候选的结果按各自来源保存；Windows 10、WPS、其它显示配置及干净机仍待验证。见[周计划目标机收口](docs/bootstrap/desktop-weekly-target-test-closeout.md)和[周 AI 目标机报告](docs/bootstrap/desktop-weekly-ai-windows11-target-review.md)。
 
-一对一倾听记录已完成中班 Word 样稿的排版核查，正在细化记录、照片、备份、两种合册与 AI 整理的接入方式。见[产品规格](docs/specs/desktop-one-to-one-listening.md)、[工程设计](docs/specs/desktop-one-to-one-listening-engineering.md)及[当前任务](docs/tasks/current.md)。
+一对一倾听记录和课程审议已实现并纳入当前桌面源码；可选同班在线协作已部署到隔离测试范围，桌面仍以本地 SQLite 保存个人资料，在线服务保存同班共享字段。见[倾听产品规格](docs/specs/desktop-one-to-one-listening.md)、[倾听工程设计](docs/specs/desktop-one-to-one-listening-engineering.md)、[课程审议规格](docs/specs/desktop-curriculum-deliberation.md)及[当前任务](docs/tasks/current.md)。
 
-应用更新通过本项目 GitHub Releases 的最新正式版本判断，普通代码提交不会触发更新提示。源码运行可检查版本，禁止下载／安装替换仓库程序；当前尚无正式 Release。AI 失败时保留原内容，结果不明的重试须确认可能重复处理／计费。两项实现及验证范围见 [本轮核查](docs/bootstrap/desktop-retry-github-review.md)。
+应用更新通过本项目 GitHub Releases 判断版本，普通代码提交不会触发更新提示；源码运行只读检查版本，禁止下载／安装替换仓库程序。稳定正式渠道尚无发行。需要体验公开预览时，在工作台打开“检查更新”，切到预览渠道并检查，下载完成且验签通过后选择“安装并重启”。AI 失败时保留原内容，结果不明的重试须确认可能重复处理或计费。[在线更新核查](docs/bootstrap/desktop-update-fix-20261117-review.md)和[多设备反馈](docs/bootstrap/desktop-multi-device-preview-review.md)保留各版本的验证边界。
 
 ## 数据和 AI
 
@@ -38,7 +45,7 @@ English: A locally run Windows desktop application for kindergarten teachers, co
 以下命令用于 **Windows PowerShell 下的新克隆目录**。本轮经用户确认沿用 **CPython 3.14.10、Windows x64、标准 GIL**，依赖锁保持不变；旧3.14.7结果保留原身份，不代表所有Python版本均已验证。需准备 WebView2 Runtime、满足 [frontend/package.json](frontend/package.json) 引擎要求的 Node.js，以及 uv。已有开发环境应复用原环境，避免覆盖既有验证包或数据目录。
 
 ```powershell
-git clone --branch codex/desktop-one-to-one-listening --single-branch https://github.com/ywyz/kindergarten-manager-next.git
+git clone --branch dev/0.1 --single-branch https://github.com/ywyz/kindergarten-manager-next.git
 Set-Location kindergarten-manager-next
 
 # 先确认所选解释器为 CPython 3.14.10 x64 标准 GIL，再创建新环境。
@@ -60,12 +67,17 @@ if ($LASTEXITCODE -ne 0) { throw '前端依赖安装失败' }
 npm --prefix frontend run build:d1 -- --outDir ../build/source-preview/frontend --emptyOutDir
 if ($LASTEXITCODE -ne 0) { throw '前端构建失败' }
 
-# 独立体验目录；不要指向原有业务库或旧包的数据目录。
-$previewData = Join-Path $env:LOCALAPPDATA 'KGNext-Source-Preview'
-& $sourcePython -X utf8 desktop/d1_main.py --frontend build/source-preview/frontend --data $previewData
+# 首次源码体验使用专用数据与凭据目录。已有体验环境继续使用原来的配置。
+$previewRoot = Join-Path $env:LOCALAPPDATA 'KGNext-New-Source-Review'
+$previewData = Join-Path $previewRoot 'data'
+$previewCredentials = Join-Path $previewRoot 'credentials'
+$env:APP_DISABLE_DOTENV = '1'
+& $sourcePython -X utf8 desktop/d1_main.py --frontend build/source-preview/frontend --data $previewData --credential-root $previewCredentials
 ```
 
-首次启动填写本地教师档案。AI 密钥在应用设置中输入，先不配置 AI 也可以验证手工编写、保存和导出。源码更新后应先查看迁移说明，并继续使用明确指定的数据目录；不要同时开启多个实例操作同一份数据。
+从源码首次启动时，先填写 AI 服务地址、模型和 API Key，再选择是否使用 WebDAV 备份，随后填写本地教师档案。两个连接都可以稍后在设置中补填，手工编写、保存和导出也可以直接使用。选择 WebDAV 时，填写服务提供的目录地址、用户名和专用密码。推荐使用[中国科技云数据胶囊](https://data.cstcloud.cn/)。
+
+源码更新后应先查看迁移说明，并继续使用明确指定的数据目录。请避免同时开启多个实例操作同一份数据。
 
 以上是源码运行方式，不是已完成签名的发行包安装说明。当前开发机无需为了源码体验关闭 Windows 安全保护。
 

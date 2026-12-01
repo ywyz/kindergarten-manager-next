@@ -34,6 +34,7 @@ from app.local import (
     profile_service,
 )
 from app.local.api import _task_progress, get_session
+from app.local.diagnostics import records_save_event
 from app.local.errors import (
     LocalAiContractObsolete,
     LocalAiExecutorUnavailable,
@@ -231,6 +232,7 @@ def _parse_multipart_body(body: bytes, boundary: bytes) -> tuple[dict[str, str],
 @observations_router.post(
     "", status_code=status.HTTP_201_CREATED, response_model=dict[str, Any]
 )
+@records_save_event("save_observation")
 def create_observation(
     data: LocalObservationCreateIn,
     session: Session = Depends(get_session),
@@ -312,6 +314,7 @@ def read_observation(
 @observations_router.patch(
     "/{observation_id}", response_model=LocalObservationSaveOut
 )
+@records_save_event("save_observation")
 def save_observation(
     observation_id: str,
     data: LocalObservationSaveIn,
@@ -642,6 +645,7 @@ def preview_observation_restore(
             base_draft_hash=data.base_draft_hash,
             term_decision=data.term_decision,
             selected_term_id=data.selected_term_id,
+            use_current_term_name=data.use_current_term_name,
         )
 
 
@@ -667,6 +671,7 @@ def restore_observation(
             expected_base_hash=data.expected_base_hash,
             term_decision=data.term_decision,
             selected_term_id=data.selected_term_id,
+            use_current_term_name=data.use_current_term_name,
         )
 
 
@@ -699,20 +704,23 @@ def create_observation_ai_task(
 ):
     with storage_errors():
         profile_id = _profile_id(session)
+        fingerprint_payload, _base_id, _instruction = (
+            observation_ai_service.observation_create_identity(
+                profile_id=profile_id,
+                observation_id=observation_id,
+                task_type=data.task_type,
+                expected_revision=data.expected_revision,
+                expected_hash=data.expected_hash,
+                target=data.target,
+                base_candidate_id=data.base_candidate_id,
+                revision_instruction=data.revision_instruction,
+            )
+        )
         peek = ai_task_service.peek_operation(
             session,
             request_id=data.request_id,
             operation_kind=observation_ai_service.OP_CREATE,
-            payload={
-                "source_kind": "game_observation",
-                "source_id": observation_id,
-                "profile_id": profile_id,
-                "observation_id": observation_id,
-                "task_type": data.task_type,
-                "expected_revision": data.expected_revision,
-                "expected_hash": data.expected_hash,
-                "target": data.target,
-            },
+            payload=fingerprint_payload,
         )
     if peek is not None:
         return peek
@@ -728,6 +736,8 @@ def create_observation_ai_task(
             expected_hash=data.expected_hash,
             target=data.target,
             request_id=data.request_id,
+            base_candidate_id=data.base_candidate_id,
+            revision_instruction=data.revision_instruction,
         )
         executor.notify()
     return result
@@ -1013,6 +1023,7 @@ def preview_observation_adoption(
                 expected_hash=data.expected_hash,
                 selected_targets=data.selected_targets,
                 request_id=data.request_id,
+                edited_candidate=data.edited_candidate,
             )
         except LocalError as exc:
             raise _map_ai_error(exc) from exc

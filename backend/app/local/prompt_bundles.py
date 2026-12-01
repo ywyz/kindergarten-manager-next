@@ -39,12 +39,19 @@ from pydantic import (
     StrictInt,
     StrictStr,
     ValidationError,
+    field_validator,
     model_validator,
 )
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.ids import new_opaque_id
+from app.local import (
+    config_ai_contracts,
+    curriculum_ai_contracts,
+    directional_revision_contracts,
+    weekly_activity_domain_contracts,
+)
 from app.local.base import utc_now
 from app.local.errors import (
     LocalPromptBundleConflict,
@@ -68,6 +75,15 @@ TASK_TYPES: tuple[str, ...] = (
     "daily_lesson_split",
     "daily_process_adapt",
     "daily_other_activities",
+    "daily_reflection_generate",
+)
+# The original three daily types are the hard initialization gate.  A new
+# package task (including reflection) may seed a personal prompt when present,
+# but must not block manual setup on an older/degraded package.
+INITIAL_REQUIRED_TASK_TYPES: tuple[str, ...] = (
+    "daily_lesson_split",
+    "daily_process_adapt",
+    "daily_other_activities",
 )
 OBSERVATION_TASK_TYPES: tuple[str, ...] = (
     "game_observation_generate",
@@ -81,8 +97,36 @@ WEEKLY_TASK_TYPES: tuple[str, ...] = (
     "weekly_home_cooperation",
     "weekly_materials_generate",
 )
-NEW_TASK_TYPES: tuple[str, ...] = OBSERVATION_TASK_TYPES + WEEKLY_TASK_TYPES
+LISTENING_TASK_TYPES: tuple[str, ...] = (
+    "listening_note_draft",
+    "listening_domain_evaluate",
+    "listening_group_notes",
+    "listening_goal_suggest",
+)
+CONFIG_TASK_TYPES: tuple[str, ...] = config_ai_contracts.TASK_TYPES
+CURRICULUM_TASK_TYPES: tuple[str, ...] = curriculum_ai_contracts.TASK_TYPES
+DIRECTIONAL_TASK_TYPES: tuple[str, ...] = (
+    directional_revision_contracts.TASK_TYPE,
+)
+# Purpose-built weekly task: judge the five-domain label of an unlabelled
+# collective-activity title.  Registered so the formal lifecycle can pin and
+# validate it; its own contract module owns the schema and guidance.
+WEEKLY_DOMAIN_TASK_TYPES: tuple[str, ...] = (
+    weekly_activity_domain_contracts.TASK_TYPE,
+)
+NEW_TASK_TYPES: tuple[str, ...] = (
+    OBSERVATION_TASK_TYPES
+    + WEEKLY_TASK_TYPES
+    + LISTENING_TASK_TYPES
+    + CONFIG_TASK_TYPES
+    + CURRICULUM_TASK_TYPES
+    + DIRECTIONAL_TASK_TYPES
+    + WEEKLY_DOMAIN_TASK_TYPES
+)
 REGISTERED_TASK_TYPES: tuple[str, ...] = TASK_TYPES + NEW_TASK_TYPES
+# Missing personal heads are backfilled for these newly added task types only.
+# Existing daily/reflection text and revisions are never rewritten.
+BACKFILL_TASK_TYPES: tuple[str, ...] = NEW_TASK_TYPES + ("daily_reflection_generate",)
 
 # Package contract delivered by this application build. A future build that
 # ships contract 2 or default r2/r3 only has to add manifest entries and bump
@@ -96,6 +140,44 @@ PACKAGE_LATEST_DEFAULT_REVISION = 2
 # The adapt task gets a teacher-talk content revision without changing split or
 # other activities; never bump the shared latest/revision constants for this.
 PACKAGE_ADAPT_DEFAULT_REVISION = 3
+# Other-activities r3 only tightens the post-group-games wording; the output
+# schema and every other board stay identical to r2.
+PACKAGE_OTHER_DEFAULT_REVISION = 3
+# Observation r2 tightens the evidence/disclaimer wording; the schema is
+# unchanged from r1.
+PACKAGE_OBSERVATION_R2_REVISION = 2
+# Observation r3 explicitly permits a small, teacher-reviewed child-quote
+# draft while keeping existing teacher quotes and all evidence limits.
+PACKAGE_OBSERVATION_R3_REVISION = 3
+PACKAGE_OBSERVATION_DEFAULT_REVISION = PACKAGE_OBSERVATION_R3_REVISION
+# Listening note/group r2 and directional r2 are manifest-layer guidance
+# revisions only; their frozen contract r1 literals stay untouched.
+PACKAGE_LISTENING_QUOTE_DEFAULT_REVISION = 2
+PACKAGE_LISTENING_HANDWRITING_DEFAULT_REVISION = 3
+PACKAGE_LISTENING_EVIDENCE_DEFAULT_REVISION = 2
+PACKAGE_DIRECTIONAL_QUOTE_DEFAULT_REVISION = 2
+PACKAGE_DIRECTIONAL_CURRENT_FORM_DEFAULT_REVISION = 3
+# Reflection is local-only (not in PACKAGE_TASK_TYPES), so a newer text revision
+# can ship independently without changing a remotely publishable identity.
+PACKAGE_REFLECTION_DEFAULT_REVISION = 2
+# r3 changes only the reflection wording/voice (r1/r2 stay frozen for archives).
+PACKAGE_REFLECTION_R3_DEFAULT_REVISION = 3
+# Exact known historical hashes for a key whose content was validly shipped by
+# an earlier build but differs from this build's manifest (for example the
+# 0007 synthetic archive's one-character "不伪造/不虚构" wording).  Only these
+# exact, locally re-computed digests are accepted; any other same-key content
+# or a copied digest still fails closed.
+HISTORICAL_BUNDLE_HASHES: dict[tuple[str, int, int], frozenset[str]] = {
+    ("daily_other_activities", 1, 2): frozenset(
+        {"4700755f7c65380c628bba4104d8f210ec3b6fea6656814f80eb81d593f87a75"}
+    ),
+    # fa9d342 shipped this exact guidance text before it was restored to the
+    # 4d2043e published identity.  The stored digest is re-derived from the
+    # actual schemas/guidance before this whitelist is consulted.
+    ("weekly_materials_generate", 2, 1): frozenset(
+        {"d03ca0d68a54172c46c75a5822ee6f5073238c9f53bbc50a394061dd1b7094ef"}
+    ),
+}
 
 GUIDANCE_MAX_CHARS = 8000
 # Engineering capacity caps (spec §5.3): serialized candidate/teacher edit is
@@ -523,7 +605,82 @@ _OTHER_GUIDANCE_R2 = {
     "morning_games": "根据日期、周次、班级年级、可用游戏配置和当前日计划，提出晨间集体与自选/自主游戏建议。两项均为户外活动，不得使用区域游戏、室内或专用室活动（包括建构区、美工区、阅读室等）；优先使用 game_config 中 kind=outdoor 的场地及限制，没有户外场地配置时只给一般户外建议并明确未结合配置，不冒充已配置场地。多项游戏、目标、指导或要点使用真实换行并以“1. ”、“2. ”、“3. ”依次编号，数量按实际，不强行凑三条；名称等短单值不编号。可生成新游戏建议，不伪造日计划引用或活动事实。节日仅供参考，不强制安排节日活动。",
     "morning_talk": "根据日期、周次、班级年级和当前日计划，提出晨间谈话话题与问题。多个问题或要点使用真实换行并以“1. ”、“2. ”、“3. ”依次编号，数量按实际，不强行凑三条；话题等短单值不编号。无建议时省略本板块，不清空已保存正文。",
     "post_group_games": "根据班级年级、可用游戏配置和当前日计划，生成集体活动之后的室内区域/户外/专用室游戏建议，可含目标、指导和支持策略。多项游戏、目标、指导或支持策略使用真实换行并依次编号，数量按实际，不强行凑三条。可提出新游戏建议，不把生成内容声称为真实日计划来源。节日仅供参考。",
-    "afternoon_outdoor": "根据班级年级、可用户外游戏配置和当前日计划，生成一组下午户外游戏安排建议，可含区域、游戏名称、观察重点、目标、指导和支持策略。多个游戏、目标或指导要点使用真实换行并以“1. ”、“2. ”、“3. ”依次编号，数量按实际，不强行凑三条；名称等短单值不编号。可提出新游戏建议，不伪造真实来源或活动事实。节日仅供参考。",
+    "afternoon_outdoor": "根据班级年级、可用户外游戏配置和当前日计划，生成一组下午户外游戏安排建议，可含区域、游戏名称、观察重点、目标、指导和支持策略。多个游戏、目标或指导要点使用真实换行并以“1. ”、“2. ”、“3. ”依次编号，数量按实际，不强行凑三条；名称等短单值不编号。可提出新游戏建议，不虚构真实来源或活动事实。节日仅供参考。",
+}
+_OTHER_GUIDANCE_R3 = {
+    **_OTHER_GUIDANCE_R2,
+    "post_group_games": "根据班级年级、可用游戏配置和当前日计划，生成集体活动之后的室内区域/户外/专用室游戏建议，可含目标、指导和支持策略。必须先承接 daily_plan_snapshot.group_activity 中真实提供的主题、目标、准备和过程；游戏目标、重点指导和支持策略要能看出与该集体活动的衔接。不得写“集体活动未提供”“以下是一般性建议”“信息不足”等说明；即使集体活动正文为空，也直接写教师可执行的游戏目标、指导和支持策略，不解释缺失、不冒充已结合不存在的内容。多项游戏、目标、指导或支持策略使用真实换行并依次编号，数量按实际，不强行凑三条。可提出新游戏建议，不把生成内容声称为真实日计划来源。节日仅供参考。",
+}
+_REFLECTION_INPUT_SCHEMA = {
+    "$schema": _JSON_SCHEMA_DRAFT,
+    "type": "object",
+    "properties": {
+        "plan_date": {"type": "string"},
+        "week_number": {"type": "integer", "minimum": 1},
+        "weekday": {"type": "integer", "minimum": 1, "maximum": 7},
+        "target_grade": {"type": "string", "enum": ["small", "middle", "large"]},
+        "plan_snapshot": {
+            "type": "object",
+            "properties": {
+                "group_activity": {
+                    "type": "object",
+                    "properties": {
+                        "theme": {"type": "string"},
+                        "objectives": {"type": "string"},
+                        "preparation": {"type": "string"},
+                        "key_points": {"type": "string"},
+                        "difficult_points": {"type": "string"},
+                        "process": {"type": "string"},
+                    },
+                    "required": [
+                        "theme",
+                        "objectives",
+                        "preparation",
+                        "key_points",
+                        "difficult_points",
+                        "process",
+                    ],
+                    "additionalProperties": False,
+                }
+            },
+            "required": ["group_activity"],
+            "additionalProperties": False,
+        },
+        "implementation_materials": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 5000,
+        },
+    },
+    "required": [
+        "plan_date",
+        "week_number",
+        "weekday",
+        "target_grade",
+        "plan_snapshot",
+        "implementation_materials",
+    ],
+    "additionalProperties": False,
+}
+_REFLECTION_OUTPUT_SCHEMA = {
+    "$schema": _JSON_SCHEMA_DRAFT,
+    "type": "object",
+    "properties": {"reflection": {"type": "string"}},
+    "required": ["reflection"],
+    "additionalProperties": False,
+}
+_REFLECTION_GUIDANCE = {
+    "reflection": "根据已保存的日计划与教师提供的活动实施材料，写一段可直接使用的活动反思。材料只代表教师提供的实施情况，计划只代表原定安排；不得把计划中的步骤写成已经发生的事实，不得编造材料没有提到的幼儿反应、对话、结果或时间。材料不足时只写材料能支持的内容，并明确还需要教师补充观察；不要补写未发生的课堂。"
+}
+_REFLECTION_GUIDANCE_R2 = {
+    "reflection": "根据教师提供的活动实施材料写一段可直接使用的活动反思。implementation_materials 是唯一的实施事实来源，已保存日计划只表示原定安排；不得把计划步骤写成已经发生的事实，不得编造材料没有提到的幼儿反应、对话、结果、困难或时间。以自然段落书写，围绕今日亮点、存在问题、调整策略，篇幅约100～200字；不单列“一、二、三”标题，不使用 Markdown 或列表编号。材料不足时只写材料能支持的内容，并明确还需要教师补充观察。"
+}
+# r3 keeps every fact rule of r2 and changes only the output shape/voice: the
+# teacher often writes just one sentence (for example trying a new format), and
+# the earlier "point out missing observations" wording made the model answer
+# with a long disclaimer instead of something the teacher can act on.
+_REFLECTION_GUIDANCE_R3 = {
+    "reflection": "根据教师提供的活动实施材料写一段可直接使用的活动反思。implementation_materials 是唯一的实施事实来源，已保存日计划只表示原定安排；不得把计划步骤写成已经发生的事实，不得编造材料没有提到的幼儿反应、对话、结果、困难或时间，也不得虚构幼儿的发言表现。篇幅按材料多少决定：材料完整（有多条实施情况）时约100～200字；教师只写一句话时，直接围绕这句话写出简短、能落地的一日反思或下一步设想，约50～150字，用将来语气（例如“下次可以……”“接下来尝试……”），以自然段落书写，不单列标题或编号。不要输出“材料不足”“还需要教师补充观察”“信息不足”“无法判断”等说明，也不要要求教师补充材料；只写材料支持的内容并给出可执行的下一步。"
 }
 
 # Observation bundles are registered as data for E06/E07.  They are not added
@@ -731,6 +888,168 @@ _OBSERVATION_REWRITE_GUIDANCE = {
     "text": "重写文本须与观察证据一致；多人无法对应姓名时写共同情境，不猜姓名动作。",
     "analysis_evaluation": "评价分析目标返回健康、语言、社会、科学、艺术五领域完整对象；证据不足如实说明。",
 }
+_OBSERVATION_GUIDANCE_R2 = {
+    "observation_goal": "写清本次观察想了解的重点，结合已有资料，不虚构未提供的目标。",
+    "observation_process": "观察记录以照片和教师已填资料能够支持的动作、材料、场景、顺序和幼儿表现为事实基础；可以在有依据处补写匿名情境中的对话和动作衔接，但不把对话或动作归到具体姓名、不声称从静态照片听到了原话、不编造未提供的完整新事件、精确分钟/时长、心理活动或因果关系。教师明确给出的原话、时间和人物对应优先。不得把“照片未呈现”“仅凭静态照片无法确认”“信息不足”“无法判断”等模型局限、证据缺口或免责说明写进观察记录。",
+    "analysis_evaluation": "按健康、语言、社会、科学、艺术五个领域写有证据的教学判断：说明可观察到的表现、对应的学习经验和后续支持依据，不写空泛套话；AI补写的匿名对话和动作衔接只作情境衔接，不作为已核实的评价依据。不得把模型局限、证据缺口或免责说明写进评价。",
+    "support_strategy": "提出与观察证据对应的后续支持策略，写教师可执行的步骤；不把AI补写的匿名情境当作已核实事实，不写模型局限或证据缺口说明。",
+}
+_OBSERVATION_REWRITE_GUIDANCE_R2 = {
+    "target": "只重写目标栏，返回目标字段名；评价分析目标必须返回五领域完整对象。",
+    "text": "重写文本须与观察证据一致；可保留或补写贴合证据的匿名情境对话和动作衔接，但不归到具体姓名、不声称从静态照片听到原话、不编造完整新事件、精确分钟/时长、心理活动或因果关系；教师明确给出的原话、时间和人物对应优先。不得把“照片未呈现”“仅凭静态照片无法确认”“信息不足”“无法判断”等模型局限、证据缺口或免责说明写进目标正文。",
+    "analysis_evaluation": "评价分析目标返回健康、语言、社会、科学、艺术五领域完整对象；用有证据的教学判断说明可观察表现和支持依据，AI补写的匿名对话和动作衔接不作为已核实的评价依据，不写模型局限或证据缺口说明。",
+}
+_OBSERVATION_GUIDANCE_R3 = {
+    "observation_goal": _OBSERVATION_GUIDANCE_R2["observation_goal"],
+    "observation_process": (
+        "观察记录以照片和教师已填资料能够支持的动作、材料、场景、顺序和幼儿表现为事实基础。"
+        "可以依据教师已保存文字、照片可见互动和观察情境，拟写少量幼儿原话作为可编辑候选；"
+        "已有教师原话、人物对应和顺序必须保留。拟写话语是 AI 建议，不冒充录音、实际听到或已采集事实，"
+        "也不归到照片无法确认的具体姓名。不得编造完整新事件、参与者身份、精确分钟/时长、动作经过、"
+        "心理活动或发展评价。AI 拟写的幼儿话语只能作为情境候选，需教师核对后采用，"
+        "不能反用为已核实的评价或星级依据。不得把模型局限、证据缺口或免责说明写进正文。"
+    ),
+    "analysis_evaluation": (
+        "按健康、语言、社会、科学、艺术五个领域写有证据的教学判断：说明可观察到的表现、"
+        "对应的学习经验和后续支持依据，不写空泛套话；AI 拟写的幼儿话语只作情境候选，"
+        "不能反用为已核实的评价或星级依据，评价必须来自可核对的观察证据。"
+        "不得把模型局限、证据缺口或免责说明写进评价。"
+    ),
+    "support_strategy": (
+        "提出与观察证据对应的后续支持策略，写教师可执行的步骤；"
+        "不把 AI 拟写的幼儿话语或匿名情境当作已核实事实，不以拟写内容反推评价或星级，"
+        "不写模型局限或证据缺口说明。"
+    ),
+}
+_OBSERVATION_REWRITE_GUIDANCE_R3 = {
+    "target": "只重写目标栏，返回目标字段名；评价分析目标必须返回五领域完整对象。",
+    "text": (
+        "重写文本须与观察证据一致；重写观察记录文本时，可以依据已保存文字、观测情境和照片可见互动，"
+        "保留或拟写少量幼儿原话作为可编辑候选；已有教师原话、人物对应和顺序优先保留。"
+        "拟写话语是 AI 建议，不冒充录音、实际听到或已采集事实，不归到照片无法确认的具体姓名，"
+        "不编造完整新事件、参与者身份、精确分钟/时长、动作经过、心理活动或发展评价。"
+        "重写目标或支持策略时保持栏目属性，不把幼儿话语当作目标或策略事实。"
+        "不得把模型局限、证据缺口或免责说明写进目标正文。"
+    ),
+    "analysis_evaluation": (
+        "评价分析目标返回健康、语言、社会、科学、艺术五领域完整对象；"
+        "用有证据的教学判断说明可观察表现和支持依据，AI 拟写的幼儿话语只作情境候选，"
+        "不能反用为已核实的评价或星级依据；不写模型局限或证据缺口说明。"
+    ),
+}
+_LISTENING_NOTE_GUIDANCE_R2 = {
+    "text": (
+        "根据教师已保存的本组倾听记录和/或作品照片，起草可直接放回“一对一倾听记录”栏的正文。"
+        "可以依据教师已存文字、照片可见互动和倾听情境，拟写少量幼儿话语（幼儿原话）作为可编辑候选；"
+        "已有教师原话、人物对应和顺序必须保留。拟写话语是 AI 建议，不冒充录音、实际听到或已采集事实，"
+        "也不冒充幼儿已说过的原话；需要教师核对后才可回填。不得虚构完整新事件、未出现的经过、"
+        "参与者身份、精确时长、家庭情况或发展评价。"
+        "若只有照片，正文须明确以照片可见内容为限，并在 uncertainties 中用简短问题列出需要教师核实的线索；"
+        "不得把不确定内容写成已发生事实。保留教师原文中已有的字词与语气，不扩写无关背景。"
+    ),
+    "uncertainties": (
+        "列出需要教师向幼儿或现场核实的简短问题；没有则返回空数组。"
+        "不要输出材料中不存在的姓名、文件名、记录编号或图片编号。"
+    ),
+}
+_LISTENING_GROUP_GUIDANCE_R2 = {
+    "mode": "group_notes",
+    "groups": (
+        "按输入 groups 的实际 position 逐图位返回，不增加、遗漏、重复或重排图位。"
+        "每组只写照片中可见的画面事实和教师已保存的日期/文字；可以依据已存文字、照片可见互动和情境，"
+        "拟写少量幼儿话语（幼儿原话）作为可编辑候选，已有教师原话、人物对应和顺序必须保留。"
+        "拟写话语是 AI 建议，不冒充录音、实际听到或已采集事实，不归到照片无法确认的具体姓名；"
+        "不得虚构完整新事件、未出现的经过、参与者身份、精确时长或发展评价；"
+        "信息不足时写空字符串并在 uncertainties 中列出需要教师核实的简短问题。"
+        "空槽不会出现在输入中，也不得为未发送图位返回内容。"
+    ),
+}
+_LISTENING_HANDWRITING_RULE = (
+    "先读教师已录入的倾听正文；若有，逐字保留，不重写、不替换、不改变顺序和语气。"
+    "再看作品照片：照片上如有教师可辨字迹，先按原文识别并把可辨文字放入候选，"
+    "保留原措辞、顺序、语气和可辨标点；不润色、不补写，不把模糊字迹猜成确定文字。"
+    "只有该组既没有教师已录文字，也没有可辨教师字迹时，才可依据画面拟写少量幼儿话语；"
+    "这类内容必须在正文或 uncertainties 中明确标为 AI 拟写建议，不是已采集的原话或事实。"
+    "模糊或看不清时保留可辨部分并在 uncertainties 列出需教师核对处，无法辨认则留空。"
+    "同时，每段返回的倾听正文必须在 uncertainties 中加入且只加入一个固定来源标记，"
+    "作为独立条目放在最前，标记文本必须逐字一致："
+    "正文完全来自教师已录文字或照片可辨字迹的识读时用「provenance:teacher_clear」；"
+    "照片字迹部分不清、保留可辨部分并有待核对处时用「provenance:unclear」；"
+    "该组没有任何可辨字迹、正文是按画面拟写的建议时用「provenance:ai_draft」。"
+    "来源标记之后才列需要教师核实的简短问题；不得改写、省略或重复标记，也不得用标记代替核对问题。"
+    "不得新增未出现的完整事件、参与者身份、精确时长、家庭情况或发展评价；"
+    "不得把 AI 拟写话语反推为评价或星级依据。"
+)
+_LISTENING_NOTE_GUIDANCE_R3 = {
+    "text": (
+        "根据教师当前本组倾听记录和/或作品照片，起草可直接放回“一对一倾听记录”栏的正文。"
+        + _LISTENING_HANDWRITING_RULE
+        + "保留教师原文中已有的字词与语气，不扩写无关背景。"
+    ),
+    "uncertainties": (
+        "列出需要教师向幼儿或现场核实的简短问题；没有则返回空数组。"
+        "照片字迹模糊、拟写内容或无法确认的线索必须在这里说明，"
+        "不得输出材料中不存在的姓名、文件名、记录编号或图片编号。"
+    ),
+}
+_LISTENING_GROUP_GUIDANCE_R3 = {
+    "mode": "group_notes",
+    "groups": (
+        "按输入 groups 的实际 position 逐图位返回，不增加、遗漏、重复或重排图位。"
+        + _LISTENING_HANDWRITING_RULE
+        + "空槽不会出现在输入中，也不得为未发送图位返回内容。"
+    ),
+}
+_LISTENING_GOAL_GUIDANCE_R2 = {
+    "goal": (
+        "依据教师当前领域文字、作品照片、已知年级和绑定模板要求，起草一条可直接放回“目标”栏的观察目标。"
+        "照片上的教师字迹先按原文识别和保留；只有没有教师文字和可辨字迹时，"
+        "AI 拟写的幼儿话语才可作为情境候选，并明确标为建议，不得当作已核实原话、事实、评价或星级依据。"
+        "目标应具体、可观察、适合教师后续核实；材料不足时写空字符串并在 uncertainties 中提出简短核实问题。"
+    ),
+    "uncertainties": (
+        "列出需要教师核实的简短问题；没有则返回空数组。"
+        "说明照片字迹模糊或 AI 拟写内容；不要输出姓名、文件名、记录编号或图片编号。"
+    ),
+}
+_LISTENING_DOMAIN_GUIDANCE_R2 = {
+    "overall_evaluation": (
+        "依据教师当前领域目标、实际图文与绑定模板标准，写一段供教师预览修改的综合评价。"
+        "照片上的教师字迹先按原文识别和保留；AI 拟写幼儿话语只作情境候选，"
+        "不得当作已核实原话、事实或星级依据；不补造未出现的幼儿行为、引语或家庭情况。"
+    ),
+    "support_strategy": (
+        "写一段与当前表现直接对应的支持策略，供教师预览修改；"
+        "不虚构已实施的活动或结果，不把 AI 拟写幼儿话语当作已核实事实；材料不足时写空字符串。"
+    ),
+    "items": (
+        "对每个 item_id 依据对应逐档标准给出 1、2、3 或 null 的建议星级，并在 basis 中简短说明可见依据。"
+        "教师已录文字和照片可见事实优先；AI 拟写的幼儿话语不能反向充当评价或星级依据。"
+        "不得改动 item_id 集合，不得输出材料之外的编号；没有足够依据时 stars 返回 null，basis 说明缺什么。"
+        "建议只是候选，教师会逐项确认或跳过。"
+    ),
+}
+_LISTENING_DIRECTIONAL_CURRENT_FORM_R3 = (
+    "只修改教师选中的文字，保留未选内容的含义、顺序、事实和语气。"
+    "输入文字来自教师当前表单（当前记录表单）的最新有效值，可能尚未保存；不得假设已保存版本，也不得引入未提供的幼儿原话、"
+    "现场问答、观察经过、家庭情况、评价结果、日期、姓名、园所、照片内容或内部标识。"
+    "仅当 source=listening 且 target=listening_text 时，才可在没有教师文字和可辨字迹可沿用的情况下拟写少量幼儿话语，"
+    "并明确作为 AI 建议；已有教师原话、人物对应和顺序优先保留。拟写话语不冒充录音、实际听到或已采集事实。"
+    "weekly 计划、评价、星级、目标、支持策略及其他字段仍不得补写未提供的幼儿原话或事实；材料不足时返回 clarify 或 no_change。"
+)
+_DIRECTIONAL_FIDELITY_R2 = (
+    "只修改教师选中的文字，保留未选内容的含义、顺序、事实和语气。"
+    "仅当 source=listening 且 target=listening_text 时，可以依据选区和上下文拟写少量幼儿话语（幼儿原话），"
+    "作为可编辑候选；已有教师原话、人物对应和顺序优先保留。拟写话语不冒充录音、实际听到或已采集事实。"
+    "weekly 计划、评价、星级、目标、支持策略及其他字段仍不得补写未提供的幼儿原话、现场问答、"
+    "观察经过、家庭情况、评价结果、日期、姓名、园所、照片内容或内部标识；材料不足时返回 clarify 或 no_change。"
+)
+_DIRECTIONAL_LISTENING_EVIDENCE_R2 = (
+    "一对一倾听记录是教师已保存的证据。仅 listening_text 字段可以拟写少量幼儿话语（幼儿原话）作为可编辑候选；"
+    "已有教师原话和顺序必须保留，拟写话语不冒充录音或实际采集事实，需教师核对后才采用。"
+    "不得生成新事件、未出现的经过、参与者身份、精确时长、发展评价，"
+    "不得改写或新增评价条目星级；星级始终由现有逐条控件确认。"
+)
 
 
 def canonical_json(value: Any) -> str:
@@ -825,6 +1144,35 @@ PROMPT_BUNDLE_MANIFEST: tuple[dict, ...] = (
         _OTHER_GUIDANCE_R2,
         default_revision=PACKAGE_LATEST_DEFAULT_REVISION,
     ),
+    _bundle(
+        "daily_other_activities",
+        _OTHER_INPUT_SCHEMA,
+        _OTHER_OUTPUT_SCHEMA,
+        _OTHER_GUIDANCE_R3,
+        default_revision=PACKAGE_OTHER_DEFAULT_REVISION,
+    ),
+    # #27 is a new independent daily task; existing three bundle identities
+    # above stay byte-for-byte unchanged.
+    _bundle(
+        "daily_reflection_generate",
+        _REFLECTION_INPUT_SCHEMA,
+        _REFLECTION_OUTPUT_SCHEMA,
+        _REFLECTION_GUIDANCE,
+    ),
+    _bundle(
+        "daily_reflection_generate",
+        _REFLECTION_INPUT_SCHEMA,
+        _REFLECTION_OUTPUT_SCHEMA,
+        _REFLECTION_GUIDANCE_R2,
+        default_revision=PACKAGE_REFLECTION_DEFAULT_REVISION,
+    ),
+    _bundle(
+        "daily_reflection_generate",
+        _REFLECTION_INPUT_SCHEMA,
+        _REFLECTION_OUTPUT_SCHEMA,
+        _REFLECTION_GUIDANCE_R3,
+        default_revision=PACKAGE_REFLECTION_R3_DEFAULT_REVISION,
+    ),
     # Observation data foundation only: fixed package bundles, no editor and no
     # claimable execution in this slice.
     _bundle(
@@ -838,6 +1186,43 @@ PROMPT_BUNDLE_MANIFEST: tuple[dict, ...] = (
         _OBSERVATION_INPUT_SCHEMA,
         _OBSERVATION_REWRITE_OUTPUT_SCHEMA,
         _OBSERVATION_REWRITE_GUIDANCE,
+    ),
+    _bundle(
+        "game_observation_generate",
+        _OBSERVATION_INPUT_SCHEMA,
+        _OBSERVATION_GENERATE_OUTPUT_SCHEMA,
+        _OBSERVATION_GUIDANCE_R2,
+        default_revision=PACKAGE_OBSERVATION_R2_REVISION,
+    ),
+    _bundle(
+        "game_observation_rewrite",
+        _OBSERVATION_INPUT_SCHEMA,
+        _OBSERVATION_REWRITE_OUTPUT_SCHEMA,
+        _OBSERVATION_REWRITE_GUIDANCE_R2,
+        default_revision=PACKAGE_OBSERVATION_R2_REVISION,
+    ),
+    _bundle(
+        "game_observation_generate",
+        _OBSERVATION_INPUT_SCHEMA,
+        _OBSERVATION_GENERATE_OUTPUT_SCHEMA,
+        _OBSERVATION_GUIDANCE_R3,
+        default_revision=PACKAGE_OBSERVATION_R3_REVISION,
+    ),
+    _bundle(
+        "game_observation_rewrite",
+        _OBSERVATION_INPUT_SCHEMA,
+        _OBSERVATION_REWRITE_OUTPUT_SCHEMA,
+        _OBSERVATION_REWRITE_GUIDANCE_R3,
+        default_revision=PACKAGE_OBSERVATION_R3_REVISION,
+    ),
+    # Class game-config import is deliberately outside the daily three: its
+    # prompt bundle exists so the formal task lifecycle can pin/validate it,
+    # but prompt_service only lists TASK_TYPES (the daily three).
+    _bundle(
+        config_ai_contracts.TASK_TYPE,
+        config_ai_contracts.INPUT_SCHEMA,
+        config_ai_contracts.OUTPUT_SCHEMA,
+        config_ai_contracts.GUIDANCE,
     ),
 )
 
@@ -866,7 +1251,183 @@ def _weekly_bundle_manifest() -> tuple[dict, ...]:
     )
 
 
-PROMPT_BUNDLE_MANIFEST = PROMPT_BUNDLE_MANIFEST + _weekly_bundle_manifest()
+def _listening_bundle_manifest() -> tuple[dict, ...]:
+    from app.local import listening_ai_contracts
+
+    items: list[dict] = []
+    for item in listening_ai_contracts.bundle_definitions():
+        items.append(
+            _bundle(
+                item["task_type"],
+                item["input_schema_json"],
+                item["output_schema_json"],
+                dict(item["guidance_defaults_json"]),
+            )
+        )
+        if item["task_type"] == listening_ai_contracts.TASK_NOTE:
+            guidance = dict(item["guidance_defaults_json"])
+            guidance["text"] = _LISTENING_NOTE_GUIDANCE_R2["text"]
+            guidance["uncertainties"] = _LISTENING_NOTE_GUIDANCE_R2["uncertainties"]
+            items.append(
+                _bundle(
+                    item["task_type"],
+                    item["input_schema_json"],
+                    item["output_schema_json"],
+                    guidance,
+                    default_revision=PACKAGE_LISTENING_QUOTE_DEFAULT_REVISION,
+                )
+            )
+            guidance = dict(item["guidance_defaults_json"])
+            guidance["text"] = _LISTENING_NOTE_GUIDANCE_R3["text"]
+            guidance["uncertainties"] = _LISTENING_NOTE_GUIDANCE_R3["uncertainties"]
+            items.append(
+                _bundle(
+                    item["task_type"],
+                    item["input_schema_json"],
+                    item["output_schema_json"],
+                    guidance,
+                    default_revision=PACKAGE_LISTENING_HANDWRITING_DEFAULT_REVISION,
+                )
+            )
+        elif item["task_type"] == listening_ai_contracts.TASK_GROUP:
+            guidance = dict(item["guidance_defaults_json"])
+            guidance["mode"] = _LISTENING_GROUP_GUIDANCE_R2["mode"]
+            guidance["groups"] = _LISTENING_GROUP_GUIDANCE_R2["groups"]
+            items.append(
+                _bundle(
+                    item["task_type"],
+                    item["input_schema_json"],
+                    item["output_schema_json"],
+                    guidance,
+                    default_revision=PACKAGE_LISTENING_QUOTE_DEFAULT_REVISION,
+                )
+            )
+            guidance = dict(item["guidance_defaults_json"])
+            guidance["mode"] = _LISTENING_GROUP_GUIDANCE_R3["mode"]
+            guidance["groups"] = _LISTENING_GROUP_GUIDANCE_R3["groups"]
+            items.append(
+                _bundle(
+                    item["task_type"],
+                    item["input_schema_json"],
+                    item["output_schema_json"],
+                    guidance,
+                    default_revision=PACKAGE_LISTENING_HANDWRITING_DEFAULT_REVISION,
+                )
+            )
+        elif item["task_type"] == listening_ai_contracts.TASK_GOAL:
+            guidance = dict(item["guidance_defaults_json"])
+            guidance["goal"] = _LISTENING_GOAL_GUIDANCE_R2["goal"]
+            guidance["uncertainties"] = _LISTENING_GOAL_GUIDANCE_R2["uncertainties"]
+            items.append(
+                _bundle(
+                    item["task_type"],
+                    item["input_schema_json"],
+                    item["output_schema_json"],
+                    guidance,
+                    default_revision=PACKAGE_LISTENING_EVIDENCE_DEFAULT_REVISION,
+                )
+            )
+        elif item["task_type"] == listening_ai_contracts.TASK_DOMAIN:
+            guidance = dict(item["guidance_defaults_json"])
+            guidance["overall_evaluation"] = _LISTENING_DOMAIN_GUIDANCE_R2[
+                "overall_evaluation"
+            ]
+            guidance["support_strategy"] = _LISTENING_DOMAIN_GUIDANCE_R2[
+                "support_strategy"
+            ]
+            guidance["items"] = _LISTENING_DOMAIN_GUIDANCE_R2["items"]
+            items.append(
+                _bundle(
+                    item["task_type"],
+                    item["input_schema_json"],
+                    item["output_schema_json"],
+                    guidance,
+                    default_revision=PACKAGE_LISTENING_EVIDENCE_DEFAULT_REVISION,
+                )
+            )
+    return tuple(items)
+
+
+def _weekly_domain_bundle_manifest() -> tuple[dict, ...]:
+    return tuple(
+        _bundle(
+            item["task_type"],
+            item["input_schema_json"],
+            item["output_schema_json"],
+            dict(item["guidance_defaults_json"]),
+            contract_version=item["contract_version"],
+            default_revision=item["default_revision"],
+        )
+        for item in weekly_activity_domain_contracts.bundle_definitions()
+    )
+
+
+def _curriculum_bundle_manifest() -> tuple[dict, ...]:
+    return tuple(
+        _bundle(
+            item["task_type"],
+            item["input_schema_json"],
+            item["output_schema_json"],
+            dict(item["guidance_defaults_json"]),
+            contract_version=item["contract_version"],
+            default_revision=item["default_revision"],
+        )
+        for item in curriculum_ai_contracts.bundle_definitions()
+    )
+
+
+def _directional_bundle_manifest() -> tuple[dict, ...]:
+    from app.local import directional_revision_contracts
+
+    items: list[dict] = []
+    for item in directional_revision_contracts.bundle_definitions():
+        items.append(
+            _bundle(
+                item["task_type"],
+                item["input_schema_json"],
+                item["output_schema_json"],
+                dict(item["guidance_defaults_json"]),
+                contract_version=item["contract_version"],
+                default_revision=item["default_revision"],
+            )
+        )
+        guidance = dict(item["guidance_defaults_json"])
+        guidance["fidelity"] = _DIRECTIONAL_FIDELITY_R2
+        guidance["listening_evidence"] = _DIRECTIONAL_LISTENING_EVIDENCE_R2
+        items.append(
+            _bundle(
+                item["task_type"],
+                item["input_schema_json"],
+                item["output_schema_json"],
+                guidance,
+                contract_version=item["contract_version"],
+                default_revision=PACKAGE_DIRECTIONAL_QUOTE_DEFAULT_REVISION,
+            )
+        )
+        guidance = dict(item["guidance_defaults_json"])
+        guidance["fidelity"] = _LISTENING_DIRECTIONAL_CURRENT_FORM_R3
+        guidance["listening_evidence"] = _DIRECTIONAL_LISTENING_EVIDENCE_R2
+        items.append(
+            _bundle(
+                item["task_type"],
+                item["input_schema_json"],
+                item["output_schema_json"],
+                guidance,
+                contract_version=item["contract_version"],
+                default_revision=PACKAGE_DIRECTIONAL_CURRENT_FORM_DEFAULT_REVISION,
+            )
+        )
+    return tuple(items)
+
+
+PROMPT_BUNDLE_MANIFEST = (
+    PROMPT_BUNDLE_MANIFEST
+    + _weekly_bundle_manifest()
+    + _weekly_domain_bundle_manifest()
+    + _listening_bundle_manifest()
+    + _curriculum_bundle_manifest()
+    + _directional_bundle_manifest()
+)
 
 GUIDANCE_FIELDS: dict[str, tuple[str, ...]] = {
     bundle["task_type"]: tuple(bundle["guidance_defaults_json"].keys())
@@ -907,6 +1468,15 @@ class _SplitGroupActivity(_StrictModel):
     difficult_points: StrictStr = Field(..., max_length=MAX_STRING_CHARS)
     process: StrictStr = Field(..., max_length=MAX_STRING_CHARS)
 
+    @field_validator("theme")
+    @classmethod
+    def _theme_utf8_limit(cls, value: str) -> str:
+        # The activity short name is the one field the report fixes at 256
+        # UTF-8 bytes; the other five fields keep the existing 100k char cap.
+        if len(value.encode("utf-8")) > 256:
+            raise ValueError("theme 不能超过 256 UTF-8 字节")
+        return value
+
 
 class SplitCandidate(_StrictModel):
     group_activity: _SplitGroupActivity
@@ -914,6 +1484,10 @@ class SplitCandidate(_StrictModel):
 
 class AdaptCandidate(_StrictModel):
     process: StrictStr = Field(..., max_length=MAX_STRING_CHARS)
+
+
+class ReflectionCandidate(_StrictModel):
+    reflection: StrictStr = Field(..., max_length=MAX_STRING_CHARS)
 
 
 class _MorningGroup(_StrictModel):
@@ -960,6 +1534,19 @@ class _AfternoonOutdoor(_StrictModel):
     )
 
 
+class _BaseOtherActivitiesCandidate(_StrictModel):
+    """Read-only previous candidate reference; legal fields, not a new output."""
+
+    morning_games: list[_MorningGroup] | None = Field(
+        default=None, max_length=MAX_ARRAY_ITEMS
+    )
+    morning_talk: _MorningTalk | None = None
+    post_group_games: list[_PostGroupGame] | None = Field(
+        default=None, max_length=MAX_ARRAY_ITEMS
+    )
+    afternoon_outdoor: _AfternoonOutdoor | None = None
+
+
 class OtherActivitiesCandidate(_StrictModel):
     morning_games: list[_MorningGroup] | None = Field(
         default=None, max_length=MAX_ARRAY_ITEMS
@@ -995,6 +1582,7 @@ _OUTPUT_MODELS: dict[str, type[BaseModel]] = {
     "daily_lesson_split": SplitCandidate,
     "daily_process_adapt": AdaptCandidate,
     "daily_other_activities": OtherActivitiesCandidate,
+    "daily_reflection_generate": ReflectionCandidate,
 }
 
 
@@ -1016,11 +1604,18 @@ class _InputModel(BaseModel):
 class SplitInput(_InputModel):
     raw_lesson_plan: StrictStr
     grade: Literal["small", "middle", "large"]
+    revision_instruction: StrictStr | None = None
+    base_candidate: SplitCandidate | None = None
 
 
 class AdaptInput(_InputModel):
     process_source: StrictStr
     grade: Literal["small", "middle", "large"]
+    # #20 regeneration: the server-verified current candidate process and the
+    # teacher's direction. Both are optional so historical inputs stay valid.
+    base_candidate_process: StrictStr | None = None
+    revision_instruction: StrictStr | None = None
+    split_baseline_process: StrictStr | None = None
 
 
 class _HolidayRef(_InputModel):
@@ -1116,12 +1711,38 @@ class _DailyPlanSnapshot(_InputModel):
 
 
 class OtherActivitiesInput(_InputModel):
+    revision_instruction: StrictStr | None = None
+    base_candidate: _BaseOtherActivitiesCandidate | None = None
     plan_date: StrictStr
     week_number: StrictInt = Field(..., ge=1)
     calendar_context: _CalendarContext
     game_config: _InputGameConfig | None
     daily_plan_snapshot: _DailyPlanSnapshot
     target_grade: Literal["small", "middle", "large"]
+
+
+class _ReflectionGroupActivity(_InputModel):
+    theme: StrictStr = Field(..., max_length=MAX_STRING_CHARS)
+    objectives: StrictStr = Field(..., max_length=MAX_STRING_CHARS)
+    preparation: StrictStr = Field(..., max_length=MAX_STRING_CHARS)
+    key_points: StrictStr = Field(..., max_length=MAX_STRING_CHARS)
+    difficult_points: StrictStr = Field(..., max_length=MAX_STRING_CHARS)
+    process: StrictStr = Field(..., max_length=MAX_STRING_CHARS)
+
+
+class _ReflectionPlanSnapshot(_InputModel):
+    group_activity: _ReflectionGroupActivity
+
+
+class ReflectionInput(_InputModel):
+    plan_date: StrictStr
+    week_number: StrictInt = Field(..., ge=1)
+    weekday: StrictInt = Field(..., ge=1, le=7)
+    target_grade: Literal["small", "middle", "large"]
+    plan_snapshot: _ReflectionPlanSnapshot
+    implementation_materials: StrictStr = Field(..., min_length=1, max_length=5000)
+    revision_instruction: StrictStr | None = Field(default=None, max_length=500)
+    current_reflection: StrictStr | None = Field(default=None, max_length=100000)
 
 
 # ---------------------------------------------------------------------------
@@ -1269,6 +1890,7 @@ _INPUT_MODELS: dict[str, type[BaseModel]] = {
     "daily_lesson_split": SplitInput,
     "daily_process_adapt": AdaptInput,
     "daily_other_activities": OtherActivitiesInput,
+    "daily_reflection_generate": ReflectionInput,
     "game_observation_generate": ObservationInput,
     "game_observation_rewrite": ObservationInput,
 }
@@ -1317,6 +1939,13 @@ def validate_candidate(task_type: str, candidate: Any) -> dict:
     re-exposed. Structure validation is deliberately separate from dynamic
     source cross-checking (W4).
     """
+    if task_type in LISTENING_TASK_TYPES:
+        from app.local import listening_ai_contracts
+
+        try:
+            return listening_ai_contracts.validate_candidate(task_type, candidate)
+        except listening_ai_contracts.ListeningAIContractError as exc:
+            raise CandidateInvalid(str(exc)) from None
     if task_type not in _OUTPUT_MODELS:
         raise CandidateInvalid(f"未知任务类型 {task_type!r}")
     if not isinstance(candidate, dict):
@@ -1353,6 +1982,13 @@ def validate_input(task_type: str, payload: Any) -> dict:
     for unknown task types or contract violations. The real de-identified
     source projection is W3/W4; this only checks the frozen contract shape.
     """
+    if task_type in LISTENING_TASK_TYPES:
+        from app.local import listening_ai_contracts
+
+        try:
+            return listening_ai_contracts.validate_input(task_type, payload)
+        except listening_ai_contracts.ListeningAIContractError as exc:
+            raise CandidateInvalid(str(exc)) from None
     if task_type not in _INPUT_MODELS:
         raise CandidateInvalid(f"未知任务类型 {task_type!r}")
     if not isinstance(payload, dict):
@@ -1542,6 +2178,7 @@ def effective_prompt_seed(
     *,
     task_types: tuple[str, ...] | None = None,
     required_task_types: tuple[str, ...] | None = None,
+    builtin_only: bool = False,
 ) -> dict[str, dict]:
     """Effective initial bundle per task from the *registered* bundles only.
 
@@ -1559,6 +2196,43 @@ def effective_prompt_seed(
     """
     requested = tuple(task_types or TASK_TYPES)
     required = set(required_task_types if required_task_types is not None else requested)
+    if builtin_only:
+        # No verified package cache: prefer this build's manifest target, but
+        # fall back to the frozen contract-v1/r1 row that migration 0004 (or a
+        # later task registration) actually committed.  This keeps a refused
+        # package sync from blocking manual first-time setup while never
+        # selecting an arbitrary historical remote revision.
+        builtin = initial_prompt_seed()
+        seed = {}
+        for task_type in requested:
+            item = builtin.get(task_type)
+            row = None
+            if item is not None:
+                row = session.get(
+                    LocalPromptBundle,
+                    (
+                        task_type,
+                        item["contract_version"],
+                        item["default_revision"],
+                    ),
+                )
+            if row is None:
+                row = session.get(LocalPromptBundle, (task_type, 1, 1))
+            if row is None:
+                if task_type in required:
+                    raise LocalStorageError(
+                        "内置提示词包未登记，无法建立初版个人指导"
+                    )
+                continue
+            guidance = row.guidance_defaults_json
+            if not isinstance(guidance, dict):
+                raise LocalStorageError("提示词包默认指导损坏")
+            seed[task_type] = {
+                "contract_version": row.contract_version,
+                "default_revision": row.default_revision,
+                "guidance": dict(guidance),
+            }
+        return seed
     rows = session.scalars(
         select(LocalPromptBundle).where(LocalPromptBundle.task_type.in_(requested))
     ).all()
@@ -1594,23 +2268,25 @@ def _ensure_missing_observation_prompt_seeds(
     targets: dict[str, dict],
     now,
 ) -> int:
-    """Add only missing observation personal version/head pairs.
+    """Add only missing extended personal version/head pairs.
 
-    Existing daily and observation personal text is never updated.  A head
-    without its current version, or a version without a head, is treated as
-    corrupt instead of being silently half-repaired.
+    This backfills newly added task types (observation/weekly/listening/
+    configuration/reflection) for existing profiles.  Existing daily and
+    extended personal text is never updated.  A head without its current
+    version, or a version without a head, is treated as corrupt instead of
+    being silently half-repaired.
     """
-    observation_targets = {
+    extended_targets = {
         task_type: targets[task_type]
-        for task_type in NEW_TASK_TYPES
+        for task_type in BACKFILL_TASK_TYPES
         if task_type in targets
     }
-    if not observation_targets:
+    if not extended_targets:
         return 0
     seeded = 0
     profile_ids = list(session.scalars(select(LocalProfile.id)).all())
     for profile_id in profile_ids:
-        for task_type, target in observation_targets.items():
+        for task_type, target in extended_targets.items():
             head = session.get(LocalPersonalPromptHead, (profile_id, task_type))
             if head is not None:
                 version = session.get(
@@ -1618,7 +2294,7 @@ def _ensure_missing_observation_prompt_seeds(
                     (profile_id, task_type, head.current_revision),
                 )
                 if version is None:
-                    raise LocalStorageError("观察个人指导头缺少当前版本")
+                    raise LocalStorageError("扩展个人指导头缺少当前版本")
                 continue
             existing_version = session.scalars(
                 select(LocalPersonalPromptVersion).where(
@@ -1627,7 +2303,7 @@ def _ensure_missing_observation_prompt_seeds(
                 )
             ).first()
             if existing_version is not None:
-                raise LocalStorageError("观察个人指导版本存在但头缺失")
+                raise LocalStorageError("扩展个人指导版本存在但头缺失")
             key = (
                 task_type,
                 target["required_contract_version"],
@@ -1635,7 +2311,7 @@ def _ensure_missing_observation_prompt_seeds(
             )
             item = items.get(key)
             if item is None:
-                raise LocalStorageError("观察提示词包目标缺失")
+                raise LocalStorageError("扩展提示词包目标缺失")
             session.add(
                 LocalPersonalPromptVersion(
                     profile_id=profile_id,
@@ -1665,8 +2341,231 @@ def _ensure_missing_observation_prompt_seeds(
     return seeded
 
 
+def _head_target_decision(
+    task_type: str,
+    current_required: int,
+    current_latest: int,
+    required: int,
+    latest: int,
+) -> str:
+    """Decide whether a sync may advance, keep or must refuse a head.
+
+    A later default already registered by a verified package is kept, not
+    treated as a downgrade.  A higher required contract than this build knows
+    is still refused: that needs a compatible application build.
+    """
+    if current_required > required:
+        raise LocalPromptContractRegression(details={"task_type": task_type})
+    if current_required == required and current_latest > latest:
+        return "keep"
+    if current_required != required or current_latest != latest:
+        return "update"
+    return "same"
+
+
+def _auto_advance_default_only(
+    session: Session,
+    targets: dict[str, dict],
+    *,
+    profile_ids: list[str] | None = None,
+    now=None,
+) -> int:
+    """Move untouched personal defaults to a newly registered default revision.
+
+    Only a personal version that is still the application-initialized default
+    may move: ``action == "initial"``, no rejected revision, the same required
+    contract, and text equal to the bundle it was based on.  Explicit edits,
+    accepts, rejects and adaptations are preserved verbatim.  Historical
+    versions and in-flight execution pins are never updated; a new version is
+    appended and the head's current revision advances.
+    """
+    if profile_ids is None:
+        profile_ids = list(session.scalars(select(LocalProfile.id)).all())
+    advanced = 0
+    timestamp = now or utc_now()
+    for profile_id in profile_ids:
+        for task_type, target in targets.items():
+            head = session.get(LocalPersonalPromptHead, (profile_id, task_type))
+            if head is None:
+                continue
+            version = session.get(
+                LocalPersonalPromptVersion,
+                (profile_id, task_type, head.current_revision),
+            )
+            if version is None:
+                raise LocalStorageError("个人指导头缺少当前版本")
+            required = target["required_contract_version"]
+            latest = target["latest_default_revision"]
+            if version.contract_version != required:
+                continue
+            if version.action != "initial":
+                continue
+            if version.rejected_default_revision is not None:
+                continue
+            if version.based_default_revision >= latest:
+                continue
+            old_bundle = session.get(
+                LocalPromptBundle,
+                (
+                    task_type,
+                    version.contract_version,
+                    version.based_default_revision,
+                ),
+            )
+            if old_bundle is None:
+                raise LocalStorageError("个人指导版本指向未登记的默认修订")
+            if dict(version.guidance_json or {}) != dict(
+                old_bundle.guidance_defaults_json or {}
+            ):
+                # The personal text no longer matches its declared default;
+                # treat it as a teacher edit and never overwrite it.
+                continue
+            new_bundle = session.get(
+                LocalPromptBundle, (task_type, required, latest)
+            )
+            if new_bundle is None:
+                raise LocalStorageError("提示词包默认修订缺失")
+            revision = head.current_revision + 1
+            session.add(
+                LocalPersonalPromptVersion(
+                    profile_id=profile_id,
+                    task_type=task_type,
+                    revision=revision,
+                    contract_version=required,
+                    based_default_revision=latest,
+                    guidance_json=dict(new_bundle.guidance_defaults_json),
+                    orphaned_guidance_json=None,
+                    action="initial",
+                    rejected_default_revision=None,
+                    created_at=timestamp,
+                )
+            )
+            head.current_revision = revision
+            head.updated_at = timestamp
+            advanced += 1
+    return advanced
+
+
+def revert_default_only_to_builtin(
+    session: Session,
+    *,
+    task_types: tuple[str, ...] | None = None,
+    profile_ids: list[str] | None = None,
+    now=None,
+) -> int:
+    """Return untouched default-only heads to the build's built-in default.
+
+    This is the real fallback when no verified package cache is available.
+    It appends a new ``initial`` personal version and moves the head; explicit
+    edits/accepts/rejects/adaptations and every historical version remain
+    untouched, and in-flight executions keep their pinned revisions.
+    """
+    allowed = set(task_types or REGISTERED_TASK_TYPES)
+    manifest = _normalize_manifest(PROMPT_BUNDLE_MANIFEST)
+    targets = _targets(manifest)
+    timestamp = now or utc_now()
+    reverted = 0
+    begin_immediate(session)
+    try:
+        if profile_ids is None:
+            profile_ids = list(
+                session.scalars(select(LocalProfile.id)).all()
+            )
+        for profile_id in profile_ids:
+            for task_type, target in targets.items():
+                if task_type not in allowed:
+                    continue
+                head = session.get(
+                    LocalPersonalPromptHead, (profile_id, task_type)
+                )
+                if head is None:
+                    continue
+                version = session.get(
+                    LocalPersonalPromptVersion,
+                    (profile_id, task_type, head.current_revision),
+                )
+                if version is None:
+                    raise LocalStorageError("个人指导头缺少当前版本")
+                required = target["required_contract_version"]
+                latest = target["latest_default_revision"]
+                if (
+                    head.required_contract_version != required
+                    or version.contract_version != required
+                ):
+                    continue
+                new_bundle = session.get(
+                    LocalPromptBundle, (task_type, required, latest)
+                )
+                if new_bundle is None:
+                    raise LocalStorageError("内置提示词包默认修订缺失")
+                pure_default = (
+                    version.action == "initial"
+                    and version.rejected_default_revision is None
+                )
+                if pure_default:
+                    old_bundle = session.get(
+                        LocalPromptBundle,
+                        (
+                            task_type,
+                            version.contract_version,
+                            version.based_default_revision,
+                        ),
+                    )
+                    if old_bundle is not None and dict(
+                        version.guidance_json or {}
+                    ) == dict(old_bundle.guidance_defaults_json or {}):
+                        if (
+                            version.based_default_revision == latest
+                            and head.latest_default_revision == latest
+                            and dict(version.guidance_json or {})
+                            == dict(new_bundle.guidance_defaults_json or {})
+                        ):
+                            continue
+                        revision = head.current_revision + 1
+                        session.add(
+                            LocalPersonalPromptVersion(
+                                profile_id=profile_id,
+                                task_type=task_type,
+                                revision=revision,
+                                contract_version=required,
+                                based_default_revision=latest,
+                                guidance_json=dict(
+                                    new_bundle.guidance_defaults_json
+                                ),
+                                orphaned_guidance_json=(
+                                    dict(version.orphaned_guidance_json)
+                                    if version.orphaned_guidance_json
+                                    else None
+                                ),
+                                action="initial",
+                                rejected_default_revision=None,
+                                created_at=timestamp,
+                            )
+                        )
+                        head.current_revision = revision
+                        head.latest_default_revision = latest
+                        head.updated_at = timestamp
+                        reverted += 1
+                        continue
+                # Explicit personal text, a rejected default, or an
+                # initial-looking version whose text diverged: move only the
+                # latest-default pointer to the available built-in revision.
+                if head.latest_default_revision != latest:
+                    head.latest_default_revision = latest
+                    head.updated_at = timestamp
+                    reverted += 1
+        session.commit()
+    except BaseException:
+        rollback(session)
+        raise
+    return reverted
+
+
 def sync_prompt_bundles(
-    session: Session, bundles=None
+    session: Session,
+    bundles=None,
+    *,
+    auto_advance_defaults: bool = False,
 ) -> dict[str, int]:
     """Register package bundles and advance personal heads atomically.
 
@@ -1675,24 +2574,36 @@ def sync_prompt_bundles(
       written (``PROMPT_BUNDLE_CONFLICT``); the manual path and existing
       personal text are never touched;
     * each head's required/latest pointers are advanced to the manifest target;
-      a head already pointing at a *newer* contract (or a later default for
-      the same contract) is refused rather than silently downgraded;
-    * only head pointers change for existing heads; a missing observation
-      version/head pair is created once for existing profiles on the default
-      package sync, and a restart never bumps a personal revision.
+      a head already pointing at a *newer* required contract is refused, while
+      a later default for the same contract is kept because it may belong to a
+      verified remote package;
+    * only head pointers change for existing heads; a missing extended task
+      version/head pair (observation/weekly/listening/configuration/reflection)
+      is created once for existing profiles on the default package sync, and a
+      restart never bumps a personal revision;
+    * with ``auto_advance_defaults`` (only used when enabling a verified remote
+      package), a personal version that is still an untouched application
+      default is advanced to the new default by appending a version.  Explicit
+      personal text and in-flight execution pins are never changed.
 
-    Returns counts of registered bundles, updated heads and observation
-    personal seeds created.
+    Returns counts of registered bundles, updated heads, observation personal
+    seeds created and untouched defaults advanced.
     """
     default_manifest = bundles is None
     items = _normalize_manifest(bundles if bundles is not None else PROMPT_BUNDLE_MANIFEST)
     if not items:
-        return {"registered": 0, "heads_updated": 0, "observation_seeded": 0}
+        return {
+            "registered": 0,
+            "heads_updated": 0,
+            "observation_seeded": 0,
+            "defaults_advanced": 0,
+        }
     targets = _targets(items)
     now = utc_now()
     registered = 0
     heads_updated = 0
     observation_seeded = 0
+    defaults_advanced = 0
 
     begin_immediate(session)
     try:
@@ -1733,10 +2644,32 @@ def sync_prompt_bundles(
                     "同一契约的默认修订结构不一致，必须使用新的契约版本"
                 )
             contract_shapes[(tt, contract)] = shape
+        for key, row in existing.items():
+            computed = bundle_hash(
+                row.input_schema_json,
+                row.output_schema_json,
+                row.guidance_defaults_json,
+            )
+            if computed != row.bundle_hash:
+                raise LocalPromptBundleConflict(
+                    details={
+                        "task_type": key[0],
+                        "contract_version": key[1],
+                        "default_revision": key[2],
+                    }
+                )
         for key, item in items.items():
             row = existing.get(key)
             if row is not None:
                 if row.bundle_hash != item["bundle_hash"]:
+                    if row.bundle_hash in HISTORICAL_BUNDLE_HASHES.get(
+                        key, frozenset()
+                    ):
+                        # The stored digest was just re-computed from the actual
+                        # schemas/guidance above.  Only that exact historical
+                        # content is accepted; a copied digest with different
+                        # content already failed the integrity check.
+                        continue
                     raise LocalPromptBundleConflict(
                         details={
                             "task_type": key[0],
@@ -1777,21 +2710,21 @@ def sync_prompt_bundles(
                 continue
             required = target["required_contract_version"]
             latest = target["latest_default_revision"]
-            if head.required_contract_version > required:
-                raise LocalPromptContractRegression(
-                    details={"task_type": head.task_type}
-                )
-            if (
-                head.required_contract_version == required
-                and head.latest_default_revision > latest
-            ):
-                raise LocalPromptContractRegression(
-                    details={"task_type": head.task_type}
-                )
-            if (
-                head.required_contract_version != required
-                or head.latest_default_revision != latest
-            ):
+            decision = _head_target_decision(
+                head.task_type,
+                head.required_contract_version,
+                head.latest_default_revision,
+                required,
+                latest,
+            )
+            if decision == "keep":
+                # A verified remote package may have registered a later default
+                # revision than this build's built-in manifest.  A normal
+                # startup must not treat that as a downgrade or rewind it; the
+                # final reference check below still proves the pointed bundle
+                # exists, and the package service re-verifies its cache.
+                continue
+            if decision == "update":
                 head.required_contract_version = required
                 head.latest_default_revision = latest
                 head.updated_at = now
@@ -1803,6 +2736,10 @@ def sync_prompt_bundles(
                 (head.task_type, head.required_contract_version, head.latest_default_revision),
             ):
                 raise LocalStorageError("提示词头指向未登记的默认修订")
+        if auto_advance_defaults:
+            defaults_advanced = _auto_advance_default_only(
+                session, targets, now=now
+            )
         session.commit()
     except BaseException:
         rollback(session)
@@ -1811,6 +2748,7 @@ def sync_prompt_bundles(
         "registered": registered,
         "heads_updated": heads_updated,
         "observation_seeded": observation_seeded,
+        "defaults_advanced": defaults_advanced,
     }
 
 
@@ -1818,11 +2756,21 @@ __all__ = [
     "TASK_TYPES",
     "OBSERVATION_TASK_TYPES",
     "WEEKLY_TASK_TYPES",
+    "LISTENING_TASK_TYPES",
+    "CONFIG_TASK_TYPES",
+    "CURRICULUM_TASK_TYPES",
+    "DIRECTIONAL_TASK_TYPES",
+    "BACKFILL_TASK_TYPES",
+    "INITIAL_REQUIRED_TASK_TYPES",
     "REGISTERED_TASK_TYPES",
     "PACKAGE_CONTRACT_VERSION",
     "PACKAGE_DEFAULT_REVISION",
     "PACKAGE_LATEST_DEFAULT_REVISION",
     "PACKAGE_ADAPT_DEFAULT_REVISION",
+    "PACKAGE_OTHER_DEFAULT_REVISION",
+    "PACKAGE_OBSERVATION_DEFAULT_REVISION",
+    "PACKAGE_REFLECTION_DEFAULT_REVISION",
+    "HISTORICAL_BUNDLE_HASHES",
     "GUIDANCE_FIELDS",
     "GUIDANCE_MAX_CHARS",
     "MAX_SERIALIZED_CHARS",
@@ -1834,6 +2782,7 @@ __all__ = [
     "canonical_json",
     "effective_prompt_seed",
     "initial_prompt_seed",
+    "revert_default_only_to_builtin",
     "sync_prompt_bundles",
     "validate_candidate",
     "validate_input",

@@ -279,7 +279,13 @@ class AiExecutor:
 
             if session.scalars(select(LocalProfile)).first() is None:
                 return True
-            ai_task_service.recover_on_start(session, now=utc_now())
+            ai_task_service.recover_on_start(
+                session,
+                now=utc_now(),
+                release_profile=getattr(
+                    self._runtime, "release_profile", "full"
+                ),
+            )
             return True
         except Exception:  # noqa: BLE001
             try:
@@ -411,7 +417,13 @@ class AiExecutor:
         try:
             session = self._runtime.session()
             try:
-                ai_task_service.revoke_all_for_close(session, now=utc_now())
+                ai_task_service.revoke_all_for_close(
+                    session,
+                    now=utc_now(),
+                    release_profile=getattr(
+                        self._runtime, "release_profile", "full"
+                    ),
+                )
             finally:
                 session.close()
         except Exception:  # noqa: BLE001 - never kill without a committed revoke
@@ -1185,6 +1197,79 @@ def _encode_bootstrap(
         build_vision_frames,
         check_vision_context,
     )
+    from app.local.listening_ai_inputs import build_vision_frames as build_listening_vision_frames
+
+    if claim.image_urls and claim.source_kind == "one_to_one_listening":
+        if not (
+            claim.listening_record_id
+            and claim.listening_domain
+            and claim.task_type in ai_transport.LISTENING_VISION_TASK_TYPES
+            and claim.vision_authorized
+            and claim.vision_protocol == ai_transport.VISION_PROTOCOL_ID
+            and claim.vision_schema_version == 1
+            and claim.contract_version == 1
+            and ai_transport.vision_capability(claim.base_url, claim.model)
+            and len(claim.work_dimensions) == len(claim.image_urls)
+        ):
+            raise ValueError("vision_not_authorized")
+        maximum = 1 if claim.task_type == "listening_note_draft" else 3
+        if not 1 <= len(claim.image_urls) <= maximum:
+            raise ValueError("vision_image_count")
+        if claim.task_type == "listening_note_draft" and not claim.listening_group_id:
+            raise ValueError("vision_group_missing")
+        if (
+            claim.task_type != "listening_note_draft"
+            and claim.listening_group_id is not None
+        ):
+            raise ValueError("vision_group_invalid")
+        if any(
+            not isinstance(url, str) or not url.startswith("data:image/")
+            for url in claim.image_urls
+        ):
+            raise ValueError("vision_image_url")
+        user_text = json.dumps(
+            claim.payload, ensure_ascii=False, separators=(",", ":")
+        )
+        check_vision_context(
+            base_url=claim.base_url,
+            model=claim.model,
+            system_text=claim.system_text,
+            user_text=user_text,
+            work_dimensions=list(claim.work_dimensions),
+        )
+        body = ai_transport.build_vision_request(
+            model=claim.model,
+            system_text=claim.system_text,
+            user_text=user_text,
+            image_urls=list(claim.image_urls),
+        )
+        if len(body) > ai_transport.VISION_BODY_MAX_BYTES:
+            raise ValueError("request_too_large")
+        total = ai_transport.build_http_request(
+            base_url=claim.base_url, secret=claim.secret, body=body
+        )
+        if len(total) > ai_transport.VISION_HTTP_MAX_BYTES:
+            raise ValueError("request_too_large")
+        frames = build_listening_vision_frames(
+            base_url=claim.base_url,
+            model=claim.model,
+            secret=claim.secret,
+            system_text=claim.system_text,
+            user_text=user_text,
+            image_urls=list(claim.image_urls),
+            deadline_ms=deadline_ms,
+            task_type=claim.task_type,
+            contract_version=claim.contract_version,
+            record_id=claim.listening_record_id,
+            domain=claim.listening_domain,
+            group_id=claim.listening_group_id,
+            synthetic=synthetic,
+        )
+        if sum(len(item) for item in frames) > ai_transport.VISION_IPC_FRAME_MAX:
+            raise ValueError("frame_too_large")
+        if len(frames[0]) > ai_worker.REQUEST_FRAME_MAX:
+            raise ValueError("frame_too_large")
+        return frames
 
     if claim.image_urls:
         if not (
@@ -1221,6 +1306,7 @@ def _encode_bootstrap(
             system_text=claim.system_text,
             user_text=user_text,
             image_urls=list(claim.image_urls),
+            json_mode=True,
         )
         if len(body) > ai_transport.VISION_BODY_MAX_BYTES:
             raise ValueError("request_too_large")
@@ -1247,7 +1333,20 @@ def _encode_bootstrap(
             raise ValueError("frame_too_large")
         return frames
 
-    if claim.source_kind not in ("daily_plan", "weekly_plan") or claim.vision_authorized:
+    text_source_authorized = claim.source_kind in (
+        "daily_plan",
+        "weekly_plan",
+        "one_to_one_listening",
+        "curriculum_deliberation",
+        "directional_revision",
+    ) or (
+        claim.source_kind == "class_game_config"
+        and claim.task_type == "class_game_config_extract"
+    ) or (
+        claim.source_kind == "daily_plan"
+        and claim.task_type == "weekly_activity_domain"
+    )
+    if not text_source_authorized or claim.vision_authorized:
         raise ValueError("text_bootstrap_not_authorized")
 
     budget = ai_transport.text_response_budget(
@@ -1262,7 +1361,13 @@ def _encode_bootstrap(
         "source_kind": claim.source_kind,
         "task_type": claim.task_type,
         "system_text": claim.system_text,
-        "user_text": json.dumps(claim.payload, ensure_ascii=False, separators=(",", ":")),
+        "user_text": json.dumps(
+            ai_task_service.adapt_wire_payload(claim.payload)
+            if claim.task_type == "daily_process_adapt"
+            else claim.payload,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ),
     }
     # The actual serialized body must fit the 1 MiB request limit (a heavy
     # escape or multi-byte payload can exceed it even when the input JSON did
@@ -1292,6 +1397,8 @@ def _encode_bootstrap(
 def ai_worker_frame_limit(claim: Any | None = None) -> int:
     from app.local import ai_worker
 
+    if claim is not None and getattr(claim, "image_urls", None):
+        return ai_transport.VISION_TEXT_RESPONSE_BUDGET.result_ipc_max_bytes
     if claim is not None:
         budget = ai_transport.text_response_budget(
             getattr(claim, "task_type", None),

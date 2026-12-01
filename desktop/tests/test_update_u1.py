@@ -28,6 +28,8 @@ from tests.local import w3_tls
 
 import d1_host_api
 import update_fs
+import update_github
+import update_install
 from update_identity import AppIdentity
 from update_manifest import canonical_json, parse_signed_manifest
 from update_service import UpdateManager
@@ -482,6 +484,104 @@ def test_real_tls_check_and_download(tmp_path):
         assert len(requests) == 2
     finally:
         manager.shutdown()
+        server.stop()
+
+
+def test_snapshot_reports_install_block_reason_without_leaking_paths(tmp_path):
+    source = update_github.api_source({})
+    manager = UpdateManager(
+        CURRENT,
+        source=source,
+        staging_root=tmp_path / "updates",
+        allow_install=False,
+        install_block_reason="UPDATE_INSTALL_HELPER_UNCONFIGURED",
+    )
+    try:
+        state = manager.state()
+        assert state["allow_install"] is False
+        assert state["download_available"] is False
+        assert (
+            state["install_block_reason"]
+            == "UPDATE_INSTALL_HELPER_UNCONFIGURED"
+        )
+        assert str(tmp_path) not in json.dumps(state, ensure_ascii=False)
+    finally:
+        manager.shutdown()
+
+
+def test_download_only_and_normal_restart_do_not_touch_old_program(tmp_path):
+    package, build_id, package_sha, package_size = _make_package(tmp_path)
+    fixture = TlsFixture(tmp_path)
+    key = fixture.make_key()
+    metadata = _metadata(package_sha, package_size, build_id, key)
+
+    def factory(request: bytes):
+        if b"/stable/windows-x64/manifest.json" in request:
+            return _http(metadata)
+        if b"/releases/package.zip" in request:
+            return _http(package.read_bytes(), content_type="application/octet-stream")
+        return _http(b"{}", status="404 Not Found")
+
+    server = w3_tls.TlsServer(
+        cert=fixture.leaf_cert, key=fixture.leaf_key, reply_factory=factory
+    ).start()
+    program = tmp_path / "program"
+    app = program / "app"
+    app.mkdir(parents=True)
+    old_exe = b"MZ old program"
+    (app / "KindergartenManager.exe").write_bytes(old_exe)
+    data = tmp_path / "data"
+    credential = tmp_path / "credentials"
+    credential.mkdir()
+    staging = tmp_path / "updates"
+    manager = UpdateManager(
+        CURRENT,
+        source=fixture.source(server.port),
+        staging_root=staging,
+        data_dir=data,
+        credential_root=credential,
+    )
+    try:
+        manager.check()
+        _wait(manager, {"available"})
+        manager.download()
+        ready = _wait(manager, {"ready"})
+        assert ready["state"] == "ready"
+        assert (app / "KindergartenManager.exe").read_bytes() == old_exe
+        assert not (program / "install-state").exists()
+        manager.shutdown()
+        manager = None
+
+        restarted = UpdateManager(
+            CURRENT,
+            source=fixture.source(server.port),
+            staging_root=staging,
+            data_dir=data,
+            credential_root=credential,
+        )
+        try:
+            assert restarted.state()["state"] == "idle"
+            assert restarted.state()["download_available"] is False
+            coordinator = update_install.InstallCoordinator(
+                identity=CURRENT,
+                data_dir=data,
+                credential_root=credential,
+                install_root=program,
+                app_dir=app,
+                helper_command=[
+                    str(Path(__file__).resolve().parents[1] / "update_helper.py")
+                ],
+                test_only=True,
+            )
+            assert coordinator.install_available() is True
+            assert coordinator.state()["install_plan_id"] is None
+            assert (app / "KindergartenManager.exe").read_bytes() == old_exe
+            assert not (program / "install-state").exists()
+        finally:
+            restarted.shutdown()
+    finally:
+        if manager is not None:
+            manager.shutdown()
         server.stop()
 
 
@@ -1418,6 +1518,13 @@ def test_bridge_guards_and_no_install_endpoint():
         def cancel(self):
             return {"state": "cancelled", "install_available": False}
 
+        def set_channel(self, channel):
+            return {
+                "state": "idle",
+                "check_channel": channel,
+                "install_available": False,
+            }
+
     host = d1_host_api.D1HostApi(launch_token="t", update_manager=FakeManager())
     assert host.get_update_state()["error_code"] == "BRIDGE_NOT_READY"
     assert host.page_ready({"bridge_protocol": d1_host_api.BRIDGE_PROTOCOL})["accepted"] is True
@@ -1425,4 +1532,127 @@ def test_bridge_guards_and_no_install_endpoint():
     assert host.check_for_update()["state"] == "checking"
     assert host.start_update_download()["state"] == "downloading"
     assert host.cancel_update_download()["state"] == "cancelled"
+    assert host.set_update_channel("preview")["check_channel"] == "preview"
+    assert "set_update_channel" in d1_host_api.BRIDGE_ALLOWED_ENDPOINTS
     assert "request_update_install" not in d1_host_api.BRIDGE_ALLOWED_ENDPOINTS
+
+
+def test_bridge_channel_switch_is_blocked_during_install_handoff():
+    class FakeManager:
+        identity = CURRENT
+
+        def state(self):
+            return {"state": "ready", "install_available": True}
+
+        def set_channel(self, channel):
+            raise AssertionError("busy handoff must not reach the manager")
+
+    class FakeCoordinator:
+        def install_available(self):
+            return False
+
+        def state(self):
+            return {
+                "install_state": "pending",
+                "install_available": False,
+            }
+
+    host = d1_host_api.D1HostApi(
+        launch_token="t",
+        update_manager=FakeManager(),
+        install_coordinator=FakeCoordinator(),
+    )
+    assert host.page_ready({"bridge_protocol": d1_host_api.BRIDGE_PROTOCOL})["accepted"] is True
+    result = host.set_update_channel("preview")
+    assert result["channel_switch_error"] == "UPDATE_CHANNEL_SWITCH_BUSY"
+    assert result["install_state"] == "pending"
+
+
+def test_preview_identity_parses_with_full_version_and_channel(tmp_path):
+    from update_identity import (
+        is_preview_version,
+        load_app_identity,
+        version_key,
+    )
+
+    identity = {
+        "app_id": "kindergarten-manager-next",
+        "app_name": "KindergartenManager",
+        "channel": "preview",
+        "version": "0.1.0-listening-test.20261107",
+        "build_id": str(uuid.uuid4()),
+        "package_format": "pyinstaller-onedir-zip-v1",
+        "platform": "windows",
+        "arch": "x64",
+        "python": "3.14.10",
+        "database_revision": CURRENT.database_revision,
+    }
+    path = tmp_path / "preview-identity.json"
+    path.write_text(json.dumps(identity), encoding="utf-8")
+    loaded = load_app_identity(
+        database_revision=CURRENT.database_revision,
+        path=path,
+        require_packaged=True,
+    )
+    assert loaded is not None
+    assert loaded.channel == "preview"
+    assert loaded.version == "0.1.0-listening-test.20261107"
+    assert is_preview_version(loaded.version) is True
+    assert version_key("0.1.0") > version_key(loaded.version)
+    assert version_key("0.2.0-listening-test.3") > version_key(loaded.version)
+    assert version_key("0.2.0-listening-test.10") > version_key(
+        "0.2.0-listening-test.3"
+    )
+    for bad in (
+        "0.1.0-listening-test.10\n",
+        "0.1.0-listening-test.1٢",
+        "0.1.0\n",
+        "0.1٢.0",
+    ):
+        with pytest.raises(ValueError):
+            version_key(bad)
+        bad_identity = dict(identity)
+        bad_identity["version"] = bad
+        bad_path = tmp_path / f"bad-{uuid.uuid4().hex}.json"
+        bad_path.write_text(json.dumps(bad_identity), encoding="utf-8")
+        assert (
+            load_app_identity(
+                database_revision=CURRENT.database_revision,
+                path=bad_path,
+                require_packaged=True,
+            )
+            is None
+        ), bad
+
+
+def test_installed_identity_channel_and_version_shape_must_match(tmp_path):
+    from update_identity import load_app_identity
+
+    base = {
+        "app_id": "kindergarten-manager-next",
+        "app_name": "KindergartenManager",
+        "channel": "stable",
+        "version": "0.1.0",
+        "build_id": str(uuid.uuid4()),
+        "package_format": "pyinstaller-onedir-zip-v1",
+        "platform": "windows",
+        "arch": "x64",
+        "python": "3.14.10",
+        "database_revision": CURRENT.database_revision,
+    }
+    variants = [
+        {"channel": "preview", "version": "0.1.0"},
+        {"channel": "stable", "version": "0.1.0-listening-test.1"},
+        {"channel": "preview", "version": "0.2.0-listening-test.1"},
+    ]
+    expected = [False, False, True]
+    for index, (variant, valid) in enumerate(zip(variants, expected)):
+        data = {**base, **variant}
+        path = tmp_path / f"identity-shape-{index}.json"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        loaded = load_app_identity(
+            database_revision=CURRENT.database_revision,
+            path=path,
+            require_packaged=True,
+        )
+        assert (loaded is not None) is valid, variant

@@ -1,16 +1,95 @@
-# 当前任务：一对一倾听记录工程设计
+# 当前任务
 
-2026-11-07。用户要求先把桌面基础分支合入 `main`，再从该基线创建并推送 `codex/desktop-one-to-one-listening`，后续在新分支工作。教师流程、原表文字及 Word 样稿验收归[产品规格](../specs/desktop-one-to-one-listening.md)。代码接入点、保存与备份、Word、AI 候选和分片验收归[工程设计](../specs/desktop-one-to-one-listening-engineering.md)。
+## Windows 11 正式版 0.1.0
 
-## 本轮交付
+本轮正式版只开放日计划、周计划。一对一倾听、游戏观察和课程审议暂缓开放。原 OpenCode 负责实现与 Git 整合，Codex 复验后从 `dev/0.1` 合并到 `main`，以合并提交为来源制作签名安装包及更新文件。[正式版发行记录](../bootstrap/desktop-stable-0.1.0-review.md)
 
-正式应用以年级和领域选模板，小、中、大班各五张，同年级上下学期共用评价文字。教师确认这 15 份指定空表可按 MIT 随公开仓库与应用分发。首版 AI 支持只有照片时起草本组右栏，供教师改写；还须根据本领域资料给出综合评价、支持策略和星级建议。两段文字可分别采用，星级由教师逐项确认。四份已填成品仍是私有参考。设计阶段未把空表、已填成品或幼儿图片加入版本控制。
+## 2026-12-01 教师初测反馈
 
-工程顺序为 L1 模板、记录和完整备份恢复，L2 手工页面和关闭保存，L3 两种原表 Word 合册，L4 倾听 AI。首个验收要求一份 0008 合成旧档案可升级，新增同名幼儿和照片可保存，完整备份恢复并冷开后逐项吻合。业务实现开工时再按真实迁移头与具体文件核定责任。本轮交付设计，未执行迁移、调用真实 AI 或制作候选包。
+教师报告中的一日反思、周计划来源与生成、各记录模块三栏编辑已修复。OpenCode 和 Command Code 使用 DeepSeek V4.1 Flash max 分工修复，Codex 独立复现并把失败项退回原会话。两条分支 `fix/desktop-feedback-20261201`、`dev/0.1` 已收到验收源码。[12 月 1 日教师初测复验](../bootstrap/desktop-feedback-20261201-review.md)
 
-## 上一轮收口与保留事项
+已从 [`630d05233578`](https://github.com/ywyz/kindergarten-manager-next/commit/630d05233578b32a3a9056b00e7e4dd994593fde) 重新构建并发布 Windows 11 x64 签名预览 `v0.1.0-listening-test.20261202`。已验证正式 DeepSeek 请求、16 组桌面操作、Microsoft Word、完整备份恢复、上一版实际升级和公开安装包下载。[GitHub 预览发行](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0-listening-test.20261202)
 
-- 开发机独立 216 项相关测试及 8 个反例通过。一次性关闭许可与关闭确认／故障精确交错在源码层已验，实包仍未直接验证。详见[开发机 §10](../bootstrap/desktop-regression-repair-review.md#10-2026-11-06测试机回执接收与关闭交错回修)。
-- 原 Windows 11 测试机核对 `b657363`、push run `42130919515` attempt 1、artifact `13463875656` 和包内来源。普通保存关闭、renderer／browser 故障恢复、正常退出及独立冷开均通过；同一包 renderer 提示的默认 Enter 与 Escape 由用户人工确认。两次取证工具失败已保全。回执提交为 `d8e2048` 与 `b670587`。详见[目标机 §10](../bootstrap/desktop-windows11-white-concurrency-review.md#10-2026-11-06b657363-原-windows-11-关闭恢复增量)及[键盘补验 §10.6](../bootstrap/desktop-windows11-white-concurrency-review.md#106-原测试机人工键盘补验)。
-- 冻结内部对象身份、退休顺序及真实 vendor 回调阻塞仍未验；原自然白屏、旧中断原因、Word /r 历史差异、长根 206、Win10／WPS／其它显示条件等按原结果保留。如有具体新失败，先保留首次现场再定验证范围。后续候选单独核来源；旧包身份及 Word／教师结论不转移。
-- SAC4551 开发机继续遵守[项目环境和协作边界](../../AGENTS.md)。上一轮修复、Git、付费 AI 及目标机操作授权均按原任务记录；本轮无代码实现、候选构建、签名、安装更新、WebDAV 或发行任务。
+## 2026-11-30 晚间教师反馈与周计划
+
+11 月 30 日教师反馈已修复并合入 `dev/0.1`，已清理 13 个合并完成的远端分支。12 月 1 日又修正了 Word 周计划「本周重点」的段首和续行缩进。从 `0212031b0690` 重新构建的签名版已在 Windows 11 用 Microsoft Word 复验，并通过上一版就地升级和公开下载核验。[复验记录](../bootstrap/desktop-feedback-20261130-review.md) · [GitHub 发行](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0-listening-test.20261201)
+
+管理站已从 `3ffbfbc73a03` 部署，经受保护备份、迁移及两位合成教师复验。周计划的栏目条数、材料和分页规则见[周计划合同](../modules/weekly-plans.md)。个人重置对同班教师和共享内容的处理见[在线协作合同](../modules/online-collaboration.md)。
+
+## 2026-11-30 首次启动引导
+
+在 `fix/desktop-feedback-20261129` 实现分步配置 AI 和可选 WebDAV。首屏保留从备份恢复的入口。本次提交到修复分支，待后续引导一起发行。[首启规格](../specs/desktop-foundation-plan.md#61-首次打开时的配置引导2026-11-30) · [Windows 复验](../bootstrap/desktop-feedback-20261129-review.md#11-月-30-日首次启动引导)
+
+## 2026-11-29 新装 Windows 11 教师反馈
+
+本轮在 `fix/desktop-feedback-20261129` 处理教师报告的 22 项反馈。OpenCode 与 Command Code 使用 DeepSeek V4.1 Flash max 实现，Codex 负责复验与预览发行。工作台日期跳转、个人待办、设置、自动备份、反馈回执以及日计划拆分和适龄采用的实测结果见[本轮复验](../bootstrap/desktop-feedback-20261129-review.md)。
+
+签名预览 [v0.1.0-listening-test.20261130](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0-listening-test.20261130) 已发布，阿里云反馈表已部署。11 月 30 日签名版已实测获取、启用并在重开后保留[正式提示词 v13](../bootstrap/desktop-feedback-20261129-review.md#11-月-30-日正式提示词-v13)。教师后续可在新预览上体验周计划、游戏观察、课程审议和一对一倾听。新安装机上的下载提示和 SAC 表现按实际版本分别记录。
+
+## 2026-11-29 园本活动库
+
+在 `codex/school-activity-library` 实现[日计划分享、查找、逐栏带入及 MySQL 表结构](../specs/desktop-school-activity-library.md)。OpenCode 负责编辑页、本地草稿与版本来源，Command Code 负责园内服务、MySQL 迁移和本地协作代理。均使用 DeepSeek V4.1 Flash max。Codex 以两个同园不同班的合成账号独立核对已写栏目的保留及显式替换。双账号桌面复验已通过。乙老师可以填入空栏、保留未保存的文字，也可以逐栏明确替换；保存后原有游戏标识和旧栏目的字段结构均保留。验证使用独立 MySQL 8.4.11 和本地档案。[复验记录](../bootstrap/desktop-school-activity-library-review.md)
+
+阿里云 MySQL 迁移 0010 已完成。同园不同班的两位线上测试教师从日计划页面复验了空栏带入、默认保留已有文字、逐栏替换和保存重开。11 月 28 日版已用自带更新器升级到 11 月 29 日版，档案数据通过核对。Windows 11 x64 签名安装包已发布并通过公开回下载核验。[GitHub Release](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0-listening-test.20261129)
+
+## 2026-11-28 本机恢复、桌面图标与教师生成流程
+
+本轮从 11 月 26 日已发布预览所在分支的 `ee10463` 建立 `fix/desktop-feedback-20261128`。OpenCode 和 Command Code 均使用 DeepSeek V4.1 Flash、max。OpenCode 负责教师生成流程、设置界面及增量容器，Command Code 负责恢复、备份计划、WebDAV 版本链及快捷方式。Codex 使用教师授权的隔离副本和独立合成档案复验。[本轮核查记录](../bootstrap/desktop-feedback-20261128-review.md)
+
+- 核对 WebDAV 下载、口令校验、恢复前保护副本、安装及重开。教师原机在预览处结束检查，使用隔离目标验证实际替换。
+
+  11 月 28 日本机 11 月 26 日版可以下载、解密并预览由 11 月 24 日版创建的备份。此前同机失败事件为 `RESTORE_INSTALL_FAILED`。对应安装回执从 `preparing` 进入 `failed_keep_old`。使用教师授权的隔离副本复现时，恢复前保护副本在 `backup_validate._listening_checks` 拒绝了合法的 `listening_asset_batch_import` 与 `listening_asset_rotate` 回执。Command Code 需按实际写入端合同校验两种回执及其关联，保留非法归属拒绝和恢复前保护。复验应覆盖生产入口创建的回执、还原和重开。
+- 验证已有桌面快捷方式在应用内更新、覆盖安装后的图标，以及首次安装时创建的快捷方式。
+- 日计划、一对一倾听、周计划、游戏观察和课程审议的生成进度显示在编辑页右下方。第一次确认生成失败后，进度处提示并自动再试一次。第二次失败后显示失败原因与手动重试按钮。
+- 日计划使用「填写今日活动状况（生成一日活动反思）」入口，填写后在同一流程点击「生成一日活动反思」。打开「修改指定内容」即提供栏目下拉框和修改要求输入框。
+- 追加手动完整备份、增量备份及自动定时备份。完整备份可单独恢复，增量仅记录相对上个成功恢复点的变化。恢复指定版本时在隔离区校验所需基线和增量，重建后走现有预览、确认、保护当前档案及重开流程。现有 1 号格式完整包继续可用。验收覆盖定时与手动竞争、停用、错过执行时间、凭据不可用、失败重试、断链和加密。
+- 2026 年 11 月 29 日，已发布来自 `893fd6a` 的 Windows 11 x64 签名预览。11 月 26 日版自带的更新器已通过升级、重开、数据保留及快捷方式复验。[GitHub Release](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0-listening-test.20261128)
+
+源码已通过 829 项后端回归、542 项桌面回归和 65 个前端测试文件。教师原机故障已在授权副本上使用原备份完成恢复，桌面快捷方式已在原机刷新。[恢复、生成及备份复验](../bootstrap/desktop-feedback-20261128-review.md)
+
+### 本轮新增备份的实现分工
+
+OpenCode 负责前端及 `backend/app/local/backup_incremental.py` 的增量容器、合成测试。Command Code 负责 `backup_validate.py` 的回执兼容、桌面维护宿主、本机与 WebDAV 版本链、计划执行及 Windows 快捷方式。两个会话按以下接口对接。
+
+- 增量模块提供 `inspect_incremental(path)`（完整包返回 None，增量返回含 encrypted 的字典）、`read_parent(path, *, password)`（返回直接前序版本的安全文件名）、`create_incremental(service, parent_full, current_full, output, *, parent_name, password, cancel)`、`materialize_incremental(service, parent_full, delta, output, *, password, cancel)`。参数中的 full 是已生成或逐级重建的完整包。每一级按内部快照身份和内容摘要核对。重建输出可由现有完整包读取器校验。不得在加密包之外另存明文资产或口令作为链的依赖。
+- 原生 `start_backup`、`start_webdav_backup` 接受可选 `backup_mode`（`full` 或 `incremental`，缺省保持旧行为）。首次没有基线时创建完整点。选择恢复点后，宿主解析本地同目录或当前 WebDAV 备份集合中的依赖，并在原有口令／预览流程里完成校验。相同目录／端点的并发写入不能覆盖成功版本，失败的上传不得推进已成功位置。
+- 原生 `get_backup_schedule()` 及 `set_backup_schedule(payload)` 成功时返回 `{ok:true, schedule:{enabled, destination, local_time, interval_days, folder_display, encrypted, last_success, last_error}}`。教师选本地文件夹使用原生 `choose_backup_schedule_folder()`，成功返回 `{ok:true,folder_id,display_name}`。保存可带 `folder_id`、`password`、`explicit_plaintext`。地址、路径边界及凭据由宿主管理，页面只显示目标摘要。计划口令沿用 Windows 用户受保护存储，留空修改时保留已有选择。首次启用需要明确选择加密或明文。
+- 教师于北京时间 22:00 确认，应用打开时才执行定时备份，错过多个时段在下次打开补一次。首次自动备份创建完整点，以后默认每天增量。后续完整备份由教师手动触发。同一目的地手动创建的完整点可作为下一次增量的基线。界面提供增量运行的时间和间隔，不提供自动完整周期。验收覆盖跨七天与更久的补做、手动完整点之后的增量、两种目标。
+
+## 2026-11-26 教师反馈修复与签名预览
+
+从 `dev/0.1` 的 `79d9fa2` 建立 `fix/desktop-feedback-20261126`。本轮由 OpenCode GLM-5.3 与 Command Code GLM-5.3 Flash 分工实现，Codex 用合成档案、任务、备份与服务端数据独立复验。OpenCode 达到本期用量上限后，用户指定原 Command Code 会话接手 WebDAV 和 Nextcloud 的剩余修复。通过后从本轮提交重新构建并签署 Windows 预览版，在 GitHub 发布安装程序、完整更新 ZIP、签名清单和校验和。
+
+- 日计划根据是否已有原教案切换操作，扩大拆分后的文本区。在主操作点一次「生成其他活动内容」，同一次任务生成晨间活动、晨间谈话、活动后游戏和下午户外四栏。「修改指定内容」仍可定向处理一栏。当天各项活动均有内容才能生成一日反思，沿用实施材料约束。校验候选在输入保持或改变时的采用行为。
+- WebDAV 备份允许选择独立密码，复核从下载至重开档案的恢复流程，以及在线反馈中的恢复失败诊断。
+- 应用使用原创图标，大更新包通过既有加速地址并行下载。
+- 教师可开启 Nextcloud 待办联动，在所选清单双向同步新增、编辑与完成状态。[待办同步决定](../adr/0006-optional-nextcloud-tasks.md)
+- 管理员删除园所、教师或班级时，关联对象停用并隐藏，保留历史，空对象可彻底删除。
+- 按现有数据归属评估阿里云数据库用途。用户已授权将验证通过的管理功能与增量迁移部署到现有管理站。部署前保留受保护的数据库备份，现网保留已有数据，删除行为用隔离的合成对象验收。
+
+修复源码 `3691259` 的 Windows 11 x64 签名预览版已于北京时间 11 月 27 日发布。发布前用 11 月 24 日版自带的更新器完成升级，复核了程序替换、新版重启和旧档案迁移。教师、学期、日计划和待办的合成记录均完整保留。阿里云管理站已完成保留现有数据的增量部署。[预览版下载](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0-listening-test.20261126) · [本轮独立复验与发行记录](../bootstrap/desktop-feedback-20261126-review.md)
+
+## 2026-11-24 在线反馈免码与诊断日志
+
+从 `dev/0.1` 的 `9a43f22` 开始，在 `fix/feedback-diagnostics` 实现。教师无需获取反馈码。反馈默认附带近期操作的诊断日志，可在发送前预览或取消，管理员登录后在对应反馈中查看。字段、重试及验收约定见[在线反馈规格](../specs/desktop-webdav-and-online-feedback.md#应用内在线反馈)。
+
+协作服务和 MySQL 增量迁移已部署，Windows 签名预览版已从 `1e8de32` 发布。11 月 22 日更新器已通过加速器下载并验证公开的签名清单和完整更新包，进入可安装状态。教师原机安装重启和正常关闭仍待测试。[预览版下载](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0-listening-test.20261124) · [免码反馈与诊断日志验收](../bootstrap/desktop-feedback-diagnostics-20261124-review.md)
+
+## 2026-11-22 教师反馈与 Dependabot #21
+
+开发基线为 `dev/0.1` 的 `e0bc2b4`。修复已从 `fix/desktop-feedback-20261122` 整合到开发分支，Dependabot #21 的依赖补丁同时进入 `main`。该轮的 Windows 签名预览已[发布到 GitHub](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0-listening-test.20261122)，截至 11 月 24 日教师尚未开始真机测试。
+
+- 从工作台进入日计划先显示月历，点选日期后打开该日完整的一日活动计划。常用操作依次为「拆分教案并修改」「修改指定内容」「保存」「导出 Word」。
+- 各记录编辑页提供一个「任务」入口，可查看该记录的 AI 任务和版本历史。倾听和课程审议从本轮起每次保存完整版本，支持打开查看。工作台、模块列表、各编辑页、设置和管理页均按实际用途精简重复操作。
+- 工作台主页提供「在线反馈」，教师已连接或未连接在线协作时都可直接打开反馈表单。
+- 更新下载使用 `https://github.ywyz.tech/` 加原始 GitHub 文件地址。使用教师提供的 WebDAV 地址 `https://data.cstcloud.cn/dav/` 核实证书验证故障。
+- OpenCode 使用 GLM-5.3，Command Code 使用 GLM-5.3 Flash。各会话维护互斥文件，Codex 用合成数据验证修复、将失败项退回原会话，并维护规格和验收记录。
+
+本轮源码已通过 Codex 独立验收，日计划按最后确认的月历入口交付。修复内容、实测结果及环境限制见[11 月 22 日验收记录](../bootstrap/desktop-preview-feedback-20261122-review.md)。
+
+## 此前交付
+
+- [11 月 19–20 日修复、WebDAV 及在线反馈验收](../bootstrap/desktop-preview-feedback-20261119-review.md)
+- [11 月 18 日体验修复、MySQL 联调及签名预览](../bootstrap/desktop-preview-feedback-20261118-review.md)
+- [11 月 17 日体验修复](../bootstrap/desktop-preview-feedback-20261117-review.md)
+- [在线更新修复及 20261117 预览](../bootstrap/desktop-update-fix-20261117-review.md)

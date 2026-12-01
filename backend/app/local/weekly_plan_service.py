@@ -9,6 +9,7 @@ never lets that helper read another database snapshot.
 from __future__ import annotations
 
 import base64
+import copy
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
@@ -33,6 +34,7 @@ from app.local.errors import (
     LocalWeeklyVersionConflict,
 )
 from app.local.models import (
+    LocalDailyPlanContent,
     LocalSettings,
     LocalTerm,
     LocalWeeklyPlan,
@@ -144,12 +146,20 @@ def _summary(plan: LocalWeeklyPlan) -> dict:
 
 
 def _confirmation_summary(row: LocalWeeklyPlanConfirmation) -> dict:
-    return {
+    summary = {
         "id": row.id,
         "version": row.version,
         "draft_version": row.draft_version,
         "snapshot_hash": row.snapshot_hash,
     }
+    snapshot = row.snapshot_json if isinstance(row.snapshot_json, dict) else {}
+    if isinstance(snapshot.get("term_name"), str):
+        summary["term_name"] = snapshot["term_name"]
+    if isinstance(snapshot.get("reissued_from_confirmation_id"), str):
+        summary["reissued_from_confirmation_id"] = snapshot[
+            "reissued_from_confirmation_id"
+        ]
+    return summary
 
 
 def _settings(session: Session) -> LocalSettings:
@@ -262,6 +272,167 @@ def _candidates(snapshot: dict) -> list[dict]:
     return _content_call(_content_module().build_source_candidates, snapshot)
 
 
+def _activity_domains(
+    session: Session, plan: LocalWeeklyPlan, snapshot: dict
+) -> list[dict]:
+    """Per teaching day, the title shown in the week and its domain state.
+
+    A title that already carries a domain needs nothing; an unlabelled one is
+    reported with its cached domain (if judged before) or as ``pending``, which
+    is what the normal import flow turns into one model judgement.
+    """
+    from app.local import weekly_activity_domain_service as domain_services
+    from app.local import weekly_activity_domain_contracts as domain_contracts
+
+    rows: list[dict] = []
+    for day in snapshot["days"]:
+        source = day["source"]
+        if day["day_state"] != "teaching" or source is None:
+            continue
+        title = source.get("group_activity_theme")
+        domain = domain_contracts.explicit_domain(title)
+        if domain is not None or not (title or "").strip():
+            continue
+        cached = domain_services.cached_domain(
+            session,
+            profile_id=plan.profile_id,
+            daily_plan_id=source["daily_plan_id"],
+            content_id=source["content_id"],
+            content_version=source["content_version"],
+            title=domain_contracts.domain_cache_title(title),
+        )
+        rows.append(
+            {
+                "date": day["date"],
+                "daily_plan_id": source["daily_plan_id"],
+                "content_id": source["content_id"],
+                "content_version": source["content_version"],
+                "content_hash": source["content_hash"],
+                "title": title,
+                "domain": cached,
+                "status": "cached" if cached else "pending",
+            }
+        )
+    return rows
+
+
+def _followed_content(content: LocalWeeklyPlanContent, snapshot: dict) -> dict:
+    """Read-only daily-follow projection for the current saved week.
+
+    Only the per-date deterministic source/effective values follow the latest
+    saved daily plan.  Explicit overrides (including "") stay untouched, and
+    game slots/focus/material/calendar identity remain the stored draft so an
+    explicit source refresh still owns those choices.
+
+    The projection is never persisted by GET.  Save applies its patch on top of
+    this projection, and confirmation preview/confirm build their snapshot from
+    it, so screen, saved draft and confirmed Word describe the same daily text.
+    """
+    module = _content_module()
+    refreshed = _content_call(
+        module.refresh_content, content.content_json, snapshot
+    )["content"]
+    followed = copy.deepcopy(content.content_json)
+    refreshed_rows = {
+        row["date"]: row for row in refreshed["deterministic"]
+    }
+    rows: list[dict] = []
+    for old in followed["deterministic"]:
+        live = refreshed_rows.get(old["date"])
+        if (
+            live is None
+            or old["day_state"] != "teaching"
+            or live["day_state"] != "teaching"
+        ):
+            # The stored calendar identity is frozen.  A moved term/calendar
+            # must not turn a stored teaching day into a rest day here; that
+            # remains the explicit refresh/confirm path.
+            rows.append(old)
+            continue
+        rows.append(
+            {
+                **old,
+                "source_state": live["source_state"],
+                "source": copy.deepcopy(live["source"]),
+                "effective": copy.deepcopy(live["effective"]),
+            }
+        )
+    followed["deterministic"] = rows
+    followed["source_manifest"]["sources"] = [
+        {
+            "date": row["date"],
+            "source_state": row["source_state"],
+            "daily_plan_id": row["source"]["daily_plan_id"] if row["source"] else None,
+            "content_id": row["source"]["content_id"] if row["source"] else None,
+            "content_version": row["source"]["content_version"] if row["source"] else None,
+            "content_hash": row["source"]["content_hash"] if row["source"] else None,
+        }
+        for row in rows
+    ]
+    _content_call(module.validate_content, followed)
+    return followed
+
+
+def _domain_projection(
+    session: Session, plan: LocalWeeklyPlan, followed: dict
+) -> dict[str, str]:
+    """Per-date display domain for an unlabelled collective-activity title.
+
+    The judged domain is a projection of the daily source, not a teacher
+    override and not stored content: the same value is applied to the ordinary
+    read, the confirmation snapshot and the Word export, while the source
+    identity and its hashes stay untouched. A changed source has its own key.
+    """
+    from app.local import weekly_activity_domain_contracts as domain_contracts
+    from app.local import weekly_activity_domain_service as domain_service
+
+    projection: dict[str, str] = {}
+    for row in followed.get("deterministic") or []:
+        if row.get("day_state") != "teaching":
+            continue
+        source = row.get("source")
+        if not isinstance(source, dict):
+            continue
+        title = source.get("group_activity_theme")
+        if domain_contracts.explicit_domain(title) is not None:
+            continue
+        if not (title or "").strip():
+            continue
+        domain = domain_service.cached_domain(
+            session,
+            profile_id=plan.profile_id,
+            daily_plan_id=source["daily_plan_id"],
+            content_id=source["content_id"],
+            content_version=source["content_version"],
+            title=domain_contracts.domain_cache_title(title),
+        )
+        if domain:
+            projection[row["date"]] = domain
+    return projection
+
+
+def _apply_domain_projection(followed: dict, projection: dict[str, str]) -> dict:
+    """Apply the display-domain projection to followed content in place.
+
+    This is the single place the domain becomes visible: only a teaching day
+    that follows its daily source and has no teacher override gets the prefix.
+    """
+    if not projection:
+        return followed
+    for row in followed.get("deterministic") or []:
+        domain = projection.get(row.get("date", ""))
+        if not domain or row.get("day_state") != "teaching":
+            continue
+        override = row.get("override") or {}
+        if override.get("group_activity_theme") is not None:
+            continue
+        effective = row.get("effective") or {}
+        text = (effective.get("group_activity_theme") or "").strip()
+        if not text:
+            continue
+        effective["group_activity_theme"] = f"{domain}：{text}"
+    return followed
+
 def _new_content(snapshot: dict, *, theme: str = "") -> dict:
     return _content_call(_content_module().new_content, snapshot, theme=theme)
 
@@ -328,22 +499,32 @@ def _selector_matches(snapshot: dict, selector: dict, *, section: str) -> bool:
 
 
 def _validate_selectors(patch: dict, snapshot: dict) -> None:
-    """Reject an explicit reselect whose exact source is not in the snapshot."""
+    """Reject an explicit *reselect* whose exact source is not in the snapshot.
+
+    A ``teacher_override`` body is not a reselect: it keeps the already-stored
+    source identity and only replaces editable text, so it must never be checked
+    against the current day snapshot (a changed daily plan is exactly when a
+    teacher retypes the words).  Only a genuine ``daily_plan`` selector — i.e. a
+    new choice of day content — is subject to the stale-source refusal.
+    """
     slots = patch.get("outdoor_game_slots")
     if isinstance(slots, dict):
         for value in slots.values():
             if not isinstance(value, dict):
                 continue
             kind = value.get("source_kind")
-            if kind == "manual":
+            if kind in ("manual", "teacher_override"):
                 continue
             if kind != "daily_plan" or not _selector_matches(
                 snapshot, value, section="morning_games"
             ):
                 raise LocalWeeklySourceChanged()
     focus = patch.get("focus_area")
-    if isinstance(focus, dict) and focus.get("source_kind") != "manual":
-        if focus.get("source_kind") != "daily_plan" or not _selector_matches(
+    if isinstance(focus, dict):
+        kind = focus.get("source_kind")
+        if kind in ("manual", "teacher_override"):
+            return
+        if kind != "daily_plan" or not _selector_matches(
             snapshot, focus, section="post_group_games"
         ):
             raise LocalWeeklySourceChanged()
@@ -375,10 +556,11 @@ def _insert_content(
     content: dict,
     editor_profile_id: str,
     now: datetime,
+    row_id: str | None = None,
 ) -> LocalWeeklyPlanContent:
     content_hash = _content_call(_content_module().content_hash, content)
     row = LocalWeeklyPlanContent(
-        id=new_opaque_id(),
+        id=row_id or new_opaque_id(),
         weekly_plan_id=plan.id,
         version=version,
         schema_version=_content_call(
@@ -812,6 +994,7 @@ def list_plans(
     *,
     profile_id: str,
     term_id: str | None = None,
+    week_number: int | None = None,
     from_date: date | None = None,
     to_date: date | None = None,
     cursor: str | None = None,
@@ -820,6 +1003,14 @@ def list_plans(
     if isinstance(limit, bool) or not isinstance(limit, int):
         raise LocalValidationError("limit 不合法")
     limit = max(1, min(limit, MAX_LIST_LIMIT))
+    if week_number is not None and (
+        isinstance(week_number, bool)
+        or not isinstance(week_number, int)
+        or week_number < 1
+    ):
+        raise LocalValidationError("week_number 不合法")
+    if week_number is not None and not term_id:
+        raise LocalValidationError("按周筛选必须指定学期")
     with read_scope(session):
         context = require_context(session, date.today())
         assert context.school_class is not None
@@ -829,6 +1020,30 @@ def list_plans(
         )
         if term_id is not None:
             query = query.where(LocalWeeklyPlan.term_id == term_id)
+        term_week_numbers: list[int] | None = None
+        if term_id is not None:
+            # A separate complete aggregate, independent of the current
+            # page/cursor and week/date filters.  The UI unions this with
+            # the current term calendar so a frozen week that falls outside
+            # a later shortened range remains selectable.
+            term_week_numbers = sorted(
+                session.scalars(
+                    select(LocalWeeklyPlan.week_number_snapshot)
+                    .where(
+                        LocalWeeklyPlan.profile_id == profile_id,
+                        LocalWeeklyPlan.class_id == context.school_class.id,
+                        LocalWeeklyPlan.term_id == term_id,
+                    )
+                    .distinct()
+                ).all()
+            )
+        if week_number is not None:
+            # Filter the frozen display identity, not a fresh calculation
+            # from the current term boundary.  Existing plans keep the
+            # week number shown in the list even after a term range change.
+            query = query.where(
+                LocalWeeklyPlan.week_number_snapshot == week_number
+            )
         if from_date is not None:
             query = query.where(LocalWeeklyPlan.week_anchor_date >= from_date)
         if to_date is not None:
@@ -860,7 +1075,9 @@ def list_plans(
             content = _current_content(session, plan)
             snapshot = _live_snapshot(session, plan)
             item = _summary(plan)
-            item["facts"] = _facts(session, plan, content.content_json, snapshot)
+            item["facts"] = _facts(
+                session, plan, _followed_content(content, snapshot), snapshot
+            )
             items.append(item)
         next_cursor = None
         if has_more and rows:
@@ -868,7 +1085,13 @@ def list_plans(
             next_cursor = base64.urlsafe_b64encode(
                 f"{last.week_anchor_date.isoformat()}\x00{last.id}".encode("utf-8")
             ).rstrip(b"=").decode("ascii")
-        return {"items": items, "next_cursor": next_cursor}
+        result: dict[str, Any] = {
+            "items": items,
+            "next_cursor": next_cursor,
+        }
+        if term_week_numbers is not None:
+            result["term_week_numbers"] = term_week_numbers
+        return result
 
 
 def get_detail(session: Session, *, profile_id: str, plan_id: str) -> dict:
@@ -876,6 +1099,11 @@ def get_detail(session: Session, *, profile_id: str, plan_id: str) -> dict:
         plan = _plan_or_404(session, profile_id, plan_id)
         content = _current_content(session, plan)
         snapshot = _live_snapshot(session, plan)
+        unprojected = _followed_content(content, snapshot)
+        followed = _apply_domain_projection(
+            copy.deepcopy(unprojected),
+            _domain_projection(session, plan, unprojected),
+        )
         confirmation = None
         if plan.current_confirmed_id:
             row = session.get(
@@ -883,13 +1111,21 @@ def get_detail(session: Session, *, profile_id: str, plan_id: str) -> dict:
             )
             if row is not None and row.weekly_plan_id == plan.id:
                 confirmation = _confirmation_summary(row)
+        followed_hash = _content_call(_content_module().content_hash, followed)
         return {
             "plan": _summary(plan),
             "draft": _draft_payload(content),
+            "daily_follow": {
+                "deterministic": followed["deterministic"],
+                "source_manifest_sources": followed["source_manifest"]["sources"],
+                "content_hash": followed_hash,
+                "changed": followed_hash != content.content_hash,
+            },
             "confirmed": confirmation,
             "source_candidates": _candidates(snapshot),
             "source_context_hash": snapshot["source_context_hash"],
-            "facts": _facts(session, plan, content.content_json, snapshot),
+            "facts": _facts(session, plan, unprojected, snapshot),
+            "activity_domains": _activity_domains(session, plan, snapshot),
         }
 
 
@@ -949,7 +1185,9 @@ def save_draft(
                 details={"draft_version": content.version}
             )
         snapshot = _live_snapshot(session, plan)
-        new_content = _apply_patch(content.content_json, patch, snapshot)
+        new_content = _apply_patch(
+            _followed_content(content, snapshot), patch, snapshot
+        )
         new_hash = _content_call(
             _content_module().content_hash, new_content
         )
@@ -1142,6 +1380,87 @@ def refresh_sources(
 # ---------------------------------------------------------------------------
 
 
+def _current_term_name(session: Session, plan: LocalWeeklyPlan) -> str:
+    term = session.get(LocalTerm, plan.term_id)
+    if term is None:
+        raise LocalStorageError("周计划所属学期缺失")
+    return term.name
+
+
+def _load_reissue_source(
+    session: Session,
+    *,
+    plan: LocalWeeklyPlan,
+    source_confirmation_id: str,
+) -> tuple[LocalWeeklyPlanConfirmation, dict]:
+    if (
+        not isinstance(source_confirmation_id, str)
+        or not (1 <= len(source_confirmation_id) <= 32)
+    ):
+        raise LocalWeeklyConfirmationNotFound()
+    row = session.get(LocalWeeklyPlanConfirmation, source_confirmation_id)
+    if row is None or row.weekly_plan_id != plan.id:
+        raise LocalWeeklyConfirmationNotFound()
+    try:
+        snapshot = confirmation_schema.validate_confirmation_snapshot(
+            row.snapshot_json
+        )
+    except LocalWeeklyInvalid as exc:
+        raise LocalWeeklyConfirmationNotFound() from exc
+    if (
+        row.draft_id != snapshot["draft_id"]
+        or row.draft_version != snapshot["draft_version"]
+        or row.snapshot_hash != confirmation_schema.snapshot_hash(snapshot)
+        or confirmation_schema.canonical_json(row.facts_json)
+        != confirmation_schema.canonical_json(snapshot["facts"])
+        or _hash(row.facts_json) != row.facts_hash
+        or snapshot["weekly_plan_id"] != plan.id
+        or snapshot["profile_id"] != plan.profile_id
+        or snapshot["class_id"] != plan.class_id
+        or snapshot["term_id"] != plan.term_id
+    ):
+        raise LocalWeeklyConfirmationNotFound()
+    return row, snapshot
+
+
+def _reissue_snapshot(
+    source_snapshot: dict,
+    *,
+    source_confirmation_id: str,
+    term_name: str,
+) -> tuple[dict, str]:
+    target = copy.deepcopy(source_snapshot)
+    target["term_name"] = term_name
+    target["reissued_from_confirmation_id"] = source_confirmation_id
+    target = confirmation_schema.validate_confirmation_snapshot(target)
+    return target, confirmation_schema.snapshot_hash(target)
+
+
+def _reissue_target(
+    session: Session,
+    *,
+    plan: LocalWeeklyPlan,
+    source_confirmation_id: str,
+) -> tuple[dict, str, str]:
+    row, snapshot = _load_reissue_source(
+        session,
+        plan=plan,
+        source_confirmation_id=source_confirmation_id,
+    )
+    term_name = _current_term_name(session, plan)
+    if snapshot.get("term_name") == term_name:
+        raise LocalWeeklyInvalid(
+            "当前学期名称与该确认版本相同，无需另存新确认"
+        )
+    target, target_hash = _reissue_snapshot(
+        snapshot,
+        source_confirmation_id=row.id,
+        term_name=term_name,
+    )
+    source_hash = _hash(snapshot)
+    return target, target_hash, source_hash
+
+
 def confirmation_preview(
     session: Session,
     *,
@@ -1151,6 +1470,7 @@ def confirmation_preview(
     session_scope_hash: str,
     plan_id: str,
     expected_draft_version: object,
+    source_confirmation_id: str | None = None,
 ) -> dict:
     expected = _validate_version(expected_draft_version)
     with read_scope(session):
@@ -1160,10 +1480,44 @@ def confirmation_preview(
             raise LocalWeeklyVersionConflict(
                 details={"draft_version": content.version}
             )
-        live = _live_snapshot(session, plan)
-    facts = _facts(session, plan, content.content_json, live)
-    target = _confirmation_snapshot(plan, content, facts)
-    target_hash = confirmation_schema.snapshot_hash(target)
+        term_name = _current_term_name(session, plan)
+        if source_confirmation_id is not None:
+            target, target_hash, source_hash = _reissue_target(
+                session,
+                plan=plan,
+                source_confirmation_id=source_confirmation_id,
+            )
+            facts_hash = _hash(target["facts"])
+            source_context_hash = source_hash
+            projected_id = target["draft_id"]
+            projected_version = target["draft_version"]
+        else:
+            live = _live_snapshot(session, plan)
+            followed = _followed_content(content, live)
+            followed_hash = _content_call(
+                _content_module().content_hash, followed
+            )
+            projected_id = content.id
+            projected_version = content.version
+            if followed_hash != content.content_hash:
+                # The confirmation will materialize this exact projection as a
+                # new immutable draft before writing the confirmation.
+                projected_id = new_opaque_id()
+                projected_version = content.version + 1
+            facts = _facts(session, plan, followed, live)
+            target = _confirmation_snapshot(
+                plan,
+                content,
+                facts,
+                term_name=term_name,
+                followed=followed,
+                draft_id=projected_id,
+                draft_version=projected_version,
+                domains=_domain_projection(session, plan, followed),
+            )
+            target_hash = confirmation_schema.snapshot_hash(target)
+            facts_hash = _hash(facts)
+            source_context_hash = live["source_context_hash"]
     token = tokens.issue_token(
         runtime,
         purpose="confirm",
@@ -1172,9 +1526,11 @@ def confirmation_preview(
         session_scope_hash=session_scope_hash,
         object_id=plan.id,
         expected_version=expected,
-        source_context_hash=live["source_context_hash"],
-        facts_hash=_hash(facts),
+        source_context_hash=source_context_hash,
+        facts_hash=facts_hash,
         target_hash=target_hash,
+        draft_id=projected_id,
+        draft_version=projected_version,
     )
     return {
         "target": target,
@@ -1188,15 +1544,27 @@ def _confirmation_snapshot(
     plan: LocalWeeklyPlan,
     content: LocalWeeklyPlanContent,
     facts: dict,
+    *,
+    term_name: str | None = None,
+    followed: dict | None = None,
+    draft_id: str | None = None,
+    draft_version: int | None = None,
+    domains: dict[str, str] | None = None,
 ) -> dict:
-    return confirmation_schema.build_confirmation_snapshot(
+    body = content.content_json if followed is None else followed
+    content_hash = (
+        content.content_hash
+        if followed is None
+        else _content_call(_content_module().content_hash, body)
+    )
+    snapshot = confirmation_schema.build_confirmation_snapshot(
         weekly_plan_id=plan.id,
         profile_id=plan.profile_id,
         class_id=plan.class_id,
         term_id=plan.term_id,
-        draft_id=content.id,
-        draft_version=content.version,
-        content_hash=content.content_hash,
+        draft_id=draft_id or content.id,
+        draft_version=draft_version or content.version,
+        content_hash=content_hash,
         header=plan.header_json,
         creation_context={
             "week_anchor_date": plan.week_anchor_date.isoformat(),
@@ -1205,9 +1573,22 @@ def _confirmation_snapshot(
             "term_end": plan.term_end_date.isoformat(),
             "calendar_revision_id": plan.calendar_revision_id,
         },
-        content=content.content_json,
+        content=body,
         facts=facts,
+        term_name=term_name,
     )
+    if domains:
+        # Freeze the judged display domain into the immutable snapshot at
+        # confirmation time: the historical Word must not follow a later cache
+        # change, and the stored draft still keeps no override.
+        columns = [dict(column) for column in snapshot["columns"]]
+        for column in columns:
+            domain = domains.get(column.get("date", ""))
+            if domain and column.get("day_state") == "teaching":
+                column["group_activity_domain"] = domain
+        snapshot["columns"] = columns
+        snapshot = confirmation_schema.validate_confirmation_snapshot(snapshot)
+    return snapshot
 
 
 def confirm(
@@ -1224,23 +1605,24 @@ def confirm(
     ack_missing: object,
     ack_stale: object,
     note: object = None,
+    source_confirmation_id: str | None = None,
 ) -> dict:
     rid = normalize_request_id(request_id)
     expected = _validate_version(expected_draft_version)
     if not isinstance(ack_missing, bool) or not isinstance(ack_stale, bool):
         raise LocalValidationError("ack_missing/ack_stale 必须是布尔值")
     note_value = _validate_note(note)
-    fingerprint = operations.fingerprint(
-        "confirm",
-        {
-            "plan_id": plan_id,
-            "expected_draft_version": expected,
-            "context_token_hash": tokens.token_hash(str(context_token)),
-            "ack_missing": ack_missing,
-            "ack_stale": ack_stale,
-            "note": note_value,
-        },
-    )
+    fingerprint_payload = {
+        "plan_id": plan_id,
+        "expected_draft_version": expected,
+        "context_token_hash": tokens.token_hash(str(context_token)),
+        "ack_missing": ack_missing,
+        "ack_stale": ack_stale,
+        "note": note_value,
+    }
+    if source_confirmation_id is not None:
+        fingerprint_payload["source_confirmation_id"] = source_confirmation_id
+    fingerprint = operations.fingerprint("confirm", fingerprint_payload)
     with read_scope(session):
         receipt = operations.find_receipt(
             session,
@@ -1270,28 +1652,181 @@ def confirm(
             raise LocalWeeklyVersionConflict(
                 details={"draft_version": content.version}
             )
-        live = _live_snapshot(session, plan)
-        facts = _facts(session, plan, content.content_json, live)
-        facts_hash = _hash(facts)
-        snapshot_json = _confirmation_snapshot(plan, content, facts)
-        snapshot_hash = confirmation_schema.snapshot_hash(snapshot_json)
-        tokens.verify_token(
-            runtime,
-            context_token,
-            purpose="confirm",
-            profile_id=profile_id,
-            launch_id=launch_id,
-            session_scope_hash=session_scope_hash,
-            object_id=plan.id,
-            expected_version=expected,
-            source_context_hash=live["source_context_hash"],
-            facts_hash=facts_hash,
-            target_hash=snapshot_hash,
-        )
-        if facts.get("missing") and not ack_missing:
-            raise LocalWeeklyAckRequired(details={"reason": "missing"})
-        if facts.get("stale_sources") and not ack_stale:
-            raise LocalWeeklyAckRequired(details={"reason": "stale"})
+        term_name = _current_term_name(session, plan)
+        if source_confirmation_id is not None:
+            snapshot_json, snapshot_hash, source_hash = _reissue_target(
+                session,
+                plan=plan,
+                source_confirmation_id=source_confirmation_id,
+            )
+            facts = copy.deepcopy(snapshot_json["facts"])
+            facts_hash = _hash(facts)
+            source_context_hash = source_hash
+            confirmation_draft_id = snapshot_json["draft_id"]
+            confirmation_draft_version = snapshot_json["draft_version"]
+        else:
+            live = _live_snapshot(session, plan)
+            followed = _followed_content(content, live)
+            followed_hash = _content_call(
+                _content_module().content_hash, followed
+            )
+            facts = _facts(session, plan, followed, live)
+            facts_hash = _hash(facts)
+            source_context_hash = live["source_context_hash"]
+
+            payload = tokens.verify_token(
+                runtime,
+                context_token,
+                purpose="confirm",
+                profile_id=profile_id,
+                launch_id=launch_id,
+                session_scope_hash=session_scope_hash,
+                object_id=plan.id,
+                expected_version=expected,
+                source_context_hash=source_context_hash,
+                facts_hash=facts_hash,
+            )
+            token_draft_id = payload.get("draft_id")
+            token_draft_version = payload.get("draft_version")
+            if (
+                not isinstance(token_draft_id, str)
+                or not token_draft_id
+                or isinstance(token_draft_version, bool)
+                or not isinstance(token_draft_version, int)
+            ):
+                raise LocalWeeklyPreviewStale()
+            if followed_hash != content.content_hash:
+                if token_draft_version != content.version + 1:
+                    raise LocalWeeklyPreviewStale()
+                snapshot_json = _confirmation_snapshot(
+                    plan,
+                    content,
+                    facts,
+                    term_name=term_name,
+                    followed=followed,
+                    draft_id=token_draft_id,
+                    draft_version=token_draft_version,
+                    domains=_domain_projection(session, plan, followed),
+                )
+                snapshot_hash = confirmation_schema.snapshot_hash(
+                    snapshot_json
+                )
+                if payload.get("target_hash") != snapshot_hash:
+                    raise LocalWeeklyPreviewStale()
+                if facts.get("missing") and not ack_missing:
+                    raise LocalWeeklyAckRequired(details={"reason": "missing"})
+                if facts.get("stale_sources") and not ack_stale:
+                    raise LocalWeeklyAckRequired(details={"reason": "stale"})
+                # Only after the preview token and acknowledgements are
+                # verified may the source-follow projection become a new
+                # immutable draft row.  Confirmation then binds that row's
+                # actual id/version/hash, which the export loader re-checks.
+                content = _insert_content(
+                    session,
+                    plan=plan,
+                    version=token_draft_version,
+                    content=followed,
+                    editor_profile_id=profile_id,
+                    now=_utc_now(),
+                    row_id=token_draft_id,
+                )
+                materialized = _confirmation_snapshot(
+                    plan,
+                    content,
+                    facts,
+                    term_name=term_name,
+                    domains=_domain_projection(session, plan, followed),
+                )
+                if (
+                    confirmation_schema.snapshot_hash(materialized)
+                    != snapshot_hash
+                ):
+                    raise LocalWeeklyPreviewStale()
+                snapshot_json = materialized
+                confirmation_draft_id = content.id
+                confirmation_draft_version = content.version
+            else:
+                if (
+                    token_draft_id != content.id
+                    or token_draft_version != content.version
+                ):
+                    raise LocalWeeklyPreviewStale()
+                snapshot_json = _confirmation_snapshot(
+                    plan,
+                    content,
+                    facts,
+                    term_name=term_name,
+                    domains=_domain_projection(
+                        session, plan, _followed_content(content, live)
+                    ),
+                )
+                snapshot_hash = confirmation_schema.snapshot_hash(
+                    snapshot_json
+                )
+                if payload.get("target_hash") != snapshot_hash:
+                    raise LocalWeeklyPreviewStale()
+                confirmation_draft_id = content.id
+                confirmation_draft_version = content.version
+        if source_confirmation_id is not None:
+            tokens.verify_token(
+                runtime,
+                context_token,
+                purpose="confirm",
+                profile_id=profile_id,
+                launch_id=launch_id,
+                session_scope_hash=session_scope_hash,
+                object_id=plan.id,
+                expected_version=expected,
+                source_context_hash=source_context_hash,
+                facts_hash=facts_hash,
+                target_hash=snapshot_hash,
+            )
+            if facts.get("missing") and not ack_missing:
+                raise LocalWeeklyAckRequired(details={"reason": "missing"})
+            if facts.get("stale_sources") and not ack_stale:
+                raise LocalWeeklyAckRequired(details={"reason": "stale"})
+        if source_confirmation_id is not None:
+            duplicate = next(
+                (
+                    candidate
+                    for candidate in session.scalars(
+                        select(LocalWeeklyPlanConfirmation)
+                        .where(
+                            LocalWeeklyPlanConfirmation.weekly_plan_id == plan.id
+                        )
+                        .order_by(
+                            LocalWeeklyPlanConfirmation.version.desc()
+                        )
+                    ).all()
+                    if confirmation_schema.canonical_json(
+                        candidate.snapshot_json
+                    )
+                    == confirmation_schema.canonical_json(snapshot_json)
+                ),
+                None,
+            )
+            if duplicate is not None:
+                result = _write_result(
+                    plan, content, duplicate, replayed=True
+                )
+                receipt = _store(
+                    session,
+                    profile_id=profile_id,
+                    request_id=rid,
+                    action="confirm",
+                    fingerprint=fingerprint,
+                    result=result,
+                    weekly_plan_id=plan.id,
+                    result_draft_id=content.id,
+                    result_draft_version=content.version,
+                    result_confirmed_id=duplicate.id,
+                    result_confirmed_version=duplicate.version,
+                )
+                response = _finish_result(
+                    session, receipt, replayed=True
+                )
+                session.commit()
+                return response
         version = (
             session.scalar(
                 select(func.max(LocalWeeklyPlanConfirmation.version)).where(
@@ -1305,8 +1840,8 @@ def confirm(
             id=new_opaque_id(),
             weekly_plan_id=plan.id,
             version=version,
-            draft_id=content.id,
-            draft_version=content.version,
+            draft_id=confirmation_draft_id,
+            draft_version=confirmation_draft_version,
             schema_version=1,
             snapshot_json=snapshot_json,
             snapshot_hash=snapshot_hash,
@@ -1384,6 +1919,72 @@ def get_operation(
         if row is None:
             raise LocalWeeklyOperationNotFound()
         return dict(row.result_json)
+
+
+def resolve_activity_domain(
+    session: Session,
+    *,
+    runtime: Any,
+    profile_id: str,
+    plan_id: str,
+    date_text: object,
+    request_id: object,
+) -> dict:
+    plan = _plan_or_404(session, profile_id, plan_id)
+    if not isinstance(date_text, str) or not date_text:
+        raise LocalValidationError("date 不合法")
+    with read_scope(session):
+        snapshot = _live_snapshot(session, plan)
+        day = next(
+            (item for item in snapshot["days"] if item["date"] == date_text),
+            None,
+        )
+        if day is None or day["source"] is None:
+            raise LocalValidationError("该日期没有本人日计划来源")
+        source = day["source"]
+        title = source.get("group_activity_theme")
+        from app.local import weekly_activity_domain_contracts as domain_contracts
+        from app.local import weekly_activity_domain_service as domain_service
+
+        if domain_contracts.explicit_domain(title) is not None:
+            raise LocalValidationError("该题名已有领域，无需判断")
+        if not (title or "").strip():
+            raise LocalValidationError("该集体活动没有题名")
+        grade = snapshot["header"]["grade"]
+        content = session.get(
+            LocalDailyPlanContent, source["content_id"], populate_existing=True
+        )
+        if content is None or content.daily_plan_id != source["daily_plan_id"]:
+            raise LocalStorageError("日计划内容指针不一致")
+        try:
+            context_values = domain_service.daily_title_and_context(content)
+        except Exception:
+            raise LocalStorageError("日计划内容持久数据损坏") from None
+        objectives = context_values["objectives"]
+        process = context_values["process"]
+
+    import uuid
+
+    rid = (
+        request_id
+        if isinstance(request_id, str) and request_id
+        else str(uuid.uuid4())
+    )
+    return domain_service.request_domain(
+        session,
+        runtime=runtime,
+        profile_id=profile_id,
+        daily_plan_id=source["daily_plan_id"],
+        content_id=source["content_id"],
+        content_version=source["content_version"],
+        title=domain_contracts.domain_cache_title(title),
+        objectives=objectives,
+        process=process,
+        grade=grade,
+        request_id=rid,
+    )
+
+
 
 
 def get_business_operation(

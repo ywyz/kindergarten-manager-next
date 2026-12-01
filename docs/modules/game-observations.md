@@ -1,5 +1,7 @@
 # 游戏观察记录 Contract
 
+2026-12-01 教师反馈调整了生成后的操作。由教师在当前记录发起的生成或重写，结果直接填入对应草稿。生成期间记录、材料或目标字段变化时保留教师的修改。对 AI 补写的儿童话语，页面应在正文旁提示教师核对，保留其生成来源。布局和本轮复验见[桌面模块版式](../specs/desktop-module-layouts.md)和[12 月 1 日复验](../bootstrap/desktop-feedback-20261201-review.md)。
+
 本 Contract 对应游戏观察 C1–C33 及 E13。页面、三模板 Word 与宿主交付见[导出核查](../bootstrap/desktop-game-observation-export-review.md)，另机指定观察 Word 与教师回执见[目标收口](../bootstrap/desktop-weekly-target-test-closeout.md)。完整 A01–A22 与其它环境仍按各报告的覆盖范围记录。
 
 产品依据为[游戏观察C1–C33](../specs/desktop-game-observation.md)，工程依据为[E01–E14](../specs/desktop-game-observation-engineering.md)。本文记录数据归属及各片合同；各项实际范围以独立核查报告为准，日计划原Contract及既有验收身份保持。
@@ -279,7 +281,8 @@ game_observation:
 - 完整生成不得删掉教师已有正文。
 - 所有已关联照片参与明确 AI 操作；不静默选子集、不新增 AI 选图 UI；超预算整体拒绝并说明。
 - 应用固定观察 bundle／输出 schema；保留内部 default／personal／contract 版本机制，但**不承诺新增观察个人指导输入框或提示词编辑器**。教师已确认的是照片可选简短说明（其中可含观察意图），不是新增观察指导 UI；既有日计划个人指导规则不改。
-- C11／C32：允许补对话／情境动作衔接；不能造未提供的精确分钟／持续时长或完整新事件；多人无法对应姓名时写共同情境并提示补充，不猜姓名动作。
+- C11／C32：允许按有依据的共同情境补写匿名对话／动作衔接，优先教师已提供的原话和人物对应。精确分钟／持续时长或完整事件须有资料依据。多人身份未对应时写共同情境，候选审核区给出独立的补写核对提示。正文与评价省去资料缺口和模型局限说明。评价以可观察的表现为依据，候选补写不能充当已核实证据。
+- 2026-11-15 追加确认：生成与重写观察记录均提供补写幼儿话语的能力，候选区展示生成前已保存原文和可编辑候选供对照；已有原话与顺序保留，不将全部引号片段归为 AI 新写。新默认提示保留旧版本及来源身份，不改变候选采用、Word 取数和回执规则。
 - 保留 HTTPS／DNS／peer／TLS 校验、dispatch 标记、未知结果不重放；视觉帧独立版本化，不全局放宽旧1MiB。2026-10-27核定视觉小header先验、两帧合计36MiB／完整HTTP40MiB／最多600图／180秒attempt，连接仍10秒，旧文本120秒。完整字节预检、上下文估算及组合内存实测范围见[工程§7](../specs/desktop-game-observation-engineering.md#7-e06图文执行契约)和[本片核查](../bootstrap/desktop-game-observation-ai-review.md)，不静默减图。
 
 ### 6.3 候选与采用

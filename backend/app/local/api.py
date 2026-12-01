@@ -28,6 +28,7 @@ from fastapi import (
     Response,
     status,
 )
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.local import (
@@ -37,6 +38,7 @@ from app.local import (
     ai_task_service,
     appearance_service,
     calendar_read,
+    config_ai_service,
     config_service,
     daily_plan_history_service,
     daily_plan_service,
@@ -50,12 +52,17 @@ from app.local.ai_config_service import (
     get_operation,
     patch_config,
 )
+from app.local.diagnostics import records_save_event
 from app.local.errors import (
     LocalAiExecutorUnavailable,
+    LocalModuleUnavailable,
     LocalPromptSyncUnavailable,
     LocalValidationError,
 )
 from app.local.normalize import normalize_initialization
+from app.local import release_profile as release_profiles
+from app.local import reset_service
+from app.local.models import LocalProfile
 from app.local.prompt_service import (
     accept_default,
     adapt_prompt,
@@ -86,6 +93,10 @@ from app.local.schemas import (
     LocalAppearancePatchIn,
     LocalCalendarOut,
     LocalClassGamesOut,
+    LocalConfigAICandidateOut,
+    LocalConfigAILatestOut,
+    LocalConfigAITaskCreateIn,
+    LocalConfigAITaskOut,
     LocalConfigApplyIn,
     LocalConfigApplyOut,
     LocalConfigPreviewIn,
@@ -103,12 +114,14 @@ from app.local.schemas import (
     LocalHistoryRestorePreviewIn,
     LocalHistoryRestorePreviewOut,
     LocalInitializeIn,
+    LocalResetSelfIn,
     LocalPromptAcceptDefaultIn,
     LocalPromptAdaptIn,
     LocalPromptDefaultOut,
     LocalPromptGuidancePatchIn,
     LocalPromptListOut,
     LocalPromptOut,
+    LocalPromptPackageStatusOut,
     LocalPromptRejectDefaultIn,
     LocalTermDailyPlanListOut,
 )
@@ -138,6 +151,18 @@ def _optional(data, field: str, sentinel):
     return getattr(data, field) if field in data.model_fields_set else sentinel
 
 
+def _optional_profile_id(session: Session) -> str | None:
+    """The current local profile id, or None before the first setup.
+
+    A reset must also succeed on a half-set-up or already-reset machine, so this
+    is a plain read with no profile-required guard: a missing profile is a normal
+    state here, not an error.
+    """
+    with read_scope(session):
+        row = session.scalars(select(LocalProfile).limit(1)).first()
+    return str(row.id) if row is not None else None
+
+
 def _reject_ownership_fields(**fields) -> None:
     """Ownership is server-derived; clients may never send these fields."""
     if any(value is not None for value in fields.values()):
@@ -159,6 +184,7 @@ def get_context(
     status_code=status.HTTP_201_CREATED,
 )
 def initialize(
+    request: Request,
     response: Response,
     data: LocalInitializeIn,
     session: Session = Depends(get_session),
@@ -174,12 +200,57 @@ def initialize(
         school_name=data.school_name,
     )
     with storage_errors():
-        payload, created = profile_service.initialize(session, normalized)
+        payload, created = profile_service.initialize(
+            session,
+            normalized,
+            prompt_package_builtin_only=bool(
+                getattr(
+                    request.app.state.runtime,
+                    "prompt_package_builtin_only",
+                    False,
+                )
+            ),
+        )
     if not created:
         # Same-key retry or a concurrent commit reads the current
         # configuration back (later maintenance is never rolled back).
         response.status_code = status.HTTP_200_OK
     return payload
+
+
+@local_router.post("/reset-self", response_model=dict)
+def reset_self(
+    request: Request,
+    data: LocalResetSelfIn,
+    session: Session = Depends(get_session),
+):
+    """Delete this machine's own teacher data and require a fresh setup.
+
+    Keeps exports, backup packages, remote backup versions and the teacher's own
+    Nextcloud tasks; forgets this machine's managed credentials (WebDAV,
+    Nextcloud, backup schedule password, AI key and the collaboration session) so
+    no old connection survives the reset.  Published school library activities on
+    the collaboration service are not deleted here.
+    """
+    if data.confirm is not True:
+        raise LocalValidationError("必须明确确认删除本人数据")
+    forget = getattr(request.app.state, "forget_credentials", None)
+    runtime = getattr(request.app.state, "runtime", None)
+    with storage_errors():
+        summary = reset_service.reset_teacher_data(
+            session,
+            profile_id=_optional_profile_id(session),
+            request_id=data.request_id,
+            forget_credentials=forget,
+            data_dir=getattr(runtime, "data_dir", None),
+            start_over_online=getattr(
+                request.app.state, "start_over_online", None
+            ),
+            clear_diagnostics=getattr(
+                request.app.state, "clear_diagnostics", None
+            ),
+        )
+    return {"ok": True, "summary": summary, "restart_required": True}
 
 
 @local_router.get("/calendar", response_model=LocalCalendarOut)
@@ -271,6 +342,75 @@ def config_class_games_read(
 ):
     with storage_errors():
         return config_service.read_class_games(session)
+
+
+@local_router.post(
+    "/config/class-games/ai-tasks",
+    response_model=LocalConfigAITaskOut,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def create_config_ai_task(
+    data: LocalConfigAITaskCreateIn,
+    request: Request,
+    session: Session = Depends(get_session),
+):
+    # A committed same-key receipt stays readable even when the executor is
+    # unavailable; never turn a completed create into a 503.
+    with storage_errors():
+        peek = config_ai_service.peek_create(
+            session,
+            request_id=data.request_id,
+            expected_config_version=data.expected_config_version,
+            source_text=data.source_text,
+        )
+    if peek is not None:
+        return peek
+    executor = _require_executor(request)
+    with storage_errors():
+        result, _created = config_ai_service.create_task(
+            session,
+            runtime=request.app.state.runtime,
+            expected_config_version=data.expected_config_version,
+            source_text=data.source_text,
+            request_id=data.request_id,
+        )
+        executor.notify()
+    return result
+
+
+@local_router.get(
+    "/config/class-games/ai-tasks/latest",
+    response_model=LocalConfigAILatestOut,
+)
+def get_latest_config_ai_task(
+    session: Session = Depends(get_session),
+):
+    with storage_errors():
+        return {"task": config_ai_service.latest_task(session)}
+
+
+@local_router.get(
+    "/config/class-games/ai-tasks/{task_id}",
+    response_model=LocalConfigAITaskOut,
+)
+def get_config_ai_task(
+    task_id: str,
+    session: Session = Depends(get_session),
+):
+    with storage_errors():
+        return config_ai_service.get_task(session, task_id=task_id)
+
+
+@local_router.get(
+    "/config/class-games/ai-candidates/{candidate_id}",
+    response_model=LocalConfigAICandidateOut,
+)
+def get_config_ai_candidate(
+    candidate_id: str,
+    session: Session = Depends(get_session),
+):
+    with storage_errors():
+        return config_ai_service.get_candidate(session, candidate_id=candidate_id)
 
 
 # ---------------------------------------------------------------------------
@@ -368,14 +508,60 @@ def _require_prompt_sync(request: Request) -> None:
         raise LocalPromptSyncUnavailable(details={"reason": error})
 
 
+def _task_type_visible(request: Request, task_type: object) -> bool:
+    profile = getattr(
+        request.app.state, "release_profile", release_profiles.FULL
+    )
+    return release_profiles.task_type_enabled(profile, task_type)
+
+
+def _require_task_type_visible(request: Request, task_type: object) -> None:
+    if not _task_type_visible(request, task_type):
+        raise LocalModuleUnavailable()
+
+
+def _prompt_package_service(request: Request):
+    service = getattr(request.app.state, "prompt_package", None)
+    if service is None:
+        from app.local.prompt_package_service import PromptPackageService
+
+        service = PromptPackageService(request.app.state.runtime)
+        request.app.state.prompt_package = service
+    return service
+
+
+@local_router.get(
+    "/ai/prompt-package", response_model=LocalPromptPackageStatusOut
+)
+def ai_prompt_package_status(request: Request):
+    return _prompt_package_service(request).status()
+
+
+@local_router.post(
+    "/ai/prompt-package/check", response_model=LocalPromptPackageStatusOut
+)
+def ai_prompt_package_check(request: Request):
+    # Manual check always has an entry point.  The service reports
+    # unconfigured/offline/invalid/incompatible as distinct status values and
+    # never raises those conditions into the manual editor path.
+    return _prompt_package_service(request).check(manual=True)
+
+
 @local_router.get("/ai/prompts", response_model=LocalPromptListOut)
 def ai_prompts_list(
     request: Request,
+    scope: str = Query(default="daily", pattern="^(daily|all)$"),
     session: Session = Depends(get_session),
 ):
     with storage_errors():
         _require_prompt_sync(request)
-        return list_prompts(session)
+        result = list_prompts(session, scope=scope)
+        result["items"] = [
+            item
+            for item in result["items"]
+            if _task_type_visible(request, item.get("task_type"))
+        ]
+        return result
 
 
 @local_router.get(
@@ -389,6 +575,7 @@ def ai_prompt_default(
     request: Request,
     session: Session = Depends(get_session),
 ):
+    _require_task_type_visible(request, task_type)
     with storage_errors():
         _require_prompt_sync(request)
         return get_default(
@@ -405,6 +592,7 @@ def ai_prompt_get(
     request: Request,
     session: Session = Depends(get_session),
 ):
+    _require_task_type_visible(request, task_type)
     with storage_errors():
         _require_prompt_sync(request)
         return get_prompt(session, task_type=task_type)
@@ -417,6 +605,7 @@ def ai_prompt_patch(
     request: Request,
     session: Session = Depends(get_session),
 ):
+    _require_task_type_visible(request, task_type)
     with storage_errors():
         _require_prompt_sync(request)
         return save_prompt(
@@ -438,6 +627,7 @@ def ai_prompt_accept_default(
     request: Request,
     session: Session = Depends(get_session),
 ):
+    _require_task_type_visible(request, task_type)
     with storage_errors():
         _require_prompt_sync(request)
         return accept_default(
@@ -460,6 +650,7 @@ def ai_prompt_reject_default(
     request: Request,
     session: Session = Depends(get_session),
 ):
+    _require_task_type_visible(request, task_type)
     with storage_errors():
         _require_prompt_sync(request)
         return reject_default(
@@ -479,6 +670,7 @@ def ai_prompt_adapt(
     request: Request,
     session: Session = Depends(get_session),
 ):
+    _require_task_type_visible(request, task_type)
     with storage_errors():
         _require_prompt_sync(request)
         return adapt_prompt(
@@ -538,6 +730,7 @@ def get_daily_plan_by_date(
     response_model=LocalDailyPlanOut,
     status_code=status.HTTP_201_CREATED,
 )
+@records_save_event("save_daily_plan")
 def create_daily_plan(
     response: Response,
     data: LocalDailyPlanCreateIn,
@@ -552,6 +745,9 @@ def create_daily_plan(
             ),
             adopted_content=_optional(
                 data, "adopted_content", daily_plan_service.UNSET
+            ),
+            activity_sources=_optional(
+                data, "activity_sources", daily_plan_service.UNSET
             ),
             expected_config_version=data.expected_config_version,
         )
@@ -668,6 +864,7 @@ def get_daily_plan_restore_operation(
 
 
 @plans_router.patch("/daily-plans/{plan_id}", response_model=LocalDailyPlanOut)
+@records_save_event("save_daily_plan")
 def patch_daily_plan(    plan_id: str,
     data: LocalDailyPlanPatchIn,
     session: Session = Depends(get_session),
@@ -682,6 +879,9 @@ def patch_daily_plan(    plan_id: str,
             ),
             adopted_content=_optional(
                 data, "adopted_content", daily_plan_service.UNSET
+            ),
+            activity_sources=_optional(
+                data, "activity_sources", daily_plan_service.UNSET
             ),
         )
 
@@ -704,19 +904,33 @@ def create_ai_task(
     request: Request,
     session: Session = Depends(get_session),
 ):
+    _require_task_type_visible(request, data.task_type)
     # Receipt priority: a committed same-key operation is read back even when
     # the executor is unavailable (never a 503 over a completed operation).
+    # Historical same-key retries omit the #20 fields; only include them when
+    # the client actually supplied them so old receipts keep their fingerprint.
+    peek_payload = {
+        "plan_id": plan_id,
+        "task_type": data.task_type,
+        "expected_content_version": data.expected_content_version,
+        "target_grade": data.target_grade,
+    }
+    if data.base_candidate_id is not None:
+        peek_payload["base_candidate_id"] = data.base_candidate_id
+    if data.revision_instruction is not None:
+        peek_payload["revision_instruction"] = data.revision_instruction
+    if data.implementation_materials is not None:
+        peek_payload["implementation_materials"] = data.implementation_materials
+    if data.target_section is not None:
+        peek_payload["target_section"] = data.target_section
+    if data.source_candidate_id is not None:
+        peek_payload["source_candidate_id"] = data.source_candidate_id
     with storage_errors():
         peek = ai_task_service.peek_operation(
             session,
             request_id=data.request_id,
             operation_kind=ai_task_service.OP_CREATE,
-            payload={
-                "plan_id": plan_id,
-                "task_type": data.task_type,
-                "expected_content_version": data.expected_content_version,
-                "target_grade": data.target_grade,
-            },
+            payload=peek_payload,
         )
     if peek is not None:
         return peek
@@ -730,6 +944,11 @@ def create_ai_task(
             target_grade=data.target_grade,
             request_id=data.request_id,
             runtime=request.app.state.runtime,
+            base_candidate_id=data.base_candidate_id,
+            revision_instruction=data.revision_instruction,
+            implementation_materials=data.implementation_materials,
+            target_section=data.target_section,
+            source_candidate_id=data.source_candidate_id,
         )
         executor.notify()
     return result
@@ -785,6 +1004,7 @@ def _task_progress(
     task_id: str,
     source_kind: str = "daily_plan",
     weekly_plan_id: str | None = None,
+    source_id: str | None = None,
 ) -> dict[str, Any]:
     """Read-only display progress for the task's current execution.
 
@@ -798,6 +1018,7 @@ def _task_progress(
             task_id,
             source_kind=source_kind,
             weekly_plan_id=weekly_plan_id,
+            source_id=source_id,
         )
         status = str(task.get("status") or "")
         execution = task.get("execution") or {}
@@ -1181,3 +1402,17 @@ def export_daily_plans(
             "Cache-Control": "no-store",
         },
     )
+
+
+# ---------------------------------------------------------------------------
+# In-app online feedback (mounted under /api/local behind the app-session
+# guard; the router itself is owned by app.local.feedback)
+# ---------------------------------------------------------------------------
+
+from app.local.feedback import feedback_router as _feedback_router  # noqa: E402
+from app.local.feedback_history import (  # noqa: E402
+    feedback_history_router as _feedback_history_router,
+)
+
+local_router.include_router(_feedback_router)
+local_router.include_router(_feedback_history_router)

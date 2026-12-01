@@ -6,25 +6,27 @@ For structural codebase exploration, use the installed `codebase-memory` skill.
 
 ## 当前阶段与入口
 
-一对一倾听开发分支为 `codex/desktop-one-to-one-listening`。唯一执行入口为 [当前任务](docs/tasks/current.md)。`b657363` 的关闭／恢复专项已完成本轮限定验收。源码反例见[开发机核查 §10](docs/bootstrap/desktop-regression-repair-review.md)，同源冻结包的普通保存关闭、两类故障恢复、独立冷开及 renderer 提示键盘人工补验见[原 Windows 11 测试机 §10–10.6](docs/bootstrap/desktop-windows11-white-concurrency-review.md)。冻结内部交错与对象顺序、原自然白屏及 Word /r 历史差异仍按报告保留。
+当前开发集成使用 `dev/0.1`，`main` 为稳定线，`docs` 用于文档维护。教师反馈在 `fix/<问题>` 上修复，每轮验收通过后合入开发分支。正式版 0.1.0 只开放日计划和周计划。正式发行从已验收的 `dev/0.1` 合入 `main` 后构建。执行入口为[当前任务](docs/tasks/current.md)，证据见[正式版发行记录](docs/bootstrap/desktop-stable-0.1.0-review.md)和[此前教师初测复验](docs/bootstrap/desktop-feedback-20261201-review.md)。
 
-当前进行一对一倾听记录工程设计，执行范围见上方唯一入口。Codex 维护正式规格和审核记录。已结束轮次的写入白名单与原生会话权限归各轮结果，后续工作按当轮责任执行。
+此前教师反馈见[11 月 26 日](docs/bootstrap/desktop-feedback-20261126-review.md)、[11 月 28 日](docs/bootstrap/desktop-feedback-20261128-review.md)、[11 月 29 日](docs/bootstrap/desktop-feedback-20261129-review.md)和[11 月 30 日](docs/bootstrap/desktop-feedback-20261130-review.md)的复验记录。在线协作见[模块合同](docs/modules/online-collaboration.md)和[部署联调](docs/bootstrap/online-collaboration-integration-review.md#2026-11-12-管理端学期更名部署与联调)。其它 Windows 体验及旧测试机证据见[多设备预览](docs/bootstrap/desktop-multi-device-preview-review.md)、[倾听核查](docs/bootstrap/desktop-one-to-one-listening-review.md)和[原测试机记录](docs/bootstrap/desktop-windows11-white-concurrency-review.md)。
+
+Codex 维护正式规格和审核记录。已结束轮次的写入白名单与原生会话权限归各轮结果，后续工作按当轮责任执行。
 
 ## 产品与架构原则
 
 这是clean-slate实现，旧kindergartenManager只作业务、模板、规则和历史经验参考，不因旧代码存在就复制迁移；复用须审查。产品行为由用户决定，不擅加需求、改教师流程、为技术方便扩大范围或重构无关功能。
 
-当前架构以 [ARCHITECTURE.md](ARCHITECTURE.md)、[ADR](docs/adr/)及[模块Contract](docs/modules/)为准：Vue3／TypeScript／Vite／Element Plus；Python／FastAPI；SQLAlchemy2／Alembic＋SQLite；pywebview／WebView2与PyInstaller当前桌面路径。WebDAV保留为后续一致性快照接续方向；数据库业务版本及确认快照为历史权威，Git不作业务存储。
+当前架构以 [ARCHITECTURE.md](ARCHITECTURE.md)、[ADR](docs/adr/)及[模块Contract](docs/modules/)为准：Vue3／TypeScript／Vite／Element Plus；Python／FastAPI；SQLAlchemy2／Alembic＋SQLite；pywebview／WebView2与PyInstaller当前桌面路径。桌面支持将完整及增量备份写入本地文件夹、WebDAV 或独立配置的 Nextcloud 文件目录。数据库业务版本及确认快照为历史权威，Git 不作业务存储。
 
-面向教师个人，先Windows11、Win10后验；一个本地档案，无旧注册／管理员分班／同班查看／手机或同时编辑。首版全新本地数据，不安排旧业务数据导入，也不清理旧远程资源。班级维护／同班升班、多学期及旧计划编辑已确认；多班新增／切换后置。
+本地模式面向教师个人，先 Windows 11、Win10 后验。使用一个本地档案及全新数据。班级维护／同班升班、多学期及旧计划编辑已确认，多班新增／切换后置。可选在线协作按 [ADR 0005](docs/adr/0005-optional-online-class-collaboration.md) 独立管理。教师自主选班，同园同班自动配对，班级游戏配置经预览和确认后带入。在线数据库按当前任务的隔离合成门槛验证。
 
-日计划、游戏观察、周计划已有各自的产品规格和验证记录。周计划支持手工制作、本人来源、确认版本 Word，以及分别发起游戏、栏目和材料 AI 操作。搭班两类信息手填。人数、缺勤／退费、拍照点名等另定。应用供应商是 DeepSeek 官方与 MiMo 标准 API，开发 Go 套餐只用于开发工具。
+日计划、游戏观察、周计划已有各自的产品规格和验证记录。周计划支持手工制作、本人来源、确认版本 Word，以及分别发起游戏、栏目和材料 AI 操作。可选在线班级的同周共享晨谈、集体活动和游戏，其他栏目由一位老师在本地填写。人数、缺勤／退费、拍照点名等另定。应用供应商是 DeepSeek 官方与 MiMo 标准 API，开发 Go 套餐只用于开发工具。
 
 ## 权限与文件责任
 
 OpenCode是实现、测试、迁移及构建脚本写入者；Command Code仅在当轮明确授权和互斥文件责任内参与。Codex负责规划／规格、技术审核、执行验证、文档及Git／发布管理，不另起业务实现者。已有授权内持续推进，不重复索要确认；历史某轮的修复、真AI、部署或签名授权不自动延续。
 
-原生会话的当轮A/B/C/D互斥白名单及G0–G4门槛按相应结果记录保留，固定DeepSeek V4.1 Flash max；不fork／另派子代理，不并行改同一文件，不接管在途任务或还原他方修改。已完成责任归结果记录，不重放旧在途白名单。原OpenCode负责共享整合和最终Git；按Codex具体文件/blob/parent/tree门禁普通提交推送，仅在用户当轮明确要求时合入 main。不 add-all、amend、rebase／force 或改默认分支、可见性、tag、Release。
+原生会话的当轮A/B/C/D互斥白名单及G0–G4门槛按相应结果记录保留，固定DeepSeek V4.1 Flash max；不fork／另派子代理，不并行改同一文件，不接管在途任务或还原他方修改。已完成责任归结果记录，不重放旧在途白名单。原OpenCode负责 `dev/0.1` 共享整合和最终Git；按Codex具体文件/blob/parent/tree门禁普通提交推送。`main` 只在用户当轮明确要求且合并条件满足时接收整合；`docs` 分支只写文档，`fix/preview-update` 只承接预览更新修复，不写无关功能。不 add-all、amend、rebase／force 或改默认分支、可见性、tag、Release。
 
 代码与迁移／候选构建、付费AI、远程操作、签名、发行各按当前实际范围，不从架构确认、提示词准备或历史结论推导自动启动。
 

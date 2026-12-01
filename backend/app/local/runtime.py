@@ -446,12 +446,22 @@ class LocalRuntime:
         # Set when the package prompt-bundle sync fails at startup: only the AI
         # prompt endpoints consult it, so the manual path stays fully usable.
         self.prompt_sync_error: str | None = None
+        # Installed by the app factory: after a restore swaps the database
+        # family, the verified prompt-package cache must be checked and
+        # re-applied to the restored heads.  The callback records its own
+        # status and never blocks reopen.
+        self.prompt_package_restore_hook: object | None = None
+        self.prompt_package_service: object | None = None
+        # Until a verified package cache is applied, a brand-new profile must
+        # seed from the build's built-in defaults.
+        self.prompt_package_builtin_only: bool = True
         # Set by the startup restore resolver before migrations/prompt sync.
         self.restore_notice: dict | None = None
         # Fixed per-app weekly export manager and its (launch, scope) binding.
         self.weekly_export_manager: object | None = None
         self._weekly_export_binding: tuple[str, str] | None = None
         self._weekly_export_bind_lock = threading.RLock()
+        self.listening_export_manager: object | None = None
 
     @property
     def prepared(self) -> bool:
@@ -528,6 +538,14 @@ class LocalRuntime:
             self.weekly_export_manager = manager
             self._weekly_export_binding = requested
             return manager
+
+    def _retire_listening_exports(self) -> None:
+        manager = self.listening_export_manager
+        if manager is not None:
+            try:
+                manager.retire()
+            finally:
+                self.listening_export_manager = None
 
     def _pause_weekly_exports_for_retire(self) -> None:
         manager = self.weekly_export_manager
@@ -879,6 +897,7 @@ class LocalRuntime:
         # construction.
         self.weekly_export_manager = None
         self._weekly_export_binding = None
+        self.listening_export_manager = None
         self._check_managed_paths()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self._acquire_lock()
@@ -1049,6 +1068,7 @@ class LocalRuntime:
         invalidated.  ``reopen_after_restore()`` creates the next generation.
         """
         self._pause_weekly_exports_for_retire()
+        self._retire_listening_exports()
         with self._session_lock:
             engine = self._engine
         if engine is None:
@@ -1075,6 +1095,7 @@ class LocalRuntime:
             raise RuntimeError("runtime engine must be closed before reopen")
         self.weekly_export_manager = None
         self._weekly_export_binding = None
+        self.listening_export_manager = None
         self._check_managed_paths()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         config = alembic_config(self.db_path)
@@ -1101,6 +1122,12 @@ class LocalRuntime:
             self._rotate_weekly_tokens()
             self._invalidate_weekly_attempts()
             self._sync_prompt_bundles_best_effort()
+            hook = self.prompt_package_restore_hook
+            if callable(hook):
+                try:
+                    hook()
+                except Exception:  # noqa: BLE001 - package failure never blocks reopen
+                    pass
             return inspection
         except BaseException:
             self._session_factory = None
@@ -1118,6 +1145,7 @@ class LocalRuntime:
         leaked; a real dispose error still propagates.
         """
         self._pause_weekly_exports_for_retire()
+        self._retire_listening_exports()
         with self._session_lock:
             engine = self._engine
             self._engine = None

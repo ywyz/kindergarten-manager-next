@@ -20,7 +20,8 @@ Flow:
   and COMMIT — all or nothing. The token is consumed only after a successful
   commit.
 
-The split baseline is taken from the **raw model** process, never from the
+The split baseline is taken from the **stored generated candidate** process
+(including source-bound extraction during generation), never from the
 teacher-edited preview value; adapt / other-activities / later manual saves
 inherit the existing baseline and its source identity.
 """
@@ -57,7 +58,13 @@ from app.local.ai_task_service import (
     _store_receipt,
 )
 from app.local.base import utc_now
-from app.local.daily_plan_service import _record_operation
+from app.local.daily_plan_service import (
+    ACTIVITY_SECTIONS,
+    _insert_activity_sources,
+    _load_activity_sources,
+    _record_operation,
+    section_has_content,
+)
 from app.local.errors import (
     LocalAiContractObsolete,
     LocalAiNotFound,
@@ -274,6 +281,9 @@ def _warnings(
     elif task_type == "daily_process_adapt":
         if edited.get("process") == "":
             out.append("过程为空字符串，采用后将清空活动过程")
+    elif task_type == "daily_reflection_generate":
+        if edited.get("reflection") == "":
+            out.append("反思为空字符串，采用后将清空反思")
     else:
         for target in selected:
             value = edited.get(target)
@@ -307,10 +317,29 @@ def _merge(
         group = dict(base.get("group_activity") or {})
         group["process"] = edited["process"]
         base["group_activity"] = group
+    elif task_type == "daily_reflection_generate":
+        base["reflection"] = edited["reflection"]
     else:
         for board in selected:
             base[board] = copy.deepcopy(edited[board])
     return base
+
+
+def _replaced_activity_sections(
+    task_type: str, selected: list[str]
+) -> set[str]:
+    """Library sections whose teacher-visible content this adoption replaces.
+
+    Split and process adaptation both rewrite the collective activity (the
+    latter only its process), while other-activity adoption replaces exactly
+    the selected boards.  Reflection adoption does not touch any shareable
+    library section.
+    """
+    if task_type in ("daily_lesson_split", "daily_process_adapt"):
+        return {"group_activity"}
+    if task_type == "daily_other_activities":
+        return {target for target in selected if target in ACTIVITY_SECTIONS}
+    return set()
 
 
 def _materialize(
@@ -368,6 +397,10 @@ def preview_adoption(
         raw, _execution, input_row = require_candidate_chain(
             session, plan, candidate
         )
+        if bool((input_row.dependencies_json or {}).get("pre_adoption_split")):
+            raise LocalValidationError(
+                "该适龄候选只用于拆分确认，不能单独采用"
+            )
         if not ai_candidates.contract_adoptable(session, profile_id, candidate):
             raise LocalAiContractObsolete()
         validated = _validate_edit(candidate.task_type, edited_candidate)
@@ -385,6 +418,13 @@ def preview_adoption(
             session,
             plan=plan,
             content=content,
+            input_row=input_row,
+            holiday_provider=holiday_provider,
+        ) and not ai_inputs.candidate_target_applied(
+            session,
+            plan=plan,
+            content=content,
+            candidate=candidate,
             input_row=input_row,
             holiday_provider=holiday_provider,
         ):
@@ -441,7 +481,7 @@ def _adopt_baseline(
     current_value: Any,
 ) -> tuple[str | None, Any]:
     if task_type == "daily_lesson_split":
-        # The baseline is the *raw model* process, never the teacher preview.
+        # Use the persisted generated process, never the teacher preview.
         return candidate.id, baseline_from_model_process(_raw_process(raw))
     return current_id, current_value
 
@@ -572,6 +612,10 @@ def adopt(
         raw, _execution, input_row = require_candidate_chain(
             session, plan, candidate
         )
+        if bool((input_row.dependencies_json or {}).get("pre_adoption_split")):
+            raise LocalValidationError(
+                "该适龄候选只用于拆分确认，不能单独采用"
+            )
         if not ai_candidates.contract_adoptable(session, profile_id, candidate):
             raise LocalAiContractObsolete()
         if payload.get("contract_version") != candidate.contract_version:
@@ -593,6 +637,13 @@ def adopt(
             session,
             plan=plan,
             content=content,
+            input_row=input_row,
+            holiday_provider=holiday_provider,
+        ) and not ai_inputs.candidate_target_applied(
+            session,
+            plan=plan,
+            content=content,
+            candidate=candidate,
             input_row=input_row,
             holiday_provider=holiday_provider,
         ):
@@ -645,6 +696,28 @@ def adopt(
                 )
             )
             session.flush()
+            # School activity-library provenance travels with the content
+            # version.  Untouched imported sections keep their source rows;
+            # a section this AI adoption replaced loses its old source.
+            replaced_sections = _replaced_activity_sections(
+                candidate.task_type, selected
+            )
+            surviving_sources = {
+                code: source
+                for code, source in _load_activity_sources(
+                    session, content.id
+                ).items()
+                if code not in replaced_sections
+                and section_has_content(merged, code)
+            }
+            _insert_activity_sources(
+                session,
+                daily_plan_id=plan.id,
+                content_id=new_content_id,
+                content_version=new_version,
+                sources=surviving_sources,
+                created_at=now,
+            )
             adopted_payload = {
                 target: _edited_value(edited, target) for target in selected
             }

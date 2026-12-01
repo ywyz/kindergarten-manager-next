@@ -17,6 +17,7 @@ import { fileURLToPath } from 'node:url'
 import { compileScript, parse } from '@vue/compiler-sfc'
 import ts from 'typescript'
 import * as vue from 'vue'
+import zhCn from 'element-plus/es/locale/lang/zh-cn'
 
 const d1Dir = path.dirname(fileURLToPath(import.meta.url))
 const frontendDir = path.resolve(d1Dir, '..', '..')
@@ -47,9 +48,10 @@ function resolveTsFile(spec, fromFile) {
 }
 
 class Harness {
-  constructor({ overrides = {}, fetchImpl } = {}) {
+  constructor({ overrides = {}, fetchImpl, document } = {}) {
     this.overrides = overrides
     this.fetchImpl = fetchImpl ?? (() => Promise.reject(new Error('no fetch')))
+    this.document = document
     this.messages = []
     this.mounted = []
     this.unmounts = []
@@ -96,6 +98,7 @@ class Harness {
       TextEncoder,
       crypto: { randomUUID: () => `uuid-${++harness.uuidSeq}` },
       window: windowProxy,
+      document: harness.document,
       fetch: (...args) => harness.fetchImpl(...args),
     }
   }
@@ -339,9 +342,10 @@ async function waitUntil(condition, what = 'condition') {
 // App.vue: close protocol (R1) and settings route (R5)
 // ---------------------------------------------------------------------------
 
-async function mountApp({ hostCalls, editor, fetchImpl } = {}) {
+async function mountApp({ hostCalls, editor, fetchImpl, document } = {}) {
   const host = hostCalls ?? hostApi()
   const harness = new Harness({
+    document,
     overrides: {
       './client': {
         apiGet: async (path) => {
@@ -369,6 +373,65 @@ async function mountApp({ hostCalls, editor, fetchImpl } = {}) {
   const { state, emitted } = harness.setup('App.vue', {})
   if (editor) state.registerEditor(editor)
   return { harness, host, state, emitted }
+}
+
+async function testStableReleaseHidesPausedModulesAndNavigation() {
+  const stable = hostApi()
+  stable.api.get_bootstrap = async () => ({
+    bridge_protocol: 1,
+    launch_token: 'T',
+    release_profile: 'stable-plans',
+    allowed_modules: [
+      'workbench', 'todos', 'daily', 'weekly', 'collaboration', 'settings',
+    ],
+  })
+  const app = await mountApp({ hostCalls: stable })
+  app.harness.runMounted()
+  await waitUntil(() => app.state.bootState.value === 'ready', 'stable boot')
+  assert.equal(app.state.moduleEnabled('daily'), true)
+  assert.equal(app.state.moduleEnabled('weekly'), true)
+  assert.equal(app.state.moduleEnabled('settings'), true)
+  assert.equal(app.state.moduleEnabled('observations'), false)
+  assert.equal(app.state.moduleEnabled('listening'), false)
+  assert.equal(app.state.moduleEnabled('curriculum'), false)
+
+  const moduleBefore = app.state.activeModule.value
+  await app.state.goModule('observations')
+  await app.state.goModule('listening')
+  await app.state.goModule('curriculum')
+  app.state.openObservationsFromWorkbench()
+  await app.state.openListeningFromWorkbench()
+  app.state.openCurriculumFromWorkbench()
+  assert.equal(app.state.activeModule.value, moduleBefore)
+  assert.notEqual(app.state.view.value.name, 'observations')
+  assert.notEqual(app.state.view.value.name, 'listening-records')
+  assert.notEqual(app.state.view.value.name, 'curriculum-plans')
+  assert.ok(app.harness.messages.includes('该模块未在当前版本开放'))
+
+  const full = hostApi()
+  full.api.get_bootstrap = async () => ({
+    bridge_protocol: 1,
+    launch_token: 'T',
+    release_profile: 'full',
+    allowed_modules: [
+      'workbench', 'todos', 'daily', 'weekly', 'observations', 'listening',
+      'curriculum', 'collaboration', 'settings',
+    ],
+  })
+  const preview = await mountApp({ hostCalls: full })
+  preview.harness.runMounted()
+  await waitUntil(() => preview.state.bootState.value === 'ready', 'full boot')
+  assert.equal(preview.state.moduleEnabled('observations'), true)
+  assert.equal(preview.state.moduleEnabled('listening'), true)
+  assert.equal(preview.state.moduleEnabled('curriculum'), true)
+  const appSource = fs.readFileSync(path.join(d1Dir, 'App.vue'), 'utf8')
+  for (const module of ['observations', 'listening', 'curriculum']) {
+    assert.ok(
+      appSource.includes(`v-if="moduleEnabled('${module}')"`),
+      `missing nav gate for ${module}`,
+    )
+  }
+  ok('stable release hides and blocks observation/listening/curriculum; preview keeps all five')
 }
 
 async function testCloseFreezesBeforeAllowAndKeepsFinalClosing() {
@@ -1364,6 +1427,69 @@ async function mountWorkbench({ frozen = false } = {}) {
   return { state, emitted }
 }
 
+async function testWorkbenchCollaborationEntryTargetsFocusedSettings() {
+  const app = await mountApp({})
+  app.state.view.value = { name: 'workbench' }
+  await app.state.goModule('collaboration')
+  assert.equal(app.state.view.value.name, 'settings')
+  assert.equal(app.state.view.value.section, 'collaboration')
+  await app.state.goModule('settings')
+  assert.equal(app.state.view.value.name, 'settings')
+  assert.equal(app.state.view.value.section, undefined)
+  ok('settings: top-level collaboration entry reuses the normal settings route')
+}
+
+async function testDirectCollaborationSettingsUsesLeaveGuard() {
+  const app = await mountApp({})
+  app.state.view.value = { name: 'settings' }
+  app.state.settingsDraftActive.value = true
+  const blocked = await app.state.leaveForAction('settings', () =>
+    app.state.goSettings('collaboration'),
+  )
+  assert.equal(blocked, 'stayed')
+  assert.equal(app.state.view.value.name, 'settings')
+  assert.equal(app.state.view.value.section, undefined)
+  app.state.settingsDraftActive.value = false
+  const left = await app.state.leaveForAction('settings', () =>
+    app.state.goSettings('collaboration'),
+  )
+  assert.equal(left, 'left')
+  assert.equal(app.state.view.value.name, 'settings')
+  assert.equal(app.state.view.value.section, 'collaboration')
+  app.state.onSettingsSection(null)
+  assert.equal(app.state.view.value.name, 'settings')
+  assert.equal(app.state.view.value.section, undefined)
+  ok('settings: direct collaboration entry reuses the leave guard and section route')
+}
+
+async function testSettingsBlockedNoticeScrollsOnlyOnRefusal() {
+  const scrolls = []
+  const notice = {
+    scrollIntoView: (options) => scrolls.push(options),
+  }
+  const documentStub = {
+    querySelector: (selector) =>
+      selector === '[data-d1="blocked-draft-notice"]' ? notice : null,
+  }
+  const app = await mountApp({ document: documentStub })
+  app.state.view.value = { name: 'settings' }
+  app.state.settingsDraftActive.value = true
+  app.state.settingsDraftTargets.value = [{ kind: 'new-term' }]
+  const outcome = await app.state.leaveForAction('calendar', () => {
+    throw new Error('the blocked leave must not run')
+  })
+  await settle()
+  assert.equal(outcome, 'stayed')
+  assert.equal(app.state.view.value.name, 'settings')
+  assert.equal(scrolls.length, 1, 'the refused leave scrolls the existing notice into view')
+  assert.equal(scrolls[0].block, 'center')
+  // Draft target refresh is not a refusal: it must not fight the teacher's scroll.
+  app.state.settingsDraftTargets.value = [{ kind: 'class' }]
+  await settle()
+  assert.equal(scrolls.length, 1)
+  ok('settings: a refused leave reveals the existing notice once; edits do not re-scroll')
+}
+
 async function testCloseFreezeDisablesWorkbenchInteraction() {
   const { state, emitted } = await mountWorkbench({ frozen: true })
   const day = {
@@ -1377,7 +1503,6 @@ async function testCloseFreezeDisablesWorkbenchInteraction() {
     reason: '',
   }
   state.clickDay(day)
-  state.openSettings()
   state.openListItem({
     id: 'p1',
     plan_date: '2026-09-15',
@@ -1388,7 +1513,7 @@ async function testCloseFreezeDisablesWorkbenchInteraction() {
   await settle()
   assert.equal(emitted.length, 0)
   assert.equal(state.termFilter.value, null)
-  ok('close freeze: workbench day/list/settings/term interactions are disabled')
+  ok('close freeze: workbench day/list/term interactions are disabled')
 }
 
 async function testCloseFreezeDisablesSettingsCommit() {
@@ -1795,9 +1920,17 @@ async function testCloseGateCompositionInputSettlesBeforeDecision() {
 // SettingsView.vue: multi-region drafts (R3) and preview binding (R4)
 // ---------------------------------------------------------------------------
 
-async function mountSettings({ context = contextFixture(), postImpl, frozen = false } = {}) {
+async function mountSettings({
+  context = contextFixture(),
+  postImpl,
+  frozen = false,
+  promotion = null,
+  document,
+} = {}) {
   const posts = []
+  const collaborationCalls = []
   const harness = new Harness({
+    document,
     overrides: {
       '../client': {
         apiGet: async () => context,
@@ -1808,13 +1941,21 @@ async function mountSettings({ context = contextFixture(), postImpl, frozen = fa
         ApiError,
         pathSegment: (value) => encodeURIComponent(value),
       },
+      '../collaboration': {
+        createCollaborationApi: () => ({
+          getPromotion: async () => {
+            collaborationCalls.push('getPromotion')
+            return promotion
+          },
+        }),
+      },
     },
   })
   const { state, emitted, props } = harness.setup('views/SettingsView.vue', {
     context,
     frozen,
   })
-  return { harness, state, emitted, posts, props }
+  return { harness, state, emitted, posts, props, collaborationCalls }
 }
 
 async function testLatePreviewNeverRestoresOldConfirmation() {
@@ -2100,7 +2241,829 @@ async function testTermCreateApplyListsNewTermAndKeepsDrafts() {
 }
 
 // ---------------------------------------------------------------------------
+// SettingsView.vue: one-click ordinary confirm (#3)
+// ---------------------------------------------------------------------------
+
+function previewPayload(change, overrides = {}) {
+  return {
+    expected_config_version: 1,
+    normalized_change: change,
+    changed: true,
+    preview_token: 'token-1',
+    expires_at: 'x',
+    before: null,
+    after: null,
+    calendar_diff: [],
+    impact: { retained_header_count: 0, affected_plans: [], counts: {} },
+    ...overrides,
+  }
+}
+
+function appliedPayload(body) {
+  return {
+    status: 'applied',
+    request_id: body.request_id,
+    config_version: 2,
+    changed: true,
+    affected_plan_ids: [],
+    calendar_revision_id: null,
+  }
+}
+
+async function testOrdinaryConfirmPreviewThenOneApply() {
+  const { state, posts, props } = await mountSettings({
+    postImpl: async (path, body) => {
+      if (path.endsWith('/preview')) return previewPayload(body.change)
+      if (path.endsWith('/apply')) return appliedPayload(body)
+      throw new Error(`unexpected ${path}`)
+    },
+  })
+  state.profileName.value = '李老师'
+  state.schoolName.value = '新园所'
+  await vue.nextTick()
+  await state.confirmChange({
+    kind: 'profile',
+    display_name: '李老师',
+    school_name: '新园所',
+  })
+  assert.deepEqual(
+    posts.map((post) => (post.path.endsWith('/preview') ? 'preview' : 'apply')),
+    ['preview', 'apply'],
+  )
+  assert.equal(state.pendingConfirm.value, null)
+  assert.equal(state.previewData.value, null, 'no ordinary preview card is rendered')
+  assert.match(state.applyResultText.value, /新配置版本 2/)
+  props.context = contextFixture({
+    profile: { id: 'u1', display_name: '李老师' },
+    school_name: '新园所',
+    config_version: 2,
+  })
+  await settle()
+  assert.equal(state.className.value, '中一班')
+  assert.equal(state.draftActive.value, false)
+  ok('#3 ordinary settings: one click previews then applies exactly once')
+}
+async function testTermUpdateConfirmPreviewThenApply() {
+  const { state, posts } = await mountSettings({
+    postImpl: async (path, body) => {
+      if (path.endsWith('/preview')) return previewPayload(body.change)
+      return appliedPayload(body)
+    },
+  })
+  const form = state.termForms.value[0]
+  form.end_date = '2026-10-31'
+  await vue.nextTick()
+  await state.confirmTermChange(form)
+  assert.equal(posts.filter((post) => post.path.endsWith('/apply')).length, 1)
+  assert.equal(posts[1].body.change.kind, 'term_update')
+  assert.equal(posts[1].body.change.end_date, '2026-10-31')
+  assert.deepEqual(posts[1].body.change, posts[0].body.change)
+  ok('#3 term update: one click uses the same normalized change for apply')
+}
+
+async function testPromotionTermsFillOnlyExplicitReadAndUniqueRange() {
+  const promotion = {
+    class_id: 'c1',
+    class_name: '中一班',
+    grade: 'middle',
+    version: 1,
+    terms: [
+      {
+        term_id: 'online-1',
+        name: '园所秋季学期',
+        start_date: '2026-09-01',
+        end_date: '2026-09-30',
+      },
+    ],
+  }
+  const { state, posts, collaborationCalls } = await mountSettings({
+    postImpl: async () => { throw new Error('term read must not submit') },
+    promotion,
+  })
+  state.collaborationPanelRef.value = {
+    currentStatus: () => ({
+      connected: true,
+      teacher: { teacher_id: 'online-teacher', school_id: 'online-school' },
+    }),
+    draftTargets: () => [],
+  }
+  const form = state.termForms.value[0]
+  await state.readPromotionTerms()
+  assert.deepEqual(collaborationCalls, ['getPromotion'])
+  assert.equal(form.name, '园所秋季学期')
+  assert.equal(posts.length, 0)
+  assert.match(state.promotionTermNotice.value, /未提交修改/)
+
+  form.name = '教师自定义名称'
+  await vue.nextTick()
+  await state.readPromotionTerms()
+  assert.equal(form.name, '教师自定义名称')
+  assert.match(state.promotionTermNotice.value, /自定义名称/)
+  assert.equal(posts.length, 0)
+
+  state.collaborationPanelRef.value = {
+    currentStatus: () => ({ connected: false, teacher: null }),
+  }
+  await state.readPromotionTerms()
+  assert.match(state.errorText.value, /先连接在线班级/)
+  assert.equal(collaborationCalls.length, 2)
+
+  const noMatch = await mountSettings({
+    postImpl: async () => { throw new Error('term read must not submit') },
+    promotion: {
+      class_id: 'c1',
+      class_name: '中一班',
+      grade: 'middle',
+      version: 1,
+      terms: [{
+        term_id: 'online-2',
+        name: '不同日期学期',
+        start_date: '2026-10-01',
+        end_date: '2026-10-31',
+      }],
+    },
+  })
+  noMatch.state.collaborationPanelRef.value = {
+    currentStatus: () => ({
+      connected: true,
+      teacher: { teacher_id: 'online-teacher', school_id: 'online-school' },
+    }),
+  }
+  const unmatchedForm = noMatch.state.termForms.value[0]
+  const originalName = unmatchedForm.name
+  await noMatch.state.readPromotionTerms()
+  assert.equal(unmatchedForm.name, originalName)
+  assert.match(noMatch.state.promotionTermNotice.value, /未找到/)
+  assert.equal(noMatch.posts.length, 0)
+  ok('settings: promotion terms are read only on explicit click, unique range match, and never submitted')
+}
+async function testPromotionTermsIgnoreLateForeignResponse() {
+  const gate = deferred()
+  const { state, posts } = await mountSettings({
+    postImpl: async () => { throw new Error('term read must not submit') },
+    promotion: gate.promise,
+  })
+  const form = state.termForms.value[0]
+  const originalName = form.name
+  state.collaborationPanelRef.value = {
+    currentStatus: () => ({
+      connected: true,
+      teacher: { teacher_id: 'teacher-a', school_id: 'school-a' },
+    }),
+  }
+  const reading = state.readPromotionTerms()
+  await settle()
+  state.collaborationPanelRef.value = {
+    currentStatus: () => ({
+      connected: true,
+      teacher: { teacher_id: 'teacher-b', school_id: 'school-b' },
+    }),
+  }
+  gate.resolve({
+    class_id: 'c1',
+    class_name: '中一班',
+    grade: 'middle',
+    version: 1,
+    terms: [{
+      term_id: 'online-1',
+      name: '换园回包',
+      start_date: '2026-09-01',
+      end_date: '2026-09-30',
+    }],
+  })
+  await reading
+  assert.equal(form.name, originalName)
+  assert.match(state.promotionTermNotice.value, /已忽略/)
+  assert.equal(posts.length, 0)
+  ok('settings: a late promotion response from another connected school is ignored')
+}
+async function testTermRenameDoesNotRewriteHistory() {
+  const { state, posts } = await mountSettings({
+    postImpl: async (path, body) => {
+      if (path.endsWith('/preview')) return previewPayload(body.change)
+      return appliedPayload(body)
+    },
+  })
+  const form = state.termForms.value[0]
+  form.name = '园所秋季学期'
+  await vue.nextTick()
+  await state.confirmTermChange(form)
+  assert.equal(posts.length, 2)
+  assert.equal('update_existing_documents' in posts[0].body.change, false)
+  assert.equal('update_existing_documents' in posts[1].body.change, false)
+  const source = fs.readFileSync(path.join(d1Dir, 'views', 'SettingsView.vue'), 'utf8')
+  assert.match(source, /settings-term-history-hint/)
+  assert.equal(source.includes('term-update-existing-documents'), false)
+  ok('settings: term rename never rewrites old records and points to history re-save')
+}async function testCalendarExceptionKeepsTwoStepPreview() {
+  const { state } = await mountSettings({
+    postImpl: async (path, body) => {
+      if (path.endsWith('/preview')) return previewPayload(body.change)
+      return appliedPayload(body)
+    },
+  })
+  state.overrideDate.value = '2026-09-20'
+  state.overrideReason.value = '调休上课'
+  await vue.nextTick()
+  await state.previewOverride()
+  assert.ok(state.previewData.value, 'the exception preview stays two-step')
+  assert.equal(state.pendingConfirm.value, null)
+  ok('#3 calendar exception keeps the existing two-step preview')
+}
+async function testChangedInputDuringOneClickPreviewSendsNoApply() {
+  const gate = deferred()
+  const { state, posts } = await mountSettings({
+    postImpl: (path) => {
+      if (path.endsWith('/preview')) return gate.promise
+      throw new Error('apply must not run after changed input')
+    },
+  })
+  state.profileName.value = '李老师'
+  state.schoolName.value = '示范幼儿园'
+  await vue.nextTick()
+  const request = state.confirmChange({
+    kind: 'profile',
+    display_name: '李老师',
+    school_name: '示范幼儿园',
+  })
+  await settle()
+  state.schoolName.value = '预览期间的新园所'
+  gate.resolve(previewPayload({
+    kind: 'profile',
+    display_name: '李老师',
+    school_name: '示范幼儿园',
+  }))
+  await request
+  assert.equal(posts.filter((post) => post.path.endsWith('/apply')).length, 0)
+  assert.equal(state.pendingConfirm.value, null)
+  assert.equal(state.previewData.value, null)
+  ok('#3 changed input during preview discards the stale response before apply')
+}
+async function testOneClickKnownConflictKeepsDraft() {
+  const { state, posts } = await mountSettings({
+    postImpl: async (path) => {
+      if (path.endsWith('/preview')) {
+        throw new ApiError(409, '版本冲突', 'CONFIG_VERSION_CONFLICT')
+      }
+      throw new Error('apply must not run after a known conflict')
+    },
+  })
+  state.className.value = '冲突期间保留的班级草稿'
+  await vue.nextTick()
+  await state.confirmChange({
+    kind: 'profile',
+    display_name: '李老师',
+    school_name: '示范幼儿园',
+  })
+  assert.equal(posts.filter((post) => post.path.endsWith('/apply')).length, 0)
+  assert.equal(state.pendingConfirm.value, null)
+  assert.match(state.errorText.value, /配置已被其他操作更新/)
+  assert.equal(state.className.value, '冲突期间保留的班级草稿')
+  ok('#3 known conflict is distinct from unknown: no apply, draft kept')
+}
+async function testOneClickUnknownKeepsSameRequestAndRetries() {
+  const gate = deferred()
+  const applies = []
+  const { state } = await mountSettings({
+    postImpl: async (path, body) => {
+      if (path.endsWith('/preview')) return previewPayload(body.change)
+      applies.push(body)
+      if (applies.length === 1) {
+        await gate.promise
+        throw new ApiError(0, 'network reset')
+      }
+      return appliedPayload(body)
+    },
+  })
+  state.profileName.value = '李老师'
+  state.schoolName.value = '示范幼儿园'
+  await vue.nextTick()
+  const request = state.confirmChange({
+    kind: 'profile',
+    display_name: '李老师',
+    school_name: '示范幼儿园',
+  })
+  await waitUntil(
+    () => state.pendingConfirm.value !== null,
+    'one-click apply reached the unresolved gate',
+  )
+  state.className.value = '提交后的独立班级草稿'
+  gate.resolve()
+  await request
+  assert.equal(state.pendingConfirm.value !== null, true, 'unknown keeps the request')
+  assert.equal(state.draftActive.value, true)
+  assert.match(state.errorText.value, /提交结果未知/)
+  // The user leaves/cancels while unresolved: neither may discard the request.
+  state.backToWorkbench()
+  state.cancelDraft()
+  assert.equal(state.pendingConfirm.value !== null, true)
+  await state.retryPendingConfirm()
+  assert.equal(applies.length, 2)
+  assert.equal(applies[1].request_id, applies[0].request_id)
+  assert.deepEqual(applies[1].change, applies[0].change)
+  assert.equal(applies[1].preview_token, applies[0].preview_token)
+  assert.equal(state.pendingConfirm.value, null)
+  assert.equal(state.className.value, '提交后的独立班级草稿')
+  ok('#3 unknown keeps one immutable request; same-request retry keeps later drafts')
+}
+async function testOneClickUnknownReceiptQueryNeverClearsMismatch() {
+  const applies = []
+  const { state } = await mountSettings({
+    postImpl: async (path, body) => {
+      if (path.endsWith('/preview')) return previewPayload(body.change)
+      applies.push(body)
+      throw new ApiError(0, 'network reset')
+    },
+  })
+  state.profileName.value = '李老师'
+  await vue.nextTick()
+  await state.confirmChange({
+    kind: 'profile',
+    display_name: '李老师',
+    school_name: '示范幼儿园',
+  })
+  assert.equal(applies.length, 1)
+  assert.equal(state.pendingConfirm.value !== null, true)
+  await state.queryPendingConfirm()
+  // mountSettings answers GET with the context fixture, which is not an apply
+  // receipt for this request: it must stay unresolved.
+  assert.equal(state.pendingConfirm.value !== null, true)
+  assert.match(state.errorText.value, /回执/)
+  ok('#3 a mismatched/non-receipt query never clears the unresolved request')
+}
+async function testOneClickUnknownReceiptQueryResolvesSameRequest() {
+  const applies = []
+  let receipt = null
+  const harness = new Harness({
+    overrides: {
+      '../client': {
+        apiGet: async (path) => {
+          if (String(path).includes('/operations/')) return receipt
+          return contextFixture()
+        },
+        apiPost: async (path, body) => {
+          if (path.endsWith('/preview')) return previewPayload(body.change)
+          applies.push(body)
+          if (!receipt) {
+            receipt = {
+              status: 'applied',
+              request_id: body.request_id,
+              config_version: 2,
+              changed: true,
+              affected_plan_ids: [],
+              calendar_revision_id: null,
+            }
+            throw new ApiError(0, 'network reset')
+          }
+          return appliedPayload(body)
+        },
+        ApiError,
+        pathSegment: (value) => encodeURIComponent(value),
+      },
+    },
+  })
+  const { state } = harness.setup('views/SettingsView.vue', {
+    context: contextFixture(),
+    frozen: false,
+  })
+  state.className.value = '独立班级草稿'
+  state.profileName.value = '李老师'
+  await vue.nextTick()
+  await state.confirmChange({
+    kind: 'profile',
+    display_name: '李老师',
+    school_name: '示范幼儿园',
+  })
+  assert.equal(applies.length, 1)
+  assert.equal(state.pendingConfirm.value !== null, true)
+  await state.queryPendingConfirm()
+  assert.equal(state.pendingConfirm.value, null)
+  assert.match(state.applyResultText.value, /新配置版本 2/)
+  assert.equal(state.className.value, '独立班级草稿')
+  ok('#3 the existing receipt query resolves the same request and keeps the draft')
+}
+async function mountSettingsWithReload({ context = vue.reactive(contextFixture()), postImpl }) {
+  const harness = new Harness({
+    overrides: {
+      '../client': {
+        apiGet: async () => context,
+        apiPost: async (path, body) => postImpl(path, body),
+        ApiError,
+        pathSegment: (value) => encodeURIComponent(value),
+      },
+    },
+  })
+  const component = harness.loadSfc('views/SettingsView.vue')
+  const emitted = []
+  const reloads = []
+  const props = vue.reactive({
+    context,
+    frozen: false,
+    reloadContext: () => new Promise((resolve, reject) => reloads.push({ resolve, reject })),
+  })
+  const state = component.setup(props, {
+    expose() {},
+    emit: (...args) => emitted.push(args),
+  })
+  return { harness, state, props, emitted, reloads }
+}
+async function testSecondOrdinaryConfirmWaitsForCommittedContext() {
+  const context = vue.reactive(contextFixture())
+  const previews = []
+  const applies = []
+  const { state, reloads } = await mountSettingsWithReload({
+    context,
+    postImpl: async (path, body) => {
+      if (path.endsWith('/preview')) {
+        previews.push(body)
+        if (body.expected_config_version !== context.config_version) {
+          throw new ApiError(409, '版本冲突', 'CONFIG_VERSION_CONFLICT')
+        }
+        return previewPayload(body.change, { expected_config_version: body.expected_config_version })
+      }
+      applies.push(body)
+      if (body.expected_config_version !== context.config_version) {
+        throw new ApiError(409, '版本冲突', 'CONFIG_VERSION_CONFLICT')
+      }
+      context.config_version += 1
+      context.profile.display_name = body.change.display_name
+      context.school_name = body.change.school_name
+      return {
+        status: 'applied',
+        request_id: body.request_id,
+        config_version: context.config_version,
+        changed: true,
+        affected_plan_ids: [],
+        calendar_revision_id: null,
+      }
+    },
+  })
+  state.profileName.value = '延迟期间第一次设置'
+  state.schoolName.value = '合成园所'
+  await vue.nextTick()
+  const first = state.confirmChange({
+    kind: 'profile',
+    display_name: '延迟期间第一次设置',
+    school_name: '合成园所',
+  })
+  await waitUntil(() => reloads.length === 1, 'first apply requested a context reload')
+  await first
+  assert.equal(context.config_version, 2)
+  assert.equal(state.awaitingContextVersion.value, 2)
+  state.className.value = '延迟期间第二次设置'
+  await vue.nextTick()
+  await state.confirmChange({
+    kind: 'current_class',
+    name: '延迟期间第二次设置',
+    grade: 'middle',
+    header_teacher_names: [],
+    caregiver_name: null,
+  })
+  assert.equal(previews.length, 1, 'no second preview may post the known-old version')
+  assert.equal(applies.length, 1)
+  assert.notEqual(state.queuedConfirm.value, null)
+  assert.match(state.errorText.value, /正在等最新配置读取完成/)
+  reloads[0].resolve(context)
+  await settle()
+  await waitUntil(() => previews.length === 2 && applies.length === 2, 'queued confirm ran after the re-read')
+  assert.equal(previews[1].expected_config_version, 2)
+  assert.equal(previews[1].change.kind, 'current_class')
+  assert.equal(applies[1].expected_config_version, 2)
+  assert.equal(state.queuedConfirm.value, null)
+  // The second apply starts its own reload request; resolve that re-read too.
+  await waitUntil(() => reloads.length === 2, 'second apply requested its own reload')
+  reloads[1].resolve(context)
+  await settle()
+  assert.equal(state.awaitingContextVersion.value, null)
+  ok('#3 a second ordinary confirm waits for the committed context and posts v2')
+}
+
+// ---------------------------------------------------------------------------
+async function testFailedContextRereadKeepsQueuedDraft() {
+  const context = vue.reactive(contextFixture())
+  const previews = []
+  const applies = []
+  const { state, reloads } = await mountSettingsWithReload({
+    context,
+    postImpl: async (path, body) => {
+      if (path.endsWith('/preview')) {
+        previews.push(body)
+        return previewPayload(body.change, { expected_config_version: body.expected_config_version })
+      }
+      applies.push(body)
+      context.config_version += 1
+      context.profile.display_name = body.change.display_name
+      context.school_name = body.change.school_name
+      return {
+        status: 'applied',
+        request_id: body.request_id,
+        config_version: context.config_version,
+        changed: true,
+        affected_plan_ids: [],
+        calendar_revision_id: null,
+      }
+    },
+  })
+  state.profileName.value = '首次设置'
+  state.schoolName.value = '合成园所'
+  await vue.nextTick()
+  const first = state.confirmChange({
+    kind: 'profile',
+    display_name: '首次设置',
+    school_name: '合成园所',
+  })
+  await waitUntil(() => reloads.length === 1, 'first apply asked for the context')
+  await first
+  state.className.value = '读取失败期间的班级草稿'
+  await vue.nextTick()
+  await state.confirmChange({
+    kind: 'current_class',
+    name: '读取失败期间的班级草稿',
+    grade: 'middle',
+    header_teacher_names: [],
+    caregiver_name: null,
+  })
+  const before = applies.length
+  reloads[0].reject(new Error('read failed'))
+  await settle()
+  assert.equal(state.contextReloadFailed.value, true)
+  assert.equal(applies.length, before, 'a failed read must not submit the queued change')
+  assert.equal(state.className.value, '读取失败期间的班级草稿')
+  assert.equal(state.queuedConfirm.value !== null, true)
+  // Manual recovery: a successful read of v2 then completes the queued click.
+  state.retryContextRead()
+  await waitUntil(() => reloads.length === 2, 'manual re-read started')
+  reloads[1].resolve(context)
+  await settle()
+  await waitUntil(() => applies.length === before + 1, 'queued change applies after manual re-read')
+  assert.equal(applies.at(-1).expected_config_version, 2)
+  assert.equal(state.className.value, '读取失败期间的班级草稿')
+  ok('#3 a failed context re-read keeps the queued change and drafts; manual re-read completes it')
+}
+
+// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+async function testHigherVersionReloadRequiresFreshConfirm() {
+  const context = vue.reactive(contextFixture())
+  const previews = []
+  const applies = []
+  const { state, reloads } = await mountSettingsWithReload({
+    context,
+    postImpl: async (path, body) => {
+      if (path.endsWith('/preview')) {
+        previews.push(body)
+        return previewPayload(body.change, { expected_config_version: body.expected_config_version })
+      }
+      applies.push(body)
+      context.config_version += 1
+      return {
+        status: 'applied',
+        request_id: body.request_id,
+        config_version: context.config_version,
+        changed: true,
+        affected_plan_ids: [],
+        calendar_revision_id: null,
+      }
+    },
+  })
+  state.profileName.value = '第一次'
+  await vue.nextTick()
+  const first = state.confirmChange({ kind: 'profile', display_name: '第一次', school_name: '示范幼儿园' })
+  await waitUntil(() => reloads.length === 1, 'first reload requested')
+  await first
+  state.className.value = '待确认班级'
+  await vue.nextTick()
+  await state.confirmChange({ kind: 'current_class', name: '待确认班级', grade: 'middle', header_teacher_names: [], caregiver_name: null })
+  assert.equal(applies.length, 1)
+  // A different legitimate commit (class games) reached v3 while the read was pending.
+  Object.assign(context, contextFixture({ config_version: 3 }))
+  reloads[0].resolve(context)
+  await settle()
+  assert.equal(applies.length, 1, 'a newer snapshot must not auto-apply the queued change')
+  assert.equal(previews.length, 1)
+  assert.match(state.errorText.value, /请基于最新配置再次确认/)
+  assert.equal(state.className.value, '待确认班级')
+  assert.equal(state.awaitingContextVersion.value, null)
+  // The next explicit click must preview against the visible v3 snapshot.
+  await state.confirmChange({ kind: 'current_class', name: '待确认班级', grade: 'middle', header_teacher_names: [], caregiver_name: null })
+  await settle()
+  assert.equal(previews.length, 2)
+  assert.equal(previews[1].expected_config_version, 3)
+  assert.equal(applies.at(-1).expected_config_version, 3)
+  assert.equal(context.config_version, 4)
+  ok('#3 a higher-version re-read releases the gate; the next click previews/applies at v3')
+}
+async function testOlderLateReadNeverClearsGate() {
+  const context = vue.reactive(contextFixture())
+  const previews = []
+  const { state, reloads } = await mountSettingsWithReload({
+    context,
+    postImpl: async (path, body) => {
+      if (path.endsWith('/preview')) {
+        previews.push(body)
+        return previewPayload(body.change, { expected_config_version: body.expected_config_version })
+      }
+      context.config_version += 1
+      return {
+        status: 'applied',
+        request_id: body.request_id,
+        config_version: context.config_version,
+        changed: true,
+        affected_plan_ids: [],
+        calendar_revision_id: null,
+      }
+    },
+  })
+  state.profileName.value = '第一次'
+  await vue.nextTick()
+  const first = state.confirmChange({ kind: 'profile', display_name: '第一次', school_name: '示范幼儿园' })
+  await waitUntil(() => reloads.length === 1, 'first reload requested')
+  await first
+  state.className.value = '旧读取期间的班级草稿'
+  await vue.nextTick()
+  await state.confirmChange({ kind: 'current_class', name: '旧读取期间的班级草稿', grade: 'middle', header_teacher_names: [], caregiver_name: null })
+  // A late response for the previous version must not consume the gate.
+  reloads[0].resolve(contextFixture({ config_version: 1 }))
+  await settle()
+  assert.equal(state.awaitingContextVersion.value, 2)
+  assert.equal(state.queuedConfirm.value !== null, true)
+  assert.equal(previews.length, 1)
+  ok('#3 an older late read never clears the committed-version gate or loses the queued draft')
+}
+async function testCollaborationStateSpecificFocusRoutes() {
+  const focused = []
+  const scrolled = []
+  const queried = []
+  const target = {
+    parentElement: null,
+    scrollIntoView: (options) => scrolled.push(options),
+    hasAttribute: () => true,
+    focus: () => focused.push('target'),
+  }
+  const root = { parentElement: null }
+  const documentStub = {
+    querySelector: (selector) => {
+      queried.push(selector)
+      if (selector === '[data-d1="collaboration"]') return root
+      if (selector === '[data-d1="collaboration-class-unknown"]') return null
+      return target
+    },
+  }
+  const { state } = await mountSettings({ document: documentStub })
+  const sections = []
+  let scenario = 'promotion'
+  state.collaborationPanelRef.value = {
+    pendingWrite: () => null,
+    pendingPromotion: () => null,
+    promotionStale: () => scenario === 'promotion',
+    currentStatus: () => ({
+      connected: true,
+      teacher: { teacher_id: 't1', school_id: 's1' },
+    }),
+    currentPreview: () => (scenario === 'preview' ? { source_teacher_name: '合成老师' } : null),
+    currentPublishPreview: () => (scenario === 'publish' ? { classLabel: '合成中班' } : null),
+    focusDirectory: (section) => sections.push(section),
+  }
+
+  await state.focusTarget({ kind: 'online-collaboration' })
+  assert.equal(state.activeSection.value, 'collaboration')
+  assert.equal(sections.at(-1), 'promotion')
+  assert.ok(queried.includes('[data-d1="collaboration-promotion-form"]'))
+  assert.equal(focused.length, 1)
+  assert.equal(scrolled.at(-1)?.block, 'center')
+
+  scenario = 'preview'
+  queried.length = 0
+  focused.length = 0
+  await state.focusTarget({ kind: 'online-collaboration' })
+  assert.equal(sections.at(-1), 'game-config')
+  assert.ok(queried.includes('[data-d1="collaboration-preview"]'))
+
+  scenario = 'publish'
+  queried.length = 0
+  focused.length = 0
+  await state.focusTarget({ kind: 'online-collaboration' })
+  assert.equal(sections.at(-1), 'game-config')
+  assert.ok(queried.includes('[data-d1="collaboration-publish-preview"]'))
+  assert.equal(focused.length, 1)
+  ok('collaboration focus selects promotion/config pages and targets stale/import/publish content')
+}
+
+async function testAiDraftTargetsCoverBusyAndPendingWrites() {
+  const harness = new Harness({
+    overrides: {
+      '../client': { apiGet: async () => null, apiPatch: async () => null, apiPost: async () => null, ApiError, pathSegment: (v) => v },
+      '../operations': { queryAiReceipt: async () => ({ state: 'missing' }), receiptMessage: () => '', isIndeterminate: () => false },
+    },
+  })
+  const { state } = harness.setup('views/AiSettingsPanel.vue', {})
+  state.busy.value = 'clear'
+  assert.equal(state.draftTargets().join(','), 'ai-config')
+  state.busy.value = 'adapt-daily_lesson_split'
+  assert.equal(state.draftTargets().join(','), 'ai-prompts')
+  state.busy.value = 'default-other_activities_generate'
+  assert.equal(state.draftTargets().join(','), 'ai-prompts')
+  state.busy.value = ''
+  state.pendingWrites.value = [{ key: 'clear', label: '清除密钥', method: 'POST', path: '/x', body: { request_id: 'r1' }, kind: 'clear' }]
+  assert.equal(state.draftTargets().join(','), 'ai-config')
+  state.pendingWrites.value = [{ key: 'adapt-daily_lesson_split', label: '适配', method: 'POST', path: '/x', body: { request_id: 'r2' }, kind: 'adapt' }]
+  assert.equal(state.draftTargets().join(','), 'ai-prompts')
+  harness.unmount()
+  ok('#11 AI busy and unresolved writes project onto their own settings region')
+}
+
+async function testSettingsTargetsPerTermAndNoWrite() {
+  const context = vue.reactive(contextFixture({
+    terms: [
+      { id: 't1', name: '第一学期', start_date: '2026-09-01', end_date: '2026-09-30', current_calendar_revision_id: 'r1' },
+      { id: 't2', name: '第二学期', start_date: '2026-10-01', end_date: '2027-01-31', current_calendar_revision_id: 'r2' },
+      { id: 't3', name: '第三学期', start_date: '2027-02-01', end_date: '2027-06-30', current_calendar_revision_id: 'r3' },
+    ],
+  }))
+  const { state, posts } = await mountSettings({
+    context,
+    postImpl: async () => {
+      throw new Error('leave diagnostics must not write')
+    },
+  })
+  state.profileName.value = '待处理姓名'
+  state.className.value = '待处理班级'
+  state.termForms.value[1].name = '改过的第二学期'
+  state.termForms.value[2].name = '改过的第三学期'
+  await settle()
+  const targets = state.draftTargets()
+  assert.equal(
+    targets
+      .filter((target) => target.kind === 'term')
+      .map((target) => `${target.kind}:${target.id}`)
+      .join(','),
+    'term:t2,term:t3',
+    'each edited term is a distinct stable target',
+  )
+  assert.ok(targets.some((target) => target.kind === 'profile'))
+  assert.ok(targets.some((target) => target.kind === 'class'))
+  assert.equal(posts.length, 0, 'listing targets must not write')
+  ok('#11 settings targets list every dirty term by id and never write')
+}
+
+async function testSettingsGroupsStartCollapsedAndFocusExpandsAncestors() {
+  const { state, emitted } = await mountSettings()
+  assert.deepEqual(
+    { ...state.expandedGroups },
+    { backup: false, terms: false, calendar: false, games: false },
+  )
+  state.newTermName.value = '新学期草稿'
+  state.overrideDate.value = '2026-09-20'
+  await settle()
+  await state.focusTarget({ kind: 'new-term' })
+  assert.equal(state.expandedGroups.terms, true)
+  await state.focusTarget({ kind: 'override' })
+  assert.equal(state.expandedGroups.calendar, true)
+  await state.focusTarget({ kind: 'ai-config' })
+  assert.equal('ai' in state.expandedGroups, false)
+  await state.focusTarget({ kind: 'game-config' })
+  assert.equal(state.expandedGroups.games, true)
+  await state.focusTarget({ kind: 'online-collaboration' })
+  assert.equal(state.activeSection.value, 'collaboration')
+  assert.ok(
+    emitted.some((event) => event[0] === 'section' && event[1] === 'collaboration'),
+  )
+  state.openMainSection()
+  assert.equal(state.activeSection.value, 'main')
+  assert.ok(emitted.some((event) => event[0] === 'section' && event[1] === null))
+  ok('settings: purpose groups start collapsed and target focus opens the containing groups')
+}
+
+async function testCollaborationPendingFocusSelectsRedeemOrReceipt() {
+  const { state } = await mountSettings()
+  assert.equal(
+    state.collaborationFocusSelector(true, false, false),
+    '[data-d1="collaboration-redeem-code"]',
+  )
+  assert.equal(
+    state.collaborationFocusSelector(false, true, false),
+    '[data-d1="collaboration-redeem-code"]',
+  )
+  assert.equal(
+    state.collaborationFocusSelector(true, false, true),
+    '[data-d1="collaboration-pending-actions"] button',
+  )
+  assert.equal(
+    state.collaborationFocusSelector(false, true, true),
+    '[data-d1="collaboration-query-promotion"]',
+  )
+  assert.equal(state.collaborationFocusSelector(false, false, true), null)
+  const source = fs.readFileSync(
+    path.join(d1Dir, 'views/SettingsView.vue'),
+    'utf8',
+  )
+  assert.match(source, /输入管理员发的一次性码，连接后选择班级。/)
+  assert.doesNotMatch(source, /连接、发码、选班和写入均由下方明确操作发起/)
+  ok('settings: disconnected pending focus uses the one-time code input, not manual credentials')
+}
+
 // App.vue + real SettingsView: R17 settings-draft close protection (§16.3)
+// ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
 
 async function mountAppWithRealSettings({ hostCalls, postImpl } = {}) {
@@ -2123,6 +3086,9 @@ async function mountAppWithRealSettings({ hostCalls, postImpl } = {}) {
       if (event[0] === 'draft-active') {
         app.state.settingsDraftActive.value = event[1]
       }
+      if (event[0] === 'draft-targets') {
+        app.state.settingsDraftTargets.value = event[1]
+      }
     }
     return emittedPush(...items)
   }
@@ -2136,6 +3102,119 @@ async function mountAppWithRealSettings({ hostCalls, postImpl } = {}) {
     { flush: 'sync' },
   )
   return { app, settings }
+}
+
+async function testBackupEntryAndCloseRecheckOfferSameTargets() {
+  const host = hostApi()
+  host.closeHost.begin('C1')
+  const { app, settings } = await mountAppWithRealSettings({
+    hostCalls: host,
+    postImpl: async () => {
+      throw new Error('no write expected')
+    },
+  })
+  settings.state.profileName.value = '待处理姓名'
+  await settle()
+  app.state.openMaintenance()
+  assert.equal(app.state.maintenanceOpen.value, false)
+  assert.ok(app.state.blockedDraftNotice.value, 'backup entry keeps the structured notice')
+  assert.equal(app.state.blockedDraftNotice.value.kind, 'settings')
+  assert.equal(
+    app.state.blockedDraftNotice.value.targets.map((target) => target.kind).join(','),
+    'profile',
+  )
+  settings.state.className.value = '待处理班级'
+  await settle()
+  app.state.blockedDraftNotice.value = null
+  const close = app.state.onRequestClose('C1')
+  await settle()
+  await waitUntil(
+    () => app.state.blockedDraftNotice.value !== null,
+    'close recheck publishes targets',
+  )
+  host.closeHost.end('C1', 'canceled')
+  app.state.resolveCloseTaskChoice('keep_waiting')
+  await close
+  assert.ok(app.state.blockedDraftNotice.value)
+  assert.equal(
+    app.state.blockedDraftNotice.value.targets.map((target) => target.kind).join(','),
+    'profile,class',
+  )
+  assert.equal(settings.state.profileName.value, '待处理姓名')
+  assert.equal(settings.state.className.value, '待处理班级')
+  ok('#11 backup entry and close recheck publish the same structured targets')
+}
+
+async function testNoticeFollowsRemainingTargetsAfterPartialApply() {
+  const context = contextFixture()
+  const { app, settings } = await mountAppWithRealSettings({
+    postImpl: async (path, body) => {
+      if (path.endsWith('/preview')) return previewFor(body)
+      if (path.endsWith('/apply')) return appliedFor(body, 2)
+      throw new Error('unexpected path ' + path)
+    },
+  })
+  app.state.settingsDraftTargets.value = [
+    { kind: 'profile' },
+    { kind: 'class' },
+  ]
+  app.state.settingsDraftActive.value = true
+  app.state.notifyBlockedDraft({
+    kind: 'settings',
+    message: '设置修改尚未确认',
+    targets: [{ kind: 'profile' }, { kind: 'class' }],
+  })
+  await settle()
+  app.state.settingsDraftTargets.value = [{ kind: 'class' }]
+  await settle()
+  const notice = app.state.blockedDraftNotice.value
+  assert.ok(notice, 'the notice stays while one target remains')
+  assert.equal(
+    notice.targets.map((target) => target.kind).join(','),
+    'class',
+    'the resolved profile target disappears',
+  )
+  app.state.settingsDraftTargets.value = []
+  await settle()
+  assert.equal(app.state.blockedDraftNotice.value, null, 'the last resolved target clears the notice')
+  ok('#11 notice follows the remaining structured targets')
+}
+
+async function testSettingsLeaveOffersPerTargetNotice() {
+  const posts = []
+  const { app, settings } = await mountAppWithRealSettings({
+    postImpl: async (path, body) => {
+      posts.push({ path, body })
+      throw new Error('no write expected')
+    },
+  })
+  settings.state.profileName.value = '待处理姓名'
+  settings.state.className.value = '待处理班级'
+  settings.state.termForms.value[0].name = '待处理学期'
+  await settle()
+  const outcome = await app.state.leaveForAction('settings', () => 'left')
+  assert.equal(outcome, 'stayed')
+  const notice = app.state.blockedDraftNotice.value
+  assert.ok(notice, 'the shell keeps the structured blocking notice')
+  assert.equal(notice.kind, 'settings')
+  assert.equal(
+    (notice.targets ?? []).map((target) => `${target.kind}:${target.id ?? ''}`).join(','),
+    'profile:,class:,term:t1',
+  )
+  assert.equal(posts.length, 0, 'the notice must not write')
+  assert.equal(app.state.view.value.name, 'settings', 'the page stays mounted')
+  assert.equal(settings.state.profileName.value, '待处理姓名')
+  assert.equal(settings.state.className.value, '待处理班级')
+  assert.equal(settings.state.termForms.value[0].name, '待处理学期')
+  assert.equal(settings.state.expandedGroups.terms, false)
+  await settings.state.focusTarget({ kind: 'term', id: 't1' })
+  assert.equal(
+    settings.state.expandedGroups.terms,
+    true,
+    'the notice target opens its collapsed term group',
+  )
+  app.state.goToBlockedTarget(notice.targets[0])
+  ok('#11 leave keeps the page, lists every target and warns without writing')
 }
 
 async function testCloseSettingsDraftDuringWaitStaysAndKeepsDraft() {
@@ -2493,7 +3572,7 @@ function busyEvents(emitted) {
 async function testExportPendingKeepsMutexUntilExplicitReconciliation() {
   let fetchCalls = 0
   const saveCalls = []
-  const { host, state, emitted } = await mountExport({
+  const { harness, host, state, emitted } = await mountExport({
     fetchImpl: async () => {
       fetchCalls += 1
       return exportResponse()
@@ -2531,14 +3610,19 @@ async function testExportPendingKeepsMutexUntilExplicitReconciliation() {
   await state.queryLastResult()
   assert.equal(state.phase.value, 'saved')
   assert.equal(busyEvents(emitted).at(-1), false)
-  ok('export: pending keeps busy, refuses re-export/close, query resolves it')
-
-  // After a terminal query the close works.
-  state.close()
+  // The query recovery path reaches the same single saved entry: one toast
+  // and one automatic close, with no second write or close request.
   assert.equal(
     emitted.filter((event) => event[0] === 'update:open').length,
     1,
+    'saved query closes the current export dialog exactly once',
   )
+  assert.equal(
+    harness.messages.filter((message) => message === '文件已保存').length,
+    1,
+    'saved query shows exactly one saved toast',
+  )
+  ok('export: pending keeps busy, refuses re-export/close, query resolves it and closes once')
 }
 
 async function testExportUnknownRequiresExplicitFileCheck() {
@@ -2578,7 +3662,7 @@ async function testExportUnknownRequiresExplicitFileCheck() {
 async function testExportPendingOnlyAllowsReadOnlyQueries() {
   let fetchCalls = 0
   let saveCalls = 0
-  const { host, state, emitted } = await mountExport({
+  const { harness, host, state, emitted } = await mountExport({
     fetchImpl: async () => {
       fetchCalls += 1
       return exportResponse()
@@ -2631,9 +3715,13 @@ async function testExportPendingOnlyAllowsReadOnlyQueries() {
   assert.equal(state.unresolvedKind.value, null)
   await settle()
   assert.equal(busyEvents(emitted).at(-1), false)
-  state.close()
   assert.equal(
     emitted.filter((event) => event[0] === 'update:open').length,
+    1,
+    'the terminal query closes the dialog once',
+  )
+  assert.equal(
+    harness.messages.filter((message) => message === '文件已保存').length,
     1,
   )
   ok('export: pending allows read-only queries only, never the file-check unlock')
@@ -2720,6 +3808,49 @@ async function testExportLostBridgeReplyKeepsMutex() {
   ok('export: a lost bridge reply resolves to unknown and keeps the mutex')
 }
 
+async function testExportNormalRequestHasNoAckAndReachesHostOnce() {
+  let fetchCalls = 0
+  let exportBody = null
+  const saveCalls = []
+  const { harness, state, emitted } = await mountExport({
+    fetchImpl: async (_url, options) => {
+      fetchCalls += 1
+      exportBody = JSON.parse(options.body)
+      return exportResponse()
+    },
+    saveDocx: async (payload) => {
+      saveCalls.push(payload)
+      return { status: 'saved', filename: '正常导出.docx', bytes: 3 }
+    },
+  })
+  state.setMode('day')
+  await vue.nextTick()
+  await state.runExport()
+  assert.equal(fetchCalls, 1, 'normal missing-content style export is one request')
+  assert.deepEqual(exportBody, {
+    from: '2026-09-15',
+    to: '2026-09-15',
+  })
+  assert.equal(saveCalls.length, 1, 'one request reaches one host save')
+  assert.equal(state.phase.value, 'saved')
+  assert.equal(
+    emitted.filter((event) => event[0] === 'update:open').length,
+    1,
+  )
+  assert.equal(
+    harness.messages.filter((message) => message === '文件已保存').length,
+    1,
+  )
+  const source = fs.readFileSync(
+    path.join(d1Dir, 'views/ExportDialog.vue'),
+    'utf8',
+  )
+  assert.equal(source.includes('export-ack'), false)
+  assert.equal(source.includes('ack_missing'), false)
+  assert.equal(source.includes('expected_context'), false)
+  ok('export: normal request has no separate missing ack and reaches the host once')
+}
+
 async function testExportTerminalResultsReleaseMutex() {
   for (const [status, phase] of [
     ['saved', 'saved'],
@@ -2729,15 +3860,25 @@ async function testExportTerminalResultsReleaseMutex() {
       'save_failed',
     ],
   ]) {
-    const { state, emitted } = await mountExport({
+    const { harness, state, emitted } = await mountExport({
       fetchImpl: async () => exportResponse(),
       saveDocx: async () => ({ status, message: '注入失败' }),
     })
     await state.runExport()
     assert.equal(state.phase.value, phase, status)
     assert.equal(busyEvents(emitted).at(-1), false, status)
+    assert.equal(
+      emitted.filter((event) => event[0] === 'update:open').length,
+      status === 'saved' ? 1 : 0,
+      `${status}: only explicit saved closes the dialog`,
+    )
+    assert.equal(
+      harness.messages.filter((message) => message === '文件已保存').length,
+      status === 'saved' ? 1 : 0,
+      `${status}: only explicit saved shows the saved toast`,
+    )
   }
-  ok('export: terminal results release the mutex (saved/canceled/failed)')
+  ok('export: terminal results release the mutex; only saved closes and toasts once')
 }
 
 async function testExportLateQueryFromOldOperationNeverTouchesNewPending() {
@@ -2748,7 +3889,7 @@ async function testExportLateQueryFromOldOperationNeverTouchesNewPending() {
   const saveIds = []
   const delayedQ1 = deferred()
   let queriesForA = 0
-  const { host, state, emitted } = await mountExport({
+  const { harness, host, state, emitted, props } = await mountExport({
     fetchImpl: async () => {
       fetchCalls += 1
       return exportResponse()
@@ -2772,6 +3913,25 @@ async function testExportLateQueryFromOldOperationNeverTouchesNewPending() {
   await state.queryLastResult()
   assert.equal(state.phase.value, 'saved', 'Q2 resolves the old operation')
   assert.equal(state.nativeBusy.value, false)
+  assert.equal(
+    emitted.filter((event) => event[0] === 'update:open').length,
+    1,
+    'A saved closes its own dialog once',
+  )
+  assert.equal(
+    harness.messages.filter((message) => message === '文件已保存').length,
+    1,
+    'A saved shows one toast',
+  )
+  const closesAfterA = emitted.filter(
+    (event) => event[0] === 'update:open',
+  ).length
+
+  // The parent closes and reopens for a new operation.
+  props.open = false
+  await vue.nextTick()
+  props.open = true
+  await vue.nextTick()
 
   // New export B: authoritatively pending, own request id.
   await state.runExport()
@@ -2794,7 +3954,16 @@ async function testExportLateQueryFromOldOperationNeverTouchesNewPending() {
 
   // B keeps its id/mutex: no close, no range change, no third save.
   state.close()
-  assert.equal(emitted.filter((event) => event[0] === 'update:open').length, 0)
+  assert.equal(
+    emitted.filter((event) => event[0] === 'update:open').length,
+    closesAfterA,
+    'A saved already closed; B pending has no extra close',
+  )
+  assert.equal(
+    harness.messages.filter((message) => message === '文件已保存').length,
+    1,
+    'a late old saved reply never duplicates the saved toast',
+  )
   state.setMode('month')
   await vue.nextTick()
   assert.equal(state.mode.value, 'week')
@@ -3031,10 +4200,696 @@ async function testExportRetiredQueryFailureNeverTouchesNewOperation() {
 }
 
 // ---------------------------------------------------------------------------
+// D1 entry locale (#2)
+// ---------------------------------------------------------------------------
+
+async function testD1EntryUsesChineseElementPlusLocale() {
+  const mainSource = fs.readFileSync(path.join(d1Dir, 'main.ts'), 'utf8')
+  assert.match(
+    mainSource,
+    /import zhCn from 'element-plus\/es\/locale\/lang\/zh-cn'/,
+  )
+  assert.match(
+    mainSource,
+    /app\.use\(ElementPlus,\s*\{\s*locale:\s*zhCn\s*\}\)/,
+  )
+
+  const datepicker = zhCn.el.datepicker
+  assert.equal(zhCn.name, 'zh-cn')
+  assert.deepEqual(Object.values(datepicker.months), [
+    '一月',
+    '二月',
+    '三月',
+    '四月',
+    '五月',
+    '六月',
+    '七月',
+    '八月',
+    '九月',
+    '十月',
+    '十一月',
+    '十二月',
+  ])
+  assert.deepEqual(datepicker.weeks, {
+    sun: '日',
+    mon: '一',
+    tue: '二',
+    wed: '三',
+    thu: '四',
+    fri: '五',
+    sat: '六',
+  })
+  assert.deepEqual(
+    {
+      now: datepicker.now,
+      today: datepicker.today,
+      confirm: datepicker.confirm,
+      cancel: datepicker.cancel,
+      clear: datepicker.clear,
+    },
+    {
+      now: '此刻',
+      today: '今天',
+      confirm: '确定',
+      cancel: '取消',
+      clear: '清空',
+    },
+  )
+
+  const setupSource = fs.readFileSync(
+    path.join(d1Dir, 'views/SetupView.vue'),
+    'utf8',
+  )
+  const settingsSource = fs.readFileSync(
+    path.join(d1Dir, 'views/SettingsView.vue'),
+    'utf8',
+  )
+  const collaborationSource = fs.readFileSync(
+    path.join(d1Dir, 'views/CollaborationPanel.vue'),
+    'utf8',
+  )
+  for (const source of [setupSource, settingsSource]) {
+    assert.match(source, /<el-date-picker/)
+    assert.match(source, /value-format="YYYY-MM-DD"/)
+    assert.match(source, /type="daterange"/)
+  }
+  assert.match(settingsSource, /type="date"/)
+  assert.match(setupSource, /value\.range\.length !== 2/)
+  assert.match(setupSource, /请选择学期起止日期/)
+  assert.match(settingsSource, /newTermRange\.value\.length !== 2/)
+  assert.match(settingsSource, /请填写学期名称与起止日期/)
+  assert.match(setupSource, /class-picker[\s\S]*flex-wrap: wrap/)
+  assert.match(setupSource, /aria-live="polite"/)
+  assert.match(settingsSource, /settings-class-summary/)
+  const aiPanelSource = fs.readFileSync(
+    path.join(d1Dir, 'views/AiSettingsPanel.vue'),
+    'utf8',
+  )
+  const aiProviderIndex = aiPanelSource.indexOf(
+    'data-d1="settings-group-ai-provider"',
+  )
+  const aiPromptsIndex = aiPanelSource.indexOf(
+    'data-d1="settings-group-ai-prompts"',
+  )
+  assert.ok(aiProviderIndex > -1 && aiPromptsIndex > aiProviderIndex)
+  const aiComponentIndex = settingsSource.indexOf('<AiSettingsPanel')
+  const gameGroupIndex = settingsSource.indexOf('data-d1="settings-group-games"')
+  assert.ok(aiComponentIndex > -1 && gameGroupIndex > aiComponentIndex)
+  assert.ok(!collaborationSource.includes('（低频）'))
+  ok('D1 entry installs the locked Element Plus zh-CN locale and first-run/settings layout')
+}
+
+function apiResponse(status, body) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => body,
+  }
+}
+
+async function testFirstRunServicesWaitForProfileAndRetryOnlyRemainingWrites() {
+  let initializeCount = 0
+  let failPatch = true
+  const patchBodies = []
+  const fetchImpl = async (url, init = {}) => {
+    const method = String(init.method || 'GET').toUpperCase()
+    const body = init.body ? JSON.parse(String(init.body)) : undefined
+    if (method === 'POST' && url === '/api/local/initialize') {
+      initializeCount += 1
+      return apiResponse(201, contextFixture())
+    }
+    if (method === 'PATCH' && url === '/api/local/ai/config') {
+      patchBodies.push(body)
+      if (failPatch) {
+        return apiResponse(500, {
+          error: { code: 'SYNTHETIC_FAILURE', message: '合成 AI 配置失败' },
+        })
+      }
+      return apiResponse(200, {
+        ai_config_version: 1,
+        protocol_id: 'chat_completions_v1',
+        base_url: body.base_url,
+        model: body.model,
+        has_secret: true,
+        configured: true,
+        ready: true,
+        reason: null,
+      })
+    }
+    if (method === 'GET' && String(url).startsWith('/api/local/ai/operations/')) {
+      return apiResponse(404, {
+        error: { code: 'AI_OPERATION_NOT_FOUND', message: '未找到操作回执' },
+      })
+    }
+    return apiResponse(404, { error: { code: 'NOT_FOUND', message: 'no route' } })
+  }
+  const harness = new Harness({ fetchImpl })
+  const { state, emitted } = harness.setup('views/SetupView.vue', { context: null })
+  state.stage.value = 'teacher'
+  state.form.value = {
+    display_name: '王老师',
+    grade: 'middle',
+    class_number: 1,
+    term_name: '秋季学期',
+    range: ['2026-09-01', '2027-01-31'],
+    school_name: '',
+  }
+  state.serviceResult.value = {
+    ai: {
+      draft: {
+        baseUrl: 'https://api.deepseek.com',
+        model: 'deepseek-flash',
+        secret: 'sk-synthetic',
+      },
+      expectedVersion: 0,
+    },
+    webdav: null,
+  }
+
+  await state.submit()
+  assert.equal(initializeCount, 1, 'one real profile initialization')
+  assert.equal(patchBodies.length, 1, 'AI config attempted once')
+  assert.match(state.errorText.value, /教师档案已创建/)
+  assert.equal(
+    emitted.filter(([event]) => event === 'initialized').length,
+    0,
+    'partial service failure does not enter the workbench yet',
+  )
+
+  failPatch = false
+  await state.submit()
+  assert.equal(initializeCount, 1, 'retry never duplicates profile initialization')
+  assert.equal(patchBodies.length, 2)
+  assert.equal(
+    patchBodies[0].request_id,
+    patchBodies[1].request_id,
+    'the same AI request id survives the failed retry',
+  )
+  assert.equal(patchBodies[1].secret, 'sk-synthetic')
+  assert.equal(
+    emitted.filter(([event]) => event === 'initialized').length,
+    1,
+    'successful retry emits exactly one initialized context',
+  )
+  ok('first-run services: saved after one profile init; failure retries only the remaining AI write')
+}
+
+async function testReplayUpdatesOnlyExplicitAiAndWebdavChanges() {
+  const calls = []
+  const fetchImpl = async (url, init = {}) => {
+    const method = String(init.method || 'GET').toUpperCase()
+    const body = init.body ? JSON.parse(String(init.body)) : undefined
+    calls.push({ method, url, body })
+    if (method === 'GET' && url === '/api/local/ai/config') {
+      return apiResponse(200, {
+        ai_config_version: 4,
+        protocol_id: 'chat_completions_v1',
+        base_url: 'https://api.deepseek.com',
+        model: 'deepseek-flash',
+        has_secret: true,
+        configured: true,
+        ready: true,
+        reason: null,
+      })
+    }
+    if (method === 'PATCH' && url === '/api/local/ai/config') {
+      return apiResponse(200, {
+        ai_config_version: 5,
+        protocol_id: 'chat_completions_v1',
+        base_url: body.base_url,
+        model: body.model,
+        has_secret: true,
+        configured: true,
+        ready: true,
+        reason: null,
+      })
+    }
+    return apiResponse(404, { error: { code: 'NOT_FOUND', message: 'no route' } })
+  }
+  const harness = new Harness({ fetchImpl })
+  harness.window.pywebview = {
+    api: {
+      async webdav_get_config() {
+        return {
+          available: true,
+          config: {
+            configured: true,
+            url: 'https://data.cstcloud.cn/dav/',
+            username: 'teacher',
+            password_available: true,
+          },
+        }
+      },
+      async save_webdav_config(payload) {
+        calls.push({ method: 'HOST', url: 'save_webdav_config', body: payload })
+        return {
+          ok: true,
+          config: {
+            configured: true,
+            url: payload.url,
+            username: payload.username,
+            password_available: true,
+          },
+        }
+      },
+    },
+  }
+  const { state, emitted } = harness.setup('views/SetupServicesStep.vue', {
+    mode: 'replay',
+  })
+  harness.runMounted()
+  await settle()
+  state.aiForm.model = 'deepseek-flash-updated'
+  state.aiForm.secret = 'sk-updated'
+  state.chooseWebdav('yes')
+  state.webdavDraft.password = 'new-webdav-password'
+  state.finish()
+  await settle()
+  const patch = calls.find((call) => call.method === 'PATCH')
+  assert.ok(patch, 'explicit AI change is submitted')
+  assert.equal(patch.body.expected_ai_config_version, 4)
+  assert.equal(patch.body.model, 'deepseek-flash-updated')
+  assert.equal(patch.body.secret, 'sk-updated')
+  const save = calls.find((call) => call.url === 'save_webdav_config')
+  assert.ok(save, 'explicit WebDAV update is submitted')
+  assert.equal(save.body.password, 'new-webdav-password')
+  assert.equal(emitted.filter(([event]) => event === 'finished').length, 1)
+  ok('settings replay: explicit AI/WebDAV edits save once; unchanged fields are not cleared')
+}
+
+async function testSkippedAiCanBeReenteredAfterGoingBack() {
+  const harness = new Harness({ fetchImpl: async () => apiResponse(404, {}) })
+  const { state, emitted } = harness.setup('views/SetupServicesStep.vue', {
+    mode: 'first-run',
+  })
+  harness.runMounted()
+  await settle()
+  state.skipAi()
+  assert.equal(state.aiSkipped.value, true)
+  assert.equal(state.step.value, 'webdav')
+  state.step.value = 'ai'
+  state.aiForm.secret = 'sk-returned'
+  state.nextFromAi()
+  assert.equal(state.aiSkipped.value, false)
+  assert.equal(state.step.value, 'webdav')
+  state.chooseWebdav('no')
+  state.finish()
+  const collected = emitted.filter(([event]) => event === 'collected').at(-1)?.[1]
+  assert.equal(collected.ai.draft.secret, 'sk-returned')
+  assert.equal(collected.webdav, null)
+  ok('first-run skip: going back and filling AI clears skipped state and collects the new draft')
+}
+
+async function testReturnedFirstRunGuidePrefillsFailedMemoryDraft() {
+  const harness = new Harness({ fetchImpl: async () => apiResponse(404, {}) })
+  const { state, emitted } = harness.setup('views/SetupServicesStep.vue', {
+    mode: 'first-run',
+    initial: {
+      ai: {
+        draft: {
+          baseUrl: 'https://bad.example/v1',
+          model: 'deepseek-flash',
+          secret: 'sk-bad',
+        },
+        expectedVersion: 0,
+        },
+      webdav: {
+        draft: {
+          enabled: true,
+          url: 'https://backup.example/webdav/',
+          username: 'teacher',
+          password: 'bad-password',
+        },
+        },
+    },
+  })
+  harness.runMounted()
+  await settle()
+  assert.equal(state.step.value, 'ai')
+  assert.equal(state.aiForm.baseUrl, 'https://bad.example/v1')
+  assert.equal(state.aiForm.secret, 'sk-bad')
+  assert.equal(state.webdavChoice.value, 'yes')
+  assert.equal(state.webdavDraft.url, 'https://backup.example/webdav/')
+  state.aiForm.baseUrl = 'https://api.deepseek.com'
+  state.aiForm.secret = 'sk-corrected'
+  state.nextFromAi()
+  state.finish()
+  const collected = emitted.filter(([event]) => event === 'collected').at(-1)?.[1]
+  assert.equal(collected.ai.draft.baseUrl, 'https://api.deepseek.com')
+  assert.equal(collected.ai.draft.secret, 'sk-corrected')
+  assert.equal(collected.webdav.draft.password, 'bad-password')
+  ok('returned first-run guide prefills the failing memory draft and collects corrected values')
+}
+
+async function testCorrectedAiDraftAfterProfileUsesFreshRequestId() {
+  let initializeCount = 0
+  let failPatch = true
+  const patchBodies = []
+  const fetchImpl = async (url, init = {}) => {
+    const method = String(init.method || 'GET').toUpperCase()
+    const body = init.body ? JSON.parse(String(init.body)) : undefined
+    if (method === 'POST' && url === '/api/local/initialize') {
+      initializeCount += 1
+      return apiResponse(201, contextFixture())
+    }
+    if (method === 'PATCH' && url === '/api/local/ai/config') {
+      patchBodies.push(body)
+      if (failPatch) {
+        return apiResponse(422, {
+          error: { code: 'AI_VALIDATION', message: '合成地址无效' },
+        })
+      }
+      return apiResponse(200, {
+        ai_config_version: 1,
+        protocol_id: 'chat_completions_v1',
+        base_url: body.base_url,
+        model: body.model,
+        has_secret: true,
+        configured: true,
+        ready: true,
+        reason: null,
+      })
+    }
+    return apiResponse(404, { error: { code: 'NOT_FOUND', message: 'no route' } })
+  }
+  const harness = new Harness({ fetchImpl })
+  const { state, emitted } = harness.setup('views/SetupView.vue', { context: null })
+  state.stage.value = 'teacher'
+  state.form.value = {
+    display_name: '王老师',
+    grade: 'middle',
+    class_number: 1,
+    term_name: '秋季学期',
+    range: ['2026-09-01', '2027-01-31'],
+    school_name: '',
+  }
+  state.serviceResult.value = {
+    ai: {
+      draft: {
+        baseUrl: 'https://bad.example/v1',
+        model: 'deepseek-flash',
+        secret: 'sk-bad',
+      },
+      expectedVersion: 0,
+    },
+    webdav: null,
+  }
+  await state.submit()
+  assert.equal(initializeCount, 1)
+  assert.match(state.errorText.value, /教师档案已创建/)
+  state.returnToServices()
+  assert.equal(state.stage.value, 'services')
+  assert.equal(state.serviceResult.value.ai.draft.secret, 'sk-bad')
+  state.serviceResult.value.ai.draft = {
+    baseUrl: 'https://api.deepseek.com',
+    model: 'deepseek-flash',
+    secret: 'sk-corrected',
+  }
+  state.onServicesCollected(state.serviceResult.value)
+  failPatch = false
+  await state.submit()
+  assert.equal(initializeCount, 1, 'corrected retry never re-initializes the profile')
+  assert.equal(patchBodies.length, 2)
+  assert.notEqual(
+    patchBodies[0].request_id,
+    patchBodies[1].request_id,
+    'a changed payload after definite rejection gets a fresh request id',
+  )
+  assert.equal(patchBodies[1].base_url, 'https://api.deepseek.com')
+  assert.equal(patchBodies[1].secret, 'sk-corrected')
+  assert.equal(emitted.filter(([event]) => event === 'initialized').length, 1)
+  ok('first-run failure: returned guide preserves the draft, changes payload/id, and retries without reinitialize')
+}
+
+async function testReplayModelOnlyKeepsKeyButOriginChangeRequiresKey() {
+  const calls = []
+  const fetchImpl = async (url, init = {}) => {
+    const method = String(init.method || 'GET').toUpperCase()
+    const body = init.body ? JSON.parse(String(init.body)) : undefined
+    calls.push({ method, url, body })
+    if (method === 'GET' && url === '/api/local/ai/config') {
+      return apiResponse(200, {
+        ai_config_version: 4,
+        protocol_id: 'chat_completions_v1',
+        base_url: 'https://api.deepseek.com/v1',
+        model: 'deepseek-flash',
+        has_secret: true,
+        configured: true,
+        ready: true,
+        reason: null,
+      })
+    }
+    if (method === 'PATCH' && url === '/api/local/ai/config') {
+      return apiResponse(200, {
+        ai_config_version: 5,
+        protocol_id: 'chat_completions_v1',
+        base_url: body.base_url,
+        model: body.model,
+        has_secret: true,
+        configured: true,
+        ready: true,
+        reason: null,
+      })
+    }
+    return apiResponse(404, { error: { code: 'NOT_FOUND', message: 'no route' } })
+  }
+  const harness = new Harness({ fetchImpl })
+  harness.window.pywebview = {
+    api: {
+      async webdav_get_config() {
+        return { available: false, config: { configured: false, password_available: false } }
+      },
+    },
+  }
+  const { state, emitted } = harness.setup('views/SetupServicesStep.vue', {
+    mode: 'replay',
+  })
+  harness.runMounted()
+  await settle()
+  state.aiForm.model = 'deepseek-flash-updated'
+  assert.equal(
+    state.aiNeedsSecret.value,
+    false,
+    'same-origin model edit does not require a new key',
+  )
+  state.nextFromAi()
+  state.chooseWebdav('no')
+  state.finish()
+  await settle()
+  const patch = calls.find((call) => call.method === 'PATCH')
+  assert.ok(patch)
+  assert.equal(patch.body.model, 'deepseek-flash-updated')
+  assert.equal('secret' in patch.body, false, 'blank key preserves the protected secret')
+  assert.equal(emitted.filter(([event]) => event === 'finished').length, 1)
+
+  const originHarness = new Harness({ fetchImpl })
+  originHarness.window.pywebview = harness.window.pywebview
+  const second = originHarness.setup('views/SetupServicesStep.vue', { mode: 'replay' })
+  originHarness.runMounted()
+  await settle()
+  second.state.aiForm.baseUrl = 'https://other.example/v1'
+  assert.equal(
+    second.state.aiNeedsSecret.value,
+    true,
+    'changed provider origin requires a newly entered key',
+  )
+  second.state.nextFromAi()
+  assert.equal(second.state.step.value, 'ai')
+  assert.match(second.state.errorText.value, /API Key/)
+  ok('settings replay: model-only edit keeps the protected key; changed origin requires a new key')
+}
+
+async function testFirstRunWebdavFailureRetriesWithoutDuplicateInitialization() {
+  let initializeCount = 0
+  let saveCount = 0
+  let patchCount = 0
+  let failSave = true
+  const fetchImpl = async (url, init = {}) => {
+    const method = String(init.method || 'GET').toUpperCase()
+    const body = init.body ? JSON.parse(String(init.body)) : undefined
+    if (method === 'POST' && url === '/api/local/initialize') {
+      initializeCount += 1
+      return apiResponse(201, contextFixture())
+    }
+    if (method === 'PATCH' && url === '/api/local/ai/config') {
+      patchCount += 1
+      return apiResponse(200, {
+        ai_config_version: 1,
+        protocol_id: 'chat_completions_v1',
+        base_url: body.base_url,
+        model: body.model,
+        has_secret: true,
+        configured: true,
+        ready: true,
+        reason: null,
+      })
+    }
+    return apiResponse(404, { error: { code: 'NOT_FOUND', message: 'no route' } })
+  }
+  const harness = new Harness({ fetchImpl })
+  harness.window.pywebview = {
+    api: {
+      async save_webdav_config() {
+        saveCount += 1
+        if (failSave) throw new Error('合成 WebDAV 连接失败')
+        return {
+          ok: true,
+          config: {
+            configured: true,
+            url: 'https://data.cstcloud.cn/dav/',
+            username: 'teacher',
+            password_available: true,
+          },
+        }
+      },
+    },
+  }
+  const { state, emitted } = harness.setup('views/SetupView.vue', { context: null })
+  assert.equal(state.stage.value, 'services')
+  state.stage.value = 'teacher'
+  state.form.value = {
+    display_name: '王老师',
+    grade: 'middle',
+    class_number: 1,
+    term_name: '秋季学期',
+    range: ['2026-09-01', '2027-01-31'],
+    school_name: '',
+  }
+  state.serviceResult.value = {
+    ai: {
+      draft: {
+        baseUrl: 'https://api.deepseek.com',
+        model: 'deepseek-flash',
+        secret: 'sk-synthetic',
+      },
+      expectedVersion: 0,
+    },
+    webdav: {
+      draft: {
+        enabled: true,
+        url: 'https://data.cstcloud.cn/dav/',
+        username: 'teacher',
+        password: 'synthetic-webdav-password',
+      },
+    },
+  }
+  await state.submit()
+  assert.equal(initializeCount, 1)
+  assert.equal(patchCount, 1)
+  assert.equal(saveCount, 1)
+  assert.match(state.errorText.value, /WebDAV|连接设置/)
+  assert.equal(emitted.filter(([event]) => event === 'initialized').length, 0)
+
+  failSave = false
+  await state.submit()
+  assert.equal(initializeCount, 1, 'WebDAV retry does not create a second profile')
+  assert.equal(patchCount, 1, 'successful AI config is not rewritten on WebDAV retry')
+  assert.equal(saveCount, 2)
+  assert.equal(emitted.filter(([event]) => event === 'initialized').length, 1)
+  ok('first-run WebDAV: failure retries after the single profile init; no duplicate registration/AI write')
+}
+
+async function testSetupServiceStepsCollectAiThenExplicitWebdavChoice() {
+  const harness = new Harness({ fetchImpl: async () => apiResponse(404, {}) })
+  const { state, emitted } = harness.setup('views/SetupServicesStep.vue', {
+    mode: 'first-run',
+  })
+  harness.runMounted()
+  await settle()
+  assert.equal(state.step.value, 'ai')
+  assert.equal(state.aiForm.baseUrl, 'https://api.deepseek.com')
+  assert.equal(state.aiForm.model, 'deepseek-flash')
+  assert.equal(
+    state.webdavAvailable.value,
+    false,
+    'an unavailable host still permits a no-WebDAV path',
+  )
+  state.nextFromAi()
+  assert.match(state.errorText.value, /API Key/)
+  state.aiForm.secret = 'sk-first-run'
+  state.nextFromAi()
+  assert.equal(state.step.value, 'webdav')
+  state.chooseWebdav('no')
+  state.finish()
+  const collected = emitted.filter(([event]) => event === 'collected').at(-1)?.[1]
+  assert.ok(collected)
+  assert.equal(collected.ai.draft.secret, 'sk-first-run')
+  assert.equal(collected.ai.expectedVersion, 0)
+  assert.equal(collected.webdav, null)
+  ok('first-run wizard: AI defaults editable, API Key required, explicit no-WebDAV choice collects memory-only draft')
+}
+
+async function testReplayKeepsExistingAiAndWebdavWithoutReentryOrImplicitClear() {
+  const calls = []
+  const fetchImpl = async (url, init = {}) => {
+    const method = String(init.method || 'GET').toUpperCase()
+    calls.push({ method, url })
+    if (method === 'GET' && url === '/api/local/ai/config') {
+      return apiResponse(200, {
+        ai_config_version: 4,
+        protocol_id: 'chat_completions_v1',
+        base_url: 'https://api.deepseek.com',
+        model: 'deepseek-flash',
+        has_secret: true,
+        configured: true,
+        ready: true,
+        reason: null,
+      })
+    }
+    return apiResponse(404, { error: { code: 'NOT_FOUND', message: 'no route' } })
+  }
+  const harness = new Harness({ fetchImpl })
+  harness.window.pywebview = {
+    api: {
+      async webdav_get_config() {
+        return {
+          available: true,
+          config: {
+            configured: true,
+            url: 'https://data.cstcloud.cn/dav/',
+            username: 'teacher',
+            password_available: true,
+          },
+        }
+      },
+      async save_webdav_config() {
+        calls.push({ method: 'HOST', url: 'save_webdav_config' })
+        return { ok: true, config: {} }
+      },
+    },
+  }
+  const { state, emitted } = harness.setup('views/SetupServicesStep.vue', {
+    mode: 'replay',
+  })
+  harness.runMounted()
+  await settle()
+  assert.equal(state.aiForm.baseUrl, 'https://api.deepseek.com')
+  assert.equal(state.aiForm.model, 'deepseek-flash')
+  assert.equal(state.aiForm.secret, '', 'existing secret is never filled into the form')
+  assert.equal(state.aiNeedsSecret.value, false, 'matching existing config needs no reentry')
+  assert.equal(state.webdavChoice.value, 'keep')
+  state.finish()
+  await settle()
+  assert.equal(emitted.filter(([event]) => event === 'finished').length, 1)
+  assert.equal(
+    calls.some((call) => call.method === 'PATCH'),
+    false,
+    'unchanged replay does not rewrite or clear the AI secret',
+  )
+  assert.equal(
+    calls.some((call) => call.url === 'save_webdav_config'),
+    false,
+    'keep-existing WebDAV choice does not rewrite the password',
+  )
+  ok('settings replay: matching AI/WebDAV config proceeds without reentry and never clears implicitly')
+}
+
+// ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
 
 const tests = [
+  testStableReleaseHidesPausedModulesAndNavigation,
   testCloseFreezesBeforeAllowAndKeepsFinalClosing,
   testCloseUnconfirmedKeepsFreezeAndId,
   testClosePendingKeepsFreezeUntilAbort,
@@ -3043,6 +4898,9 @@ const tests = [
   testCloseSaveFailureDeniesPendingRequest,
   testSettingsDraftBlocksClose,
   testSettingsBackNavigatesToWorkbench,
+  testWorkbenchCollaborationEntryTargetsFocusedSettings,
+  testDirectCollaborationSettingsUsesLeaveGuard,
+  testSettingsBlockedNoticeScrollsOnlyOnRefusal,
   testCloseLateReplyAfterCancelNotificationNeverRevives,
   testCloseWaitsForCompositionSettleBeforeCleanAllow,
   testCloseAbortedReleasesCoordinatorWhileReplyNeverReturns,
@@ -3071,11 +4929,44 @@ const tests = [
   testCloseGateTimeoutStillRechecksBeforeAllow,
   testCloseGateLateInputStaysAndKeepsInput,
   testCloseGateCompositionInputSettlesBeforeDecision,
+  testOrdinaryConfirmPreviewThenOneApply,
+  testTermUpdateConfirmPreviewThenApply,
+  testPromotionTermsFillOnlyExplicitReadAndUniqueRange,
+  testPromotionTermsIgnoreLateForeignResponse,
+  testTermRenameDoesNotRewriteHistory,
+  testCalendarExceptionKeepsTwoStepPreview,
+  testChangedInputDuringOneClickPreviewSendsNoApply,
+  testOneClickKnownConflictKeepsDraft,
+  testOneClickUnknownKeepsSameRequestAndRetries,
+  testOneClickUnknownReceiptQueryNeverClearsMismatch,
+  testOneClickUnknownReceiptQueryResolvesSameRequest,
+  testSecondOrdinaryConfirmWaitsForCommittedContext,
+  testSettingsTargetsPerTermAndNoWrite,
+  testSettingsGroupsStartCollapsedAndFocusExpandsAncestors,
+  testCollaborationPendingFocusSelectsRedeemOrReceipt,
+  testCollaborationStateSpecificFocusRoutes,
+  testAiDraftTargetsCoverBusyAndPendingWrites,
+  testSettingsLeaveOffersPerTargetNotice,
+  testNoticeFollowsRemainingTargetsAfterPartialApply,
+  testBackupEntryAndCloseRecheckOfferSameTargets,
+  testFailedContextRereadKeepsQueuedDraft,
+  testHigherVersionReloadRequiresFreshConfirm,
+  testOlderLateReadNeverClearsGate,
   testLatePreviewNeverRestoresOldConfirmation,
   testApplyRefusedWhenInputsChangedAfterConfirmation,
   testApplyMergesOnlyAppliedFieldsKeepingOtherDrafts,
   testLateInputDuringApplyIsPreserved,
   testTermCreateApplyListsNewTermAndKeepsDrafts,
+  testFirstRunServicesWaitForProfileAndRetryOnlyRemainingWrites,
+  testFirstRunWebdavFailureRetriesWithoutDuplicateInitialization,
+  testReplayModelOnlyKeepsKeyButOriginChangeRequiresKey,
+  testSkippedAiCanBeReenteredAfterGoingBack,
+  testCorrectedAiDraftAfterProfileUsesFreshRequestId,
+  testReturnedFirstRunGuidePrefillsFailedMemoryDraft,
+  testReplayUpdatesOnlyExplicitAiAndWebdavChanges,
+  testSetupServiceStepsCollectAiThenExplicitWebdavChoice,
+  testReplayKeepsExistingAiAndWebdavWithoutReentryOrImplicitClear,
+  testD1EntryUsesChineseElementPlusLocale,
   testCloseSettingsDraftDuringWaitStaysAndKeepsDraft,
   testCloseSettingsPreviewDuringWaitStays,
   testCloseSettingsDraftAfterFailedWaitStays,
@@ -3087,6 +4978,7 @@ const tests = [
   testExportUnconfirmedOnlyRequeries,
   testExportScopeChangeDuringGenerationRestoresControls,
   testExportLostBridgeReplyKeepsMutex,
+  testExportNormalRequestHasNoAckAndReachesHostOnce,
   testExportTerminalResultsReleaseMutex,
   testExportLateQueryFromOldOperationNeverTouchesNewPending,
   testExportSameOperationOutOfOrderNeverRollsBack,

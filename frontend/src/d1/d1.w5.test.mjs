@@ -118,6 +118,15 @@ class Harness {
     if (spec === 'element-plus') {
       return { ElMessage: this.message }
     }
+    if (spec === '../ai-inline-progress.vue') {
+      if (!this.overrides['__ai-inline-progress']) {
+        this.overrides['__ai-inline-progress'] = {
+          __esModule: true,
+          default: this.loadSfc('ai-inline-progress.vue'),
+        }
+      }
+      return this.overrides['__ai-inline-progress']
+    }
     if (spec.endsWith('.vue')) {
       return {}
     }
@@ -157,13 +166,27 @@ class Harness {
     return this._evaluate(compiled, file).default
   }
 
-  setup(relativePath, props = {}) {
+  loadSfcDom(relativePath) {
+    const file = path.join(d1Dir, relativePath)
+    const source = fs.readFileSync(file, 'utf8')
+    const { descriptor } = parse(source, { filename: file })
+    const compiled = compileScript(descriptor, {
+      id: `dom-${relativePath}`,
+      inlineTemplate: true,
+    }).content
+    return this._evaluate(compiled, file).default
+  }
+
+  setup(relativePath, props = {}, onEmit) {
     const component = this.loadSfc(relativePath)
     const emitted = []
     const reactiveProps = vue.reactive(props)
     const state = component.setup(reactiveProps, {
       expose() {},
-      emit: (...args) => emitted.push(args),
+      emit: (...args) => {
+        emitted.push(args)
+        onEmit?.(...args)
+      },
     })
     return { state, emitted, props: reactiveProps }
   }
@@ -189,6 +212,17 @@ async function waitUntil(condition, what = 'condition') {
   for (let i = 0; i < 600; i += 1) {
     if (condition()) return
     await new Promise((resolve) => setTimeout(resolve, 1))
+  }
+  throw new Error(`timed out waiting for ${what}`)
+}
+
+/** Bounded condition poll for wall-clock-facing UI (parallel CI can be slow). */
+async function waitUntilWithin(condition, what, timeoutMs) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (condition()) return
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    await vue.nextTick()
   }
   throw new Error(`timed out waiting for ${what}`)
 }
@@ -391,6 +425,14 @@ function promptFixture(overrides = {}) {
     orphaned_guidance: {},
     ...overrides,
   }
+}
+
+function modulePromptFixture(taskType, fields) {
+  return promptFixture({
+    task_type: taskType,
+    guidance: Object.fromEntries(fields.map((field) => [field.key, field.default_text])),
+    fields,
+  })
 }
 
 function promptsFixture(overrides = {}) {
@@ -616,6 +658,18 @@ async function testTrainerFacingLabels() {
   const lines = ai.sourceSummaryLines(adaptCandidate().source, 'daily_process_adapt')
   assert.ok(lines.some((line) => line.includes('小班')))
   assert.ok(!lines.some((line) => line.includes('small')))
+  const headerTimeout = ai.taskReasonLabel('response_header_timeout')
+  const incompleteTransfer = ai.taskReasonLabel('incomplete_transfer')
+  assert.match(headerTimeout, /响应头/)
+  assert.match(headerTimeout, /不会自动重发/)
+  assert.match(incompleteTransfer, /传输中断/)
+  assert.notEqual(headerTimeout, incompleteTransfer)
+  assert.match(ai.taskReasonLabel('malformed_response'), /无法解析/)
+  assert.match(ai.taskReasonLabel('wire_framing_invalid'), /分帧/)
+  assert.match(ai.taskReasonLabel('reasoning_only'), /推理/)
+  assert.match(ai.taskReasonLabel('output_length'), /长度上限/)
+  assert.match(ai.taskReasonLabel('candidate_contract_invalid'), /结构校验/)
+  assert.equal(ai.taskReasonLabel(null), '')
   ok('ai: trainer-facing labels hide internal task/grade keys with readable fallbacks')
 }
 
@@ -653,7 +707,7 @@ function tasksRouter(pages, extras = {}) {
   }
 }
 
-async function mountTaskPanel({ routes, saveCurrent, props = {} }) {
+async function mountTaskPanel({ routes, saveCurrent, props = {}, onEmit }) {
   const fetchImpl = router(routes)
   const harness = new Harness({ fetchImpl })
   const built = harness.setup('views/AiTaskPanel.vue', {
@@ -667,7 +721,7 @@ async function mountTaskPanel({ routes, saveCurrent, props = {} }) {
     pollVisibleMs: 5,
     pollHiddenMs: 5,
     ...props,
-  })
+  }, onEmit)
   harness.runMounted()
   return { harness, ...built, calls: fetchImpl.calls }
 }
@@ -746,6 +800,10 @@ const DomTagStub = {
 async function mountTaskPanelDom({ routes, props = {} }) {
   const fetchImpl = router(routes)
   const harness = new Harness({ fetchImpl })
+  harness.overrides['../ai-inline-progress.vue'] = {
+    __esModule: true,
+    default: harness.loadSfcDom('ai-inline-progress.vue'),
+  }
   const file = path.join(d1Dir, 'views/AiTaskPanel.vue')
   const source = fs.readFileSync(file, 'utf8')
   const { descriptor } = parse(source, { filename: file })
@@ -812,27 +870,24 @@ async function testTaskProgressVisibleCollapsibleAndKeptAfterTerminal() {
   }
   const { root, calls, harness } = await mountTaskPanelDom({ routes })
   await waitUntil(
-    () => byD1(root, 'ai-progress-text-task1') !== null,
-    'streaming progress text',
+    () => byD1(root, 'ai-inline-task1') !== null,
+    'inline progress card',
   )
-  assert.ok(byD1(root, 'ai-progress-task1'), 'progress block must be visible while live')
+  assert.ok(byD1(root, 'ai-progress-task1'), 'progress block is visible while live')
   assert.match(nodeText(byD1(root, 'ai-progress-task1')), /正在思考/)
   assert.match(nodeText(byD1(root, 'ai-progress-task1')), /已等待/)
-  assert.match(nodeText(byD1(root, 'ai-progress-text-task1')), /<img src=x/)
+  assert.ok(byD1(root, 'ai-inline-task1'), 'the fixed inline card mirrors the live task')
+  assert.doesNotMatch(
+    nodeText(byD1(root, 'ai-inline-task1')),
+    /<img src=x|思考中|reasoning/i,
+    'provider reasoning is never shown in the inline card',
+  )
   assert.equal(
     walkElements(root).filter((node) => node.tag === 'img').length,
     0,
-    'reasoning is rendered as text, never HTML',
+    'no reasoning is rendered as HTML',
   )
   assert.ok(progressCalls > 0, 'progress is polled read-only')
-
-  clickNode(byD1Button(root, 'ai-progress-toggle-task1'))
-  await settle()
-  assert.equal(byD1(root, 'ai-progress-text-task1'), null, 'collapsed by explicit action')
-  assert.match(nodeText(byD1Button(root, 'ai-progress-toggle-task1')), /展开思考/)
-  clickNode(byD1Button(root, 'ai-progress-toggle-task1'))
-  await settle()
-  assert.ok(byD1(root, 'ai-progress-text-task1'), 're-expanded text is still available')
 
   live = false
   await waitUntil(
@@ -848,7 +903,7 @@ async function testTaskProgressVisibleCollapsibleAndKeptAfterTerminal() {
     /正在思考/,
     'a persisted terminal task must not keep the thinking phase',
   )
-  assert.match(nodeText(byD1(root, 'ai-progress-text-task1')), /思考中/)
+  assert.equal(byD1(root, 'ai-progress-text-task1'), null, 'no reasoning text is kept')
   const frozen = nodeText(byD1(root, 'ai-progress-task1'))
   harness.window.__d1AiTasks.progressTick()
   await settle()
@@ -862,7 +917,46 @@ async function testTaskProgressVisibleCollapsibleAndKeptAfterTerminal() {
     0,
     'reading progress never creates a new task/provider request',
   )
-  ok('tasks streaming: progress is immediate, collapsible, plain text and kept on terminal')
+  ok('tasks streaming: progress is immediate and terminal state is kept without reasoning text')
+}
+
+async function testExternalReflectionUsesSharedProgressWithoutAnotherSubmit() {
+  let accepted = false
+  let done = false
+  const updates = []
+  const reflectionSlot = createMiniDom().root
+  const reflection = () => liveTask({
+    task_type: 'daily_reflection_generate',
+    status: done ? 'succeeded' : 'dispatching',
+    candidate_id: done ? 'reflection-candidate' : null,
+  })
+  const { root, harness, calls } = await mountTaskPanelDom({
+    props: {
+      reflectionProgressTarget: reflectionSlot,
+      onReflectionUpdated: (task) => updates.push(task),
+    },
+    routes: {
+      'GET /api/local/ai/tasks': () => jsonResponse(200, { items: accepted ? [reflection()] : [], next_cursor: null }),
+      'GET /api/local/ai/tasks/task1/progress': () => jsonResponse(200, progressFixture({ reasoning: '反思思考内容' })),
+      'GET /api/local/ai/prompts': () => jsonResponse(200, promptsFixture()),
+    },
+  })
+  assert.equal(harness.window.__d1AiTasks.liveCount(), 0)
+  assert.equal(harness.window.__d1AiTasks.observeReflectionTask({ ...reflection(), plan_id: 'other-plan' }), false)
+  accepted = true
+  assert.equal(harness.window.__d1AiTasks.observeReflectionTask({ ...reflection(), status: 'pending', execution: null }), true)
+  await settle()
+  assert.ok(byD1(reflectionSlot, 'ai-progress-task1'), 'accepted task is immediately shown at the reflection section')
+  assert.equal(byD1(root, 'ai-progress-task1'), null, 'one progress owner, no duplicated history rendering')
+  await waitUntil(() => nodeText(byD1(reflectionSlot, 'ai-progress-task1')).includes('正在'), 'reflection phase')
+  assert.equal(byD1(reflectionSlot, 'ai-progress-text-task1'), null, 'no reasoning text is shown')
+  done = true
+  await waitUntil(() => updates.some((task) => task.status === 'succeeded'), 'reflection completion update')
+  assert.equal(updates.at(-1).candidate_id, 'reflection-candidate')
+  assert.equal(byD1Button(reflectionSlot, 'ai-view-task1'), null, 'normal reflection completion does not require candidate review')
+  assert.match(nodeText(byD1(reflectionSlot, 'ai-progress-task1')), /已收到结果/)
+  assert.equal(calls.filter((call) => call.method === 'POST').length, 0, 'progress observation issues no AI/create writes')
+  ok('external reflection starts the shared poller and emits completion without another submit or reasoning text')
 }
 
 async function testTaskProgressReadFailureKeepsShownText() {
@@ -878,15 +972,15 @@ async function testTaskProgressReadFailureKeepsShownText() {
   }
   const { root } = await mountTaskPanelDom({ routes })
   await settle()
-  assert.match(nodeText(byD1(root, 'ai-progress-text-task1')), /已知的思考文字/)
+  assert.match(nodeText(byD1(root, 'ai-progress-task1')), /正在思考/)
   fail = true
   await settle(40)
   assert.match(
-    nodeText(byD1(root, 'ai-progress-text-task1')),
-    /已知的思考文字/,
-    'a lost progress response keeps known text',
+    nodeText(byD1(root, 'ai-progress-task1')),
+    /正在思考/,
+    'a lost progress response keeps the last accepted stage',
   )
-  ok('tasks streaming: a lost progress response never erases known text')
+  ok('tasks streaming: a lost progress response never erases the visible stage')
 }
 
 async function testTaskProgressExecutionChangeReplacesOldText() {
@@ -1068,7 +1162,7 @@ async function testTaskProgressTerminalFailureStopsThinking() {
     'failed phase',
   )
   assert.doesNotMatch(nodeText(byD1(root, 'ai-progress-task1')), /正在思考/)
-  assert.match(nodeText(byD1(root, 'ai-progress-text-task1')), /失败前的思考/)
+  assert.equal(byD1(root, 'ai-progress-text-task1'), null, 'reasoning is not kept for a failed task')
   ok('tasks streaming: a failed terminal task stops the thinking phase')
 }
 
@@ -1097,12 +1191,29 @@ async function testTaskProgressNoSnapshotKeepsStableTimer() {
   }
   const { root } = await mountTaskPanelDom({ routes })
   await waitUntil(
-    () => byD1(root, 'ai-progress-waiting-task1') !== null,
+    () => nodeText(byD1(root, 'ai-progress-task1')).includes('等待服务响应'),
     'waiting feedback',
   )
-  assert.match(nodeText(byD1(root, 'ai-progress-task1')), /等待服务响应/)
-  await new Promise((resolve) => setTimeout(resolve, 1100))
-  await settle()
+  await waitUntilWithin(
+    () => /已等待 [1-9][0-9]* 秒/.test(nodeText(byD1(root, 'ai-progress-task1'))),
+    'positive elapsed timer',
+    8000,
+  )
+  const firstText = nodeText(byD1(root, 'ai-progress-task1'))
+  const firstSeconds = Number(/已等待 ([0-9]+) 秒/.exec(firstText)?.[1] ?? 0)
+  assert.ok(firstSeconds >= 1, 'the first visible timer value is a real positive second')
+  let timerDropped = false
+  await waitUntilWithin(
+    () => {
+      const current = nodeText(byD1(root, 'ai-progress-task1'))
+      const seconds = Number(/已等待 ([0-9]+) 秒/.exec(current)?.[1] ?? 0)
+      if (seconds === 0) timerDropped = true
+      return seconds > firstSeconds
+    },
+    'elapsed timer grows without being reset by polling',
+    8000,
+  )
+  assert.equal(timerDropped, false, 'the elapsed anchor never drops back to zero')
   const text = nodeText(byD1(root, 'ai-progress-task1'))
   assert.doesNotMatch(text, /NaN/)
   assert.match(text, /已等待 [1-9][0-9]* 秒/)
@@ -1166,8 +1277,10 @@ async function testTaskProgressPendingWithoutExecutionHasTimer() {
     () => nodeText(byD1(root, 'ai-progress-task1')).includes('排队等待处理'),
     'pending waiting feedback',
   )
-  await new Promise((resolve) => setTimeout(resolve, 1100))
-  await settle()
+  await waitUntil(
+    () => /已等待 [1-9][0-9]* 秒/.test(nodeText(byD1(root, 'ai-progress-task1'))),
+    'positive pending waiting timer',
+  )
   assert.match(nodeText(byD1(root, 'ai-progress-task1')), /已等待 [1-9][0-9]* 秒/)
   assert.equal(progressCalls, 0, 'a pending task with no execution starts no progress request')
   ok('tasks streaming: a newly registered pending task has a stable waiting timer')
@@ -1227,7 +1340,7 @@ async function testTaskProgressTerminalNeverJumpsBackwards() {
   harness.window.__d1AiTasks.progressTick()
   await settle()
   assert.equal(nodeText(byD1(root, 'ai-progress-task1')), terminalText)
-  assert.match(nodeText(byD1(root, 'ai-progress-text-task1')), /结束前的思考/)
+  assert.equal(byD1(root, 'ai-progress-text-task1'), null, 'reasoning is not rendered at terminal state')
   ok('tasks streaming: terminal elapsed freezes instead of jumping backwards')
 }
 
@@ -1462,9 +1575,10 @@ async function testTaskProgressWaitingAndGeneratingPhases() {
     'GET /api/local/ai/prompts': () => jsonResponse(200, promptsFixture()),
   }
   const { root } = await mountTaskPanelDom({ routes })
-  await settle()
-  assert.ok(byD1(root, 'ai-progress-waiting-task1'))
-  assert.match(nodeText(byD1(root, 'ai-progress-task1')), /等待/)
+  await waitUntil(
+    () => nodeText(byD1(root, 'ai-progress-task1')).includes('等待'),
+    'waiting stage',
+  )
   phase = 'generating'
   await waitUntil(
     () => nodeText(byD1(root, 'ai-progress-task1')).includes('正在生成结果'),
@@ -1760,9 +1874,15 @@ async function testTaskRetryRequiresExplicitAck() {
   ok('tasks: an unknown-outcome retry needs an explicit duplicate-cost acknowledgement')
 }
 
-async function testTaskFailedRetryNeedsCostNotice() {
+async function testTaskFailedRetryExecutesOnOneClick() {
   const routes = tasksRouter(
-    [[taskFixture({ status: 'failed', reason: 'output_invalid', allowed_actions: ['retry', 'view'], retry_requires_ack: false })]],
+    [[taskFixture({
+      status: 'failed',
+      reason: 'output_invalid',
+      execution: liveTask().execution,
+      allowed_actions: ['retry', 'view'],
+      retry_requires_ack: false,
+    })]],
     {
       'POST /api/local/ai/tasks/task1/retry': ({ body }) => {
         assert.equal(body.ack_duplicate_cost, false)
@@ -1772,12 +1892,60 @@ async function testTaskFailedRetryNeedsCostNotice() {
   )
   const { state, calls } = await mountTaskPanel({ routes, saveCurrent: async () => 'unchanged' })
   await settle()
+  state.inlineRecent.value = { task1: true }
+  await settle()
+  assert.match(state.inlineItems.value[0].summary, /新的请求/)
   await state.runAction('task1', 'retry')
-  assert.equal(state.ackPending.value, 'task1')
-  assert.equal(callsTo(calls, 'POST', '/api/local/ai/tasks/task1/retry').length, 0)
-  await state.runAction('task1', 'retry')
+  assert.equal(state.ackPending.value, null)
   assert.equal(callsTo(calls, 'POST', '/api/local/ai/tasks/task1/retry').length, 1)
-  ok('tasks: a plain failed retry also shows the new-request cost notice first')
+  ok('tasks: a definite failed retry executes on one click and states it starts a new request')
+}
+
+async function testInlineFailedRetryClickExecutesOnce() {
+  const posts = []
+  let live = true
+  const routes = {
+    'GET /api/local/ai/tasks': () =>
+      jsonResponse(200, {
+        items: [live
+          ? liveTask()
+          : taskFixture({
+              status: 'failed',
+              reason: 'output_invalid',
+              execution: liveTask().execution,
+              allowed_actions: ['retry', 'view'],
+              retry_requires_ack: false,
+            })],
+        next_cursor: null,
+      }),
+    'POST /api/local/ai/tasks/task1/retry': ({ body }) => {
+      posts.push(body)
+      return jsonResponse(202, taskFixture({
+        status: 'pending',
+        execution: liveTask().execution,
+        allowed_actions: ['cancel'],
+      }))
+    },
+    'GET /api/local/ai/prompts': () => jsonResponse(200, promptsFixture()),
+  }
+  const { root, harness } = await mountTaskPanelDom({ routes })
+  await waitUntil(() => byD1(root, 'ai-inline-task1') !== null, 'live inline card')
+  live = false
+  await harness.window.__d1AiTasks.refresh()
+  await waitUntil(
+    () => byD1Button(root, 'ai-inline-action-task1-retry') !== null,
+    'inline manual retry button',
+  )
+  const retryButton = byD1Button(root, 'ai-inline-action-task1-retry')
+  assert.ok(retryButton)
+  assert.notEqual(retryButton.props.disabled, true)
+  retryButton.props.onClick({})
+  await settle()
+  assert.equal(posts.length, 1, 'one real click posts exactly one retry request')
+  assert.equal(posts[0].ack_duplicate_cost, false)
+  harness.window.__d1AiTasks.progressTick()
+  await settle()
+  ok('inline card: a definite failed manual retry click is not a no-op')
 }
 
 async function testTaskRefreshFullTraversalNoCap() {
@@ -1861,6 +2029,24 @@ async function testTaskGuidanceStatusAndOpen() {
   ok('tasks: the AI entry marks default/custom guidance and offers view/edit')
 }
 
+async function testAdaptRequiresSavedSplitBaselineAndExplainsRedline() {
+  let saves = 0
+  const { state, calls } = await mountTaskPanel({
+    routes: tasksRouter([[]]),
+    props: { hasSplitBaseline: false },
+    saveCurrent: async () => { saves += 1; return 'unchanged' },
+  })
+  await settle()
+  await state.trigger('daily_process_adapt')
+  assert.equal(saves, 0)
+  assert.equal(callsTo(calls, 'POST', '/api/daily-plans/p1/ai-tasks').length, 0)
+  assert.match(state.createError.value.daily_process_adapt, /采用并保存教案拆分/)
+  const ai = await loadAiHelpers()
+  assert.match(ai.TASK_TYPE_HINTS.daily_lesson_split, /采用并保存后.*自动.*目标年级/)
+  assert.match(ai.TASK_TYPE_HINTS.daily_process_adapt, /结果需比较并采用.*Word.*标红/)
+  ok('tasks: adaptation requires a saved split baseline and explains when redline appears')
+}
+
 async function testTaskCalendarWarningRenderedAsText() {
   const routes = tasksRouter([
     [
@@ -1933,6 +2119,7 @@ function createMiniDom() {
     props: {},
     children: [],
     parent: null,
+    style: { display: '' },
     ...extra,
   })
   const root = make('root')
@@ -1968,7 +2155,11 @@ function createMiniDom() {
     },
     querySelector: () => null,
     setScopeId: () => {},
-    cloneNode: (node) => ({ ...node, props: { ...node.props } }),
+    cloneNode: (node) => ({
+      ...node,
+      props: { ...node.props },
+      style: { ...(node.style || {}) },
+    }),
     insertStaticContent: (content, parent, anchor) => {
       const node = make('element', { tag: 'static', text: content })
       ops.insert(node, parent, anchor)
@@ -2102,6 +2293,16 @@ function fieldInput(root, label) {
   return null
 }
 
+async function processInput(root) {
+  let input = fieldInput(root, '过程')
+  if (!input) {
+    byD1Button(root, 'split-process-edit').props.onClick({})
+    await settle()
+    input = fieldInput(root, '过程')
+  }
+  return input
+}
+
 function typeInto(node, value) {
   assert.ok(node, 'input/textarea must exist')
   node.props.onInput({ target: { value } })
@@ -2135,7 +2336,7 @@ async function mountCandidateDom({ routes, props = {} }) {
         saveBody: async () => 'unchanged',
         captureEpoch: () => 7,
         'onUpdate:open': (value) => emitted.push(['update:open', value]),
-        onAdopted: (result, epoch) => emitted.push(['adopted', result, epoch]),
+        onAdopted: (result, epoch, origin) => emitted.push(['adopted', result, epoch, origin]),
         onDraftActive: (active) => emitted.push(['draft-active', active]),
         ...props,
       }),
@@ -2175,14 +2376,14 @@ async function testCandidateDomDirtyKeepsCompareAndCancelEnabled() {
   const adopt = byD1Button(mountEl, 'candidate-adopt')
   assert.equal(cancel.props.disabled, false)
   assert.equal(preview.props.disabled, false)
-  assert.equal(adopt.props.disabled, true, 'adopt needs a viewed comparison')
+  assert.equal(adopt.props.disabled, false, 'split adoption may internally preview without a separate click')
 
-  typeInto(fieldInput(mountEl, '过程'), '一、导入\n二、观察\n三、比较（教师确认）')
+  typeInto(await processInput(mountEl), '一、导入\n二、观察\n三、比较（教师确认）')
   await settle()
   // This is the H06-R01 defect: a teacher edit must NOT disable compare/cancel.
   assert.equal(cancel.props.disabled, false, 'cancel must stay enabled while dirty')
   assert.equal(preview.props.disabled, false, 'compare must stay enabled while dirty')
-  assert.equal(adopt.props.disabled, true, 'adopt still requires a comparison')
+  assert.equal(adopt.props.disabled, false, 'split adoption still works without a separate comparison click')
 
   clickNode(preview)
   await settle()
@@ -2222,7 +2423,7 @@ async function testCandidateDomCancelRestoresWithoutBodyWrite() {
     },
   })
   const original = splitCandidate().raw_candidate.group_activity.process
-  typeInto(fieldInput(mountEl, '过程'), '教师取消前的编辑')
+  typeInto(await processInput(mountEl), '教师取消前的编辑')
   await settle()
   clickNode(byD1Button(mountEl, 'candidate-cancel-edit'))
   await settle()
@@ -2230,7 +2431,7 @@ async function testCandidateDomCancelRestoresWithoutBodyWrite() {
   assert.equal(adoptPosts, 0)
   assert.equal(saveCalls, 0, 'cancel must not write the body')
   assert.equal(
-    fieldInput(mountEl, '过程').props.value,
+    (await processInput(mountEl)).props.value,
     original,
     'cancel must restore the original candidate form',
   )
@@ -2240,7 +2441,7 @@ async function testCandidateDomCancelRestoresWithoutBodyWrite() {
 
 async function testCandidateDomDirtyStillBlocksDialogClose() {
   const { mountEl } = await mountCandidateDom({ routes: splitDetail })
-  typeInto(fieldInput(mountEl, '过程'), '未采用的编辑')
+  typeInto(await processInput(mountEl), '未采用的编辑')
   await settle()
   const dialog = byD1Tag(mountEl, 'div', 'candidate-preview')
   let doneCalls = 0
@@ -2314,12 +2515,12 @@ async function testCandidateDomPreviewInFlightBlocksConflicts() {
   assert.equal(byD1Button(mountEl, 'candidate-adopt').props.disabled, true)
   // The internal entry points must also refuse to act while a comparison is in
   // flight (belt-and-braces beyond the disabled attribute).
-  const processValue = fieldInput(mountEl, '过程').props.value
+  const processValue = (await processInput(mountEl)).props.value
   byD1Button(mountEl, 'candidate-preview').props.onClick({})
   byD1Button(mountEl, 'candidate-cancel-edit').props.onClick({})
   await settle()
   assert.equal(previewPosts, 1, 'no duplicate comparison while one is in flight')
-  assert.equal(fieldInput(mountEl, '过程').props.value, processValue, 'cancel must not reset during a comparison')
+  assert.equal((await processInput(mountEl)).props.value, processValue, 'cancel must not reset during a comparison')
   ok('candidate H06-R01: an in-flight comparison blocks cancel/adopt and a duplicate compare')
 }
 
@@ -2413,6 +2614,29 @@ async function testCandidatePreviewSavesFirstThenAdoptUsesViewedToken() {
   assert.equal(adopted[1].content_version, 4)
   assert.equal(adopted[2], 7)
   ok('candidate R06/R10: preview saves first; adopt uses the exactly-viewed token')
+}
+
+async function testCandidatePreviewRejectsLateInputAfterSharedSave() {
+  let previewPosts = 0
+  const { state } = await mountCandidate({
+    routes: {
+      ...splitDetail,
+      'POST /api/daily-plans/p1/ai-candidates/cand1/preview-adoption': () => {
+        previewPosts += 1
+        return jsonResponse(200, {})
+      },
+    },
+    props: {
+      saveBody: async () => 'saved',
+      hasUnsavedChanges: () => true,
+    },
+  })
+  await settle()
+  await state.requestPreview()
+  await settle()
+  assert.equal(previewPosts, 0, 'late input after the shared save never reaches the comparison')
+  assert.match(state.errorText.value, /未保存输入.*请先保存/)
+  ok('candidate current form: late input after the protective save blocks a stale preview')
 }
 
 async function testCandidateAdoptFailsWhenPreviewSaveFails() {
@@ -2558,18 +2782,20 @@ async function testCandidateLoadLateResponseIgnored() {
 
 async function testCandidateLostAdoptKeepsOriginalEpoch() {
   let epoch = 3
+  let adoptRequestId = null
   const routes = {
     ...splitDetail,
     'POST /api/daily-plans/p1/ai-candidates/cand1/preview-adoption': ({ body }) =>
       previewResponse(body),
-    'POST /api/daily-plans/p1/ai-candidates/cand1/adopt': () => {
+    'POST /api/daily-plans/p1/ai-candidates/cand1/adopt': ({ body }) => {
+      adoptRequestId = body.request_id
       // The body moves on after the adopt POST was sent.
       epoch = 9
       throw new TypeError('network reset')
     },
     'GET /api/local/ai/operations/*': () =>
       jsonResponse(200, {
-        request_id: 'r',
+        request_id: adoptRequestId,
         operation_kind: 'ai_adopt',
         result: {
           changed: true,
@@ -2578,7 +2804,7 @@ async function testCandidateLostAdoptKeepsOriginalEpoch() {
           content_version: 4,
           candidate_id: 'cand1',
           selected_targets: ['group_activity'],
-          request_id: 'r',
+          request_id: adoptRequestId,
         },
         committed_at: 'x',
       }),
@@ -2595,6 +2821,9 @@ async function testCandidateLostAdoptKeepsOriginalEpoch() {
   const adopted = emitted.find((event) => event[0] === 'adopted')
   assert.ok(adopted)
   assert.equal(adopted[2], 3, 'the original epoch is preserved on recovery (R07)')
+  assert.deepEqual(plain(adopted[3]), {
+    planId: 'p1', candidateId: 'cand1', taskType: 'daily_lesson_split', targetGrade: 'middle',
+  }, 'receipt recovery preserves the original split origin')
   ok('candidate R07: a lost adopt merges the original epoch, never a re-captured one')
 }
 
@@ -2791,10 +3020,38 @@ async function testCandidateOtherActivitiesSelectBoards() {
 // AiSettingsPanel (R08)
 // ---------------------------------------------------------------------------
 
+function promptPackageFixture(overrides = {}) {
+  return {
+    configured: true,
+    state: 'package',
+    active_source: 'package',
+    release_sequence: 7,
+    published_at: '2026-11-08T00:00:00Z',
+    notes: '合成默认指导更新',
+    last_checked_at: '2026-11-08T01:00:00Z',
+    last_result: 'updated',
+    message: '已启用提示词功能包 r7。',
+    allowed_tasks: ['daily_lesson_split'],
+    package_tasks: [
+      {
+        task_type: 'daily_lesson_split',
+        contract_version: 1,
+        default_revision: 3,
+      },
+    ],
+    pending_sequence: null,
+    client_version: '0.1.0',
+    prompt_sync_error: null,
+    ...overrides,
+  }
+}
+
 function settingsRoutes(extras = {}) {
   return {
     'GET /api/local/ai/config': () => jsonResponse(200, configFixture()),
     'GET /api/local/ai/prompts': () => jsonResponse(200, promptsFixture()),
+    'GET /api/local/ai/prompt-package': () =>
+      jsonResponse(200, promptPackageFixture()),
     ...extras,
   }
 }
@@ -2893,6 +3150,76 @@ async function testSettingsSavingOneGuidanceKeepsOtherDrafts() {
   ok('settings R08: saving one guidance keeps another task\'s unsaved draft')
 }
 
+async function testSettingsShowsAndSavesAllPromptModules() {
+  const specs = [
+    ['daily_reflection_generate', '反思指导', '默认反思指导'],
+    ['weekly_games_select', 'instructions', '默认周游戏指导'],
+    ['weekly_materials_generate', 'instructions', '默认周材料指导'],
+    ['weekly_key_week_focus', 'instructions', ''],
+    ['listening_goal_suggest', 'instructions', '默认倾听目标指导'],
+    ['game_observation_rewrite', 'instructions', '默认观察改写指导'],
+    ['curriculum_review', 'instructions', '默认课程审议指导'],
+  ]
+  const server = new Map()
+  for (const [taskType, key, defaultText] of specs) {
+    const fields = [{ key, label: key, default_text: defaultText }]
+    if (taskType === 'weekly_key_week_focus') {
+      fields.unshift({ key: 'target', label: '目标对象', default_text: 'key_week_focus' })
+      fields[1].label = '本地补充指导（仅本机）'
+    }
+    server.set(taskType, modulePromptFixture(taskType, fields))
+  }
+  const routes = settingsRoutes({
+    'GET /api/local/ai/prompts': () =>
+      jsonResponse(200, { items: [...server.values()].map((item) => plain(item)) }),
+  })
+  for (const [taskType] of specs) {
+    routes[`PATCH /api/local/ai/prompts/${taskType}`] = ({ body }) => {
+      const previous = server.get(taskType)
+      const updated = {
+        ...plain(previous),
+        personal_revision: previous.personal_revision + 1,
+        guidance: plain(body.guidance),
+      }
+      server.set(taskType, updated)
+      return jsonResponse(200, plain(updated))
+    }
+  }
+  const { state, calls } = await mountSettings({ routes })
+  await settle()
+  assert.ok(calls.some((call) => call.url === '/api/local/ai/prompts?scope=all'))
+  assert.deepEqual(
+    plain(state.promptGroups.value.map((group) => group.label)),
+    ['日计划', '周计划', '一对一倾听', '游戏观察', '课程审议'],
+  )
+  const weekly = state.promptFor('weekly_key_week_focus')
+  assert.ok(weekly)
+  const weeklyInstructions = weekly.fields.find((field) => field.key === 'instructions')
+  assert.equal(weeklyInstructions?.default_text, '')
+  assert.equal(weeklyInstructions?.label, '本地补充指导（仅本机）')
+  assert.equal(state.promptGuides.value.weekly_key_week_focus.instructions, '')
+  assert.ok(state.promptFor('daily_reflection_generate'))
+  for (let index = 0; index < specs.length; index += 1) {
+    const [taskType, key] = specs[index]
+    const value = `教师保存-${taskType}`
+    state.setGuidanceField(taskType, key, value)
+    await settle()
+    await state.savePrompt(taskType)
+    await settle()
+    assert.equal(server.get(taskType).guidance[key], value)
+  }
+  await state.loadPrompts(true)
+  await settle()
+  for (const [taskType, key] of specs) {
+    assert.equal(
+      state.promptGuides.value[taskType][key],
+      `教师保存-${taskType}`,
+      `${taskType} can reopen its saved guidance`,
+    )
+  }
+  ok('settings: all registered modules group and save/reopen through the real prompt UI')
+}
+
 async function testSettingsConflictKeepsDraft() {
   const routes = settingsRoutes({
     'PATCH /api/local/ai/prompts/daily_lesson_split': () =>
@@ -2963,6 +3290,15 @@ async function testSettingsPromptLostResponseKeepsSameKey() {
       return jsonResponse(200, promptFixture({ personal_revision: 2 }))
     },
     'GET /api/local/ai/operations/*': () => apiError(404, 'AI_OPERATION_NOT_FOUND', '未知'),
+    'POST /api/local/ai/prompt-package/check': () =>
+      jsonResponse(
+        200,
+        promptPackageFixture({
+          release_sequence: 11,
+          last_result: 'updated',
+          message: '已启用提示词功能包 r11。',
+        }),
+      ),
   })
   const { state } = await mountSettings({ routes })
   await settle()
@@ -2971,8 +3307,19 @@ async function testSettingsPromptLostResponseKeepsSameKey() {
   await state.savePrompt('daily_lesson_split')
   await settle()
   assert.match(state.errorText.value, /结果未知/)
-  assert.ok(state.pendingWrites.value.some((write) => write.key === 'prompt-daily_lesson_split'))
+  const pending = state.pendingWrites.value.find(
+    (write) => write.key === 'prompt-daily_lesson_split',
+  )
+  assert.ok(pending)
   assert.equal(state.draftActive.value, true, 'a pending write counts as a draft')
+  await state.checkPromptPackage()
+  await settle()
+  assert.equal(
+    state.pendingWrites.value.find((write) => write.key === 'prompt-daily_lesson_split')
+      .body.request_id,
+    pending.body.request_id,
+    'a package refresh must not replace an unresolved prompt receipt',
+  )
   // A normal re-save is refused while the key is unresolved (method-level).
   await state.savePrompt('daily_lesson_split')
   await settle()
@@ -3148,6 +3495,271 @@ async function testSettingsFrozenBlocksSave() {
   ok('settings R09: a frozen window blocks all AI setting writes')
 }
 
+function initialPackagePromptsFixture() {
+  return promptsFixture({
+    items: [
+      promptFixture({ latest_default_revision: 2 }),
+      promptFixture({ task_type: 'daily_process_adapt' }),
+      promptFixture({ task_type: 'daily_other_activities' }),
+    ],
+  })
+}
+
+function updatedPromptsFixture() {
+  return promptsFixture({
+    items: [
+      promptFixture({
+        latest_default_revision: 3,
+        guidance: { theme: '新版主题指导', process: '默认过程指导' },
+        fields: [
+          { key: 'theme', label: '主题指导', default_text: '新版主题指导' },
+          { key: 'process', label: '过程指导', default_text: '默认过程指导' },
+        ],
+      }),
+      promptFixture({ task_type: 'daily_process_adapt' }),
+      promptFixture({ task_type: 'daily_other_activities' }),
+    ],
+  })
+}
+
+async function testSettingsPromptPackageStatusAndCheck() {
+  let promptReads = 0
+  const routes = settingsRoutes({
+    'GET /api/local/ai/prompts': () => {
+      promptReads += 1
+      return jsonResponse(
+        200,
+        promptReads === 1 ? initialPackagePromptsFixture() : updatedPromptsFixture(),
+      )
+    },
+    'GET /api/local/ai/prompts/daily_lesson_split/defaults/1/2': () =>
+      jsonResponse(200, {
+        task_type: 'daily_lesson_split',
+        contract_version: 1,
+        default_revision: 2,
+        guidance: { theme: '旧版默认主题', process: '默认过程指导' },
+        fields: [
+          { key: 'theme', label: '主题指导', default_text: '旧版默认主题' },
+          { key: 'process', label: '过程指导', default_text: '默认过程指导' },
+        ],
+        bundle_hash: 'a'.repeat(64),
+      }),
+    'POST /api/local/ai/prompt-package/check': () =>
+      jsonResponse(
+        200,
+        promptPackageFixture({
+          release_sequence: 8,
+          last_result: 'updated',
+          message: '已启用提示词功能包 r8。',
+          package_tasks: [
+            {
+              task_type: 'daily_lesson_split',
+              contract_version: 1,
+              default_revision: 4,
+            },
+          ],
+        }),
+      ),
+  })
+  const { state, calls, emitted } = await mountSettings({ routes })
+  await settle()
+  assert.equal(state.promptPackage.value.release_sequence, 7)
+  assert.equal(state.promptPackage.value.state, 'package')
+  assert.equal(state.promptPackageChecking.value, false)
+  await state.viewDefault('daily_lesson_split')
+  await settle()
+  assert.equal(
+    state.defaults.value.daily_lesson_split.default_revision,
+    2,
+  )
+
+  await state.checkPromptPackage()
+  await settle()
+  assert.equal(state.promptPackage.value.release_sequence, 8)
+  assert.equal(state.promptPackage.value.message, '已启用提示词功能包 r8。')
+  assert.equal(state.promptPackageChecking.value, false)
+  assert.equal(promptReads, 2)
+  assert.equal(
+    state.prompts.value.find((item) => item.task_type === 'daily_lesson_split')
+      .latest_default_revision,
+    3,
+  )
+  assert.equal(
+    state.promptGuides.value.daily_lesson_split.theme,
+    '新版主题指导',
+  )
+  assert.equal(
+    state.defaults.value.daily_lesson_split.default_revision,
+    2,
+    'a viewed default keeps its identity after a package refresh',
+  )
+  assert.equal(callsTo(calls, 'POST', '/api/local/ai/prompt-package/check').length, 1)
+  assert.equal(state.draftActive.value, false)
+  assert.equal(emitted.at(-1)?.[0] === 'draft-active', true)
+  ok('settings: package update refreshes prompts once, preserves viewed default, and does not block manual work')
+}
+
+async function testSettingsPromptPackageRefreshPreservesDirtyGuidance() {
+  let promptReads = 0
+  const routes = settingsRoutes({
+    'GET /api/local/ai/prompts': () => {
+      promptReads += 1
+      return jsonResponse(200, promptReads === 1 ? promptsFixture() : updatedPromptsFixture())
+    },
+    'POST /api/local/ai/prompt-package/check': () =>
+      jsonResponse(
+        200,
+        promptPackageFixture({
+          release_sequence: 11,
+          last_result: 'updated',
+          message: '已启用提示词功能包 r11。',
+        }),
+      ),
+  })
+  const { state } = await mountSettings({ routes })
+  await settle()
+  setGuidanceFor(state, 'daily_lesson_split', 'theme', '教师未保存的指导')
+  await settle()
+  assert.equal(state.promptsDirty.value, true)
+
+  await state.checkPromptPackage()
+  await settle()
+  assert.equal(promptReads, 2)
+  assert.equal(
+    state.promptGuides.value.daily_lesson_split.theme,
+    '教师未保存的指导',
+  )
+  assert.equal(state.promptsDirty.value, true)
+  assert.equal(
+    state.prompts.value.find((item) => item.task_type === 'daily_lesson_split')
+      .latest_default_revision,
+    3,
+  )
+  ok('settings: package refresh merges new defaults without overwriting unsaved guidance')
+}
+
+async function testSettingsPromptPackageRefreshIgnoresLateOlderRead() {
+  let promptReads = 0
+  const firstRead = deferred()
+  const routes = settingsRoutes({
+    'GET /api/local/ai/prompts': async () => {
+      promptReads += 1
+      if (promptReads === 1) {
+        await firstRead.promise
+        return jsonResponse(200, promptsFixture())
+      }
+      return jsonResponse(200, updatedPromptsFixture())
+    },
+    'POST /api/local/ai/prompt-package/check': () =>
+      jsonResponse(
+        200,
+        promptPackageFixture({
+          release_sequence: 11,
+          last_result: 'updated',
+          message: '已启用提示词功能包 r11。',
+        }),
+      ),
+  })
+  const { state } = await mountSettings({ routes })
+  await settle()
+  await state.checkPromptPackage()
+  await settle()
+  assert.equal(promptReads, 2)
+  assert.equal(
+    state.prompts.value.find((item) => item.task_type === 'daily_lesson_split')
+      .latest_default_revision,
+    3,
+  )
+  firstRead.resolve()
+  await settle()
+  assert.equal(
+    state.prompts.value.find((item) => item.task_type === 'daily_lesson_split')
+      .latest_default_revision,
+    3,
+    'the late older prompt response is ignored',
+  )
+  assert.equal(
+    state.promptGuides.value.daily_lesson_split.theme,
+    '新版主题指导',
+  )
+  ok('settings: a late pre-update prompt read cannot overwrite the package refresh')
+}
+
+async function testSettingsPromptPackageCacheFallbackReloadsBuiltin() {
+  let promptReads = 0
+  const routes = settingsRoutes({
+    'GET /api/local/ai/prompts': () => {
+      promptReads += 1
+      return jsonResponse(200, initialPackagePromptsFixture())
+    },
+    'POST /api/local/ai/prompt-package/check': () =>
+      jsonResponse(
+        200,
+        promptPackageFixture({
+          state: 'cache_invalid',
+          active_source: 'builtin',
+          release_sequence: 7,
+          last_result: 'cache_invalid',
+          message: '本地功能包缓存校验失败；当前使用内置或已登记文字。',
+        }),
+      ),
+  })
+  const { state } = await mountSettings({ routes })
+  await settle()
+  await state.checkPromptPackage()
+  await settle()
+  assert.equal(promptReads, 2)
+  assert.equal(state.promptPackage.value.active_source, 'builtin')
+  assert.equal(state.promptPackage.value.state, 'cache_invalid')
+  assert.equal(
+    state.prompts.value.find((item) => item.task_type === 'daily_lesson_split')
+      .latest_default_revision,
+    2,
+  )
+  ok('settings: a cache-invalid fallback reloads builtin prompt state')
+}
+
+async function testSettingsPromptPackageUnconfiguredAndFailureKeepState() {
+  let promptReads = 0
+  const routes = settingsRoutes({
+    'GET /api/local/ai/prompts': () => {
+      promptReads += 1
+      return jsonResponse(200, promptsFixture())
+    },
+    'GET /api/local/ai/prompt-package': () =>
+      jsonResponse(
+        200,
+        promptPackageFixture({
+          configured: false,
+          state: 'unconfigured',
+          active_source: 'builtin',
+          release_sequence: null,
+          published_at: null,
+          notes: null,
+          last_result: 'unconfigured',
+          message: '提示词包来源未配置；当前使用程序内置文字。',
+          package_tasks: [],
+        }),
+      ),
+    'POST /api/local/ai/prompt-package/check': () =>
+      apiError(0, 'PACKAGE_OFFLINE', '断网'),
+  })
+  const { state, calls } = await mountSettings({ routes })
+  await settle()
+  assert.equal(state.promptPackage.value.configured, false)
+  assert.equal(state.promptPackage.value.active_source, 'builtin')
+  assert.match(state.promptPackage.value.message, /来源未配置/)
+
+  const before = state.promptPackage.value
+  await state.checkPromptPackage()
+  await settle()
+  assert.equal(state.promptPackage.value, before)
+  assert.match(state.errorText.value, /断网/)
+  assert.equal(callsTo(calls, 'POST', '/api/local/ai/prompt-package/check').length, 1)
+  assert.equal(promptReads, 1, 'unconfigured/failed checks do not reload prompts')
+  ok('settings: unconfigured package source stays builtin and a failed check keeps the last status')
+}
+
 // ---------------------------------------------------------------------------
 // GameConfigPanel (R08/R09)
 // ---------------------------------------------------------------------------
@@ -3158,6 +3770,68 @@ async function mountGameConfig({ routes, props = {} }) {
   const built = harness.setup('views/GameConfigPanel.vue', { frozen: false, ...props })
   harness.runMounted()
   return { harness, ...built, calls: fetchImpl.calls, hook: harness.window.__d1GameConfig }
+}
+
+const AiSettingsPanelStub = {
+  setup: () => () => null,
+}
+
+async function mountSettingsWithGameConfigDom({ routes, context = contextFixture(), reloadContext = () => new Promise(() => {}) }) {
+  const fetchImpl = router(routes)
+  const harness = new Harness({ fetchImpl })
+  const gameFile = path.join(d1Dir, 'views/GameConfigPanel.vue')
+  const gameSource = fs.readFileSync(gameFile, 'utf8')
+  const { descriptor: gameDescriptor } = parse(gameSource, { filename: gameFile })
+  const gameCompiled = compileScript(gameDescriptor, {
+    id: 'settings-game-dom',
+    inlineTemplate: true,
+  }).content
+  const gameComponent = harness._evaluate(gameCompiled, gameFile).default
+  harness.overrides['./GameConfigPanel.vue'] = gameComponent
+  harness.overrides['./AiSettingsPanel.vue'] = AiSettingsPanelStub
+  const settingsFile = path.join(d1Dir, 'views/SettingsView.vue')
+  const settingsSource = fs.readFileSync(settingsFile, 'utf8')
+  const { descriptor } = parse(settingsSource, { filename: settingsFile })
+  const compiled = compileScript(descriptor, {
+    id: 'settings-dom',
+    inlineTemplate: true,
+  }).content
+  const settingsComponent = harness._evaluate(compiled, settingsFile).default
+  const { root, ops } = createMiniDom()
+  const renderer = vue.createRenderer(ops)
+  const app = renderer.createApp({
+    render: () =>
+      vue.h(settingsComponent, {
+        context,
+        frozen: false,
+        reloadContext,
+        onDraftActive: () => {},
+        onLeave: () => {},
+        onOpenMaintenance: () => {},
+      }),
+  })
+  app.component('el-card', DomCardStub)
+  app.component('el-button', DomButtonStub)
+  app.component('el-input', DomInputStub)
+  app.component('el-select', DomSelectStub)
+  app.component('el-option', DomOptionStub)
+  app.component('el-tag', DomTagStub)
+  app.component('el-alert', DomAlertStub)
+  app.component('el-date-picker', DomInputStub)
+  app.component('el-table', DomCardStub)
+  app.component('el-table-column', DomCardStub)
+  app.mount(root)
+  harness.runMounted()
+  await settle()
+  return {
+    harness,
+    app,
+    root,
+    ops,
+    calls: fetchImpl.calls,
+    settings: harness.window.__d1Settings,
+    game: harness.window.__d1GameConfig,
+  }
 }
 
 async function testSettingsClearSecretKeepsLaterInput() {
@@ -3228,7 +3902,8 @@ async function testGameConfigReadPreviewApplyBeforeAfter() {
   await state.previewChange()
   await settle()
   assert.equal(previewBody.change.kind, 'class_games')
-  assert.match(hook.beforeText(), /locations/)
+  assert.match(hook.beforeText(), /地点/)
+  assert.ok(!hook.beforeText().includes('locations'))
   assert.match(hook.afterText(), /东操场/)
   await state.applyPreview()
   await settle()
@@ -3271,7 +3946,94 @@ async function testGameConfigConflictKeepsDraft() {
 }
 
 // ---------------------------------------------------------------------------
-// App: close-time task choice + live probe (R12/R13)
+async function testSettingsRealMountEmitsPerTermTargets() {
+  const context = vue.reactive(contextFixture({
+    terms: [
+      { id: 't1', name: '第一学期', start_date: '2026-09-01', end_date: '2026-09-30', current_calendar_revision_id: 'r1' },
+      { id: 't2', name: '第二学期', start_date: '2026-10-01', end_date: '2027-01-31', current_calendar_revision_id: 'r2' },
+    ],
+  }))
+  const mounted = await mountSettingsWithGameConfigDom({
+    routes: { 'GET /api/local/config/class-games': () => jsonResponse(200, classGamesFixture()) },
+    context,
+  })
+  const settings = mounted.settings
+  assert.equal(settings.draftTargets().length, 0, 'clean page has no targets')
+  settings.setProfile('待处理姓名', '合成园所')
+  await settle()
+  const targets = settings.draftTargets().map((target) => `${target.kind}:${target.id ?? ''}`)
+  assert.ok(targets.includes('profile:'), 'the edited name is a target')
+  assert.ok(!targets.some((item) => item.startsWith('term:')), 'unchanged terms are not targets')
+  mounted.harness.unmount()
+  ok('#11 real mounted settings exposes the structured targets used by the notice')
+}
+
+async function testSettingsRealMountFailedRefreshRecovers() {
+  let failReload = true
+  let reloadAttempts = 0
+  const applies = []
+  const context = vue.reactive(contextFixture())
+  const routes = {
+    'GET /api/local/config/class-games': () => jsonResponse(200, classGamesFixture()),
+    'POST /api/local/config/preview': ({ body }) => jsonResponse(200, {
+      expected_config_version: 1,
+      normalized_change: body.change,
+      changed: true,
+      preview_token: 'settings-token',
+      expires_at: 'x',
+      before: {},
+      after: {},
+      calendar_diff: [],
+      impact: { retained_header_count: 0, affected_plans: [], counts: {} },
+    }),
+    'POST /api/local/config/apply': ({ body }) => {
+      applies.push(body)
+      return jsonResponse(200, {
+        status: 'applied',
+        request_id: body.request_id,
+        config_version: 2,
+        changed: true,
+        affected_plan_ids: [],
+        calendar_revision_id: null,
+      })
+    },
+  }
+  const mounted = await mountSettingsWithGameConfigDom({
+    routes,
+    context,
+    reloadContext: async () => {
+      reloadAttempts += 1
+      if (failReload) throw new StubApiError(503, '合成配置读取失败', 'LOCAL_STORAGE_ERROR')
+      Object.assign(context, contextFixture({
+        profile: { id: 'u1', display_name: '已保存老师' },
+        school_name: '示范幼儿园',
+        config_version: 2,
+      }))
+      return context
+    },
+  })
+  const settings = mounted.settings
+  settings.setProfile('已保存老师', '示范幼儿园')
+  await settle()
+  await settings.confirmProfile()
+  await settle()
+  assert.equal(reloadAttempts, 1)
+  assert.equal(settings.contextReloadFailed(), true)
+  assert.equal(settings.pendingConfirm(), false)
+  assert.equal(applies.length, 1, 'the failed read must not re-send the apply')
+  settings.setClassDraft('失败期间的班级草稿')
+  await settle()
+  failReload = false
+  settings.retryContextRead()
+  await settle()
+  await waitUntil(() => settings.contextReloadFailed() === false && reloadAttempts === 2, 'manual re-read succeeds')
+  assert.equal(settings.classDraft(), '失败期间的班级草稿')
+  assert.equal(applies.length, 1, 'manual re-read never re-sends the settings apply')
+  mounted.harness.unmount()
+  ok('#3 real mounted Vue: failed refresh is recoverable, keeps drafts, never re-applies')
+}
+
+// ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
 
 function hostApi({ completeClose, closeState } = {}) {
@@ -3499,6 +4261,192 @@ async function testGameConfigInitialLoadGuard() {
   hook.addLocation()
   assert.equal(state.locations.value.length, 1)
   ok('game config R09: the first read is guarded (late initial load cannot wipe input)')
+}
+
+async function testSettingsCommittedVersionFeedsFirstGamePreview() {
+  let serverVersion = 1
+  let classGames = classGamesFixture()
+  const previews = []
+  const applies = []
+  const routes = {
+    'GET /api/local/config/class-games': () => jsonResponse(200, classGames),
+    'POST /api/local/config/preview': ({ body }) => {
+      previews.push(body)
+      if (body.expected_config_version !== serverVersion) {
+        return apiError(409, 'CONFIG_VERSION_CONFLICT', '版本冲突')
+      }
+      return jsonResponse(200, {
+        expected_config_version: body.expected_config_version,
+        normalized_change: body.change,
+        changed: true,
+        preview_token: body.change.kind === 'class_games' ? 'game-token' : 'settings-token',
+        expires_at: 'x',
+        before: {},
+        after: {},
+        calendar_diff: [],
+        impact: {
+          retained_header_count: 0,
+          affected_plans: [],
+          weekly_plans: [],
+          weekly_retained_header_count: 0,
+          counts: {},
+        },
+      })
+    },
+    'POST /api/local/config/apply': ({ body }) => {
+      applies.push(body)
+      if (body.expected_config_version !== serverVersion) {
+        return apiError(409, 'CONFIG_VERSION_CONFLICT', '版本冲突')
+      }
+      serverVersion += 1
+      if (body.change.kind === 'class_games') {
+        classGames = classGamesFixture({
+          config_version: serverVersion,
+          game_revision_id: 'gr2',
+          revision_no: 2,
+          change: body.change,
+        })
+      } else {
+        classGames = classGamesFixture({
+          config_version: serverVersion,
+          change: classGames.change,
+        })
+      }
+      return jsonResponse(200, {
+        status: 'applied',
+        request_id: body.request_id,
+        config_version: serverVersion,
+        changed: true,
+        affected_plan_ids: [],
+        calendar_revision_id: null,
+        game_revision_id: body.change.kind === 'class_games' ? 'gr2' : null,
+      })
+    },
+  }
+  const { calls, settings, game } = await mountSettingsWithGameConfigDom({ routes })
+  await settle()
+  assert.ok(settings)
+  assert.ok(game)
+  assert.equal(game.current().config_version, 1)
+  const readsBefore = callsTo(calls, 'GET', '/api/local/config/class-games').length
+  settings.setProfile('李老师', '示范幼儿园')
+  await settle()
+  await settings.previewProfile()
+  await settle()
+  await settings.applyPreview()
+  await settle()
+  await waitUntil(
+    () => game.current().config_version === 2,
+    'known ordinary config version in the game panel',
+  )
+  assert.equal(
+    callsTo(calls, 'GET', '/api/local/config/class-games').length,
+    readsBefore,
+    'the mounted game panel uses the known commit instead of re-reading class games',
+  )
+  game.setGameScope('户外为主')
+  await game.previewChange()
+  await settle()
+  assert.equal(previews.length, 2)
+  assert.equal(previews[1].change.kind, 'class_games')
+  assert.equal(previews[1].expected_config_version, 2)
+  await game.applyPreview()
+  await settle()
+  assert.equal(applies.length, 2)
+  assert.equal(applies[1].expected_config_version, 2)
+  assert.equal(serverVersion, 3)
+  assert.equal(game.current().config_version, 3)
+  assert.match(game.messageText(), /新配置版本 v3/)
+  ok('settings→game config: first preview uses the local v1→v2 commit; one apply advances once')
+}
+
+async function testGameConfigKnownCommitStillConflictsOnExternalChange() {
+  let loads = 0
+  const previews = []
+  const routes = {
+    'GET /api/local/config/class-games': () => {
+      loads += 1
+      return jsonResponse(
+        200,
+        classGamesFixture({ config_version: loads === 1 ? 1 : 3 }),
+      )
+    },
+    'POST /api/local/config/preview': ({ body }) => {
+      previews.push(body)
+      return apiError(409, 'CONFIG_VERSION_CONFLICT', '版本冲突')
+    },
+  }
+  const { state, hook } = await mountGameConfig({
+    routes,
+    props: { committedConfigVersion: { from: 1, to: 2 } },
+  })
+  await settle()
+  assert.equal(hook.current().config_version, 2)
+  hook.setGameScope('外部更新前的草稿')
+  await state.previewChange()
+  await settle()
+  assert.equal(previews.length, 1)
+  assert.equal(previews[0].expected_config_version, 2)
+  assert.match(state.errorText.value, /配置已被其他操作更新/)
+  assert.equal(hook.gameScope(), '外部更新前的草稿')
+  assert.equal(state.preview.value, null)
+  assert.equal(hook.current().config_version, 3)
+  assert.equal(loads, 2)
+  ok('game config: a known adjacent commit never hides a later external change')
+}
+
+async function testGameConfigKnownCommitPreservesExistingPreviewBinding() {
+  let serverVersion = 1
+  const previews = []
+  const applies = []
+  const routes = {
+    'GET /api/local/config/class-games': () =>
+      jsonResponse(200, classGamesFixture({ config_version: serverVersion })),
+    'POST /api/local/config/preview': ({ body }) => {
+      previews.push(body)
+      if (body.expected_config_version !== serverVersion) {
+        return apiError(409, 'CONFIG_VERSION_CONFLICT', '版本冲突')
+      }
+      return jsonResponse(200, {
+        expected_config_version: body.expected_config_version,
+        normalized_change: body.change,
+        changed: true,
+        preview_token: 'game-token',
+        expires_at: 'x',
+        before: {},
+        after: {},
+        calendar_diff: [],
+        impact: { retained_header_count: 0, affected_plans: [], counts: {} },
+      })
+    },
+    'POST /api/local/config/apply': ({ body }) => {
+      applies.push(body)
+      return apiError(409, 'CONFIG_VERSION_CONFLICT', '版本冲突')
+    },
+  }
+  const { state, hook, props } = await mountGameConfig({ routes })
+  await settle()
+  hook.setGameScope('旧的预览草稿')
+  await state.previewChange()
+  await settle()
+  assert.ok(state.preview.value)
+  const originalPreview = state.preview.value
+  serverVersion = 2
+  props.committedConfigVersion = { from: 1, to: 2 }
+  await settle()
+  assert.equal(hook.current().config_version, 1)
+  assert.equal(state.preview.value, originalPreview)
+  assert.equal(state.preview.value.expected_config_version, 1)
+  await state.applyPreview()
+  await settle()
+  assert.equal(applies.length, 1)
+  assert.equal(applies[0].expected_config_version, 1)
+  assert.match(state.errorText.value, /配置已被其他操作更新/)
+  assert.equal(hook.gameScope(), '旧的预览草稿')
+  assert.equal(state.preview.value, null)
+  assert.equal(hook.current().config_version, 2)
+  assert.equal(previews.length, 1)
+  ok('game config: a known commit never rebases an existing preview/apply binding')
 }
 
 async function testCloseKeepsWaitingWithLiveTasks() {
@@ -3759,9 +4707,809 @@ async function testEditorAdoptKeepsNewInputWhenEpochChanged() {
   ok('editor R11: a mismatched adopt reply keeps input+baseline and surfaces the conflict')
 }
 
+function savedSplitPlan(overrides = {}) {
+  return planFixture({
+    current_content_version: 4,
+    content: {
+      id: 'cc2', version: 4, raw_lesson_plan: '合成原教案',
+      split_baseline: { group_activity_process: '拆分原过程' },
+      adopted_content: { group_activity: { process: '拆分原过程' } },
+      editor_id: 'u1', created_at: 'x',
+    },
+    ...overrides,
+  })
+}
+
+function splitAdoptionResult(overrides = {}) {
+  return {
+    changed: true, plan_id: 'p1', content_id: 'cc2', content_version: 4,
+    candidate_id: 'cand1', selected_targets: ['group_activity'], request_id: 'adopt-1',
+    ...overrides,
+  }
+}
+
+function splitAdoptionOrigin(overrides = {}) {
+  return { planId: 'p1', candidateId: 'cand1', taskType: 'daily_lesson_split', targetGrade: 'small', ...overrides }
+}
+
+/** Connect the real editor and task-panel methods with Vue's normal queued
+ * prop propagation. Every write still goes through the controlled fetch API. */
+async function mountSplitContinuation({ server = savedSplitPlan(), readServer, createTask, routes = {}, editorRoutes = {} } = {}) {
+  const editor = await mountEditor({ routes: {
+    'GET /api/daily-plans/by-date': () => jsonResponse(200, server),
+    'GET /api/daily-plans/p1': readServer ?? (() => jsonResponse(200, server)),
+    ...editorRoutes,
+  } })
+  await settle()
+  let saves = 0
+  const panel = await mountTaskPanel({
+    routes: tasksRouter([[]], {
+      'POST /api/daily-plans/p1/ai-tasks': createTask ?? (({ body }) => jsonResponse(200, taskFixture({
+        task_type: body.task_type,
+        input_summary: { content_version: body.expected_content_version, target_grade: body.target_grade, dependency_hash: 'dep' },
+      }))),
+      ...routes,
+    }),
+    props: { hasSplitBaseline: false, pollVisibleMs: 60_000, pollHiddenMs: 60_000 },
+    saveCurrent: async () => { saves += 1; return 'unchanged' },
+    onEmit: (event, value) => {
+      if (event === 'draft-active') editor.state.aiTaskDraftActive.value = value
+    },
+  })
+  const stopProps = vue.watchEffect(() => {
+    panel.props.planId = editor.state.plan.value?.id ?? ''
+    panel.props.planGrade = editor.state.planGrade.value
+    panel.props.contentVersion = editor.state.plan.value?.current_content_version ?? 0
+    panel.props.hasRaw = editor.state.hasRaw.value
+    panel.props.hasProcess = editor.state.hasProcess.value
+    panel.props.hasSplitBaseline = !!editor.state.plan.value?.content.split_baseline?.group_activity_process?.trim()
+    panel.props.frozen = editor.props.frozen
+  })
+  editor.harness.unmounts.push(stopProps)
+  editor.state.aiTaskPanelRef.value = { continueAfterSplit: panel.state.continueAfterSplit }
+  editor.state.candidateId.value = 'cand1'
+  // Deliberately differ from the source: continuation follows the accepted
+  // split's grade, not a later selector change in the AI panel.
+  panel.state.targetGrade.value = 'large'
+  await settle()
+  return { editor, panel, saves: () => saves, posts: () => callsTo(panel.calls, 'POST', '/api/daily-plans/p1/ai-tasks') }
+}
+
+async function testSplitAdoptionContinuesOnceWithSavedVersionAndSourceGrade() {
+  const { editor, panel, saves, posts } = await mountSplitContinuation()
+  const result = splitAdoptionResult()
+  const origin = splitAdoptionOrigin()
+  const epoch = editor.state.editEpoch.value
+  await Promise.all([
+    editor.state.onCandidateAdopted(result, epoch, origin),
+    editor.state.onCandidateAdopted(result, epoch, origin),
+  ])
+  await settle()
+  assert.equal(posts().length, 1, 'concurrent duplicate adoption events start one adaptation')
+  assert.deepEqual(plain(posts()[0].body), {
+    request_id: 'uuid-1', task_type: 'daily_process_adapt', expected_content_version: 4, target_grade: 'small',
+  })
+  assert.equal(saves(), 0, 'the accepted split is already saved; continuation never re-saves the editor')
+  assert.equal(editor.state.form.value.group_activity.process, '拆分原过程', 'creation never auto-adopts an adaptation result')
+  assert.equal(editor.state.plan.value.content.split_baseline.group_activity_process, '拆分原过程')
+  panel.state.tasks.value = [] // Completion/removal must not release the editor's adoption deduplication.
+  await editor.state.onCandidateAdopted(result, epoch, origin)
+  await settle()
+  assert.equal(posts().length, 1, 'a later duplicate receipt does not start a second task')
+  ok('split continuation: saved version + source grade, zero extra saves, one create across duplicate receipts')
+}
+
+async function testSplitContinuationRejectsUnrelatedAdoptionOrigins() {
+  const cases = [
+    ['unchanged adoption', splitAdoptionResult({ changed: false }), splitAdoptionOrigin()],
+    ['other activities', splitAdoptionResult(), splitAdoptionOrigin({ taskType: 'daily_other_activities' })],
+    ['adaptation adoption', splitAdoptionResult(), splitAdoptionOrigin({ taskType: 'daily_process_adapt' })],
+    ['missing origin', splitAdoptionResult(), undefined],
+    ['origin plan mismatch', splitAdoptionResult(), splitAdoptionOrigin({ planId: 'pOther' })],
+    ['origin candidate mismatch', splitAdoptionResult(), splitAdoptionOrigin({ candidateId: 'candOther' })],
+    ['different current candidate', splitAdoptionResult({ candidate_id: 'candOther' }), splitAdoptionOrigin({ candidateId: 'candOther' })],
+    ['missing source grade', splitAdoptionResult(), splitAdoptionOrigin({ targetGrade: null })],
+    ['unknown source grade', splitAdoptionResult(), splitAdoptionOrigin({ targetGrade: 'unknown' })],
+  ]
+  for (const [name, result, origin] of cases) {
+    const { editor, posts } = await mountSplitContinuation()
+    await editor.state.onCandidateAdopted(result, editor.state.editEpoch.value, origin)
+    await settle()
+    assert.equal(posts().length, 0, name)
+  }
+  ok('split continuation: only a changed adoption of the current split with a valid source grade can continue')
+}
+
+async function testSplitContinuationRejectsWrongReturnedVersionOrBaseline() {
+  const cases = [
+    ['newer server version', savedSplitPlan({ current_content_version: 5 })],
+    ['older server version', savedSplitPlan({ current_content_version: 3 })],
+    ['other server plan', savedSplitPlan({ id: 'pOther' })],
+    ['missing split baseline', savedSplitPlan({ content: { ...savedSplitPlan().content, split_baseline: null } })],
+    ['empty split baseline', savedSplitPlan({ content: { ...savedSplitPlan().content, split_baseline: { group_activity_process: '  ' } } })],
+  ]
+  for (const [name, server] of cases) {
+    const { editor, posts } = await mountSplitContinuation({ server })
+    await editor.state.onCandidateAdopted(splitAdoptionResult(), editor.state.editEpoch.value, splitAdoptionOrigin())
+    await settle()
+    assert.equal(posts().length, 0, name)
+  }
+  ok('split continuation: exact saved version, plan identity and nonempty split baseline are required')
+}
+
+async function testSplitContinuationRejectsChangesDuringServerRead() {
+  for (const change of ['plan', 'epoch', 'frozen', 'candidate-id', 'history-busy', 'history-settling', 'composing', 'unmount']) {
+    const gate = deferred()
+    const { editor, posts } = await mountSplitContinuation({ readServer: () => gate.promise })
+    const epoch = editor.state.editEpoch.value
+    const adoption = editor.state.onCandidateAdopted(splitAdoptionResult(), epoch, splitAdoptionOrigin())
+    await settle()
+    if (change === 'plan') editor.state.plan.value = planFixture({ id: 'pOther' })
+    if (change === 'epoch') {
+      editor.state.form.value.reflection = '等待期间的新输入'
+      editor.state.touchEpoch()
+    }
+    if (change === 'frozen') editor.props.frozen = true
+    if (change === 'candidate-id') editor.state.candidateId.value = 'candOther'
+    if (change === 'history-busy') editor.state.historyBusy.value = true
+    if (change === 'history-settling') editor.state.historySettling.value = true
+    if (change === 'composing') editor.state.composing.value = true
+    if (change === 'unmount') editor.harness.unmount()
+    gate.resolve(jsonResponse(200, savedSplitPlan()))
+    await adoption
+    await settle()
+    assert.equal(posts().length, 0, `${change} changed while reading the adopted version`)
+    if (change === 'epoch') {
+      assert.equal(editor.state.form.value.reflection, '等待期间的新输入')
+      assert.equal(editor.state.phase.value, 'conflict')
+    }
+  }
+  ok('split continuation: plan/candidate changes, newer input, history restore, composition, closing and unmount invalidate pending work')
+}
+
+async function testSplitContinuationRechecksAfterVuePropPropagation() {
+  for (const change of ['dirty', 'epoch', 'frozen', 'version', 'candidate', 'candidate-id', 'history-busy', 'history-settling', 'composing']) {
+    const { editor, posts } = await mountSplitContinuation()
+    const stop = vue.watch(() => editor.state.plan.value?.current_content_version, (version) => {
+      if (version !== 4) return
+      if (change === 'dirty') editor.state.form.value.reflection = '同一轮更新中的新草稿'
+      if (change === 'epoch') editor.state.touchEpoch()
+      if (change === 'frozen') editor.props.frozen = true
+      if (change === 'version') editor.state.plan.value.current_content_version = 5
+      if (change === 'candidate') editor.state.candidateOpen.value = true
+      if (change === 'candidate-id') editor.state.candidateId.value = 'candOther'
+      if (change === 'history-busy') editor.state.historyBusy.value = true
+      if (change === 'history-settling') editor.state.historySettling.value = true
+      if (change === 'composing') editor.state.composing.value = true
+    }, { flush: 'post' })
+    await editor.state.onCandidateAdopted(splitAdoptionResult(), editor.state.editEpoch.value, splitAdoptionOrigin())
+    await settle()
+    stop()
+    assert.equal(posts().length, 0, `${change} after applyPlan but before continuation`)
+  }
+  ok('split continuation: Vue update boundary rechecks input, identity, history restore and composing barriers')
+}
+
+async function testSplitContinuationPanelEnforcesIdentityAndTaskGuards() {
+  const input = { planId: 'p1', contentVersion: 4, targetGrade: 'small' }
+  for (const guard of ['not-current', 'plan', 'version', 'frozen', 'baseline', 'process', 'live', 'creating', 'pending']) {
+    let saves = 0
+    const { state, props, calls } = await mountTaskPanel({
+      routes: tasksRouter([[]]),
+      props: { contentVersion: 4, hasSplitBaseline: true, pollVisibleMs: 60_000 },
+      saveCurrent: async () => { saves += 1; return 'unchanged' },
+    })
+    await settle()
+    if (guard === 'plan') props.planId = 'pOther'
+    if (guard === 'version') props.contentVersion = 5
+    if (guard === 'frozen') props.frozen = true
+    if (guard === 'baseline') props.hasSplitBaseline = false
+    if (guard === 'process') props.hasProcess = false
+    if (guard === 'live') state.tasks.value = [liveTask({ task_type: 'daily_process_adapt' })]
+    if (guard === 'creating') state.creating.value = { daily_process_adapt: true }
+    if (guard === 'pending') state.pendingCreates.value = { daily_process_adapt: { requestId: 'original', body: { task_type: 'daily_process_adapt' } } }
+    assert.equal(await state.continueAfterSplit(input, () => guard !== 'not-current'), false, guard)
+    assert.equal(callsTo(calls, 'POST', '/api/daily-plans/').length, 0, guard)
+    assert.equal(saves, 0, `${guard} does not invoke body saving`)
+  }
+  ok('split continuation panel: exact identity/version and existing live/creating/pending/frozen guards apply')
+}
+
+function continuationLeaveProbe(editor) {
+  const bridge = editor.emitted.find((event) => event[0] === 'register-editor')?.[1]
+  assert.ok(bridge, 'use the real bridge registered by EditorView')
+  const { LeaveCoordinator } = editor.harness._require('../leave', path.join(d1Dir, 'views', 'X.vue'))
+  const blocked = []
+  let navigations = 0
+  const coordinator = new LeaveCoordinator(bridge, { onBlocked: (draft) => blocked.push(draft) })
+  return {
+    bridge, blocked, navigations: () => navigations,
+    changeDate: () => coordinator.requestLeave({ kind: 'date', run: () => { navigations += 1; return 'left' } }),
+  }
+}
+
+async function testSplitContinuationInFlightBlocksLeaveUntilTaskAccepted() {
+  const gate = deferred()
+  const { editor, panel, posts, saves } = await mountSplitContinuation({ createTask: () => gate.promise })
+  const leave = continuationLeaveProbe(editor)
+  const adoption = editor.state.onCandidateAdopted(splitAdoptionResult(), editor.state.editEpoch.value, splitAdoptionOrigin())
+  await waitUntil(() => posts().length === 1, 'automatic create is in flight')
+  await settle()
+  assert.equal(panel.state.panelBusy.value, true)
+  assert.equal(editor.state.aiTaskDraftActive.value, true, 'the real panel draft-active event reaches the editor')
+  assert.match(leave.bridge.blockingDraft().message, /AI 任务.*提交/)
+  assert.equal(await leave.changeDate(), 'stayed', 'in-flight creation must not lose its request on navigation')
+  assert.equal(leave.navigations(), 0)
+  assert.equal(leave.blocked.at(-1).kind, 'history')
+  gate.resolve(jsonResponse(200, taskFixture({ id: 'adaptAccepted', task_type: 'daily_process_adapt' })))
+  await adoption
+  await settle()
+  assert.equal(panel.state.liveCount.value, 1, 'the accepted task is still running')
+  assert.equal(panel.state.panelBusy.value, false)
+  assert.equal(editor.state.aiTaskDraftActive.value, false)
+  assert.equal(leave.bridge.blockingDraft(), null, 'a running accepted task is not an unresolved submission')
+  assert.equal(await leave.changeDate(), 'left')
+  assert.equal(leave.navigations(), 1)
+  assert.equal(posts().length, 1)
+  assert.equal(saves(), 0)
+  ok('split continuation leave: in-flight create blocks navigation; accepted running task releases the barrier')
+}
+
+async function testSplitContinuationUnknownCreateStaysPendingWithoutResend() {
+  let receiptFound = false
+  const queriedKeys = []
+  const { editor, panel, posts, saves } = await mountSplitContinuation({
+    createTask: () => { throw new TypeError('synthetic lost create reply') },
+    routes: { 'GET /api/local/ai/operations/*': ({ path: receiptPath }) => {
+      const requestId = decodeURIComponent(receiptPath.split('/').at(-1))
+      queriedKeys.push(requestId)
+      return receiptFound
+        ? jsonResponse(200, {
+          request_id: requestId, operation_kind: 'ai_task_create', committed_at: 'x',
+          result: taskFixture({ id: 'adaptRecovered', task_type: 'daily_process_adapt' }),
+        })
+        : apiError(404, 'AI_OPERATION_NOT_FOUND', 'not committed yet')
+    } },
+  })
+  const leave = continuationLeaveProbe(editor)
+  const epoch = editor.state.editEpoch.value
+  await editor.state.onCandidateAdopted(splitAdoptionResult(), epoch, splitAdoptionOrigin())
+  await settle()
+  assert.equal(posts().length, 1)
+  const pending = plain(panel.state.pendingCreates.value.daily_process_adapt)
+  assert.equal(pending.body.expected_content_version, 4)
+  assert.equal(pending.body.target_grade, 'small')
+  assert.equal(editor.state.aiTaskDraftActive.value, true)
+  assert.equal(await leave.changeDate(), 'stayed', 'unknown creation retains its pending request on the page')
+  assert.equal(leave.navigations(), 0)
+  assert.match(leave.blocked.at(-1).message, /AI 任务.*结果待核对/)
+  await editor.state.onCandidateAdopted(splitAdoptionResult(), epoch, splitAdoptionOrigin())
+  await panel.state.continueAfterSplit({ planId: 'p1', contentVersion: 4, targetGrade: 'small' }, () => true)
+  await panel.state.queryCreate('daily_process_adapt')
+  await settle()
+  assert.equal(posts().length, 1, 'duplicates and a missing receipt never silently re-send a paid request')
+  assert.deepEqual(plain(panel.state.pendingCreates.value.daily_process_adapt), pending, 'original request id and body remain pending')
+  assert.equal(await leave.changeDate(), 'stayed', 'a missing receipt keeps the leave barrier')
+  receiptFound = true
+  await panel.state.queryCreate('daily_process_adapt')
+  await settle()
+  assert.deepEqual(queriedKeys, [pending.requestId, pending.requestId], 'both queries use the original create key')
+  assert.equal(panel.state.pendingCreates.value.daily_process_adapt, undefined)
+  assert.equal(panel.state.liveCount.value, 1)
+  assert.equal(editor.state.aiTaskDraftActive.value, false)
+  assert.equal(leave.bridge.blockingDraft(), null)
+  assert.equal(await leave.changeDate(), 'left', 'same-key receipt recovery releases the leave barrier')
+  assert.equal(leave.navigations(), 1)
+  assert.equal(posts().length, 1, 'recovery only reads the original receipt')
+  assert.equal(saves(), 0)
+  ok('split continuation: unknown create blocks leaving without resend; same-key receipt recovery releases the page')
+}
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
+
+async function testUnknownSplitAdaptRetryQueriesWithoutNewRequest() {
+  const plan = savedSplitPlan()
+  const task = taskFixture({
+    id: 'unknown-adapt',
+    task_type: 'daily_process_adapt',
+    status: 'succeeded',
+    candidate_id: 'cand-adapt',
+    execution: {
+      id: 'exec-adapt', generation: 1, ai_config_version: 1,
+      personal_revision: 1, contract_version: 1, default_revision: 1, attempt_no: 1,
+    },
+    input_summary: {
+      content_version: 4,
+      target_grade: 'small',
+      dependency_hash: 'adapt-dep',
+      source_split_candidate_id: 'cand-split',
+      source_split_content_version: 4,
+      source_split_target_grade: 'small',
+    },
+  })
+  const adapted = adaptCandidate({
+    id: 'cand-adapt',
+    task_id: 'unknown-adapt',
+    execution_id: 'exec-adapt',
+    latest_content_version: 4,
+    raw_candidate: { process: '查询后的适龄过程' },
+    source: {
+      content_version: 4,
+      target_grade: 'small',
+      dependency_hash: 'adapt-dep',
+      dependencies: { source_split_candidate_id: 'cand-split' },
+      source_excerpt: { source_split_candidate_id: 'cand-split', process: '拆分原过程' },
+    },
+  })
+  const { state, calls } = await mountEditor({
+    routes: {
+      'GET /api/daily-plans/by-date': () => jsonResponse(200, plan),
+      'GET /api/daily-plans/p1': () => jsonResponse(200, plan),
+      'GET /api/local/ai/tasks/unknown-adapt': () => jsonResponse(200, task),
+      'GET /api/daily-plans/p1/ai-candidates/cand-adapt': () => jsonResponse(200, adapted),
+    },
+  })
+  await settle()
+  state.splitFlow.value = {
+    splitTaskId: 'split-task',
+    splitCandidateId: 'cand-split',
+    planId: 'p1',
+    contentVersion: 4,
+    targetGrade: 'small',
+    adaptTaskId: 'unknown-adapt',
+    status: 'unknown',
+  }
+  await state.retrySplitAdapt()
+  await settle()
+  assert.equal(
+    callsTo(calls, 'POST', '/api/daily-plans/p1/ai-tasks').length,
+    0,
+    'an unknown adapt retry only reads the existing task',
+  )
+  assert.equal(state.splitFlow.value.status, 'ready')
+  assert.equal(state.splitFlow.value.process, '查询后的适龄过程')
+
+  state.splitFlow.value = {
+    ...state.splitFlow.value,
+    adaptTaskId: undefined,
+    status: 'unknown',
+  }
+  await state.retrySplitAdapt()
+  await settle()
+  assert.equal(
+    callsTo(calls, 'POST', '/api/daily-plans/p1/ai-tasks').length,
+    0,
+    'a lost create without a task id never creates a new request',
+  )
+  assert.match(state.splitFlow.value.message, /查询原回执/)
+  ok('split unknown: retry queries the existing task and never shortcuts a new request')
+}
+
+async function testHistoricalSplitCandidateRestoresLinkedAdaptAndSurvivesOtherCandidates() {
+  const plan = savedSplitPlan()
+  const splitTask = taskFixture({
+    id: 'historical-split',
+    task_type: 'daily_lesson_split',
+    status: 'succeeded',
+    candidate_id: 'cand-split',
+    input_summary: {
+      content_version: 4,
+      target_grade: 'small',
+      dependency_hash: 'split-dep',
+    },
+  })
+  const adaptTask = taskFixture({
+    id: 'historical-adapt',
+    task_type: 'daily_process_adapt',
+    status: 'succeeded',
+    candidate_id: 'cand-adapt',
+    execution: {
+      id: 'exec-adapt', generation: 1, ai_config_version: 1,
+      personal_revision: 1, contract_version: 1, default_revision: 1, attempt_no: 1,
+    },
+    input_summary: {
+      content_version: 4,
+      target_grade: 'small',
+      dependency_hash: 'adapt-dep',
+      source_split_candidate_id: 'cand-split',
+      source_split_content_version: 4,
+      source_split_target_grade: 'small',
+    },
+  })
+  const split = splitCandidate({
+    id: 'cand-split',
+    task_id: 'historical-split',
+    latest_content_version: 4,
+    source: {
+      content_version: 4,
+      target_grade: 'small',
+      dependency_hash: 'split-dep',
+      dependencies: { raw_lesson_plan: '合成原教案' },
+      source_excerpt: { raw_lesson_plan: '合成原教案' },
+    },
+    raw_candidate: {
+      group_activity: {
+        theme: '主题A', objectives: '目标A', preparation: '准备A',
+        key_points: '重点A', difficult_points: '难点A', process: '拆分原过程',
+      },
+    },
+  })
+  const adapted = adaptCandidate({
+    id: 'cand-adapt',
+    task_id: 'historical-adapt',
+    execution_id: 'exec-adapt',
+    latest_content_version: 4,
+    raw_candidate: { process: '已保存的适龄过程' },
+    source: {
+      content_version: 4,
+      target_grade: 'small',
+      dependency_hash: 'adapt-dep',
+      dependencies: { source_split_candidate_id: 'cand-split' },
+      source_excerpt: { source_split_candidate_id: 'cand-split', process: '拆分原过程' },
+    },
+  })
+  const { state } = await mountEditor({
+    routes: {
+      'GET /api/daily-plans/by-date': () => jsonResponse(200, plan),
+      'GET /api/daily-plans/p1': () => jsonResponse(200, plan),
+      'GET /api/local/ai/tasks': () => jsonResponse(200, {
+        items: [splitTask, adaptTask],
+        next_cursor: null,
+      }),
+      'GET /api/daily-plans/p1/ai-candidates/cand-split': () => jsonResponse(200, split),
+      'GET /api/daily-plans/p1/ai-candidates/cand-adapt': () => jsonResponse(200, adapted),
+    },
+  })
+  await settle()
+  await state.openCandidate('cand-split', 'daily_lesson_split')
+  await settle()
+  assert.equal(state.splitFlow.value?.status, 'ready', 'historical linkage is rebuilt from tasks')
+  assert.equal(state.splitFlow.value?.process, '已保存的适龄过程')
+  assert.equal(state.splitFlow.value?.historical, false)
+  await state.openCandidate('other-candidate', 'daily_other_activities')
+  await settle()
+  assert.equal(state.splitFlow.value?.splitCandidateId, 'cand-split', 'opening another candidate keeps the split relation')
+  await state.openCandidate('cand-split', 'daily_lesson_split')
+  await settle()
+  assert.equal(state.splitFlow.value?.status, 'ready')
+  assert.equal(state.splitFlow.value?.process, '已保存的适龄过程')
+  ok('split history: task-linked original/adapt result survives candidate switches and page ref loss')
+}
+
+async function testPreAdoptionSplitGeneratedChainOnceAndBound() {
+  const splitTask = taskFixture({
+    id: 'split-task',
+    task_type: 'daily_lesson_split',
+    status: 'succeeded',
+    candidate_id: 'cand-split',
+    input_summary: {
+      content_version: 4,
+      target_grade: 'small',
+      dependency_hash: 'dep-split',
+    },
+  })
+  const adaptTask = taskFixture({
+    id: 'adapt-task',
+    task_type: 'daily_process_adapt',
+    status: 'pending',
+    candidate_id: null,
+    input_summary: {
+      content_version: 4,
+      target_grade: 'small',
+      dependency_hash: 'dep-adapt',
+    },
+  })
+  const adaptSucceeded = {
+    ...adaptTask,
+    status: 'succeeded',
+    candidate_id: 'cand-adapt',
+    execution: {
+      id: 'exec-adapt',
+      generation: 1,
+      ai_config_version: 1,
+      personal_revision: 1,
+      contract_version: 1,
+      default_revision: 1,
+      attempt_no: 1,
+    },
+  }
+  const split = splitCandidate({
+    id: 'cand-split',
+    task_id: 'split-task',
+    latest_content_version: 4,
+    source: {
+      content_version: 4,
+      target_grade: 'small',
+      dependency_hash: 'dep-split',
+      dependencies: { raw_lesson_plan: '合成原教案' },
+      source_excerpt: { raw_lesson_plan: '合成原教案' },
+    },
+    raw_candidate: {
+      group_activity: {
+        theme: '主题A', objectives: '目标A', preparation: '准备A',
+        key_points: '重点A', difficult_points: '难点A', process: '拆分原过程',
+      },
+    },
+  })
+  const adapted = adaptCandidate({
+    id: 'cand-adapt',
+    task_id: 'adapt-task',
+    execution_id: 'exec-adapt',
+    latest_content_version: 4,
+    raw_candidate: { process: '适龄完整过程' },
+    source: {
+      content_version: 4,
+      target_grade: 'small',
+      dependency_hash: 'dep-adapt',
+      dependencies: { source_split_candidate_id: 'cand-split' },
+      source_excerpt: { source_split_candidate_id: 'cand-split', process: '拆分原过程' },
+    },
+  })
+  const { editor, posts } = await mountSplitContinuation({
+    createTask: ({ body }) => jsonResponse(200, {
+      ...adaptTask,
+      input_summary: {
+        ...adaptTask.input_summary,
+        content_version: body.expected_content_version,
+        target_grade: body.target_grade,
+      },
+    }),
+    editorRoutes: {
+      'GET /api/daily-plans/p1/ai-candidates/cand-split': () => jsonResponse(200, split),
+      'GET /api/daily-plans/p1/ai-candidates/cand-adapt': () => jsonResponse(200, adapted),
+    },
+  })
+  await editor.state.onSplitGenerated(splitTask)
+  await settle()
+  assert.equal(posts().length, 1, 'a live split starts exactly one adapt task')
+  assert.equal(posts()[0].body.source_candidate_id, 'cand-split')
+  assert.equal(posts()[0].body.target_grade, 'small')
+  assert.equal(editor.state.candidateOpen.value, false, 'a generated candidate never opens a modal by itself')
+  assert.equal(editor.state.splitFlow.value.status, 'pending')
+  await editor.state.onSplitGenerated(splitTask)
+  await settle()
+  assert.equal(posts().length, 1, 'duplicate/late split events never start a second task')
+  await editor.state.onAdaptUpdated(adaptSucceeded)
+  await settle()
+  assert.equal(editor.state.splitFlow.value.status, 'ready')
+  assert.equal(editor.state.splitFlow.value.process, '适龄完整过程')
+  const wrong = adaptCandidate({
+    ...adapted,
+    source: {
+      ...adapted.source,
+      dependencies: { source_split_candidate_id: 'cand-other' },
+      source_excerpt: { source_split_candidate_id: 'cand-other' },
+    },
+  })
+  const { editor: wrongEditor } = await mountSplitContinuation({
+    createTask: ({ body }) => jsonResponse(200, {
+      ...adaptTask,
+      input_summary: {
+        ...adaptTask.input_summary,
+        content_version: body.expected_content_version,
+        target_grade: body.target_grade,
+      },
+    }),
+    editorRoutes: {
+      'GET /api/daily-plans/p1/ai-candidates/cand-split': () => jsonResponse(200, split),
+      'GET /api/daily-plans/p1/ai-candidates/cand-adapt': () => jsonResponse(200, wrong),
+    },
+  })
+  await wrongEditor.state.onSplitGenerated(splitTask)
+  await settle()
+  await wrongEditor.state.onAdaptUpdated(adaptSucceeded)
+  await settle()
+  assert.equal(wrongEditor.state.splitFlow.value.status, 'failed', 'a different split source cannot populate the review')
+  ok('split chain: live split opens candidate and starts one bound adapt; wrong/late source is rejected')
+}
+
+async function testHistoricalRunningSplitCannotGainAutoChainFromPolling() {
+  const running = liveTask({
+    id: 'historical-split',
+    task_type: 'daily_lesson_split',
+    candidate_id: null,
+  })
+  const succeeded = taskFixture({
+    id: 'historical-split',
+    task_type: 'daily_lesson_split',
+    status: 'succeeded',
+    candidate_id: 'historical-candidate',
+  })
+  let reads = 0
+  const { harness, calls } = await mountTaskPanel({
+    routes: {
+      'GET /api/local/ai/tasks': () => {
+        reads += 1
+        return jsonResponse(200, {
+          items: [reads === 1 ? running : succeeded],
+          next_cursor: null,
+        })
+      },
+      'GET /api/local/ai/prompts': () => jsonResponse(200, { items: promptsFixture() }),
+    },
+    saveCurrent: async () => 'unchanged',
+  })
+  await settle()
+  assert.equal(reads, 1, 'initial mount sees the historical running split')
+  await harness.window.__d1AiTasks.refresh()
+  await settle()
+  assert.ok(reads >= 2, 'the next read sees its success')
+  assert.equal(
+    callsTo(calls, 'POST', '/api/daily-plans/p1/ai-tasks').length,
+    0,
+    'read-only polling never grants split auto-chain rights',
+  )
+  ok('split chain: a historical running split that later succeeds does not start adapt')
+}
+
+async function testOtherSectionTriggerCarriesTargetAndInstruction() {
+  const { state, calls } = await mountTaskPanel({
+    routes: tasksRouter([[]], {
+      'POST /api/daily-plans/p1/ai-tasks': ({ body }) =>
+        jsonResponse(202, taskFixture({
+          task_type: body.task_type,
+          input_summary: {
+            content_version: body.expected_content_version,
+            target_grade: body.target_grade,
+            target_section: body.target_section,
+            dependency_hash: 'dep',
+          },
+        })),
+    }),
+    props: { contentVersion: 4 },
+    saveCurrent: async () => 'unchanged',
+  })
+  await settle()
+  await state.triggerOtherSection('morning_talk', '只改谈话，保留问题数量')
+  await settle()
+  const posts = callsTo(calls, 'POST', '/api/daily-plans/p1/ai-tasks')
+  assert.equal(posts.length, 1, 'one targeted section task is created')
+  assert.equal(posts[0].body.task_type, 'daily_other_activities')
+  assert.equal(posts[0].body.target_section, 'morning_talk')
+  assert.equal(posts[0].body.revision_instruction, '只改谈话，保留问题数量')
+  ok('section AI: selected column and instruction enter the create body and idempotent request')
+}
+
+async function testAiTaskUsesPostSaveVersionAndRejectsLateInput() {
+  // Normal path: the protective save advances the real content version and the
+  // task body must carry that post-save version, not the version from before.
+  const first = await mountTaskPanel({
+    routes: tasksRouter([[]], {
+      'POST /api/daily-plans/p1/ai-tasks': ({ body }) =>
+        jsonResponse(202, taskFixture({
+          task_type: body.task_type,
+          input_summary: {
+            content_version: body.expected_content_version,
+            target_grade: body.target_grade,
+            target_section: body.target_section,
+            dependency_hash: 'dep',
+          },
+        })),
+    }),
+    props: { contentVersion: 3, hasUnsavedChanges: () => false },
+    saveCurrent: async () => { first.props.contentVersion = 4; return 'saved' },
+  })
+  await settle()
+  await first.state.triggerOtherSection('morning_talk', '')
+  await settle()
+  let posts = callsTo(first.calls, 'POST', '/api/daily-plans/p1/ai-tasks')
+  assert.equal(posts.length, 1)
+  assert.equal(posts[0].body.expected_content_version, 4, 'AI input uses the version produced by this save')
+
+  // Shared-save race: saveCurrent resolves an in-flight save that captured an
+  // earlier snapshot while the live form kept changing. Do not register AI on
+  // the older saved content; keep the input and require an explicit save.
+  let lateInput = false
+  const second = await mountTaskPanel({
+    routes: tasksRouter([[]], {
+      'POST /api/daily-plans/p1/ai-tasks': ({ body }) =>
+        jsonResponse(202, taskFixture({
+          task_type: body.task_type,
+          input_summary: {
+            content_version: body.expected_content_version,
+            target_grade: body.target_grade,
+            dependency_hash: 'dep',
+          },
+        })),
+    }),
+    props: { contentVersion: 4, hasUnsavedChanges: () => lateInput },
+    saveCurrent: async () => { lateInput = true; return 'saved' },
+  })
+  await settle()
+  await second.state.triggerOtherSection('morning_talk', '')
+  await settle()
+  posts = callsTo(second.calls, 'POST', '/api/daily-plans/p1/ai-tasks')
+  assert.equal(posts.length, 0, 'no AI request is built from the earlier saved snapshot')
+  assert.match(
+    second.state.createError.value.daily_other_activities,
+    /未保存输入.*请先保存/,
+    'the teacher is told to save the later input explicitly',
+  )
+  ok('daily AI: uses the current post-save version and never the earlier shared-save snapshot')
+}
+
+async function testSplitSourceContinuationCarriesCandidateWithoutSavedBaselineGate() {
+  let saves = 0
+  const { state, calls } = await mountTaskPanel({
+    routes: tasksRouter([[]], {
+      'POST /api/daily-plans/p1/ai-tasks': ({ body }) =>
+        jsonResponse(202, taskFixture({
+          task_type: body.task_type,
+          input_summary: {
+            content_version: body.expected_content_version,
+            target_grade: body.target_grade,
+            dependency_hash: 'dep',
+          },
+        })),
+    }),
+    props: { contentVersion: 4, hasProcess: false, hasSplitBaseline: false },
+    saveCurrent: async () => { saves += 1; return 'unchanged' },
+  })
+  await settle()
+  const task = await state.continueAfterSplit({
+    planId: 'p1',
+    contentVersion: 4,
+    targetGrade: 'small',
+    sourceCandidateId: 'cand-split',
+  }, () => true)
+  await settle()
+  const posts = callsTo(calls, 'POST', '/api/daily-plans/p1/ai-tasks')
+  assert.ok(task, 'the pre-adoption adapt task is accepted')
+  assert.equal(posts.length, 1)
+  assert.equal(posts[0].body.task_type, 'daily_process_adapt')
+  assert.equal(posts[0].body.source_candidate_id, 'cand-split')
+  assert.equal(saves, 0, 'the unsaved split candidate is never written to the plan first')
+  ok('split chain: the split candidate id is the adapt source; no saved process/baseline or extra save is required')
+}
+
+async function testOtherSectionGateKeepsOneLiveTaskPerPlanType() {
+  const { state, harness } = await mountTaskPanel({
+    routes: tasksRouter([[]]),
+    props: { contentVersion: 4 },
+    saveCurrent: async () => 'unchanged',
+  })
+  await settle()
+  state.tasks.value = [
+    liveTask({
+      task_type: 'daily_other_activities',
+      input_summary: {
+        content_version: 4,
+        target_grade: 'middle',
+        target_section: 'morning_games',
+        dependency_hash: 'dep',
+      },
+    }),
+  ]
+  const reason = harness.window.__d1AiTasks.blockedReason('daily_other_activities', 'morning_talk')
+  assert.match(reason, /该类型已有任务进行中/)
+  assert.match(reason, /查询|等待/)
+  assert.match(
+    harness.window.__d1AiTasks.blockedReason('daily_other_activities', 'morning_games'),
+    /该类型已有任务进行中/,
+    'the existing one-live-task-per-plan-type constraint stays authoritative',
+  )
+  ok('section AI: one live task per plan/type remains blocked with a recoverable Chinese reason')
+}
+
+async function testTargetSectionSelectionAndInlineDiff() {
+  const ai = await loadAiHelpers()
+  const candidate = {
+    task_type: 'daily_other_activities',
+    available_targets: ['morning_games', 'morning_talk'],
+  }
+  assert.deepEqual(ai.defaultSelectedTargets(candidate, 'morning_talk'), ['morning_talk'])
+  assert.deepEqual(ai.defaultSelectedTargets(candidate), ['morning_games', 'morning_talk'])
+  const harness = new Harness()
+  const pc = harness._require('../process-compare', path.join(d1Dir, 'views', 'X.vue'))
+  const diff = pc.inlineDiff('1. 导入\n观察', '1. 导入\n观察并比较')
+  assert.ok(diff.after.some((part) => part.changed && part.text.includes('并比较')))
+  assert.ok(diff.before.some((part) => !part.changed && part.text.includes('导入')))
+  const paragraphs = pc.inlineDiff('长段落原过程。', '长段落原过程，加入比较与表达。')
+  assert.ok(paragraphs.after.some((part) => part.changed && part.text.includes('比较')))
+  ok('candidate helpers: only the selected board is selected; same-paragraph changes get inline diff segments')
+}
 
 const tests = [
   testSplitEditFormRoundTrip,
@@ -3775,6 +5523,7 @@ const tests = [
   testComparePreviewAndLabels,
   testTaskTriggerSavesBodyFirstThenRegisters,
   testTaskProgressVisibleCollapsibleAndKeptAfterTerminal,
+  testExternalReflectionUsesSharedProgressWithoutAnotherSubmit,
   testTaskProgressReadFailureKeepsShownText,
   testTaskProgressWaitingAndGeneratingPhases,
   testTaskProgressExecutionChangeReplacesOldText,
@@ -3797,12 +5546,15 @@ const tests = [
   testTaskPanelPaginatesLiveTasks,
   testTaskRefreshFullTraversalNoCap,
   testTaskRetryRequiresExplicitAck,
-  testTaskFailedRetryNeedsCostNotice,
+  testTaskFailedRetryExecutesOnOneClick,
+  testInlineFailedRetryClickExecutesOnce,
   testTaskActionLostResponseQueriesOnly,
   testTaskActionFrozenAndAllowedGuard,
   testTaskGuidanceStatusAndOpen,
+  testAdaptRequiresSavedSplitBaselineAndExplainsRedline,
   testTaskCalendarWarningRenderedAsText,
   testCandidatePreviewSavesFirstThenAdoptUsesViewedToken,
+  testCandidatePreviewRejectsLateInputAfterSharedSave,
   testCandidateDomDirtyKeepsCompareAndCancelEnabled,
   testCandidateDomCancelRestoresWithoutBodyWrite,
   testCandidateDomDirtyStillBlocksDialogClose,
@@ -3827,6 +5579,7 @@ const tests = [
   testSettingsSaveConfigNeverProbesSupplier,
   testSettingsConfigSuccessKeepsNewerInput,
   testSettingsSavingOneGuidanceKeepsOtherDrafts,
+  testSettingsShowsAndSavesAllPromptModules,
   testSettingsConflictKeepsDraft,
   testSettingsRequiredFieldPrefilledFromDefault,
   testSettingsPromptLostResponseKeepsSameKey,
@@ -3838,6 +5591,11 @@ const tests = [
   testSettingsClearSecretKeepsLaterInput,
   testSettingsUnmountReleasesDraft,
   testSettingsFrozenBlocksSave,
+  testSettingsPromptPackageStatusAndCheck,
+  testSettingsPromptPackageRefreshPreservesDirtyGuidance,
+  testSettingsPromptPackageRefreshIgnoresLateOlderRead,
+  testSettingsPromptPackageCacheFallbackReloadsBuiltin,
+  testSettingsPromptPackageUnconfiguredAndFailureKeepState,
   testGameConfigReadPreviewApplyBeforeAfter,
   testGameConfigFrozenBlocksWrites,
   testGameConfigConflictKeepsDraft,
@@ -3845,6 +5603,11 @@ const tests = [
   testGameConfigQuerySuccessReleasesDraft,
   testGameConfigConfirmedIsServerState,
   testGameConfigInitialLoadGuard,
+  testSettingsCommittedVersionFeedsFirstGamePreview,
+  testSettingsRealMountFailedRefreshRecovers,
+  testSettingsRealMountEmitsPerTermTargets,
+  testGameConfigKnownCommitStillConflictsOnExternalChange,
+  testGameConfigKnownCommitPreservesExistingPreviewBinding,
   testCloseKeepsWaitingWithLiveTasks,
   testCloseProbePagesLiveTasks,
   testCloseProbeErrorIsConservative,
@@ -3858,6 +5621,15 @@ const tests = [
   testEditorAdoptIgnoresExternalPlanResponse,
   testEditorAdoptAppliesWhenEpochMatches,
   testEditorAdoptKeepsNewInputWhenEpochChanged,
+  testUnknownSplitAdaptRetryQueriesWithoutNewRequest,
+  testHistoricalSplitCandidateRestoresLinkedAdaptAndSurvivesOtherCandidates,
+  testPreAdoptionSplitGeneratedChainOnceAndBound,
+  testHistoricalRunningSplitCannotGainAutoChainFromPolling,
+  testOtherSectionTriggerCarriesTargetAndInstruction,
+  testAiTaskUsesPostSaveVersionAndRejectsLateInput,
+  testSplitSourceContinuationCarriesCandidateWithoutSavedBaselineGate,
+  testOtherSectionGateKeepsOneLiveTaskPerPlanType,
+  testTargetSectionSelectionAndInlineDiff,
 ]
 
 for (const test of tests) {

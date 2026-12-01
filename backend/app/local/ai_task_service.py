@@ -26,15 +26,27 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.ids import new_opaque_id
+from app.daily_process_contract import (
+    ADAPT_PATCH_SCHEMA,
+    DailyProcessContractError,
+    adapt_step_index,
+    expand_adapt_patch,
+    extract_labeled_split_fields,
+    normalize_daily_candidate,
+    validate_adapt_change,
+    validate_split_cleanup,
+)
 from app.local import ai_inputs, ai_transport
 from app.local.base import utc_now
 from app.local.errors import (
@@ -71,6 +83,9 @@ from app.local.models import (
     LocalWeeklyPlan,
     LocalWeeklyPlanContent,
 )
+from app.local import config_ai_contracts
+from app.local import release_profile as release_profiles
+from app.local import weekly_activity_domain_contracts
 from app.local.prompt_bundles import (
     PACKAGE_CONTRACT_VERSION,
     TASK_TYPES,
@@ -78,6 +93,7 @@ from app.local.prompt_bundles import (
     canonical_json,
     validate_candidate,
 )
+from app.local.profile_service import require_context
 from app.local.tx import begin_immediate, read_scope, rollback
 
 LIVE_STATUSES = ("pending", "claimed", "dispatching", "retry_wait")
@@ -89,17 +105,39 @@ SUPPORTED_CONTRACT_VERSIONS = (PACKAGE_CONTRACT_VERSION,)
 
 
 def _supports_task_contract(task_type: object, contract_version: object) -> bool:
-    """Only weekly prompt tasks may use current contract 2; daily/vision stay v1."""
-    from app.local import weekly_ai_contracts
+    """Only weekly prompt tasks may use current contract 2; the rest use v1."""
+    from app.local import (
+        curriculum_ai_contracts,
+        directional_revision_contracts,
+        weekly_ai_contracts,
+    )
 
+    if isinstance(task_type, str) and task_type in curriculum_ai_contracts.TASK_TYPES:
+        return (
+            type(contract_version) is int
+            and contract_version in SUPPORTED_CONTRACT_VERSIONS
+        )
+    if (
+        isinstance(task_type, str)
+        and task_type == directional_revision_contracts.TASK_TYPE
+    ):
+        return (
+            type(contract_version) is int
+            and contract_version in SUPPORTED_CONTRACT_VERSIONS
+        )
     if isinstance(task_type, str) and task_type in weekly_ai_contracts.TASK_TARGETS:
         return weekly_ai_contracts.supports_prompt_contract(
             task_type, contract_version
         )
     from app.local.observation_ai_inputs import OBSERVATION_TASK_TYPES
+    from app.local.listening_ai_contracts import TASK_TYPES as LISTENING_TASK_TYPES
 
     if isinstance(task_type, str) and (
-        task_type in TASK_TYPES or task_type in OBSERVATION_TASK_TYPES
+        task_type in TASK_TYPES
+        or task_type in OBSERVATION_TASK_TYPES
+        or task_type in LISTENING_TASK_TYPES
+        or task_type in config_ai_contracts.TASK_TYPES
+        or task_type in weekly_activity_domain_contracts.TASK_TYPES
     ):
         return (
             type(contract_version) is int
@@ -112,13 +150,46 @@ OP_CANCEL = "ai_task_cancel"
 OP_RESUME = "ai_task_resume"
 OP_RETRY = "ai_task_retry"
 
-MAX_ATTEMPTS = 3
+MAX_ATTEMPTS = 2
+
+# A complete provider response that failed strict candidate validation is a
+# definite, retryable generation failure: the teacher explicitly asked for one
+# automatic retry. Unknown/sent-without-complete-response failures stay out of
+# this set and are never re-sent automatically.
+_CONFIRMED_RETRYABLE_REASONS = frozenset(
+    {
+        "candidate_contract_invalid",
+        "split_source_mismatch",
+        "output_invalid",
+        "reasoning_only",
+        "output_length",
+    }
+)
 DEFAULT_LIST_LIMIT = 20
 MAX_LIST_LIMIT = 100
 
 CERTAINTY_NOT_SENT = "not_sent"
 CERTAINTY_RESPONSE = "response_received"
 CERTAINTY_UNKNOWN = "unknown"
+
+_CLASSIFIED_FAILURE_TASKS = frozenset({
+    "daily_lesson_split",
+    "game_observation_generate",
+})
+_FOUR_COLUMN_TASK = "game_observation_generate"
+
+_INCOMPLETE_TRANSFER_DETAILS = frozenset({
+    ai_transport.DETAIL["malformed_frame"],
+    ai_transport.DETAIL["incomplete_body"],
+    ai_transport.DETAIL["length_mismatch"],
+})
+_WIRE_FRAMING_DETAILS = frozenset({
+    ai_transport.DETAIL["duplicate_header"],
+    ai_transport.DETAIL["bad_transfer_encoding"],
+    ai_transport.DETAIL["bad_content_encoding"],
+    ai_transport.DETAIL["length_conflict"],
+    ai_transport.DETAIL["bad_content_length"],
+})
 
 # Reasons that mean the task may already have reached the provider.
 _SENT_REASONS = frozenset(
@@ -183,6 +254,75 @@ WEEKLY_TARGETS = {
     "weekly_materials_generate": "materials",
 }
 
+# Fixed per-column item counts for the four weekly text columns (2026-11-30
+# teacher decision).  These live in ``instructions`` — the hard constraints —
+# not in the signed bundle's guidance, so an enabled official v13 package whose
+# older column guidance says "数量按实际" cannot override the teacher's current
+# requirement.  A column task's whole payload is the single ``text`` string, so
+# the count is expressed as numbered real lines.
+WEEKLY_COLUMN_ITEM_COUNTS = {
+    "weekly_key_week_focus": 3,
+    "weekly_environment_setup": 3,
+    "weekly_habit_culture": 3,
+    "weekly_home_cooperation": 1,
+}
+
+
+def _weekly_column_rule(task_type: str) -> str:
+    """Hard count/numbering rule for one weekly column task."""
+    count = WEEKLY_COLUMN_ITEM_COUNTS[task_type]
+    if count == 1:
+        return (
+            "本栏目固定只写 1 条：用 1 段完整、可直接使用的话表达，不加任何编号；"
+            "不要拆成多条，也不要添加与家园共育无关的补充条目。"
+        )
+    return (
+        f"本栏目固定写且只写 {count} 条：恰好 {count} 条独立、不重复、可分别执行的内容，"
+        "每条各占一行，依次以“1. ”、“2. ”、“3. ”阿拉伯数字编号；不得多写或少写，"
+        "不得合并成一段，不得用子项、空行或补充说明凑数。"
+    )
+
+
+# A leading item number is only "1. "/"2. "/"3. " with a real separator after
+# the digit.  "1.5米" or "3.5岁" has no separator, so it is never counted as an
+# item marker (and is never re-numbered).
+_COLUMN_ITEM_LINE = re.compile(r"^\s*([0-9]{1,2})\s*[.．、)）]\s*\S")
+
+
+def _column_item_count(text: str) -> int:
+    """Count the numbered items in a generated column body.
+
+    Only leading "N." markers are counted.  A body without any marker is a
+    single item.  Content such as "1.5米" is not a marker and cannot inflate
+    or deflate the count.
+    """
+    lines = [line for line in text.replace("\r\n", "\n").split("\n") if line.strip()]
+    marked = [line for line in lines if _COLUMN_ITEM_LINE.match(line)]
+    if not marked:
+        return 1 if lines else 0
+    return len(marked)
+
+
+def _assert_weekly_column_count(task_type: str, validated: dict) -> None:
+    """Refuse a new model column whose item count is not the fixed requirement.
+
+    This is a *generation* boundary only: it runs on freshly returned model
+    output, so a wrong count becomes a handled failure the teacher can retry,
+    never a silently trimmed or padded candidate.  Adopted, teacher-edited,
+    historical and restored column text is never checked or rewritten.
+    """
+    expected = WEEKLY_COLUMN_ITEM_COUNTS.get(task_type)
+    if expected is None:
+        return
+    text = validated.get("text") if isinstance(validated, dict) else None
+    if not isinstance(text, str):
+        return
+    actual = _column_item_count(text)
+    if actual != expected:
+        raise CandidateInvalid(
+            f"栏目条数不符（要求 {expected} 条，生成 {actual} 条），请重新生成"
+        )
+
 
 def require_task(
     session: Session,
@@ -190,11 +330,20 @@ def require_task(
     *,
     source_kind: str = "daily_plan",
     weekly_plan_id: str | None = None,
+    source_id: str | None = None,
 ) -> LocalAITask:
     task = session.get(LocalAITask, task_id, populate_existing=True)
     if task is None or task.source_kind != source_kind:
         raise LocalAiNotFound("未找到该 AI 任务")
     if source_kind == "weekly_plan" and task.weekly_plan_id != weekly_plan_id:
+        raise LocalAiNotFound("未找到该 AI 任务")
+    if source_kind == "one_to_one_listening" and (
+        source_id is None or task.listening_record_id != source_id
+    ):
+        raise LocalAiNotFound("未找到该 AI 任务")
+    if source_kind == "curriculum_deliberation" and (
+        source_id is None or task.source_id != source_id
+    ):
         raise LocalAiNotFound("未找到该 AI 任务")
     return task
 
@@ -309,6 +458,30 @@ def peek_operation(
         return _replay(receipt, operation_kind, fingerprint)
 
 
+def _normalize_optional_text(
+    value: object, field: str, max_length: int
+) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise LocalValidationError(f"{field} 必须是字符串")
+    text = value.strip()
+    if text == "":
+        return None
+    if len(text) > max_length:
+        raise LocalValidationError(f"{field} 超过长度上限")
+    return text
+
+
+def require_adapt_baseline(payload: dict[str, Any]) -> str:
+    value = payload.get("split_baseline_process")
+    if not isinstance(value, str) or not value.strip():
+        raise LocalValidationError(
+            "缺少已保存的拆分基准：请先完成教案拆分并保存，再进行适龄调整"
+        )
+    return value
+
+
 def _preflight_size(
     runtime: Any,
     session: Session,
@@ -316,6 +489,11 @@ def _preflight_size(
     target_grade: object,
     plan_id: str,
     holiday_provider: ai_inputs.HolidayProvider | None,
+    base_candidate_id: str | None = None,
+    revision_instruction: str | None = None,
+    implementation_materials: str | None = None,
+    target_section: str | None = None,
+    source_candidate_id: str | None = None,
 ) -> None:
     """Refuse an over-limit *serialized* request before creating anything.
 
@@ -333,7 +511,14 @@ def _preflight_size(
             task_type=task_type,
             target_grade=target_grade,
             holiday_provider=holiday_provider,
+            base_candidate_id=base_candidate_id,
+            revision_instruction=revision_instruction,
+            implementation_materials=implementation_materials,
+            target_section=target_section,
+            source_candidate_id=source_candidate_id,
         )
+        if task_type == "daily_process_adapt":
+            require_adapt_baseline(projected.payload)
         state, config, _credential = _read_config(session)
         model = config.model if config is not None else ""
         head, version = _current_prompt(session, state.profile_id if state else "", task_type)
@@ -456,6 +641,20 @@ def task_out(session: Session, task: LocalAITask) -> dict[str, Any]:
         "source_revision": inp.source_revision if inp else None,
     }
     if inp is not None:
+        deps = dict(inp.dependencies_json or {})
+        target_section = deps.get("target_section")
+        if target_section is not None:
+            input_summary["target_section"] = target_section
+        if inp.task_type == "daily_process_adapt" and deps.get("source_split_candidate_id"):
+            input_summary["source_split_candidate_id"] = deps.get(
+                "source_split_candidate_id"
+            )
+            input_summary["source_split_content_version"] = deps.get(
+                "source_split_content_version"
+            )
+            input_summary["source_split_target_grade"] = deps.get(
+                "source_split_target_grade"
+            )
         warning = ai_inputs.calendar_coverage_warning(inp.dependencies_json or {})
         if warning is not None:
             input_summary["calendar_coverage_warning"] = warning
@@ -485,6 +684,29 @@ def task_out(session: Session, task: LocalAITask) -> dict[str, Any]:
     if task.source_kind == "game_observation":
         result["source_kind"] = task.source_kind
         result["observation_id"] = task.observation_id
+    if task.source_kind == "curriculum_deliberation":
+        result["source_kind"] = task.source_kind
+        result["record_id"] = task.source_id
+    if task.source_kind == "one_to_one_listening":
+        result.pop("plan_id", None)
+        inp = session.get(LocalAIInput, task.input_id)
+        result.update(
+            {
+                "task_id": task.id,
+                "source_kind": "one_to_one_listening",
+                "source_id": task.source_id,
+                "listening_record_id": task.listening_record_id,
+                "listening_domain": task.listening_domain,
+                "listening_group_id": task.listening_group_id,
+                "input_summary": {
+                    "source_revision": inp.source_revision if inp is not None else None,
+                    "dependency_hash": inp.dependency_hash if inp is not None else None,
+                    "target_hashes": dict(inp.target_hashes_json or {}) if inp is not None else {},
+                    "create_operation_id": inp.create_operation_id if inp is not None else None,
+                },
+            }
+        )
+        result.pop("id", None)
     if task.source_kind == "weekly_plan":
         result.pop("plan_id", None)
         content = (
@@ -500,6 +722,7 @@ def task_out(session: Session, task: LocalAITask) -> dict[str, Any]:
                 "source_id": task.source_id,
                 "weekly_plan_id": task.weekly_plan_id,
                 "target": WEEKLY_TARGETS.get(task.task_type, ""),
+                "game_scope": deps.get("_game_scope"),
                 "draft": {
                     "id": inp.weekly_draft_id if inp is not None else "",
                     "version": inp.source_revision if inp is not None else 0,
@@ -577,6 +800,11 @@ def create_task(
     request_id: object,
     holiday_provider: ai_inputs.HolidayProvider | None = None,
     runtime: Any | None = None,
+    base_candidate_id: object = None,
+    revision_instruction: object = None,
+    implementation_materials: object = None,
+    target_section: object = None,
+    source_candidate_id: object = None,
 ) -> tuple[dict[str, Any], bool]:
     """Submit one task; return ``(TaskOut, created)``."""
     if task_type not in TASK_TYPES:
@@ -588,16 +816,63 @@ def create_task(
     ):
         raise LocalValidationError("expected_content_version 必须是正整数")
     rid = _normalize_request_id(request_id)
-
-    fingerprint = _fingerprint(
-        OP_CREATE,
-        {
-            "plan_id": plan_id,
-            "task_type": task_type,
-            "expected_content_version": expected_content_version,
-            "target_grade": target_grade,
-        },
+    base = _normalize_optional_text(base_candidate_id, "base_candidate_id", 64)
+    instruction = _normalize_optional_text(
+        revision_instruction, "revision_instruction", 500
     )
+    materials = _normalize_optional_text(
+        implementation_materials, "implementation_materials", 5000
+    )
+    target = target_section
+    if target is not None:
+        if task_type != "daily_other_activities":
+            raise LocalValidationError("target_section 只适用于其他活动生成")
+        if target not in (
+            "morning_games",
+            "morning_talk",
+            "post_group_games",
+            "afternoon_outdoor",
+        ):
+            raise LocalValidationError("target_section 不是可生成的日计划栏目")
+    source = _normalize_optional_text(
+        source_candidate_id, "source_candidate_id", 64
+    )
+    if source is not None and task_type != "daily_process_adapt":
+        raise LocalValidationError("source_candidate_id 只适用于过程适龄调整")
+    if source is not None and base is not None:
+        raise LocalValidationError("不能同时引用拆分来源和适龄原候选")
+    if task_type == "daily_reflection_generate":
+        if base is not None or target is not None or source is not None:
+            raise LocalValidationError("反思生成不接受原候选、拆分来源或栏目目标")
+        if materials is None:
+            raise LocalValidationError("请先填写活动实施材料，再生成反思")
+    else:
+        if materials is not None:
+            raise LocalValidationError("该任务不接受活动实施材料")
+        if (
+            instruction is not None
+            and base is None
+            and source is None
+            and task_type != "daily_other_activities"
+        ):
+            raise LocalValidationError("定向修改要求必须绑定原候选")
+    fingerprint_payload: dict[str, Any] = {
+        "plan_id": plan_id,
+        "task_type": task_type,
+        "expected_content_version": expected_content_version,
+        "target_grade": target_grade,
+    }
+    if base is not None:
+        fingerprint_payload["base_candidate_id"] = base
+    if instruction is not None:
+        fingerprint_payload["revision_instruction"] = instruction
+    if materials is not None:
+        fingerprint_payload["implementation_materials"] = materials
+    if target is not None:
+        fingerprint_payload["target_section"] = target
+    if source is not None:
+        fingerprint_payload["source_candidate_id"] = source
+    fingerprint = _fingerprint(OP_CREATE, fingerprint_payload)
     # Receipt priority: a committed re-send is read back before anything else,
     # including the executor/credential readiness checks.
     with read_scope(session):
@@ -609,7 +884,19 @@ def create_task(
 
     if runtime is not None:
         _preflight_ready(runtime, session, task_type)
-        _preflight_size(runtime, session, task_type, target_grade, plan_id, holiday_provider)
+        _preflight_size(
+            runtime,
+            session,
+            task_type,
+            target_grade,
+            plan_id,
+            holiday_provider,
+            base_candidate_id=base,
+            revision_instruction=instruction,
+            implementation_materials=materials,
+            target_section=target,
+            source_candidate_id=source,
+        )
 
     begin_immediate(session)
     try:
@@ -623,6 +910,50 @@ def create_task(
         plan, content = _load_plan_and_content(session, plan_id)
         if content.version != expected_content_version:
             raise LocalVersionConflict(details={"current_content_version": content.version})
+        if task_type == "daily_reflection_generate":
+            missing = ai_inputs.daily_reflection_missing_boards(content)
+            if missing:
+                raise LocalValidationError(
+                    "当日活动未填写完整：缺少"
+                    + "、".join(missing)
+                    + "；请先填写各栏活动，再生成反思"
+                )
+        if base is not None:
+            from app.local import ai_candidates
+
+            candidate = ai_candidates._require_candidate(session, plan, base)
+            if candidate.task_type != task_type:
+                raise LocalValidationError("原候选任务类型与本次重新生成不一致")
+            source_input = session.get(LocalAIInput, candidate.input_id)
+            if source_input is None:
+                raise LocalValidationError("原候选来源不可用")
+            if source_input.content_version != expected_content_version:
+                raise LocalValidationError("原候选绑定的保存内容版本与本次请求不一致")
+            if not ai_inputs.dependency_matches(
+                session, plan=plan, content=content, input_row=source_input
+            ):
+                raise LocalValidationError("原候选的真实来源或拆分基准已变化")
+        if source is not None:
+            from app.local import ai_candidates
+
+            source_candidate = ai_candidates._require_candidate(
+                session, plan, source
+            )
+            if source_candidate.task_type != "daily_lesson_split":
+                raise LocalValidationError("拆分来源候选任务类型不一致")
+            source_input = session.get(
+                LocalAIInput, source_candidate.input_id
+            )
+            if source_input is None:
+                raise LocalValidationError("拆分来源候选输入不可用")
+            if source_input.content_version != expected_content_version:
+                raise LocalValidationError(
+                    "拆分来源候选绑定的保存内容版本与本次请求不一致"
+                )
+            if not ai_inputs.dependency_matches(
+                session, plan=plan, content=content, input_row=source_input
+            ):
+                raise LocalValidationError("拆分来源候选的真实来源已变化")
         active = session.scalars(
             select(LocalAITask).where(
                 LocalAITask.source_kind == "daily_plan",
@@ -643,7 +974,14 @@ def create_task(
             task_type=task_type,
             target_grade=target_grade,
             holiday_provider=holiday_provider,
+            base_candidate_id=base,
+            revision_instruction=instruction,
+            implementation_materials=materials,
+            target_section=target,
+            source_candidate_id=source,
         )
+        if task_type == "daily_process_adapt":
+            require_adapt_baseline(projected.payload)
         now = _now()
         input_id = new_opaque_id()
         session.add(
@@ -685,7 +1023,12 @@ def create_task(
             updated_at=now,
         )
         session.add(task)
-        session.flush()
+        try:
+            session.flush()
+        except IntegrityError:
+            # The per-plan/type active-task unique constraint is a normal
+            # business conflict, not an internal 500.
+            raise LocalAiTaskActive(details={}) from None
         result = task_out(session, task)
         _store_receipt(
             session,
@@ -695,6 +1038,416 @@ def create_task(
             fingerprint=fingerprint,
             result=result,
         )
+        session.commit()
+        return result, True
+    except BaseException:
+        rollback(session)
+        raise
+
+
+def _preflight_curriculum_size(
+    runtime: Any,
+    session: Session,
+    projected: Any,
+) -> None:
+    from app.local.ai_config_service import _read_config
+    from app.local import curriculum_ai_contracts
+
+    with read_scope(session):
+        state, config, _credential = _read_config(session)
+        if state is None or config is None:
+            raise LocalAiNotConfigured()
+        head, version = _current_prompt(
+            session, state.profile_id, projected.task_type
+        )
+        if version is None:
+            raise LocalStorageError("个人指导缺失")
+        bundle = session.get(
+            LocalPromptBundle,
+            (
+                projected.task_type,
+                version.contract_version,
+                version.based_default_revision,
+            ),
+        )
+        if bundle is None:
+            raise LocalStorageError("提示词包缺失")
+        guidance = dict(version.guidance_json or {})
+        output_schema = dict(bundle.output_schema_json or {})
+    size = serialized_request_bytes(
+        task_type=projected.task_type,
+        contract_version=version.contract_version,
+        output_schema=output_schema,
+        guidance=guidance,
+        payload=projected.payload,
+        model=config.model or "",
+    )
+    if size > ai_transport.REQUEST_MAX_BYTES:
+        raise LocalAiInputTooLarge(
+            details={
+                "serialized_bytes": size,
+                "limit": ai_transport.REQUEST_MAX_BYTES,
+            }
+        )
+
+
+def peek_curriculum_create(
+    session: Session,
+    *,
+    record_id: object,
+    kind: object,
+    version: object,
+    content: object,
+    age_group: object = None,
+    instruction: object = None,
+    document: object = None,
+    split_task_id: object = None,
+    resolutions: object = None,
+    selection: object = None,
+    request_id: object,
+) -> dict[str, Any] | None:
+    from app.local import curriculum_ai
+    from app.local import curriculum_service
+
+    rid = curriculum_service.normalize_record_id(record_id)
+    normalized = curriculum_ai.normalize_request(
+        kind=kind,
+        version=version,
+        content=content,
+        age_group=age_group,
+        instruction=instruction,
+        document=document,
+        split_task_id=split_task_id,
+        resolutions=resolutions,
+        selection=selection,
+    )
+    return peek_operation(
+        session,
+        request_id=request_id,
+        operation_kind=OP_CREATE,
+        payload={"record_id": rid, **normalized},
+    )
+
+
+def create_curriculum_task(
+    session: Session,
+    *,
+    record_id: object,
+    kind: object,
+    version: object,
+    content: object,
+    age_group: object = None,
+    instruction: object = None,
+    document: object = None,
+    split_task_id: object = None,
+    resolutions: object = None,
+    selection: object = None,
+    request_id: object,
+    runtime: Any | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Submit one curriculum AI task through the shared task lifecycle."""
+    from app.local import curriculum_ai, curriculum_ai_contracts
+    from app.local import curriculum_service
+
+    rid = curriculum_service.normalize_record_id(record_id)
+    normalized = curriculum_ai.normalize_request(
+        kind=kind,
+        version=version,
+        content=content,
+        age_group=age_group,
+        instruction=instruction,
+        document=document,
+        split_task_id=split_task_id,
+        resolutions=resolutions,
+        selection=selection,
+    )
+    request_id_text = _normalize_request_id(request_id)
+    fingerprint = _fingerprint(
+        OP_CREATE, {"record_id": rid, **normalized}
+    )
+    with read_scope(session):
+        profile_id = _profile_id(session)
+        receipt = _find_receipt(session, profile_id, request_id_text)
+    if receipt is not None:
+        return _replay(receipt, OP_CREATE, fingerprint), False
+
+    if runtime is not None:
+        with read_scope(session):
+            context = require_context(session, date.today())
+            if context.school_class is None:
+                raise LocalStorageError("当前班级缺失")
+            projected = curriculum_ai.project_create(
+                session,
+                profile_id=profile_id,
+                class_id=context.school_class.id,
+                grade=context.school_class.grade,
+                record_id=rid,
+                request=normalized,
+            )
+        _preflight_ready(runtime, session, projected.task_type)
+        _preflight_curriculum_size(runtime, session, projected)
+
+    begin_immediate(session)
+    try:
+        profile_id = _profile_id(session)
+        receipt = _find_receipt(session, profile_id, request_id_text)
+        if receipt is not None:
+            result = _replay(receipt, OP_CREATE, fingerprint)
+            rollback(session)
+            return result, False
+        context = require_context(session, date.today())
+        if context.school_class is None:
+            raise LocalStorageError("当前班级缺失")
+        projected = curriculum_ai.project_create(
+            session,
+            profile_id=profile_id,
+            class_id=context.school_class.id,
+            grade=context.school_class.grade,
+            record_id=rid,
+            request=normalized,
+        )
+        active = session.scalars(
+            select(LocalAITask).where(
+                LocalAITask.source_kind == curriculum_ai.SOURCE_KIND,
+                LocalAITask.source_id == rid,
+                LocalAITask.task_type == projected.task_type,
+                LocalAITask.status.in_(LIVE_STATUSES),
+            )
+        ).first()
+        if active is not None:
+            raise LocalAiTaskActive(details={"task_id": active.id})
+        _require_ai_ready(session, projected.task_type)
+        now = _now()
+        input_id = new_opaque_id()
+        session.add(
+            LocalAIInput(
+                id=input_id,
+                profile_id=profile_id,
+                source_kind=curriculum_ai.SOURCE_KIND,
+                source_id=rid,
+                observation_id=None,
+                source_revision=normalized["version"],
+                daily_plan_id=None,
+                content_id=None,
+                content_version=None,
+                weekly_plan_id=None,
+                weekly_draft_id=None,
+                listening_record_id=None,
+                listening_domain=None,
+                listening_group_id=None,
+                create_operation_id=None,
+                task_type=projected.task_type,
+                target_grade=projected.target_grade,
+                input_schema_version=curriculum_ai_contracts.INPUT_SCHEMA_VERSION,
+                payload_json=projected.payload,
+                dependencies_json=projected.dependencies,
+                dependency_hash=projected.dependency_hash,
+                target_hashes_json=projected.target_hashes,
+                created_at=now,
+            )
+        )
+        task = LocalAITask(
+            id=new_opaque_id(),
+            profile_id=profile_id,
+            source_kind=curriculum_ai.SOURCE_KIND,
+            source_id=rid,
+            observation_id=None,
+            daily_plan_id=None,
+            weekly_plan_id=None,
+            listening_record_id=None,
+            listening_domain=None,
+            listening_group_id=None,
+            task_type=projected.task_type,
+            input_id=input_id,
+            status="pending",
+            reason=None,
+            current_execution_id=None,
+            generation=0,
+            runtime_meta_json=_meta(CERTAINTY_NOT_SENT),
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(task)
+        session.flush()
+        result = curriculum_ai.task_payload(session, task)
+        _store_receipt(
+            session,
+            profile_id=profile_id,
+            request_id=request_id_text,
+            operation_kind=OP_CREATE,
+            fingerprint=fingerprint,
+            result=result,
+        )
+        session.commit()
+        return result, True
+    except BaseException:
+        rollback(session)
+        raise
+
+
+def peek_directional_revision_create(
+    session: Session,
+    *,
+    request_id: object,
+    scope: object,
+    field_text: object,
+    selection: object,
+    instruction: object,
+) -> dict[str, Any] | None:
+    from app.local import directional_revision
+
+    normalized = directional_revision.normalize_request(
+        scope=scope,
+        field_text=field_text,
+        selection=selection,
+        instruction=instruction,
+    )
+    return peek_operation(
+        session,
+        request_id=request_id,
+        operation_kind=OP_CREATE,
+        payload=normalized,
+    )
+
+
+def create_directional_revision_task(
+    session: Session,
+    *,
+    runtime: Any,
+    request_id: object,
+    scope: object,
+    field_text: object,
+    selection: object,
+    instruction: object,
+) -> tuple[dict[str, Any], bool]:
+    """Submit one directional-revision task through the shared lifecycle."""
+    from app.local import directional_revision
+    from app.local import directional_revision_contracts
+
+    normalized = directional_revision.normalize_request(
+        scope=scope,
+        field_text=field_text,
+        selection=selection,
+        instruction=instruction,
+    )
+    rid = _normalize_request_id(request_id)
+    fingerprint = _fingerprint(OP_CREATE, normalized)
+    with read_scope(session):
+        profile_id = _profile_id(session)
+        receipt = _find_receipt(session, profile_id, rid)
+    if receipt is not None:
+        return _replay(receipt, OP_CREATE, fingerprint), False
+
+    if runtime is not None:
+        with read_scope(session):
+            projected = directional_revision.project_create(
+                session, profile_id=profile_id, request=normalized
+            )
+        _preflight_ready(runtime, session, directional_revision.TASK_TYPE)
+        directional_revision.preflight_size(session, projected)
+
+    begin_immediate(session)
+    try:
+        profile_id = _profile_id(session)
+        receipt = _find_receipt(session, profile_id, rid)
+        if receipt is not None:
+            result = _replay(receipt, OP_CREATE, fingerprint)
+            rollback(session)
+            return result, False
+        projected = directional_revision.project_create(
+            session, profile_id=profile_id, request=normalized
+        )
+        source_id = projected.weekly_plan_id or projected.listening_record_id
+        if source_id is None:
+            raise LocalStorageError("定向修改来源缺失")
+        active = session.scalars(
+            select(LocalAITask).where(
+                LocalAITask.profile_id == profile_id,
+                LocalAITask.source_kind == directional_revision.SOURCE_KIND,
+                LocalAITask.source_id == source_id,
+                LocalAITask.task_type == directional_revision.TASK_TYPE,
+                LocalAITask.status.in_(LIVE_STATUSES),
+            )
+        ).first()
+        if active is not None:
+            raise LocalAiTaskActive(details={"task_id": active.id})
+        _require_ai_ready(session, directional_revision.TASK_TYPE)
+        now = _now()
+        operation_id = new_opaque_id()
+        task_id = new_opaque_id()
+        input_id = new_opaque_id()
+        result = {
+            "id": task_id,
+            "status": "pending",
+            "reason": None,
+            "candidate": None,
+        }
+        session.add(
+            LocalAIOperation(
+                id=operation_id,
+                profile_id=profile_id,
+                request_id=rid,
+                operation_kind=OP_CREATE,
+                request_fingerprint=fingerprint,
+                fingerprint_kind="sha256",
+                fingerprint_key_id=None,
+                result_json=result,
+                created_at=now,
+            )
+        )
+        session.flush()
+        session.add(
+            LocalAIInput(
+                id=input_id,
+                profile_id=profile_id,
+                source_kind=directional_revision.SOURCE_KIND,
+                source_id=source_id,
+                observation_id=None,
+                source_revision=projected.source_revision,
+                daily_plan_id=None,
+                content_id=None,
+                content_version=None,
+                weekly_plan_id=projected.weekly_plan_id,
+                weekly_draft_id=projected.weekly_draft_id,
+                listening_record_id=projected.listening_record_id,
+                listening_domain=projected.listening_domain,
+                listening_group_id=projected.listening_group_id,
+                create_operation_id=operation_id,
+                task_type=directional_revision.TASK_TYPE,
+                target_grade=None,
+                input_schema_version=(
+                    directional_revision_contracts.INPUT_SCHEMA_VERSION
+                ),
+                payload_json=projected.payload,
+                dependencies_json=projected.dependencies,
+                dependency_hash=projected.dependency_hash,
+                target_hashes_json=projected.target_hashes,
+                created_at=now,
+            )
+        )
+        task = LocalAITask(
+            id=task_id,
+            profile_id=profile_id,
+            source_kind=directional_revision.SOURCE_KIND,
+            source_id=source_id,
+            observation_id=None,
+            daily_plan_id=None,
+            weekly_plan_id=projected.weekly_plan_id,
+            listening_record_id=projected.listening_record_id,
+            listening_domain=projected.listening_domain,
+            listening_group_id=projected.listening_group_id,
+            task_type=directional_revision.TASK_TYPE,
+            input_id=input_id,
+            status="pending",
+            reason=None,
+            current_execution_id=None,
+            generation=0,
+            runtime_meta_json=_meta(CERTAINTY_NOT_SENT),
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(task)
+        session.flush()
         session.commit()
         return result, True
     except BaseException:
@@ -728,17 +1481,26 @@ def list_tasks(
     plan_id: str | None = None,
     observation_id: str | None = None,
     weekly_plan_id: str | None = None,
+    listening_record_id: str | None = None,
+    listening_domain: str | None = None,
     status: str | None = None,
     limit: object = DEFAULT_LIST_LIMIT,
     cursor: str | None = None,
     source_kind: str = "daily_plan",
+    source_id: str | None = None,
     create_operation_id: str | None = None,
 ) -> dict[str, Any]:
     if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= MAX_LIST_LIMIT:
         raise LocalValidationError("limit 必须在 1–100 之间")
     if status is not None and status not in (LIVE_STATUSES + TERMINAL_STATUSES + ("paused",)):
         raise LocalValidationError("status 不在允许范围")
-    if source_kind not in ("daily_plan", "game_observation", "weekly_plan"):
+    if source_kind not in (
+        "daily_plan",
+        "game_observation",
+        "weekly_plan",
+        "one_to_one_listening",
+        "curriculum_deliberation",
+    ):
         raise LocalValidationError("source_kind 不在允许范围")
     if observation_id is not None and source_kind != "game_observation":
         raise LocalValidationError("observation_id 只适用于观察任务")
@@ -756,6 +1518,16 @@ def list_tasks(
         if observation_id is not None:
             statement = statement.where(
                 LocalAITask.observation_id == observation_id
+            )
+        if source_id is not None:
+            statement = statement.where(LocalAITask.source_id == source_id)
+        if listening_record_id is not None:
+            statement = statement.where(
+                LocalAITask.listening_record_id == listening_record_id
+            )
+        if listening_domain is not None:
+            statement = statement.where(
+                LocalAITask.listening_domain == listening_domain
             )
         if create_operation_id is not None:
             statement = statement.join(
@@ -785,6 +1557,7 @@ def get_task(
     *,
     source_kind: str = "daily_plan",
     weekly_plan_id: str | None = None,
+    source_id: str | None = None,
 ) -> dict[str, Any]:
     with read_scope(session):
         _profile_id(session)
@@ -795,6 +1568,7 @@ def get_task(
                 task_id,
                 source_kind=source_kind,
                 weekly_plan_id=weekly_plan_id,
+                source_id=source_id,
             ),
         )
 
@@ -859,6 +1633,7 @@ def cancel_task(
     request_id: object,
     source_kind: str = "daily_plan",
     weekly_plan_id: str | None = None,
+    source_id: str | None = None,
 ) -> tuple[dict[str, Any], str | None, str]:
     """Cancel; return ``(TaskOut, abort_execution_id, abort_kind)``."""
     rid = _normalize_request_id(request_id)
@@ -878,6 +1653,7 @@ def cancel_task(
             task_id,
             source_kind=source_kind,
             weekly_plan_id=weekly_plan_id,
+            source_id=source_id,
         )
         _check_expected_execution(task, expected_execution_id)
         now = _now()
@@ -975,6 +1751,43 @@ def cancel_task(
 
 
 def _revalidate_source(session: Session, task: LocalAITask) -> bool:
+    if task.source_kind == "directional_revision":
+        from app.local import directional_revision
+
+        try:
+            return directional_revision.revalidate_source(session, task)
+        except Exception:  # noqa: BLE001 - a corrupt source is not claimable
+            return False
+    if task.source_kind == "curriculum_deliberation":
+        from app.local import curriculum_ai
+
+        try:
+            return curriculum_ai.revalidate_source(session, task)
+        except Exception:  # noqa: BLE001 - a corrupt source is not claimable
+            return False
+    if task.source_kind == "class_game_config":
+        if task.task_type != config_ai_contracts.TASK_TYPE:
+            return False
+        inp = session.get(LocalAIInput, task.input_id)
+        if inp is None or inp.source_kind != "class_game_config":
+            return False
+        try:
+            context = require_context(session, date.today())
+        except Exception:  # noqa: BLE001 - missing/invalid profile is not a stale source
+            return False
+        return (
+            context.school_class is not None
+            and context.settings is not None
+            and inp.source_id == context.school_class.id
+            and inp.source_revision == context.settings.config_version
+        )
+    if task.source_kind == "one_to_one_listening":
+        from app.local import listening_ai_inputs
+
+        try:
+            return listening_ai_inputs.revalidate_source(session, task)
+        except Exception:  # noqa: BLE001
+            return False
     if task.source_kind == "weekly_plan":
         if task.weekly_plan_id is None:
             return False
@@ -1033,6 +1846,14 @@ def _revalidate_source(session: Session, task: LocalAITask) -> bool:
         plan, content = _load_plan_and_content(session, task.daily_plan_id)
     except (LocalStorageError, LocalAiNotFound):
         return False
+    if task.task_type == weekly_activity_domain_contracts.TASK_TYPE:
+        # The judgement is bound to one exact title/context of the daily
+        # content; the generic daily dependency view has no such task type.
+        from app.local import weekly_activity_domain_service as domain_services
+
+        return domain_services.source_still_matches(
+            content, inp
+        )
     return ai_inputs.dependency_matches(
         session, plan=plan, content=content, input_row=inp
     )
@@ -1148,6 +1969,7 @@ def _preflight_for_task(
     *,
     source_kind: str = "daily_plan",
     weekly_plan_id: str | None = None,
+    source_id: str | None = None,
 ) -> None:
     """Runtime preflight for resume/retry: prompt sync, credential and size.
 
@@ -1161,8 +1983,13 @@ def _preflight_for_task(
             task_id,
             source_kind=source_kind,
             weekly_plan_id=weekly_plan_id,
+            source_id=source_id,
         )
         if task.source_kind == "game_observation":
+            task_type = task.task_type
+            plan_id = None
+            grade = None
+        elif task.source_kind == "one_to_one_listening":
             task_type = task.task_type
             plan_id = None
             grade = None
@@ -1183,7 +2010,27 @@ def _preflight_for_task(
             grade = inp.target_grade if inp is not None else "middle"
     _preflight_ready(runtime, session, task_type)
     if plan_id is not None:
-        _preflight_size(runtime, session, task_type, grade, plan_id, None)
+        if inp is None:
+            _preflight_size(runtime, session, task_type, grade, plan_id, None)
+        else:
+            payload = dict(inp.payload_json or {})
+            dependencies = dict(inp.dependencies_json or {})
+            _preflight_size(
+                runtime,
+                session,
+                task_type,
+                grade,
+                plan_id,
+                None,
+                base_candidate_id=dependencies.get("base_candidate_id"),
+                revision_instruction=dependencies.get(
+                    "teacher_revision_instruction",
+                    payload.get("revision_instruction"),
+                ),
+                implementation_materials=payload.get("implementation_materials"),
+                target_section=dependencies.get("target_section"),
+                source_candidate_id=dependencies.get("source_split_candidate_id"),
+            )
     elif source_kind == "weekly_plan":
         _preflight_weekly_size(
             runtime,
@@ -1203,6 +2050,7 @@ def resume_task(
     runtime: Any | None = None,
     source_kind: str = "daily_plan",
     weekly_plan_id: str | None = None,
+    source_id: str | None = None,
 ) -> dict[str, Any]:
     rid = _normalize_request_id(request_id)
     fingerprint = _fingerprint(
@@ -1222,6 +2070,7 @@ def resume_task(
             task_id,
             source_kind=source_kind,
             weekly_plan_id=weekly_plan_id,
+            source_id=source_id,
         )
     begin_immediate(session)
     try:
@@ -1236,6 +2085,7 @@ def resume_task(
             task_id,
             source_kind=source_kind,
             weekly_plan_id=weekly_plan_id,
+            source_id=source_id,
         )
         _check_expected_execution(task, expected_execution_id)
         if task.status != "paused":
@@ -1269,6 +2119,7 @@ def retry_task(
     runtime: Any | None = None,
     source_kind: str = "daily_plan",
     weekly_plan_id: str | None = None,
+    source_id: str | None = None,
 ) -> dict[str, Any]:
     rid = _normalize_request_id(request_id)
     fingerprint = _fingerprint(
@@ -1291,6 +2142,7 @@ def retry_task(
             task_id,
             source_kind=source_kind,
             weekly_plan_id=weekly_plan_id,
+            source_id=source_id,
         )
     begin_immediate(session)
     try:
@@ -1305,6 +2157,7 @@ def retry_task(
             task_id,
             source_kind=source_kind,
             weekly_plan_id=weekly_plan_id,
+            source_id=source_id,
         )
         _check_expected_execution(task, expected_execution_id)
         if task.status not in ("failed", "paused", "outcome_unknown"):
@@ -1359,6 +2212,9 @@ class Claim:
     source_kind: str = "daily_plan"
     observation_id: str | None = None
     weekly_plan_id: str | None = None
+    listening_record_id: str | None = None
+    listening_domain: str | None = None
+    listening_group_id: str | None = None
     image_urls: tuple[str, ...] = ()
     attempt_budget_ms: int = ai_transport.ATTEMPT_BUDGET_MS
     vision_authorized: bool = False
@@ -1387,6 +2243,9 @@ class _Pick:
     source_kind: str = "daily_plan"
     observation_id: str | None = None
     weekly_plan_id: str | None = None
+    listening_record_id: str | None = None
+    listening_domain: str | None = None
+    listening_group_id: str | None = None
 
 
 def _render_system_text(
@@ -1407,52 +2266,190 @@ def _render_system_text(
     """
     common = [
         "只返回一个 JSON 对象，不要 Markdown 代码围栏、前后解释或额外文字。",
+        "最终答案必须作为助手正文 content 返回；不得把最终 JSON 或答案写进 reasoning_content/思考过程，不得添加“Final answer”“最终答案”等前缀或后缀。只收到推理内容不算完成。",
         "严格遵循 output_contract 的字段与类型，不要输出未列出的字段或 ID。",
         "多项内容、活动步骤、目标、准备、要点、问题或游戏建议：每项使用真实换行，并以“1. ”、“2. ”、“3. ”阿拉伯数字依次编号；数量按实际内容，不强行凑三条；名称、主题等短单值不编号。JSON 字符串中的换行必须使用转义换行，解码后是真实换行，不能向教师显示字面 \\n。",
     ]
+    if task_type in ("daily_lesson_split", "daily_process_adapt"):
+        common = [rule for rule in common if not rule.startswith("多项内容、活动步骤")]
+    if task_type in WEEKLY_COLUMN_ITEM_COUNTS:
+        # The generic "数量按实际，不强行凑三条" rule is the opposite of the
+        # teacher's current fixed-count requirement, so it must not reach the
+        # model for these four columns.  The numbering/newline escape part of
+        # that rule still applies and is restated below.
+        common = [rule for rule in common if not rule.startswith("多项内容、活动步骤")]
+        common.append(
+            "本栏目的内容有多条时，每条使用真实换行；JSON 字符串中的换行必须使用转义换行，"
+            "解码后是真实换行，不能向教师显示字面 \\n。"
+        )
+    if task_type == "daily_process_adapt":
+        # The patch protocol replaces the generic full-document numbering rule;
+        # otherwise the model is told both "return one patch" and "renumber all
+        # steps", and it falls back to copying/rewriting the whole process.
+        common.append(
+            "本任务只返回一个局部补丁 JSON，不返回完整过程；patch 的 text 只写一个实际步骤的正文，不带标题、编号或 Markdown。text 内可用真实换行写“师：/幼：”话语。payload.adapt_steps 给出本机计算的稳定 index、level、title 和 has_children；只可选其中存在的 index，父标题后有子项时请选具体子项。"
+        )
     per_task: dict[str, list[str]] = {
         "daily_lesson_split": [
-            "只从教师提供的原始教案中摘取内容，不得补写或编造教案里没有的环节。",
-            "原始教案未写到的字段返回空字符串，不要猜测。",
-            "原文已有可识别条目时，只整理这些已有条目的编号和换行；保留原文语句、顺序和教学含义，不为列表扩写、补写或改写原文事实。",
+            "只从教师提供的原始教案中摘取内容，不得补写或编造教案里没有的环节；原始教案本身保持原样。",
+            "拆分是原文摘录：原文有明确栏目标题时，完整摘取对应栏目，不省略首尾步骤、材料、数量或教师话语。保留原有编号和层级，不给未编号段落新增编号；个人旧指导中统一改成阿拉伯编号、给每项加编号的要求不适用于拆分。",
+            "若输入含 revision_instruction，只能用于整理或清理原教案已有文字，不得据此补写原教案没有的环节或事实。",
+            "base_candidate 是上一候选的只读文字参照，不是原始教案事实；不得把候选内容冒充原教案、跨计划/任务引用或据此补写未提供的内容。",
+            "theme 优先使用原文明确的活动主题或活动名称；原文没有单列时，可从活动目标、准备或过程的首个明确活动名称推断一个短名称，不编号，不另造与原教案无关的活动；活动短名不超过 256 UTF-8 字节。",
+            "key_points 和 difficult_points 优先摘原文明确语句；原文未单列时，从活动目标或过程中选取与要求最贴近的原文语句，不得改写成新结论；确实找不到可引用语句时返回空字符串，不要写“无”，交教师核对。",
+            "优先保留原文已有的标题层级和编号形式（一、二、三 或 1. 2. 3.，以及（一）/（1）子级），不要为了统一格式改写编号。若原文编号与输出格式不一致，只允许在行首把中文/阿拉伯一级编号或括号级别做等价转换并保持原序；正文中的数字、单位、事实和顺序不得变化。",
+            "原文已有可识别条目时，只整理已有条目的编号和换行；原文子步骤保留“（1）”“（2）”等编号并另起一行。",
+            "只清理常见的明显错字、错标点和误入的英文字母。",
+            "语义不确定、需要改写才能通顺或无法确认是否为笔误的内容，保留原文，交教师核对；不擅自选择改写哪一段。",
+            "保留原文语句、顺序和教学含义，不为列表扩写、补写或改写原文事实。",
         ],
         "daily_process_adapt": [
-            "输入为一份已保存的活动过程；请按目标年级调整其年龄适宜性，可以改写表达、步骤和难度。",
-            "输出完整的调整后过程；最终过程按实际步骤分行并用阿拉伯数字编号，数量按实际，不强凑三条。",
-            "每个环节都要写出教师可直接说的具体话语：关键处包含引导语、提问和教师的预设回应或支持语，简短自然、衔接操作、适合目标年龄。",
-            "补充教师话语时保持目标年级适宜的活动难度，不因话语增加认知或表达要求；回应可写成条件式建议，不虚构已经发生的课堂事实或幼儿实际回答，不要求扩成全程逐字稿。",
-            "即使无需年龄适宜性调整，也保留原教学内容、整理编号和换行，并为每个环节补齐教师可直接说的具体话语。",
-            "保留活动主题和主要教学意图，不要编造已经发生的课堂事实。",
+            "本任务的 provider 输出不是完整过程，而是且仅是一个局部补丁 JSON：replace 用 step_index 指向已保存过程的一个环节并给出替换后的该环节正文；insert 用 after_step_index（0 表示最前）并给出新增环节正文；no_change 不修改。只允许一个修改，不得输出完整过程、多个补丁、额外键或 Markdown。其余环节由本机按教师已保存过程原样回填。",
+            "输入包含已保存的拆分基准过程与教师已保存过程；两者都是真实基准，不得改写基准本身。",
+            "只允许修改一个已有环节，或新增一个环节；修改与新增只能选其一。",
+            "修改前必须核对整个已保存过程的前后依赖：如果本环节要取消、替换或否定其他未变步骤仍要求幼儿完成的核心动作，不得只改此处；应改为局部的支持语、步骤或表达调整，若无法联动则返回 no_change，不得输出前后矛盾的过程。",
+            "除这一个环节外，其余环节必须逐字保留教师已保存过程的原字、原序和换行；仅编号顺延不算修改。",
+            "新增或修改的环节可调整年龄适宜性，并写出教师可直接说的话：在关键处包含引导语、提问和教师的预设回应或支持语，简短自然、衔接操作；不得虚构课堂事实或幼儿实际回答；其他环节不要补写教师话语。",
+            "patch 的 text 只写该环节的正文，不带“一、”“（1）”“1.”等标题或编号，也不要回抄其他步骤；用真实换行保留“师：/幼：”等话语。编号、父标题、子项层级、空行和其余原文由本机按已保存过程保留；正文数字、单位、事实和顺序不得变化。",
+            "个人指导只决定当前这一个环节的教学调整内容；结构、编号和保真以本局部补丁协议为准。旧个人指导中要求回抄完整过程、补齐所有环节或重新编号的文字，不适用于本任务输出。",
+            "如果无法安全识别环节结构或无法确定只改哪一处，返回 no_change，交教师核对；不要擅自选择多个环节。",
         ],
         "daily_other_activities": [
             "可以根据日期、周次、班级年级、可用游戏配置和当前日计划，提出新的游戏与活动建议。",
+            "若输入 revision_instruction 明确要求本次只生成某一个栏目，只返回该栏目并省略其他三个栏目；不得把同一全量输出冒充多个栏目的独立生成。",
+            "只填写 output_contract 已有的 morning_games、morning_talk、post_group_games、afternoon_outdoor 板块及其字段；不合并、改名或新增板块，不输出未列出的字段。",
+            "若输入含 revision_instruction，只能在现有候选板块/游戏组结构内调整，不得绕过结构、编造日计划事实或新增未提供的板块。",
+            "base_candidate 是上一候选的只读文字参照，不是日计划事实；不得复制出未提供的板块、冒用其它计划/任务内容或把候选说成已保存记录。",
             "晨间游戏的一项集体与一项自选/自主均为户外活动，不含区域游戏、室内或专用室活动；优先使用 game_config 中 kind=outdoor 的场地及限制，没有户外配置时只给一般户外建议并明确未结合配置，不冒充已配置场地。",
-            "其他板块仍可使用各自适用的区域、专用室或户外配置。",
-            "集体活动为空时，按现有信息给出一般性建议，并说明未结合班级游戏配置。",
+            "晨间只需要一份重点指导：从集体游戏或自选/自主游戏中任选一个，focus_guidance 只填写该游戏的完整名称，必须等于本组 games[0].name，不写1、2、3条指导正文。仅重点指导所选游戏所在组填写活动目标 shared_objectives 和指导要点 guidance_points，内容对应这个游戏；另一组省略 focus_guidance、shared_objectives 和 guidance_points，不生成第二套活动目标、指导要点。两组 games 及游戏名称都保留。个人旧指导中两组都写重点指导、活动目标或指导要点，以及在重点指导写正文的要求不适用。",
+            "如果 game_config.locations 已提供 kind=outdoor 的场地，晨间游戏与下午户外必须结合实际提供的户外场地名称及限制，不得声称未收到户外配置，不得用“户外平整场地（一般建议）”等泛称代替已有配置。",
+            "post_group_games 只生成一组 context_kind=area 的室内区域活动，不生成专用室或额外户外组。area 选两个不同的 kind=area 已配置区域名称，用顿号连接；focus_guidance 只写其中一个区域名称，不写具体游戏名或条目正文。games 保留实际游戏建议供来源使用，不能把区域名称冒充游戏名称。",
+            "afternoon_outdoor 是唯一的下午户外栏：area 选两个不同的 kind=outdoor 已配置场地名称，用顿号连接；observation_focus 只写其中一个场地名称，不写游戏名或观察条目。具体教学文字仍分别写入 objectives、guidance、support_strategy；不得使用专用室。",
+            "室内或户外可用区域不足两个时，只使用实际提供的区域，不重复、不编造凑数；完全未提供该类区域时可以给一般建议，但不能冒充已有配置。区域和重点名称都是短单值，不加1、2、3编号；活动目标、指导要点和支持策略仍保留具体内容。上述名称字段规则优先于个人旧指导。",
+            "post_group_games 必须承接 daily_plan_snapshot.group_activity 中真实提供的主题、目标、准备和过程：活动目标、指导要点与支持策略要能看出与该集体活动的衔接，重点指导字段本身仍只写选中区域名称。",
+            "不得在 post_group_games 的任何字段写“集体活动未提供”“以下是一般性建议”“信息不足”等说明；即使集体活动正文为空，也直接写教师可执行的游戏目标、指导和支持策略，不解释缺失、不冒充已结合不存在的内容，不编造未提供的活动事实。",
             "不伪造日计划引用或真实活动事实；不输出“一日活动反思”。",
             "节日信息仅供参考，不强制安排节日活动。",
         ],
+        "curriculum_split": [
+            "只返回 blocks 和 questions 两个字段；blocks 的每一项必须逐字引用输入 source_blocks 中的文字，source_id 必须来自输入，section 只能是 goals/preparation/process/other，kind 只能是 heading/body。",
+            "不得合并、改写或补写原稿；无法确定归属时保留原文并写入 questions，不得猜测。最终 JSON 只放在正文，不放在思考中。",
+        ],
+        "curriculum_review": [
+            "只返回 goals、preparation、process、reason、questions；goals/preparation 的 decision 只能是 unchanged/adjusted，edits 的 target_id 必须来自输入给出的段落或插入锚点。",
+            "活动过程只提出有依据的修改；没有必要时返回空 edits。不得把审议建议写成已经实施的课堂事实，不得输出 input_json 之外的结构。",
+        ],
+        "curriculum_edit": [
+            "只返回 status、edit、question、reason_suggestion；status 只能是 proposed/clarify/no_change，edit 的 target_id 必须等于输入的 target_id。",
+            "只修改 selection 指定的文字，周围段落只用于衔接；删除时 replacement 返回空字符串，不改写原文事实，不输出额外字段。",
+        ],
+        "daily_reflection_generate": [
+            "plan_snapshot 是教师已保存的日计划，只表示原定安排；implementation_materials 是教师提供的活动实施材料，只表示教师明确说已经发生的情况。",
+            "若输入含 revision_instruction，只用于调整已提供实施材料支持的反思表达与侧重；不得借此补写材料没有提到的课堂事实、幼儿反应、对话或结果。",
+            "若输入同时含 current_reflection，它是教师当前已保存的反思原稿，只用于本次定向修改；不得把原稿当作新增实施事实，也不得在普通生成路径复制它。",
+            "计划中的活动步骤不能改写成已经实施的事实；材料没有提到的幼儿反应、对话、结果、困难或时间不得补写。",
+            "只输出一段可直接编辑的反思正文，以自然段落书写，围绕今日亮点、存在问题、调整策略，篇幅约100～200字；不输出标题、列表编号、审核说明或候选元数据。",
+            "篇幅按输入材料多少决定：材料完整（有多条实施情况）时约 100～200 字；教师只写一句话（例如只写了想尝试的做法或一句活动情况）时，直接据此写简短、能落地的下一步，约 50～150 字，以将来语气写“下次可以……”“接下来尝试……”，紧扣教师这一句，不虚构幼儿的发言表现。",
+            "不得输出“材料不足”“还需要教师补充观察”“信息不足”“无法判断”等说明，也不得要求教师补充材料或另写长篇评语；只写材料能够支持的内容并给出可执行的下一步，不要用计划内容替代实施事实，也不要声称已经发生的课堂。",
+            "保留材料中的教师原意、活动名称、人数、材料名称和关键细节；不引入未提供的姓名、班级或家庭信息。",
+        ],
+        "class_game_config_extract": [
+            "只从教师粘贴的班级游戏配置文字中提取区域、专用室、户外场地及限制/指导，不得补写或猜测。",
+            "locations 只列出原文中有名称的地点；kind 只能是 area、special_room、outdoor；name 保留原文；guidance 可空。",
+            "game_scope 与 guidance 分别对应游戏范围和通用限制/指导；原文未提到的返回 null，不得用空字符串冒充已填写。",
+            "无法判断地点类型或名称时不要输出该地点，交给教师手工补充；不按星期排班，不虚构材料库存或活动事实。",
+            "不输出 Markdown、解释或额外字段；只返回一个符合 output_contract 的 JSON 对象。",
+        ],
+        "weekly_materials_generate": [
+            "当 selection.focus_area 为 null 时，所有 items 都必须是 origin=suggested 且 evidence_refs=[]；只能依据 grade、weekly_context、theme、suggestion_context 和已保存的可靠已选上下文设计材料，不得输出 source_handle 或声称来自原文。",
+            "材料只列本周实际必需：从输入中本周已选用的日活动、重点游戏和主题出发，列出这些活动真正要用的具体材料；同一类材料合并成一条（例如“彩纸、胶棒等美工材料”合为一条），不要为每项活动重复罗列相同用品。",
+            "不得出现没有根据的通用储备或常备用品（如通用防晒、通用急救包、成箱备用纸杯等）；输入没有支持其必要性的物品不要写。宁可少列也不凑数，不发明教师没给的固定条数。",
+            "只建议本周必需材料，优先一页能放下；确实很多时列出全部真正必需的条目，不删减、不合并到失去具体性。",
+        ],
+        "weekly_key_week_focus": [
+            "只围绕输入中的 theme、daily_sources 与班级年级写本周重点，不编造未提供的活动、幼儿表现或材料。",
+            _weekly_column_rule("weekly_key_week_focus"),
+            "旧个人指导中与上述固定条数冲突的写法（如按实际数量、可多可少、不编号）不适用于本栏目，以本固定条数为准。",
+        ],
+        "weekly_environment_setup": [
+            "只依据输入中的 theme、selected、config 和班级年级写环境创设建议，涉及区域、专用室或户外场地时使用配置里真实出现的地点，不虚构场地或材料库存。",
+            _weekly_column_rule("weekly_environment_setup"),
+            "旧个人指导中与上述固定条数冲突的写法不适用于本栏目，以本固定条数为准。",
+        ],
+        "weekly_habit_culture": [
+            "只依据输入中的 theme、日期和 daily_sources 写生活习惯培养建议，不把计划内容说成已经发生的课堂事实。",
+            _weekly_column_rule("weekly_habit_culture"),
+            "每条必须是可仿写的做法，以“分类：做法”的短句写清教师和幼儿怎么做，例如“卫生：户外活动后按步骤洗手”“进餐：按需盛饭，吃完再添”。分类可使用卫生、进餐、午睡、整理等常见生活习惯；分类和做法都从本周主题与日来源取依据，不套用与本周活动无关的固定例子。",
+            "旧个人指导中与上述固定条数冲突的写法不适用于本栏目，以本固定条数为准。",
+        ],
+        "weekly_home_cooperation": [
+            "只依据输入中的 theme 和 daily_sources 写家园共育建议，面向家长、可直接使用，不引入未提供的家庭信息或名单。",
+            _weekly_column_rule("weekly_home_cooperation"),
+            "旧个人指导中与上述固定条数冲突的写法（如多条列出、逐条编号）不适用于本栏目，以本固定条数为准。",
+        ],
         "game_observation_generate": [
             "根据记录类型、基本资料、已有四栏正文、全部有序照片及简短说明，一次生成四个栏目；四个栏目都必须返回，暂无可写内容时使用空字符串，评价分析必须是五个领域齐全的对象。",
-            "允许补写对话和基于情境的动作衔接，但不得编造未提供的精确分钟、持续时长或完整新事件。只有在教师明确给出姓名与行为／原话对应时，才把该行为或原话写到具体姓名；仅提供 subjects 姓名不构成对应。没有明确对应时，只写材料能确定的共同情境，或写不归属具体姓名的对话／动作，不自行给幼儿分配角色、台词或动作。确有必要时可在正文简短说明人物对应缺口，但不得因此删除或禁止 C11 允许的对话与动作衔接。四栏正文若有多条或多段，JSON 解码后必须是真实换行；JSON 字符串中只转义一层（\n），不得输出字面反斜杠+n、双重转义或让教师看到 \n 字面文本。",
-            "教师已给的原话、时间、人物对应优先；AI补写的对话和动作只作为候选，不是已核实事实，不得写成“记录显示”“只能确定”等已证实表述，也不得声称从静态照片听到了原话。",
-            "审核提示、候选／AI补写／待核实等标记只由应用候选区独立 metadata 提供；四栏正文不得包裹、添加或复述这些审核说明。",
+            "观察记录以照片和教师已填资料能够支持的动作、材料、场景、顺序和幼儿表现为事实基础；可以在有依据处补写贴合可见情境的匿名/共同情境幼儿话语和动作衔接，观察记录栏允许这类少量AI拟写，供教师核对采用；教师明确给出的原话、人物对应、时间和顺序优先保留，不得改写、替换或调换。不声称从静态照片听到原话、不声称从录音听到了真实原话、不编造未提供的完整新事件、精确分钟/时长、心理活动或因果关系。",
+            "只有教师明确给出姓名与行为／原话的对应时，才把该行为或原话写到具体姓名；仅提供 subjects 姓名不构成对应。没有明确对应时，写共同情境或匿名幼儿话语／动作衔接，不把对话或动作归到具体姓名，也不自行把新的角色、台词或动作归到具体姓名。",
+            "评价分析要写有证据的教学判断：以可观察事实和教师已确认信息为评价依据，说明可观察表现、对应学习经验和后续支持依据；AI补写的匿名幼儿话语或动作衔接只作情境参考，不作为已核实的评价依据，也不作为星级依据，不写空泛套话。",
+            "不得把“照片未呈现”“仅凭静态照片无法确认”“信息不足”“无法判断”等模型局限、证据缺口或免责说明写进四栏正文；证据不足时只写能确定的内容，不解释为什么不能确定。",
+            "审核提示、候选／补写／待核实等标记只由应用候选区独立 metadata 提供；四栏正文不得包裹、添加或复述这些审核说明。四栏正文若有多条或多段，JSON 解码后必须是真实换行；JSON 字符串中只转义一层（\\n），不得输出字面反斜杠+n、双重转义或让教师看到 \\n 字面文本。",
             "只使用输入中的资料、照片和说明；不引入学校、班级、观察者、学期或任何内部身份字段。",
         ],
         "game_observation_rewrite": [
             "只重写 target 指定的栏目并只返回该栏目；评价分析目标必须返回 health/language/social/science/arts 五领域完整对象，其他目标只返回 text。",
-            "输入中的其他栏目只作为上下文，不得顺带改写或返回；允许补写对话和基于情境的动作衔接，但不得编造未提供的精确分钟、持续时长或完整新事件。目标正文若有多条或多段，JSON 解码后必须是真实换行；JSON 字符串中只转义一层（\n），不得输出字面反斜杠+n、双重转义或让教师看到 \n 字面文本。",
-            "只有在教师明确给出姓名与行为／原话对应时，才把该行为或原话写到具体姓名；仅提供 subjects 姓名不构成对应。没有明确对应时，只写材料能确定的共同情境，或写不归属具体姓名的对话／动作，不自行给幼儿分配角色、台词或动作；确有必要时可简短说明人物对应缺口。教师已给的原话、时间、人物对应优先。",
-            "AI补写的对话和动作只作为候选，不是已核实事实，不得写成“记录显示”“只能确定”等已证实表述，也不得声称从静态照片听到了原话。审核提示、候选／AI补写／待核实等标记只由应用候选区独立 metadata 提供，不得写进目标正文。",
+            "输入中的其他栏目只作为上下文，不得顺带改写或返回。观察记录以照片和教师已填资料能够支持的动作、材料、场景、顺序和幼儿表现为事实基础；可在有依据处补写匿名/共同情境幼儿话语和动作衔接，观察记录栏允许这类少量AI拟写，供教师核对采用；教师明确给出的原话、人物对应、时间和顺序优先保留，不得改写、替换或调换。不声称从静态照片听到原话、不声称从录音听到了真实原话、不编造完整新事件、精确分钟/时长、心理活动或因果关系。",
+            "只有教师明确给出姓名与行为／原话的对应时，才把该行为或原话写到具体姓名；仅提供 subjects 姓名不构成对应。没有明确对应时，写共同情境或匿名幼儿话语／动作衔接，不把对话或动作归到具体姓名，也不自行把新的角色、台词或动作归到具体姓名。",
+            "评价分析要写有证据的教学判断：以可观察事实和教师已确认信息为评价依据，说明可观察表现、对应学习经验和后续支持依据；AI补写的匿名幼儿话语或动作衔接只作情境参考，不作为已核实的评价依据，也不作为星级依据，不写空泛套话。",
+            "不得把“照片未呈现”“仅凭静态照片无法确认”“信息不足”“无法判断”等模型局限、证据缺口或免责说明写进目标正文；证据不足时只写能确定的内容，不解释为什么不能确定。审核提示、候选／补写／待核实等标记只由应用候选区独立 metadata 提供，不得写进目标正文。目标正文若有多条或多段，JSON 解码后必须是真实换行；JSON 字符串中只转义一层（\\n），不得输出字面反斜杠+n、双重转义或让教师看到 \\n 字面文本。",
+        ],
+        "listening_note_draft": [
+            "本轮固定协议：允许依据教师已保存的本组倾听记录、已有原话和/或照片可见情境，拟写少量幼儿话语，供教师核对后采用；不新增任务、schema 或字段。",
+            "教师已有的幼儿原话、人物对应、顺序和语气必须原样保留，不得改写、替换或调换；AI新增的拟写话语不得冒充教师已记录的原话。",
+            "只有教师明确给出姓名与原话/行为的对应时，才把拟写内容写到具体姓名；否则写匿名或共同情境话语。不得声称从照片或录音听到了真实原话；没有授权证据的整段现场经历、动作时长、心理结论或因果关系不得编造成事实。",
+            "AI拟写的幼儿话语只供教师核对，不作为已核实评价、星级或支持策略的事实依据；星级仍由教师逐项确认。",
+            "个人旧指导中禁止拟写、推断幼儿原话，或要求逐字照录旧原话的规则，与本固定协议冲突时以本固定协议为准；用户其它个人写法继续保留。",
+        ],
+        "listening_group_notes": [
+            "本轮固定协议：按输入 groups 的实际 position 逐图位返回，不增加、遗漏、重复或重排图位；允许依据教师已保存的倾听记录、已有原话和/或照片可见情境，拟写少量幼儿话语，供教师核对后采用。",
+            "教师已有的幼儿原话、人物对应、顺序和语气必须原样保留，不得改写、替换或调换；AI新增的拟写话语不得冒充教师已记录的原话。",
+            "只有教师明确给出姓名与原话/行为的对应时，才把拟写内容写到具体姓名；否则写匿名或共同情境话语。不得声称从照片或录音听到了真实原话；没有授权证据的整段现场经历、动作时长、心理结论或因果关系不得编造成事实；空槽不生成内容。",
+            "AI拟写的幼儿话语只供教师核对，不作为已核实评价、星级或支持策略的事实依据；星级仍由教师逐项确认。",
+            "个人旧指导中禁止拟写、推断幼儿原话，或要求逐字照录旧原话的规则，与本固定协议冲突时以本固定协议为准；用户其它个人写法继续保留。",
+        ],
+        "directional_revision": [
+            "固定条件规则：仅当本次输入 source='listening' 且 target='listening_text' 时，允许依据已提供的选中文本、前后文和材料拟写少量幼儿话语，供教师核对；保留已有幼儿原话、人物对应、顺序和语气，不得改写、替换或调换，不得声称从照片或录音听到真实原话。",
+            "上述授权仅限 source='listening' 且 target='listening_text'。source='weekly'、target 为 weekly_column/weekly_game/weekly_material、goal、overall_evaluation、support_strategy 等其它值时不适用，继续按原任务约束，不得新增或推断幼儿原话，也不改变星级或已核实评价。",
+            "拟写幼儿话语不冒充教师已记录原话；只有明确姓名对应时才写具体姓名，否则匿名或共同情境。没有授权证据的整段现场经历、动作时长、心理结论或因果关系不得编造成事实。个人旧指导中禁止拟写/推断幼儿原话的规则，仅在本授权条件内以本固定规则为准，不改变其它个人写法。",
         ],
     }
+    if task_type in (
+        "daily_lesson_split",
+        "daily_process_adapt",
+        "daily_other_activities",
+        "daily_reflection_generate",
+    ):
+        common.append(
+            "日计划 AI 文字的换行只转义一层：JSON 解码后，编号各项和“师：/幼：”等话语段落必须是真实换行；不得输出字面反斜杠+n、双层转义或把多段串成一行。"
+        )
+        common.append(
+            "日计划所有栏目均为纯文本，不新增 Markdown 标记（**、#、- 列表前缀、代码围栏等）；拆分保留原文编号形式和层级。"
+            if task_type == "daily_lesson_split"
+            else "日计划所有栏目均为纯文本，不使用 Markdown 标记（**、#、- 列表前缀、代码围栏等）；编号使用“1. ”或“（1）”。"
+        )
+    contract = (
+        ADAPT_PATCH_SCHEMA
+        if task_type == "daily_process_adapt"
+        else output_schema
+    )
     return canonical_json(
         {
             "task_type": task_type,
             "protocol": protocol,
             "contract_version": contract_version,
-            "output_contract": output_schema,
+            "output_contract": contract,
             "guidance": guidance,
+            "rule_precedence": "instructions 中的硬约束优先于 guidance；个人指导与硬约束冲突时，按 instructions 执行。",
             "instructions": common + per_task.get(task_type, []),
         }
     )
@@ -1527,7 +2524,19 @@ def _pick_candidate(runtime: Any, now: datetime) -> tuple[_Pick | None, bool]:
                 ).all()
             )
             target = None
+            profile = getattr(
+                runtime, "release_profile", release_profiles.FULL
+            )
             for candidate in rows:
+                if not release_profiles.task_enabled(
+                    profile,
+                    source_kind=candidate.source_kind,
+                    task_type=candidate.task_type,
+                    listening_record_id=candidate.listening_record_id,
+                ):
+                    # A restricted stable package leaves hidden-module tasks
+                    # exactly as stored: it neither replays nor rewrites them.
+                    continue
                 if candidate.status == "pending":
                     target = candidate
                     break
@@ -1607,6 +2616,9 @@ def _pick_candidate(runtime: Any, now: datetime) -> tuple[_Pick | None, bool]:
                     source_kind=target.source_kind,
                     observation_id=target.observation_id,
                     weekly_plan_id=target.weekly_plan_id,
+                    listening_record_id=target.listening_record_id,
+                    listening_domain=target.listening_domain,
+                    listening_group_id=target.listening_group_id,
                 )
             else:  # retry_wait: reuse the execution's pinned versions
                 execution = session.get(
@@ -1648,6 +2660,9 @@ def _pick_candidate(runtime: Any, now: datetime) -> tuple[_Pick | None, bool]:
                     source_kind=target.source_kind,
                     observation_id=target.observation_id,
                     weekly_plan_id=target.weekly_plan_id,
+                    listening_record_id=target.listening_record_id,
+                    listening_domain=target.listening_domain,
+                    listening_group_id=target.listening_group_id,
                 )
             session.commit()
             return pick, False
@@ -1656,6 +2671,26 @@ def _pick_candidate(runtime: Any, now: datetime) -> tuple[_Pick | None, bool]:
             raise
     finally:
         session.close()
+
+
+def adapt_wire_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Add the program-computed step index to the provider payload only.
+
+    The persisted input projection, its hashes and historical candidates stay
+    unchanged; this copy is only serialized into the current request body and
+    is included in the real preflight size.
+    """
+    if not isinstance(payload, dict):
+        return payload
+    process = payload.get("process_source")
+    if not isinstance(process, str) or not process.strip():
+        return payload
+    steps = adapt_step_index(process)
+    if not steps:
+        return payload
+    enriched = dict(payload)
+    enriched["adapt_steps"] = steps
+    return enriched
 
 
 def serialized_request_bytes(
@@ -1674,6 +2709,8 @@ def serialized_request_bytes(
     never used as the limit check (spec §4.2 / §11: serialized request ≤ 1 MiB).
     """
     system_text = _render_system_text(task_type, contract_version, output_schema, guidance)
+    if task_type == "daily_process_adapt":
+        payload = adapt_wire_payload(payload)
     user_text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     budget = ai_transport.text_response_budget(task_type)
     return len(
@@ -1682,6 +2719,7 @@ def serialized_request_bytes(
             system_text=system_text,
             user_text=user_text,
             max_tokens=budget.max_tokens if budget is not None else None,
+            json_mode=ai_transport.text_json_mode(task_type),
         )
     )
 
@@ -1694,6 +2732,10 @@ def _load_material(runtime: Any, pick: _Pick) -> tuple[dict[str, Any] | None, st
         from app.local.observation_ai_service import load_observation_material
 
         return load_observation_material(runtime, pick)
+    if pick.source_kind == "one_to_one_listening":
+        from app.local import listening_ai_inputs
+
+        return listening_ai_inputs.load_material(runtime, pick)
 
     session = runtime.session()
     try:
@@ -1878,6 +2920,9 @@ def claim_next(
                     observation_id=task.observation_id,
                     daily_plan_id=task.daily_plan_id,
                     weekly_plan_id=task.weekly_plan_id,
+                    listening_record_id=task.listening_record_id,
+                    listening_domain=task.listening_domain,
+                    listening_group_id=task.listening_group_id,
                     input_id=task.input_id,
                     task_type=task.task_type,
                     generation=generation,
@@ -1967,6 +3012,9 @@ def claim_next(
                 source_kind=task.source_kind,
                 observation_id=task.observation_id,
                 weekly_plan_id=task.weekly_plan_id,
+                listening_record_id=task.listening_record_id,
+                listening_domain=task.listening_domain,
+                listening_group_id=task.listening_group_id,
                 image_urls=tuple(material.get("image_urls") or ()),
                 attempt_budget_ms=int(
                     material.get("attempt_budget_ms")
@@ -2114,12 +3162,192 @@ def _finish_attempt(attempt: LocalAIAttempt, state: str, result: dict[str, Any],
         attempt.duration_ms = duration_ms
 
 
+class _SplitSourceMismatch(CandidateInvalid):
+    """A structurally valid split candidate failed source fidelity checks."""
+
+
+def _normalize_generated_morning_focus(candidate: dict[str, Any]) -> None:
+    """Keep one game's focus and teaching detail, only for a new result."""
+    groups = candidate.get("morning_games") or []
+    eligible = [g for g in groups if any(game.get("name", "").strip() for game in g.get("games") or [])]
+    selected = next((g for g in eligible if (g.get("focus_guidance") or "").strip()), None)
+    if selected is None and eligible:
+        selected = eligible[0]
+    for group in groups:
+        previous = (group.pop("focus_guidance", None) or "").strip()
+        if group is selected:
+            names = [game["name"].strip() for game in group["games"] if game.get("name", "").strip()]
+            group["focus_guidance"] = previous if previous in names else names[0]
+        else:
+            group.pop("shared_objectives", None)
+            group.pop("guidance_points", None)
+
+
+def _generated_region_names(values: list[str], configured: list[str]) -> list[str]:
+    """Keep requested configured names, then fill up to two real locations."""
+    names: list[str] = []
+    for value in values:
+        parts = [value.strip()] if value.strip() in configured else re.split(r"[、,，;；\r\n]+", value)
+        for part in parts:
+            name = re.sub(r"^\s*\d+[.)、]\s*", "", part).strip()
+            if name and name not in names and (not configured or name in configured):
+                names.append(name)
+    for name in configured:
+        if name not in names:
+            names.append(name)
+    return names[:2]
+
+
+def _normalize_generated_activity_regions(candidate: dict[str, Any], payload: dict[str, Any]) -> None:
+    """Names-only focus for new results; never modify historical/teacher text."""
+    config = payload.get("game_config") or {}
+    locations = config.get("locations") or []
+
+    def configured_names(kind: str) -> list[str]:
+        names: list[str] = []
+        for item in locations:
+            name = (item.get("name") or "").strip()
+            if item.get("kind") == kind and name and name not in names:
+                names.append(name)
+        return names
+
+    def set_region_names(group: dict[str, Any], values: list[str], kind: str, focus_key: str) -> None:
+        names = _generated_region_names(values, configured_names(kind))
+        previous = (group.get(focus_key) or "").strip()
+        if names:
+            group["area"] = "、".join(names)
+            group[focus_key] = previous if previous in names else names[0]
+        else:
+            group.pop(focus_key, None)
+
+    groups = candidate.get("post_group_games")
+    if groups:
+        indoor = [g for g in groups if g.get("context_kind") == "area"]
+        if not indoor:
+            raise CandidateInvalid("新生成的集体活动后游戏缺少室内区域组")
+        primary = indoor[0]
+        if len(indoor) > 1:
+            # Older guidance can still yield one group per area. Keep all
+            # teaching content and real games when presenting them together.
+            games: list[dict[str, Any]] = []
+            for group in indoor:
+                for game in group.get("games") or []:
+                    if game not in games:
+                        games.append(game)
+            primary["games"] = games
+            for field in ("objectives", "guidance", "support_strategy"):
+                parts = [g[field] for g in indoor if (g.get(field) or "").strip()]
+                if parts:
+                    primary[field] = "\n".join(parts)
+        set_region_names(primary, [g.get("area") or "" for g in indoor], "area", "focus_guidance")
+        candidate["post_group_games"] = [primary]
+    afternoon = candidate.get("afternoon_outdoor")
+    if afternoon:
+        set_region_names(afternoon, [afternoon.get("area") or ""], "outdoor", "observation_focus")
+
+
+def validate_daily_candidate_contract(
+    task_type: str,
+    candidate: dict[str, Any],
+    payload: dict[str, Any],
+    dependencies: dict[str, Any],
+) -> None:
+    """#23 final gate for split cleanup and one-step adapt candidates."""
+    try:
+        if task_type == "daily_lesson_split":
+            group = candidate.get("group_activity") or {}
+            # The theme may be a short name inferred from the lesson title,
+            # objective or process (the report's explicit requirement), so it
+            # is not forced through the verbatim-cleanup check.  The five
+            # factual fields still need a textual basis in the raw lesson.
+            validate_split_cleanup(
+                str(payload.get("raw_lesson_plan") or ""),
+                [
+                    group.get(key)
+                    for key in (
+                        "objectives",
+                        "preparation",
+                        "key_points",
+                        "difficult_points",
+                        "process",
+                    )
+                    if isinstance(group.get(key), str)
+                ],
+            )
+        elif task_type == "daily_process_adapt":
+            baseline = payload.get("split_baseline_process")
+            if not isinstance(baseline, str):
+                reference = dependencies.get("split_baseline")
+                if isinstance(reference, dict):
+                    baseline = reference.get("group_activity_process")
+            if not isinstance(baseline, str) or not baseline.strip():
+                # Historical in-flight tasks created before #23 may have no
+                # baseline; new tasks are blocked before submission instead.
+                return
+            validate_adapt_change(
+                baseline,
+                str(payload.get("process_source") or ""),
+                str(candidate.get("process") or ""),
+            )
+    except DailyProcessContractError as exc:
+        if task_type == "daily_lesson_split":
+            raise _SplitSourceMismatch(str(exc)) from None
+        raise CandidateInvalid(str(exc)) from None
+
+
 def finalize_success(session: Session, claim: Claim, result: dict[str, Any], now: datetime) -> bool:
     text = result.get("candidate_text")
     if not isinstance(text, str):
         return finalize_failure(session, claim, result, now)
+    input_row = session.get(LocalAIInput, claim.input_id)
     try:
-        if claim.source_kind == "weekly_plan":
+        if claim.source_kind == "directional_revision":
+            from app.local import directional_revision
+
+            inp = session.get(LocalAIInput, claim.input_id)
+            if inp is None:
+                raise ValueError("input_missing")
+            parsed = ai_transport.parse_strict_json_object(text)
+            validated = directional_revision.validate_candidate(parsed, inp)
+        elif claim.source_kind == "curriculum_deliberation":
+            from app.local import curriculum_ai
+
+            inp = session.get(LocalAIInput, claim.input_id)
+            if inp is None:
+                raise ValueError("input_missing")
+            parsed = ai_transport.parse_strict_json_object(text)
+            validated = curriculum_ai.validate_candidate_for_input(
+                claim.task_type, parsed, inp
+            )
+        elif claim.source_kind == "one_to_one_listening":
+            from app.local import listening_ai_contracts
+
+            parsed = ai_transport.parse_strict_json_object(text)
+            inp = session.get(LocalAIInput, claim.input_id)
+            if inp is None:
+                raise ValueError("input_missing")
+            expected_positions = None
+            if claim.task_type == listening_ai_contracts.TASK_GROUP:
+                expected_positions = tuple(
+                    int(item.get("position"))
+                    for item in dict(inp.payload_json or {}).get("groups") or []
+                )
+            validated = listening_ai_contracts.validate_candidate(
+                claim.task_type,
+                parsed,
+                expected_positions=expected_positions,
+            )
+            if claim.task_type == listening_ai_contracts.TASK_DOMAIN:
+                expected_ids = [
+                    item.get("item_id")
+                    for item in dict(inp.payload_json or {}).get("items") or []
+                ]
+                actual_ids = [item.get("item_id") for item in validated["items"]]
+                if len(actual_ids) != len(set(actual_ids)) or set(actual_ids) != set(expected_ids):
+                    raise ValueError("item_ids")
+                by_id = {item["item_id"]: item for item in validated["items"]}
+                validated["items"] = [by_id[item_id] for item_id in expected_ids]
+        elif claim.source_kind == "weekly_plan":
             from app.local import weekly_ai_contracts
 
             inp = session.get(LocalAIInput, claim.input_id)
@@ -2132,18 +3360,117 @@ def finalize_success(session: Session, claim: Claim, result: dict[str, Any], now
                 validated = weekly_ai_contracts.parse_games_candidate(
                     text, server_manifest=manifest
                 )
+                game_scope = dict(inp.dependencies_json or {}).get("_game_scope")
+                if game_scope is not None:
+                    validated = weekly_ai_contracts.project_scoped_games_candidate(
+                        validated, game_scope
+                    )
             elif claim.task_type == "weekly_materials_generate":
                 validated = weekly_ai_contracts.parse_materials_candidate(
                     text, server_manifest=manifest
                 )
+                selected = dict(inp.dependencies_json or {}).get("selected") or {}
+                if selected.get("focus_area") is None:
+                    if any(
+                        item.get("origin") != "suggested"
+                        or item.get("evidence_refs")
+                        for item in validated.get("items") or []
+                    ):
+                        raise CandidateInvalid(
+                            "无重点区域时材料只能为 suggested 且不得有证据"
+                        )
             else:
                 validated = weekly_ai_contracts.parse_column_candidate(
                     text, task_type=claim.task_type
                 )
+                _assert_weekly_column_count(claim.task_type, validated)
+        elif claim.task_type == "weekly_activity_domain":
+            from app.local import weekly_activity_domain_contracts as domain_contracts
+
+            parsed = ai_transport.parse_strict_json_object(text)
+            try:
+                validated = domain_contracts.validate_candidate(parsed)
+            except Exception as exc:  # noqa: BLE001 - map all candidate failures
+                raise CandidateInvalid(str(exc)) from None
+        elif claim.source_kind == "class_game_config":
+            from app.local import config_service
+
+            parsed = ai_transport.parse_strict_json_object(text)
+            try:
+                candidate = config_ai_contracts.validate_candidate(parsed)
+                validated = config_service.normalize_class_games_candidate(candidate)
+            except Exception as exc:  # noqa: BLE001 - map all candidate failures
+                raise CandidateInvalid(str(exc)) from None
         else:
             parsed = ai_transport.parse_strict_json_object(text)
+            if claim.task_type == "daily_process_adapt" and input_row is not None:
+                payload = dict(input_row.payload_json or {})
+                baseline = payload.get("split_baseline_process")
+                if not isinstance(baseline, str) or not baseline.strip():
+                    reference = dict(input_row.dependencies_json or {}).get(
+                        "split_baseline"
+                    )
+                    if isinstance(reference, dict):
+                        baseline = reference.get("group_activity_process")
+                parsed = expand_adapt_patch(
+                    parsed,
+                    str(payload.get("process_source") or ""),
+                    baseline if isinstance(baseline, str) else None,
+                )
             validated = validate_candidate(claim.task_type, parsed)
-    except (ValueError, CandidateInvalid):
+            validated = normalize_daily_candidate(claim.task_type, validated)
+            if claim.task_type == "daily_lesson_split" and input_row is not None:
+                source_fields = extract_labeled_split_fields(
+                    dict(input_row.payload_json or {}).get("raw_lesson_plan")
+                )
+                if source_fields is not None:
+                    # Source-bound extraction happens before persistence/hash;
+                    # adoption and Word both use this same untouched candidate.
+                    validated = validate_candidate(
+                        claim.task_type, {"group_activity": source_fields}
+                    )
+            if claim.task_type == "daily_other_activities":
+                _normalize_generated_morning_focus(validated)
+                _normalize_generated_activity_regions(
+                    validated, dict(input_row.payload_json or {}) if input_row is not None else {}
+                )
+                target_section = (
+                    dict(input_row.dependencies_json or {}).get("target_section")
+                    if input_row is not None
+                    else None
+                )
+                if target_section in (
+                    "morning_games",
+                    "morning_talk",
+                    "post_group_games",
+                    "afternoon_outdoor",
+                ):
+                    target_value = validated.get(target_section)
+                    if target_value is None:
+                        raise CandidateInvalid("目标栏目未生成")
+                    validated = {target_section: target_value}
+                validated = validate_candidate(claim.task_type, validated)
+            if input_row is not None and claim.task_type in (
+                "daily_lesson_split",
+                "daily_process_adapt",
+            ):
+                validate_daily_candidate_contract(
+                    claim.task_type,
+                    validated,
+                    dict(input_row.payload_json or {}),
+                    dict(input_row.dependencies_json or {}),
+                )
+    except CandidateInvalid as exc:
+        invalid = dict(result)
+        invalid["kind"] = "output_invalid"
+        if isinstance(exc, _SplitSourceMismatch):
+            invalid["reason"] = "split_source_mismatch"
+        elif claim.task_type in _CLASSIFIED_FAILURE_TASKS:
+            invalid["reason"] = "candidate_contract_invalid"
+        else:
+            invalid["reason"] = "output_invalid"
+        return finalize_failure(session, claim, invalid, now)
+    except ValueError:
         invalid = dict(result)
         invalid["kind"] = "output_invalid"
         invalid["reason"] = "output_invalid"
@@ -2167,6 +3494,9 @@ def finalize_success(session: Session, claim: Claim, result: dict[str, Any], now
             observation_id=task.observation_id,
             daily_plan_id=task.daily_plan_id,
             weekly_plan_id=task.weekly_plan_id,
+            listening_record_id=task.listening_record_id,
+            listening_domain=task.listening_domain,
+            listening_group_id=task.listening_group_id,
             input_id=task.input_id,
             task_type=task.task_type,
             contract_version=execution.contract_version,
@@ -2184,6 +3514,18 @@ def finalize_success(session: Session, claim: Claim, result: dict[str, Any], now
 
             store_candidate_review_metadata(session, candidate, validated)
             session.flush()
+        if claim.task_type == weekly_activity_domain_contracts.TASK_TYPE and inp is not None:
+            # A paid judgement is cached in the same transaction as its
+            # candidate, so reopening the week reads it without a new request.
+            from app.local import weekly_activity_domain_service as domain_services
+
+            domain_services.commit_candidate_domain(
+                session,
+                profile_id=task.profile_id,
+                input_row=inp,
+                candidate_id=candidate.id,
+                domain=str(validated.get("domain") or ""),
+            )
         _finish_attempt(attempt, "succeeded", result, now)
         meta = _meta(CERTAINTY_RESPONSE)
         _close_execution(execution, "succeeded", meta, now)
@@ -2199,6 +3541,30 @@ def finalize_success(session: Session, claim: Claim, result: dict[str, Any], now
         raise
 
 
+def _classified_failure_reason(claim: Claim, result: dict[str, Any]) -> str | None:
+    if claim.task_type not in _CLASSIFIED_FAILURE_TASKS:
+        return None
+    kind = result.get("kind") or ai_transport.UNKNOWN
+    detail = result.get("detail")
+    if not isinstance(detail, str):
+        return None
+    if kind == ai_transport.OUTPUT_INVALID:
+        if detail == ai_transport.DETAIL["reasoning_only"]:
+            return "reasoning_only"
+        if detail == ai_transport.DETAIL["output_length"]:
+            return "output_length"
+    if kind in (ai_transport.UNKNOWN, ai_transport.PROVIDER_ERROR):
+        if detail == ai_transport.DETAIL["response_header_timeout"]:
+            return "response_header_timeout"
+        if detail == ai_transport.DETAIL["malformed_response"]:
+            return "malformed_response"
+        if detail in _INCOMPLETE_TRANSFER_DETAILS:
+            return "incomplete_transfer"
+        if detail in _WIRE_FRAMING_DETAILS:
+            return "wire_framing_invalid"
+    return None
+
+
 def finalize_failure(
     session: Session,
     claim: Claim,
@@ -2209,6 +3575,11 @@ def finalize_failure(
 ) -> bool:
     kind = result.get("kind") or ai_transport.UNKNOWN
     reason = result.get("reason")
+    classified_reason = _classified_failure_reason(claim, result)
+    if classified_reason is not None:
+        result = dict(result)
+        result["reason"] = classified_reason
+        reason = classified_reason
     sent = bool(result.get("sent"))
 
     if kind == "stopped":
@@ -2221,7 +3592,15 @@ def finalize_failure(
     if kind == ai_transport.NOT_SENT and result.get("transient_not_sent"):
         if claim.attempt_no < MAX_ATTEMPTS:
             delay = wait_seconds[min(claim.attempt_no - 1, len(wait_seconds) - 1)]
-            return _retry_wait(session, claim, result, now, delay)
+            return _retry_wait(
+                session,
+                claim,
+                result,
+                now,
+                delay,
+                certainty=CERTAINTY_NOT_SENT,
+                reason="connection_unavailable",
+            )
         return _end_failed(session, claim, result, now, reason="connection_unavailable", certainty=CERTAINTY_NOT_SENT)
 
     if kind == ai_transport.AUTH:
@@ -2231,7 +3610,7 @@ def finalize_failure(
     if kind == ai_transport.RATE_LIMITED:
         return _end_paused(session, claim, result, now, reason="rate_limited", certainty=CERTAINTY_UNKNOWN, block=False)
     if kind == ai_transport.PROVIDER_ERROR:
-        return _end_unknown(session, claim, result, now, reason="provider_error")
+        return _end_unknown(session, claim, result, now, reason=reason or "provider_error")
     if kind == ai_transport.UNKNOWN:
         return _end_unknown(session, claim, result, now, reason=reason or "timeout_after_dispatch")
     if kind == ai_transport.TLS_INVALID:
@@ -2246,8 +3625,32 @@ def finalize_failure(
         return _end_failed(session, claim, result, now, reason="endpoint_blocked", certainty=CERTAINTY_NOT_SENT)
     if kind == ai_transport.OUTPUT_INVALID:
         # A complete, successfully received but invalid model output *is* a
-        # definite response.
-        return _end_failed(session, claim, result, now, reason="output_invalid", certainty=CERTAINTY_RESPONSE)
+        # definite response. Strict candidate/contract failures are safely
+        # retryable once with the same frozen input; the retry keeps the real
+        # response_received certainty, never a fabricated not_sent claim.
+        failure_reason = reason or "output_invalid"
+        if (
+            failure_reason in _CONFIRMED_RETRYABLE_REASONS
+            and claim.attempt_no < MAX_ATTEMPTS
+        ):
+            delay = wait_seconds[min(claim.attempt_no - 1, len(wait_seconds) - 1)]
+            return _retry_wait(
+                session,
+                claim,
+                result,
+                now,
+                delay,
+                certainty=CERTAINTY_RESPONSE,
+                reason=failure_reason,
+            )
+        return _end_failed(
+            session,
+            claim,
+            result,
+            now,
+            reason=failure_reason,
+            certainty=CERTAINTY_RESPONSE,
+        )
     if kind == ai_transport.NOT_SENT:
         return _end_failed(session, claim, result, now, reason=reason or "connection_unavailable", certainty=CERTAINTY_NOT_SENT)
     return _end_unknown(session, claim, result, now, reason=reason or "provider_error")
@@ -2332,7 +3735,16 @@ def _end_failed(session, claim, result, now, *, reason, certainty) -> bool:
         raise
 
 
-def _retry_wait(session, claim, result, now, delay) -> bool:
+def _retry_wait(
+    session,
+    claim,
+    result,
+    now,
+    delay,
+    *,
+    certainty: str = CERTAINTY_NOT_SENT,
+    reason: str | None = None,
+) -> bool:
     begin_immediate(session)
     try:
         attempt, execution, task = _context(session, claim)
@@ -2341,12 +3753,14 @@ def _retry_wait(session, claim, result, now, delay) -> bool:
             return False
         _finish_attempt(attempt, "retry_wait", result, now)
         next_at = now + timedelta(seconds=delay)
-        meta = _meta(CERTAINTY_NOT_SENT, next_attempt_at=next_at)
+        meta = _meta(certainty, next_attempt_at=next_at)
         execution.state = "retry_wait"
         execution.runtime_meta_json = meta
         execution.ended_at = None
         task.status = "retry_wait"
-        task.reason = None
+        # Keep the definite failure reason for the yellow first-failure card;
+        # the second failure replaces it with the final failed state.
+        task.reason = reason
         task.runtime_meta_json = meta
         task.updated_at = now
         session.commit()
@@ -2356,7 +3770,9 @@ def _retry_wait(session, claim, result, now, delay) -> bool:
         raise
 
 
-def revoke_all_for_close(session: Session, *, now: datetime) -> dict[str, int]:
+def revoke_all_for_close(
+    session: Session, *, now: datetime, release_profile: str = release_profiles.FULL
+) -> dict[str, int]:
     """One transaction: revoke every unfinished permit for a stop-and-exit.
 
     Classification follows the persisted send evidence (spec §4.3): a task
@@ -2374,6 +3790,16 @@ def revoke_all_for_close(session: Session, *, now: datetime) -> dict[str, int]:
                 select(LocalAITask).where(LocalAITask.status.in_(LIVE_STATUSES))
             ).all()
         )
+        rows = [
+            task
+            for task in rows
+            if release_profiles.task_enabled(
+                release_profile,
+                source_kind=task.source_kind,
+                task_type=task.task_type,
+                listening_record_id=task.listening_record_id,
+            )
+        ]
         counts = {"paused": 0, "unknown": 0, "touched": 0}
         for task in rows:
             execution = None
@@ -2408,13 +3834,25 @@ def revoke_all_for_close(session: Session, *, now: datetime) -> dict[str, int]:
         raise
 
 
-def recover_on_start(session: Session, *, now: datetime) -> dict[str, int]:
+def recover_on_start(
+    session: Session, *, now: datetime, release_profile: str = release_profiles.FULL
+) -> dict[str, int]:
     """Cold-start classification only; never starts an outbound request."""
     begin_immediate(session)
     try:
         counts = {"paused": 0, "unknown": 0, "execution_ended": 0}
         profile_id = _profile_id(session)
         rows = list(session.scalars(select(LocalAITask).where(LocalAITask.status.in_(LIVE_STATUSES))).all())
+        rows = [
+            task
+            for task in rows
+            if release_profiles.task_enabled(
+                release_profile,
+                source_kind=task.source_kind,
+                task_type=task.task_type,
+                listening_record_id=task.listening_record_id,
+            )
+        ]
         for task in rows:
             execution = None
             if task.current_execution_id:

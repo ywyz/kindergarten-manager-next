@@ -50,11 +50,17 @@ class BackupFixtureSupportTests(LocalTestCase):
         )
         self.assertEqual(
             len(evidence.fingerprint["database"]["tables"]),
-            len(LocalBase.metadata.tables),
+            len(
+                set(LocalBase.metadata.tables)
+                | set(fixture.FINGERPRINT_EXTRA_TABLES)
+            ),
         )
-        self.assertEqual(
-            len(LocalBase.metadata.tables), 49
+        self.assertIn(
+            "local_desktop_preferences",
+            evidence.fingerprint["database"]["tables"],
         )
+        # The dynamic metadata equality above is the meaningful invariant; a
+        # hard-coded table count goes stale whenever a new local domain lands.
         self.assertEqual(len(evidence.calendar_revision_ids), 2)
         self.assertEqual(len(evidence.class_game_revision_ids), 2)
         self.assertEqual(evidence.daily_plan_content_versions, (1, 2, 3, 4))
@@ -87,6 +93,13 @@ class BackupFixtureSupportTests(LocalTestCase):
             counts["local_observation_asset_derivatives.purpose.export"], 4
         )
         self.assertEqual(counts["local_ai_credentials.state.active"], 1)
+        self.assertEqual(counts["local_desktop_preferences"], 1)
+        self.assertEqual(
+            counts["local_desktop_preferences.daily_share_choice.enabled"], 1
+        )
+        self.assertEqual(
+            counts["local_desktop_preferences.auto_save_minutes.10"], 1
+        )
         self.assertEqual(counts["local_daily_plan_restores"], 1)
         self.assertEqual(counts["local_observation_restores"], 1)
         self.assertEqual(counts["local_observation_restore_previews"], 1)
@@ -330,6 +343,40 @@ class BackupFixtureSupportTests(LocalTestCase):
         self.assertNotEqual(
             mutated["files"], resources["files"]
         )
+
+    def test_fingerprint_covers_desktop_preferences_table_and_values(self):
+        source_db = Path(self.runtime.db_path)
+        baseline = fixture.database_fingerprint(source_db)
+        table = baseline["tables"]["local_desktop_preferences"]
+        self.assertEqual(table["row_count"], 1)
+        self.assertEqual(table["metadata_only_columns"], [])
+        self.assertEqual(table["db_only_columns"], [])
+
+        copy_dir = self.tmp_root / "fingerprint-preferences"
+        copy_dir.mkdir()
+        copy_db = copy_dir / "kindergarten.db"
+        self._copy_database(source_db, copy_db)
+        self._mutate(
+            copy_db,
+            "UPDATE local_desktop_preferences SET "
+            "auto_save_minutes=15, show_completed_todos=0",
+        )
+        changed = fixture.database_fingerprint(copy_db)
+        self.assertNotEqual(
+            changed["fingerprint_sha256"], baseline["fingerprint_sha256"]
+        )
+        self.assertNotEqual(
+            changed["tables"]["local_desktop_preferences"]["rows_sha256"],
+            table["rows_sha256"],
+        )
+
+        missing_dir = self.tmp_root / "fingerprint-preferences-missing"
+        missing_dir.mkdir()
+        missing_db = missing_dir / "kindergarten.db"
+        self._copy_database(source_db, missing_db)
+        self._mutate(missing_db, "DROP TABLE local_desktop_preferences")
+        with self.assertRaises(fixture.FixtureFingerprintError):
+            fixture.database_fingerprint(missing_db)
 
     # -- optional capacity mode ---------------------------------------------
     def test_capacity_mode_uses_real_decodable_photos(self) -> None:

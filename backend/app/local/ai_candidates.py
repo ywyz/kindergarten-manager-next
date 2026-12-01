@@ -53,6 +53,7 @@ from app.local.tx import read_scope
 
 TARGET_GROUP_ACTIVITY = "group_activity"
 TARGET_PROCESS = "group_activity.process"
+TARGET_REFLECTION = "reflection"
 
 OTHER_BOARDS: tuple[str, ...] = (
     "morning_games",
@@ -88,6 +89,8 @@ def available_targets(task_type: str, raw: dict[str, Any]) -> list[str]:
         return [TARGET_GROUP_ACTIVITY]
     if task_type == "daily_process_adapt":
         return [TARGET_PROCESS]
+    if task_type == "daily_reflection_generate":
+        return [TARGET_REFLECTION]
     return [board for board in OTHER_BOARDS if raw.get(board) is not None]
 
 
@@ -132,8 +135,19 @@ def candidate_applicability(
         return STATE_CONTRACT_OBSOLETE
     if input_row is None:
         return STATE_SOURCE_CHANGED
+    if bool((input_row.dependencies_json or {}).get("pre_adoption_split")):
+        # This adapt candidate belongs to the split-review chain, not to a
+        # standalone saved-process adoption.
+        return STATE_SOURCE_CHANGED
     if ai_inputs.dependency_matches(
         session, plan=plan, content=content, input_row=input_row
+    ):
+        return STATE_ELIGIBLE
+    # An already-applied targeted/direct-fill candidate (the saved target now
+    # equals the candidate's own output and nothing else changed) stays
+    # adoptable; a real source change or a concurrent target edit does not.
+    if ai_inputs.candidate_target_applied(
+        session, plan=plan, content=content, candidate=candidate, input_row=input_row
     ):
         return STATE_ELIGIBLE
     return STATE_SOURCE_CHANGED
@@ -154,12 +168,20 @@ def source_change_details(
     from app.local.prompt_bundles import canonical_json
 
     try:
+        deps = dict(input_row.dependencies_json or {})
+        payload = dict(input_row.payload_json or {})
         projected = ai_inputs.project_input(
             session,
             plan=plan,
             content=content,
             task_type=input_row.task_type,
             target_grade=input_row.target_grade,
+            revision_instruction=deps.get(
+                "teacher_revision_instruction",
+                payload.get("revision_instruction"),
+            ),
+            target_section=deps.get("target_section"),
+            source_candidate_id=deps.get("source_split_candidate_id"),
         )
     except Exception:  # noqa: BLE001 - any projection failure is a safe hint only
         return {"changed_fields": ["source"]}
@@ -294,6 +316,7 @@ __all__ = [
     "STATE_SOURCE_CHANGED",
     "TARGET_GROUP_ACTIVITY",
     "TARGET_PROCESS",
+    "TARGET_REFLECTION",
     "available_targets",
     "candidate_applicability",
     "chain",

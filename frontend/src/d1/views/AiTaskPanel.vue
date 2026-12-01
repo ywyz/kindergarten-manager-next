@@ -16,7 +16,9 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { apiGet, apiPost, ApiError, pathSegment } from '../client'
 import { isIndeterminate, queryAiReceipt, receiptMessage } from '../operations'
 import type { SaveOutcome } from '../leave'
-import type { AiTask, AiTaskList, AiTaskProgress, Grade, PromptList, TaskType } from '../types'
+import type { AiTask, AiTaskList, AiTaskProgress, Grade, OtherSection, PromptList, SplitAdaptContinuation, TaskType } from '../types'
+import AiInlineProgress, { type AiInlineItem } from '../ai-inline-progress.vue'
+import { progressPhaseLabel as phaseLabel } from '../ai-progress'
 import {
   TASK_TYPES,
   TASK_TYPE_HINTS,
@@ -24,6 +26,7 @@ import {
   actionLabel,
   describeCalendarWarning,
   isLiveTask,
+  otherSectionLabel,
   taskReasonLabel,
   taskStatusLabel,
 } from '../ai'
@@ -34,23 +37,66 @@ const props = defineProps<{
   contentVersion: number
   hasRaw: boolean
   hasProcess: boolean
+  hasSplitBaseline?: boolean
   frozen?: boolean
   saveCurrent: () => Promise<SaveOutcome>
+  /**
+   * The live editor form is still different from the last saved baseline.
+   * Checked after the protective save: a shared in-flight save may have
+   * captured an earlier snapshot while the teacher kept typing. AI input must
+   * never silently be built from that older snapshot.
+   */
+  hasUnsavedChanges?: () => boolean
   pollVisibleMs?: number
   pollHiddenMs?: number
+  /**
+   * #19: optional in-page anchors for the three per-type action rows. When a
+   * target is supplied the row is teleported beside its related field; when it
+   * is absent the row stays inline, preserving standalone panel usage. Task
+   * state, receipts, polling and gating stay in this single component.
+   */
+  splitTarget?: HTMLElement | null
+  processTarget?: HTMLElement | null
+  otherTarget?: HTMLElement | null
+  reflectionProgressTarget?: HTMLElement | null
+  /** The single task/history panel is shown as a modal when true. */
+  dialogOpen?: boolean
+  /** The daily editor renders four independent section entries itself. */
+  hideOtherRow?: boolean
 }>()
 
 const emit = defineEmits<{
-  (e: 'open-candidate', candidateId: string): void
+  (e: 'open-candidate', candidateId: string, taskType: TaskType, targetSection?: OtherSection | null): void
   (e: 'open-guidance', taskType: TaskType): void
   (e: 'draft-active', active: boolean): void
+  (e: 'update:dialogOpen', value: boolean): void
+  /**
+   * A task accepted by this page (create or query recovery), or one observed
+   * live here, has succeeded with a candidate. Used for direct-filling the
+   * current daily draft; a task that was already successful on first load
+   * (background page reopen) is never announced.
+   */
+  (e: 'other-generated', task: AiTask): void
+  (e: 'split-generated', task: AiTask): void
+  (e: 'adapt-updated', task: AiTask): void
+  (e: 'reflection-updated', task: AiTask): void
+  /** A teacher-started generation task. */
+  (e: 'action-start', taskType: TaskType): void
 }>()
 
 const GRADE_LABELS: Record<Grade, string> = { small: '小班', middle: '中班', large: '大班' }
 const PAGE_LIMIT = 100
 
+const rowTargets = computed<Record<TaskType, HTMLElement | null>>(() => ({
+  daily_lesson_split: props.splitTarget ?? null,
+  daily_process_adapt: props.processTarget ?? null,
+  daily_other_activities: props.hideOtherRow ? null : props.otherTarget ?? null,
+  daily_reflection_generate: null,
+}))
+
 const targetGrade = ref<Grade>(props.planGrade)
 const tasks = ref<AiTask[]>([])
+const observedReflectionTaskId = ref<string | null>(null)
 const errorText = ref('')
 const createError = ref<Record<string, string>>({})
 const actionError = ref<Record<string, string>>({})
@@ -95,9 +141,18 @@ const PROGRESS_PHASE_LABELS: Record<string, string> = {
 
 const progressWaitSince = ref<Record<string, number>>({})
 const progressTerminalAt = ref<Record<string, number>>({})
+/** Tasks that became terminal in this mount stay visible in the inline card. */
+const inlineRecent = ref<Record<string, boolean>>({})
+const inlineDismissed = ref<Record<string, boolean>>({})
 const progressClosingFetched = new Set<string>()
 const pendingSince = ref<Record<string, number>>({})
 const lastTaskStatus = ref<Record<string, string>>({})
+/** Tasks this panel accepted by create or receipt recovery in this mount. */
+const seenLiveTasks = new Set<string>()
+const announcedOtherCandidates = new Set<string>()
+const announcedSplitCandidates = new Set<string>()
+const otherSection = ref<OtherSection | null>(null)
+const otherInstruction = ref('')
 
 const TERMINAL_PROGRESS_PHASES = [
   'completed',
@@ -113,6 +168,15 @@ function isTerminalProgressPhase(phase: string): boolean {
 
 function progressKey(task: AiTask): string {
   return `${task.id}:${task.execution?.id ?? ''}:${task.execution?.attempt_no ?? 0}`
+}
+
+function isLiveStatus(status: string | undefined): boolean {
+  return (
+    status === 'pending'
+    || status === 'claimed'
+    || status === 'dispatching'
+    || status === 'retry_wait'
+  )
 }
 
 function waitingView(
@@ -225,7 +289,7 @@ function progressFor(task: AiTask): ProgressView | null {
 
 function progressPhaseLabel(progress: ProgressView): string {
   if (progress.phase === 'waiting' && progress.seq === 0) return '正在提交，等待处理'
-  return PROGRESS_PHASE_LABELS[progress.phase] ?? '处理中'
+  return phaseLabel(progress.phase)
 }
 
 function progressLabelFor(task: AiTask): string {
@@ -404,6 +468,151 @@ const latestByType = computed(() => {
   }
   return out
 })
+
+function inlineTitle(task: AiTask): string {
+  const label = TASK_TYPE_LABELS[task.task_type] ?? task.task_type
+  if (task.task_type === 'daily_other_activities' && task.input_summary.target_section) {
+    return `${label} · ${otherSectionLabel(task.input_summary.target_section)}`
+  }
+  return label
+}
+
+function inlineDetail(task: AiTask): string {
+  const parts: string[] = []
+  if (task.input_summary.target_grade) {
+    parts.push(`目标${GRADE_LABELS[task.input_summary.target_grade] ?? task.input_summary.target_grade}`)
+  }
+  if (task.input_summary.content_version !== null) {
+    parts.push(`内容版本 v${task.input_summary.content_version}`)
+  }
+  if (task.status === 'retry_wait') {
+    if (task.reason) parts.push(taskReasonLabel(task.reason))
+    parts.push('首次失败后自动重试一次，不会自动发起第三次')
+  } else if (task.status === 'failed' && task.reason) {
+    parts.push(taskReasonLabel(task.reason))
+  } else if (task.status === 'outcome_unknown') {
+    parts.push('请求可能已发送；不会自动重发')
+  }
+  return parts.join(' · ')
+}
+
+function inlineActions(task: AiTask): AiInlineItem['actions'] {
+  const actions: NonNullable<AiInlineItem['actions']> = []
+  if (pendingActions.value[task.id]) {
+    actions.push({ key: 'query-action', label: '查询提交结果' })
+    actions.push({ key: 'resubmit-action', label: '重试原提交' })
+    return actions
+  }
+  if (task.allowed_actions.includes('cancel') && isLiveTask(task)) {
+    actions.push({ key: 'cancel', label: '取消' })
+  }
+  if (task.allowed_actions.includes('resume')) {
+    actions.push({ key: 'resume', label: '继续' })
+  }
+  if (
+    task.status === 'failed'
+    && task.allowed_actions.includes('retry')
+    && !!task.execution?.id
+  ) {
+    actions.push({
+      key: 'retry',
+      label:
+        ackPending.value === task.id && task.retry_requires_ack
+          ? '确认可能重复计费并重试'
+          : '手动重试',
+      kind: 'danger',
+    })
+  }
+  if (task.status === 'outcome_unknown') {
+    actions.push({ key: 'open-tasks', label: '核对回执' })
+  }
+  if (task.candidate_id) {
+    actions.push({ key: 'view-candidate', label: '查看候选', kind: 'primary' })
+  }
+  return actions
+}
+
+function inlineSummary(task: AiTask): string {
+  if (task.status === 'succeeded' && task.candidate_id) {
+    return '候选已生成；可查看、编辑并采用，正文不会自动覆盖。'
+  }
+  if (task.status === 'retry_wait') {
+    return '本次未生成候选，正在用同一输入自动重试；请勿重复提交。'
+  }
+  if (task.status === 'failed') {
+    return '当前正文、输入与已保存版本已保留；手动重试会发起新的请求。'
+  }
+  if (task.status === 'outcome_unknown') {
+    return '无法确认供应商是否已处理；请先核对回执，避免重复计费。'
+  }
+  if (task.status === 'paused') {
+    return '任务已暂停，尚未自动重发；查看原因后再决定是否继续。'
+  }
+  if (task.status === 'cancelled') {
+    return '任务已取消；当前正文、输入与已保存版本保持不变。'
+  }
+  return ''
+}
+
+/**
+ * The inline stack shows every live task (concurrent work is never hidden) and
+ * only terminal tasks that this page accepted or watched finish. A page reopen
+ * therefore exposes running work, while old history does not pop over the page.
+ */
+const inlineTasks = computed(() =>
+  orderedTasks.value
+    .filter((task) =>
+      isLiveTask(task)
+      || inlineRecent.value[task.id]
+      || seenLiveTasks.has(task.id)
+      || observedReflectionTaskId.value === task.id,
+    )
+    .filter((task) => !inlineDismissed.value[task.id])
+    .slice(0, 4),
+)
+
+const inlineItems = computed<AiInlineItem[]>(() =>
+  inlineTasks.value.map((task) => ({
+    key: task.id,
+    title: inlineTitle(task),
+    phase: progressFor(task)?.phase ?? task.status,
+    status: task.status,
+    detail: inlineDetail(task),
+    summary: inlineSummary(task),
+    elapsedSeconds: progressFor(task) ? progressElapsedFor(task) : undefined,
+    attemptNo: task.execution?.attempt_no ?? null,
+    actions: inlineActions(task),
+    dismissible: !isLiveTask(task),
+  })),
+)
+
+function dismissInline(taskId: string): void {
+  inlineDismissed.value = { ...inlineDismissed.value, [taskId]: true }
+}
+
+async function onInlineAction(taskId: string, action: string): Promise<void> {
+  const task = tasks.value.find((item) => item.id === taskId)
+  if (!task) return
+  if (action === 'cancel' || action === 'resume' || action === 'retry') {
+    await runAction(taskId, action)
+    return
+  }
+  if (action === 'query-action') {
+    await queryAction(taskId)
+    return
+  }
+  if (action === 'resubmit-action') {
+    await resubmitAction(taskId)
+    return
+  }
+  if (action === 'view-candidate') {
+    viewCandidate(task)
+    return
+  }
+  if (action === 'open-tasks') {
+    emit('update:dialogOpen', true)
+  }
+}
 /** Any unresolved (or in-flight) write: leaving must not lose its key. */
 const panelBusy = computed(
   () =>
@@ -433,8 +642,89 @@ function putTask(task: AiTask): void {
   }
 }
 
+/** The editor owns reflection creation; this panel owns its existing read-only polling. */
+function observeReflectionTask(task: AiTask): boolean {
+  if (!active || task.plan_id !== props.planId || task.task_type !== 'daily_reflection_generate' || !task.id) {
+    return false
+  }
+  // An older list request must not erase a task just accepted by the editor.
+  refreshSeq += 1
+  observedReflectionTaskId.value = task.id
+  inlineRecent.value = { ...inlineRecent.value, [task.id]: true }
+  inlineDismissed.value = { ...inlineDismissed.value, [task.id]: false }
+  putTask(task)
+  const key = progressKey(task)
+  if (task.status === 'pending' && pendingSince.value[key] === undefined) {
+    pendingSince.value = { ...pendingSince.value, [key]: Date.now() }
+  }
+  if (isLiveTask(task) && progressWaitSince.value[key] === undefined) {
+    progressWaitSince.value = { ...progressWaitSince.value, [key]: Date.now() }
+  }
+  emit('reflection-updated', task)
+  void fetchProgress()
+  schedulePoll()
+  return true
+}
+
+/** Announce one succeeded other-activities task, exactly once. */
+function announceOtherTask(task: AiTask): void {
+  if (
+    task.task_type !== 'daily_other_activities' ||
+    task.status !== 'succeeded' ||
+    !task.candidate_id ||
+    announcedOtherCandidates.has(task.id)
+  ) {
+    return
+  }
+  announcedOtherCandidates.add(task.id)
+  emit('other-generated', task)
+}
+
+function announceSplitTask(task: AiTask): void {
+  if (
+    task.task_type !== 'daily_lesson_split' ||
+    task.status !== 'succeeded' ||
+    !task.candidate_id ||
+    announcedSplitCandidates.has(task.id)
+  ) {
+    return
+  }
+  announcedSplitCandidates.add(task.id)
+  emit('split-generated', task)
+}
+
+/**
+ * A successful create/recovery response is an acceptance by *this page*, even
+ * when the task is already succeeded before the first refresh. Mark it before
+ * any poll so the live→succeeded transition cannot be missed; a merely
+ * historical succeeded row loaded at mount never passes through here.
+ */
+function trackAcceptedTask(task: AiTask): void {
+  inlineRecent.value = { ...inlineRecent.value, [task.id]: true }
+  inlineDismissed.value = { ...inlineDismissed.value, [task.id]: false }
+  if (task.task_type === 'daily_other_activities') {
+    seenLiveTasks.add(task.id)
+    announceOtherTask(task)
+  } else if (task.task_type === 'daily_lesson_split') {
+    seenLiveTasks.add(task.id)
+    announceSplitTask(task)
+  } else if (task.task_type === 'daily_process_adapt') {
+    seenLiveTasks.add(task.id)
+    emit('adapt-updated', task)
+  }
+}
+
 function requestId(): string {
   return crypto.randomUUID()
+}
+
+/** True only when the live form still has input that was not in the save. */
+function formStillDirty(): boolean {
+  try {
+    return props.hasUnsavedChanges?.() === true
+  } catch {
+    return false
+  }
 }
 
 function tasksUrl(cursor: string | null): string {
@@ -458,6 +748,25 @@ async function refresh(): Promise<void> {
     } while (cursor)
     if (seq !== refreshSeq) return
     tasks.value = collected
+    const reflection = collected.find((task) => task.id === observedReflectionTaskId.value
+      && task.plan_id === props.planId && task.task_type === 'daily_reflection_generate')
+    if (reflection) emit('reflection-updated', reflection)
+    // Direct-fill / follow-up only for a task this page itself accepted
+    // (create or receipt recovery), never for a live row merely loaded from
+    // history. A page reopened on an old running task must not gain automatic
+    // chain rights from read-only polling.
+    for (const task of collected) {
+      if (isLiveTask(task)) {
+        if (task.task_type === 'daily_process_adapt') emit('adapt-updated', task)
+        continue
+      }
+      if (!seenLiveTasks.has(task.id)) continue
+      if (task.task_type === 'daily_other_activities') announceOtherTask(task)
+      else if (task.task_type === 'daily_lesson_split') announceSplitTask(task)
+      else if (task.task_type === 'daily_process_adapt') {
+        emit('adapt-updated', task)
+      }
+    }
     // Stable wait start per live task/execution/attempt: a missing progress
     // snapshot must not reset the visible elapsed time on every render.
     const starts = { ...progressWaitSince.value }
@@ -487,6 +796,12 @@ async function refresh(): Promise<void> {
       taskKeys.add(key)
       taskIds.add(task.id)
       const previousStatus = statuses[task.id]
+      if (isLiveStatus(previousStatus) && !isLiveTask(task)) {
+        inlineRecent.value = { ...inlineRecent.value, [task.id]: true }
+      }
+      if (isLiveTask(task) && inlineDismissed.value[task.id]) {
+        inlineDismissed.value = { ...inlineDismissed.value, [task.id]: false }
+      }
       if (task.status === 'pending') {
         if (previousStatus !== 'pending' || pending[key] === undefined) {
           pending[key] = Date.now()
@@ -569,7 +884,10 @@ async function loadGuidanceStatus(): Promise<void> {
   }
 }
 
-function blockedReason(taskType: TaskType): string | null {
+function blockedReason(
+  taskType: TaskType,
+  targetSection: OtherSection | null = null,
+): string | null {
   if (props.frozen) return '窗口正在关闭，暂不能发起新的 AI 任务'
   if (pendingCreates.value[taskType]) return '存在未决提交：请先查询提交结果'
   if (taskType === 'daily_lesson_split' && !props.hasRaw) {
@@ -578,10 +896,13 @@ function blockedReason(taskType: TaskType): string | null {
   if (taskType === 'daily_process_adapt' && !props.hasProcess) {
     return '集体活动过程为空：请先填写过程再调整'
   }
+  if (taskType === 'daily_process_adapt' && props.hasSplitBaseline === false) {
+    return '请先采用并保存教案拆分结果，再发起过程适龄调整'
+  }
   const existing = tasks.value.find(
     (task) => task.task_type === taskType && isLiveTask(task),
   )
-  if (existing) return '该类型已有任务进行中'
+  if (existing) return '该类型已有任务进行中：请先查询或等待当前任务结束'
   return null
 }
 
@@ -589,16 +910,17 @@ async function submitCreate(
   taskType: TaskType,
   requestIdValue: string,
   body: Record<string, unknown>,
-): Promise<boolean> {
+): Promise<AiTask | null> {
   try {
     const created = await apiPost<AiTask>(
       `/api/daily-plans/${pathSegment(props.planId)}/ai-tasks`,
       body,
     )
     putTask(created)
+    trackAcceptedTask(created)
     void fetchProgress()
     schedulePoll()
-    return true
+    return created
   } catch (err) {
     if (isIndeterminate(err)) {
       // Keep the complete original context; never rebuild or re-key.
@@ -607,26 +929,40 @@ async function submitCreate(
         ...createError.value,
         [taskType]: '提交结果未知：请查询提交结果，或用同一请求 ID 与请求体重试原提交',
       }
-      return false
+      return null
     }
     handleCreateError(taskType, err)
-    return false
+    return null
   }
 }
 
-async function trigger(taskType: TaskType): Promise<void> {
-  if (creating.value[taskType]) return
+interface TriggerOptions {
+  targetSection?: OtherSection | null
+  instruction?: string
+}
+
+async function trigger(
+  taskType: TaskType,
+  options: TriggerOptions = {},
+): Promise<AiTask | null> {
+  // The teacher clicked a visible generation entry: expose its section/state
+  // before any await so a slow save, blocked reason or async error stays in
+  // context. This is a UI notification only; guards and callbacks are unchanged.
+  otherSection.value = options.targetSection ?? null
+  otherInstruction.value = options.instruction ?? ''
+  emit('action-start', taskType)
+  if (creating.value[taskType]) return null
   if (pendingCreates.value[taskType]) {
     createError.value = {
       ...createError.value,
       [taskType]: '存在未决提交：请先查询提交结果，或重试原提交（同一请求 ID 与请求体）',
     }
-    return
+    return null
   }
-  const blocked = blockedReason(taskType)
+  const blocked = blockedReason(taskType, options.targetSection ?? null)
   if (blocked) {
     createError.value = { ...createError.value, [taskType]: blocked }
-    return
+    return null
   }
   const planAtStart = props.planId
   const createSeq = ++operationSeq
@@ -634,33 +970,98 @@ async function trigger(taskType: TaskType): Promise<void> {
   createError.value = { ...createError.value, [taskType]: '' }
   try {
     const outcome = await props.saveCurrent()
-    if (createSeq !== operationSeq) return
+    if (createSeq !== operationSeq) return null
     if (props.frozen) {
       createError.value = { ...createError.value, [taskType]: '窗口正在关闭：未发起 AI 任务' }
-      return
+      return null
     }
-    if (props.planId !== planAtStart) return
+    if (props.planId !== planAtStart) return null
     if (outcome !== 'saved' && outcome !== 'unchanged') {
       createError.value = {
         ...createError.value,
         [taskType]: '正文未保存成功：未发起 AI 任务，请先处理保存结果',
       }
-      return
+      return null
     }
     await nextTick()
-    if (createSeq !== operationSeq) return
+    if (createSeq !== operationSeq) return null
     if (props.frozen || props.planId !== planAtStart) {
       createError.value = { ...createError.value, [taskType]: '窗口正在关闭：未发起 AI 任务' }
-      return
+      return null
+    }
+    if (formStillDirty()) {
+      createError.value = {
+        ...createError.value,
+        [taskType]:
+          '保存完成时仍有新的未保存输入：本次未发起 AI 任务，当前输入已保留；请先保存后再生成',
+      }
+      return null
     }
     const rid = requestId()
-    const body = {
+    const body: Record<string, unknown> = {
       request_id: rid,
       task_type: taskType,
       expected_content_version: props.contentVersion,
       target_grade: targetGrade.value,
     }
-    await submitCreate(taskType, rid, body)
+    if (taskType === 'daily_other_activities' && options.targetSection) {
+      body.target_section = options.targetSection
+    }
+    if (options.instruction?.trim()) {
+      body.revision_instruction = options.instruction.trim()
+    }
+    return await submitCreate(taskType, rid, body)
+  } finally {
+    creating.value = { ...creating.value, [taskType]: false }
+  }
+}
+
+async function triggerOtherSection(
+  section: OtherSection,
+  instruction = '',
+): Promise<AiTask | null> {
+  return await trigger('daily_other_activities', {
+    targetSection: section,
+    instruction,
+  })
+}
+
+/** Continue directly from an unsaved split candidate; never save it first. */
+async function continueAfterSplit(
+  input: SplitAdaptContinuation,
+  isCurrent: () => boolean,
+): Promise<AiTask | null> {
+  const taskType = 'daily_process_adapt'
+  if (
+    !active || creating.value[taskType] || pendingCreates.value[taskType]
+    || !isCurrent()
+    || props.planId !== input.planId || props.contentVersion !== input.contentVersion
+  ) return null
+  const existing = tasks.value.find(
+    (task) => task.task_type === taskType && isLiveTask(task),
+  )
+  if (existing) {
+    createError.value = {
+      ...createError.value,
+      [taskType]: '已有一个适龄任务进行中：请先查询原任务',
+    }
+    return null
+  }
+  if (props.frozen) return null
+  creating.value = { ...creating.value, [taskType]: true }
+  createError.value = { ...createError.value, [taskType]: '' }
+  try {
+    const rid = requestId()
+    return await submitCreate(taskType, rid, {
+      request_id: rid,
+      task_type: taskType,
+      expected_content_version: input.contentVersion,
+      target_grade: input.targetGrade,
+      source_candidate_id: input.sourceCandidateId,
+      ...(input.revisionInstruction?.trim()
+        ? { revision_instruction: input.revisionInstruction.trim() }
+        : {}),
+    })
   } finally {
     creating.value = { ...creating.value, [taskType]: false }
   }
@@ -673,7 +1074,12 @@ async function queryCreate(taskType: TaskType): Promise<void> {
   // A late receipt must never overwrite a newer operation for this task type.
   if (pendingCreates.value[taskType]?.requestId !== pending.requestId) return
   if (query.state === 'found') {
-    putTask(query.result as unknown as AiTask)
+    const recovered = query.result as unknown as AiTask
+    putTask(recovered)
+    // A receipt recovered for this pending create is still an acceptance by
+    // this page: it must notify even when the original task already finished
+    // before the first poll.
+    trackAcceptedTask(recovered)
     clearPendingCreate(taskType)
     createError.value = { ...createError.value, [taskType]: '' }
     schedulePoll()
@@ -792,9 +1198,14 @@ async function runAction(taskId: string, kind: 'cancel' | 'resume' | 'retry'): P
     void refresh()
     return
   }
-  if (kind === 'retry' && ackPending.value !== taskId) {
-    // Both an unknown outcome (possible duplicate processing/billing) and a
-    // plain failed retry (a new billable request) require an explicit click.
+  if (
+    kind === 'retry'
+    && (task.status === 'outcome_unknown' || task.retry_requires_ack)
+    && ackPending.value !== taskId
+  ) {
+    // Only an unknown/possibly-processed result needs a second explicit risk
+    // acknowledgement. A definite failed task's “手动重试” executes on this
+    // click; the inline card already states that it starts a new request.
     ackPending.value = taskId
     return
   }
@@ -863,7 +1274,16 @@ function handleActionError(taskId: string, err: unknown): void {
 }
 
 function viewCandidate(task: AiTask): void {
-  if (task.candidate_id) emit('open-candidate', task.candidate_id)
+  if (task.candidate_id) {
+    emit(
+      'open-candidate',
+      task.candidate_id,
+      task.task_type,
+      task.task_type === 'daily_other_activities'
+        ? task.input_summary.target_section ?? null
+        : null,
+    )
+  }
 }
 
 function guidanceLabel(taskType: TaskType): string {
@@ -890,8 +1310,11 @@ onMounted(() => {
     pendingCreates: () => pendingCreates.value,
     pendingActions: () => pendingActions.value,
     guidanceStatus: () => guidanceStatus.value,
-    blockedReason: (taskType: TaskType) => blockedReason(taskType),
+    blockedReason: (taskType: TaskType, targetSection: OtherSection | null = null) =>
+      blockedReason(taskType, targetSection),
     trigger: (taskType: TaskType) => trigger(taskType),
+    triggerOtherSection: (section: OtherSection, instruction = '') =>
+      triggerOtherSection(section, instruction),
     queryCreate: (taskType: TaskType) => queryCreate(taskType),
     resubmitCreate: (taskType: TaskType) => resubmitCreate(taskType),
     runAction: (taskId: string, kind: 'cancel' | 'resume' | 'retry') => runAction(taskId, kind),
@@ -912,6 +1335,7 @@ onMounted(() => {
     progressTick: () => {
       progressNow.value = Date.now()
     },
+    observeReflectionTask,
   }
   void refresh().then(() => {
     void fetchProgress()
@@ -935,15 +1359,42 @@ onBeforeUnmount(() => {
   emit('draft-active', false)
   delete (window as unknown as { __d1AiTasks?: object }).__d1AiTasks
 })
+defineExpose({ trigger, triggerOtherSection, continueAfterSplit, observeReflectionTask })
 </script>
 
 <template>
-  <el-card class="section" data-d1="ai-tasks">
+  <AiInlineProgress
+    :items="inlineItems"
+    @action="onInlineAction"
+    @close="dismissInline"
+  />
+  <div
+    v-if="dialogOpen"
+    class="ai-task-backdrop"
+    data-d1="ai-task-backdrop"
+    @click.self="emit('update:dialogOpen', false)"
+  ></div>
+  <el-card
+    class="section"
+    :class="{ 'ai-task-dialog': dialogOpen === true, 'ai-task-inline-hidden': dialogOpen === false }"
+    :role="dialogOpen === true ? 'dialog' : undefined"
+    :aria-modal="dialogOpen === true ? 'true' : undefined"
+    data-d1="ai-tasks"
+  >
     <template #header>
       <div class="head">
-        <span>AI 助手（三类任务分别触发）</span>
+        <span>{{ dialogOpen ? 'AI 任务与历史' : 'AI 任务状态与历史' }}</span>
         <el-tag v-if="liveCount" size="small" type="warning">{{ liveCount }} 个进行中</el-tag>
         <el-tag v-if="panelBusy" size="small" type="danger">有未决提交</el-tag>
+        <el-button
+          v-if="dialogOpen"
+          size="small"
+          text
+          data-d1="ai-task-dialog-close"
+          @click="emit('update:dialogOpen', false)"
+        >
+          关闭
+        </el-button>
       </div>
     </template>
     <div class="trigger-row">
@@ -955,47 +1406,62 @@ onBeforeUnmount(() => {
       </el-select>
       <span class="muted">默认使用本计划年级；仅影响本次候选。</span>
     </div>
-    <div class="type-row" v-for="type in TASK_TYPES" :key="type">
-      <div class="type-head">
-        <strong>{{ TASK_TYPE_LABELS[type] }}</strong>
-        <el-tag size="small" type="info">{{ guidanceLabel(type) }}</el-tag>
-        <el-tag v-if="latestByType[type]" size="small" :type="isLiveTask(latestByType[type]!) ? 'warning' : 'info'">
-          最近：{{ taskStatusLabel(latestByType[type]!.status) }}
-        </el-tag>
-        <el-button size="small" text data-d1="open-guidance" @click="emit('open-guidance', type)">
-          查看/编辑指导
-        </el-button>
-      </div>
-      <div class="trigger-row">
-        <el-button
-          size="small"
-          :type="type === 'daily_lesson_split' ? 'primary' : 'default'"
-          :loading="!!creating[type]"
-          :disabled="frozen || !!blockedReason(type)"
-          :data-d1="`ai-trigger-${type}`"
-          @click="trigger(type)"
-        >
-          发起{{ TASK_TYPE_LABELS[type] }}
-        </el-button>
-        <template v-if="pendingCreates[type]">
-          <el-button size="small" type="warning" :data-d1="`ai-query-create-${type}`" @click="queryCreate(type)">
-            查询提交结果
+    <div
+      v-for="type in TASK_TYPES"
+      :key="type"
+      class="type-row"
+      :class="{ 'type-row-teleported': !!rowTargets[type] }"
+      :data-d1="`ai-row-${type}`"
+    >
+      <Teleport :to="rowTargets[type] ?? 'body'" :disabled="!rowTargets[type]">
+        <div class="type-head">
+          <strong>{{ TASK_TYPE_LABELS[type] }}</strong>
+          <el-tag size="small" type="info">{{ guidanceLabel(type) }}</el-tag>
+          <el-tag v-if="latestByType[type]" size="small" :type="isLiveTask(latestByType[type]!) ? 'warning' : 'info'">
+            最近：{{ taskStatusLabel(latestByType[type]!.status) }}
+          </el-tag>
+          <el-button size="small" text data-d1="open-guidance" @click="emit('open-guidance', type)">
+            查看/编辑指导
           </el-button>
-          <el-button size="small" type="danger" :loading="!!creating[type]" :data-d1="`ai-resubmit-create-${type}`" @click="resubmitCreate(type)">
-            重试原提交（同一请求）
+        </div>
+        <div class="trigger-row">
+          <el-button
+            v-if="!(hideOtherRow && type === 'daily_other_activities')"
+            size="default"
+            type="primary"
+            :loading="!!creating[type]"
+            :disabled="frozen || !!blockedReason(type)"
+            :data-d1="`ai-trigger-${type}`"
+            @click="trigger(type)"
+          >
+            发起{{ TASK_TYPE_LABELS[type] }}
           </el-button>
-        </template>
-        <span class="muted hint">{{ TASK_TYPE_HINTS[type] }}</span>
-      </div>
-      <el-alert v-if="createError[type]" type="warning" :closable="false" :title="createError[type]" />
+          <template v-if="pendingCreates[type]">
+            <el-button size="small" type="warning" :data-d1="`ai-query-create-${type}`" @click="queryCreate(type)">
+              查询提交结果
+            </el-button>
+            <el-button size="small" type="danger" :loading="!!creating[type]" :data-d1="`ai-resubmit-create-${type}`" @click="resubmitCreate(type)">
+              重试原提交（同一请求）
+            </el-button>
+          </template>
+          <span class="muted hint">{{ TASK_TYPE_HINTS[type] }}</span>
+        </div>
+        <p v-if="type === 'daily_process_adapt' && hasSplitBaseline === false" class="muted" data-d1="adapt-baseline-hint">
+          请先采用并保存教案拆分结果，再发起过程适龄调整。
+        </p>
+        <el-alert v-if="createError[type]" type="warning" :closable="false" :title="createError[type]" />
+      </Teleport>
     </div>
 
     <el-alert v-if="errorText" type="warning" :closable="false" class="section" data-d1="ai-task-error" :title="errorText" />
 
     <h4 class="history-head">任务历史（新到旧）</h4>
+    <template v-for="task in orderedTasks" :key="task.id">
+    <Teleport
+      :to="reflectionProgressTarget || 'body'"
+      :disabled="task.id !== observedReflectionTaskId || !reflectionProgressTarget"
+    >
     <el-card
-      v-for="task in orderedTasks"
-      :key="task.id"
       shadow="never"
       class="task-card"
       data-d1="ai-task"
@@ -1007,6 +1473,12 @@ onBeforeUnmount(() => {
         </el-tag>
         <span v-if="task.input_summary.target_grade" class="muted">
           年级：{{ GRADE_LABELS[task.input_summary.target_grade] || task.input_summary.target_grade }}
+        </span>
+        <span
+          v-if="task.task_type === 'daily_other_activities' && task.input_summary.target_section"
+          class="muted"
+        >
+          栏目：{{ otherSectionLabel(task.input_summary.target_section) }}
         </span>
         <span class="muted">内容版本 v{{ task.input_summary.content_version ?? '—' }}</span>
       </div>
@@ -1021,35 +1493,9 @@ onBeforeUnmount(() => {
           <span v-if="progressLastFor(task) !== null" class="muted">
             最近数据 {{ progressLastFor(task) }} 秒前
           </span>
-          <el-button
-            size="small"
-            text
-            :data-d1="`ai-progress-toggle-${task.id}`"
-            @click="toggleProgress(task.id)"
-          >
-            {{ progressCollapsedFor(task.id) ? '展开思考' : '折叠思考' }}
-          </el-button>
         </div>
         <p class="muted progress-note">
-          供应商返回的中间内容，最终结果尚未校验；只读，不写入正文。
-        </p>
-        <pre
-          v-if="!progressCollapsedFor(task.id) && progressTextFor(task)"
-          class="progress-text"
-          :data-d1="`ai-progress-text-${task.id}`"
-        >{{ progressTextFor(task) }}</pre>
-        <p
-          v-else-if="!progressCollapsedFor(task.id)"
-          class="muted"
-          :data-d1="`ai-progress-waiting-${task.id}`"
-        >
-          尚未收到思考文字；无文字不表示失败，请勿重复提交。
-        </p>
-        <p
-          v-if="progressTruncatedFor(task) && !progressCollapsedFor(task.id)"
-          class="muted"
-        >
-          较早的思考内容已省略。
+          只显示任务阶段和耗时；供应商的中间推理文字不展示，也不会写入正文。
         </p>
       </div>
       <el-alert
@@ -1099,7 +1545,7 @@ onBeforeUnmount(() => {
           </el-button>
         </template>
         <el-button
-          v-if="task.candidate_id"
+          v-if="task.candidate_id && task.id !== observedReflectionTaskId"
           size="small"
           type="primary"
           :disabled="frozen"
@@ -1110,6 +1556,8 @@ onBeforeUnmount(() => {
         </el-button>
       </div>
     </el-card>
+    </Teleport>
+    </template>
     <p v-if="!orderedTasks.length" class="muted">暂无任务记录。</p>
   </el-card>
 </template>
@@ -1118,11 +1566,33 @@ onBeforeUnmount(() => {
 .section {
   margin-top: 16px;
 }
+.ai-task-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.35);
+  z-index: 1500;
+}
+.ai-task-inline-hidden {
+  display: none;
+}
+.ai-task-dialog {
+  position: fixed;
+  z-index: 1501;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: min(860px, 94vw);
+  max-height: 88vh;
+  overflow: auto;
+  margin: 0;
+  background: var(--kgm-surface);
+}
 .head {
   display: flex;
   justify-content: space-between;
   align-items: center;
 }
+
 .trigger-row {
   display: flex;
   align-items: center;
@@ -1130,10 +1600,16 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
   margin-bottom: 8px;
 }
+
 .type-row {
   border-top: 1px dashed var(--kgm-border);
   padding-top: 8px;
   margin-bottom: 6px;
+}
+/* The row content lives in a #19 field anchor; keep the in-panel slot out of
+   the flow (Teleport leaves only its start/end comment markers here). */
+.type-row-teleported {
+  display: none;
 }
 .type-head {
   display: flex;

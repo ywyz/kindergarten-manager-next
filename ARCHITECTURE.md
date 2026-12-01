@@ -1,10 +1,10 @@
 # Architecture v2
 
-状态：2026-10-08 已确认，依据为用户“同意该推荐内容”及 [ADR 0004](docs/adr/0004-local-desktop-architecture-proposal.md)。本文件描述当前有效的系统级职责与依赖；2026-11-01文档维护只移除过时进度判断，不改变架构决定。实际实现、迁移及验收分别记录，不能仅据本文件判为完成。实施状态与待办见 [v2 实施入口](docs/bootstrap/architecture-v2-readiness.md)。
+本地桌面架构依据 [ADR 0004](docs/adr/0004-local-desktop-architecture-proposal.md)，可选同班在线协作的首段边界依据 [ADR 0005](docs/adr/0005-optional-online-class-collaboration.md)。实现、迁移及验收状态见 [当前任务](docs/tasks/current.md) 和 [v2 实施入口](docs/bootstrap/architecture-v2-readiness.md)。
 
 ## 产品范围与交付顺序
 
-面向教师个人的本地教育工作支持应用，首发保证 Windows 11，Windows 10 后续验证。不同电脑接续使用，不要求手机编辑或同时编辑，不依赖园所管理员集中管理业务，也不提供同班教师相互查看计划的流程。
+本地模式面向教师个人，首发保证 Windows 11，Windows 10 后续验证。支持不同电脑顺序接续使用，个人业务由本地档案管理。可选在线协作首段包含同班关系、班级游戏配置及共享周计划；共享周的晨谈、集体活动和游戏槽位已实现，个人资料、照片和 Word 仍留本地，见 [ADR 0005](docs/adr/0005-optional-online-class-collaboration.md) 和 [在线协作 Contract](docs/modules/online-collaboration.md)。
 
 2026-10-08 用户进一步确认：首版采用一个本地教师档案，首次填写姓名、班级和学期，之后直接进入工作台，无需旧注册、账号密码登录与等待管理员分班。用户说明目前云端没有数据，首版使用全新本地数据，不安排旧业务数据导入；这不授权清理远程实例或历史测试记录。
 
@@ -22,8 +22,8 @@
 | 本地业务与 API | Python、FastAPI | 保留前后端分离与本机 API 边界，具体接口按个人使用语义适配 |
 | 数据访问与迁移 | SQLAlchemy 2.x、Alembic | 模型与迁移须验证 SQLite 兼容性 |
 | 数据库 | SQLite | 桌面运行数据权威；v1 MySQL模型／环境不作为桌面默认值 |
-| 桌面窗口 | 优先验证 pywebview＋WebView2 | 在目标 Windows 电脑验证后定版 |
-| 应用打包 | PyInstaller 候选 | 目录包及运行资源由构建合同管理，具体实测范围另记 |
+| 桌面窗口 | pywebview＋WebView2 | Windows 11 当前发布路径；其他环境按目标机验证记录另列 |
+| 应用打包 | PyInstaller | 当前发布路径；目录包及运行资源由构建合同管理，签名与目标机结果按记录另列 |
 | 跨设备与备份 | WebDAV | 应用管理一致性快照、接续检查及恢复；协议待细化 |
 | 历史版本 | 数据库业务版本与确认快照 | 内容历史、恢复和确认快照由业务模块管理；Git留作后续候选 |
 
@@ -39,6 +39,8 @@ Windows 桌面窗口（Vue）
 
 Vue 构建产物与本机 API 同源加载。服务只监听回环地址，校验应用会话与请求来源，不能让不受信任网页任意调用本机服务。桌面容器与本地服务的启动、停止及端口管理在运行规格中细化。
 
+启用在线协作时，桌面经 HTTPS 业务 API 访问独立的协作服务，共享班级配置、共享周计划和稳定班级关系以该服务为权威；联调环境使用 MySQL 8.4，数据库连接由服务端在私有网络内管理。个人业务仍由本地 SQLite 管理，具体合同见 [在线协作 Contract](docs/modules/online-collaboration.md) 和 [ADR 0005](docs/adr/0005-optional-online-class-collaboration.md)。
+
 AI 请求从教师电脑发出。本地业务不依赖中央服务器转发 AI；这减少了中转环节，但不保证消除供应商、网络或本机状态导致的超时。不得用旧部署的体验反馈宣称根因已定位。
 
 本地任务只在程序运行期间执行。窗口关闭、程序退出、休眠及升级时的任务处理及执行组件组织按本地任务规格，不把旧云端 worker／MySQL 方案直接套用。
@@ -53,7 +55,8 @@ AI 请求从教师电脑发出。本地业务不依赖中央服务器转发 AI�
 | [提示词](docs/modules/prompts.md) | 字段契约、默认与个人指导、版本适配 | 本地身份、操作记录 |
 | [AI Service](docs/modules/ai-service.md) | 教师配置、统一调用、结果校验、失败分类 | 提示词、任务状态、操作记录 |
 | [日计划](docs/modules/daily-plans.md) | 原始教案、拆分基准、候选与最终采用内容 | 身份与班级配置、提示词、AI Service |
-| [周计划](docs/modules/weekly-plans.md) | 本人来源、手填另一位教师信息、候选与确认版本 | 身份与班级配置、日计划、提示词、AI Service |
+| [周计划](docs/modules/weekly-plans.md) | 本人来源、手填另一位教师信息、候选与确认版本；在线共享周按模块合同处理 | 身份与班级配置、日计划、提示词、AI Service、在线协作 |
+| [在线协作](docs/modules/online-collaboration.md) | 同班身份、选班/升班、班级游戏配置、共享周计划与提示词发布的服务端权威边界 | 独立 HTTPS 服务、MySQL 8.4、本机代理 |
 | [Word 导出](docs/modules/word-export.md) | 固定模板、范围筛选、合并、原文比较标红 | 日计划、周计划及指定内容版本 |
 | [操作记录](docs/modules/audit-log.md) | 本地操作与调用元信息、脱敏诊断依据 | 操作者与对象标识 |
 
@@ -73,7 +76,7 @@ WebDAV 上传一致性快照，不直接双向同步正在使用的数据库目�
 
 教师选择日期，依据学期与有效日历计算周次、星期并提示非上课日。完整教案通过 AI 拆分，活动主题须读取、存储并导出；活动过程可进行年龄适宜性调整，保留未经调整的拆分基准。其他活动可通过 AI 生成，已确认且不冲突的业务规则继续有效。
 
-全部 AI 结果先供预览、修改与明确采用。失败时保留已有内容，允许手工编辑、保存和导出。活动过程导出标红以原始教案拆出的活动过程为基准，对比最终采用版本；不能以当前编辑内容伪造拆分基准。
+AI 结果先进入候选或教师可编辑的草稿。候选经教师确认采用，直接填回草稿的结果由教师决定是否保存。失败时保留已有内容，可继续手工编辑、保存和导出。活动过程导出标红以原始教案拆出的活动过程为基准，对比最终采用版本；不能以当前编辑内容伪造拆分基准。
 
 Word 使用既有固定模板与范围规则；导出读取指定业务版本，不以文件副本反向替代业务数据。新桌面交付需实测文件保存及 Windows Word／WPS 打开、分页和标红。周计划未确认候选不能直接作为已确认版本导出。
 
@@ -91,6 +94,6 @@ API 密钥加密保存且不完整回显；与 WebDAV 凭据、普通业务内�
 
 架构确认不替代桌面实现、SQLite迁移、打包、同步或实际验收证据；当前切片范围见v2实施入口。I1–I5、AI 1A–1C 的实现和验收继续作为 v1 对应版本的历史证据；AI 夹具未补验与完整 W6 非空材料未通过的状态保留。旧云端未结项不自动成为桌面方向的总阻塞。
 
-业务代码由 OpenCode 唯一写入，按具体切片授权实施。当前顺序与未决细节见 [v2 实施入口](docs/bootstrap/architecture-v2-readiness.md)；旧 [v1 清单](docs/bootstrap/architecture-v1-readiness.md)和远程部署报告不再充当桌面实施入口。不得自动启动迁移、依赖安装、付费 AI 调用、远程变更、部署或 Git 提交推送。
+业务实现责任由 [项目协作规则](AGENTS.md) 及当轮任务确定。当前顺序与未决细节见 [v2 实施入口](docs/bootstrap/architecture-v2-readiness.md)；旧 [v1 清单](docs/bootstrap/architecture-v1-readiness.md)和远程部署报告不再充当桌面实施入口。不得自动启动迁移、依赖安装、付费 AI 调用、远程变更、部署或 Git 提交推送。
 
 改变一级技术栈、依赖方向、模块边界、数据权威或通信机制，仍须先形成 ADR 并获得确认。[ADR 0001](docs/adr/0001-stack-and-database.md)、[ADR 0002](docs/adr/0002-background-tasks-and-versions.md)、[ADR 0003](docs/adr/0003-deployment-security-and-recovery.md)保留历史，冲突部分由 [ADR 0004](docs/adr/0004-local-desktop-architecture-proposal.md)替代。

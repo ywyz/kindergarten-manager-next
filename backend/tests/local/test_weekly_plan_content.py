@@ -1071,6 +1071,18 @@ def _with_empty_materials(snapshot: dict, *, with_ai: bool = True) -> dict:
     )
 
 
+def test_old_full_games_provenance_keeps_exact_identity_without_scope_field():
+    content = _with_ai_games(_snapshot())
+    provenance = content["ai_provenance"]["games"]
+    assert "game_scope" not in provenance
+    assert "game_scopes" not in content["ai_provenance"]
+    before = w.content_hash(content)
+    again = w.validate_content(content)
+    assert w.content_hash(again) == before
+    assert again["ai_provenance"] == content["ai_provenance"]
+    assert "game_scope" not in again["ai_provenance"]["games"]
+
+
 def test_patch_echoes_only_exact_trusted_ai_items_and_rejects_new_identity():
     snap = _snapshot()
     content = _with_ai_games(snap)
@@ -1244,3 +1256,192 @@ def test_unknown_patch_and_content_keys_are_not_echoed_in_errors():
             repr(vars(exc_info.value)),
         )
     )
+
+
+def test_teacher_override_keeps_daily_plan_source_and_changes_only_text():
+    """A teacher may retype a daily-sourced slot/focus without losing its source.
+
+    The override is an explicit ``source_kind='teacher_override'`` body; the
+    server copies every provenance field (day, content id/version/hash, group,
+    game, section) verbatim from the stored item and applies only the editable
+    text.  The confirmed version and its source reference therefore stay intact;
+    the save only appends a new draft version.
+    """
+    snap = _snapshot()
+    content = _with_slot(snap)
+    original = copy.deepcopy(content["outdoor_game_slots"]["collective_1"])
+    assert original["source_kind"] == "daily_plan"
+
+    patched = w.apply_patch(
+        content,
+        {
+            "outdoor_game_slots": {
+                "collective_1": {
+                    "source_kind": "teacher_override",
+                    "name": original["name"],
+                    "shared_objectives": "老师改写的目标",
+                    "guidance_points": "老师改写的指导",
+                    "focus_guidance": "老师改写的重点",
+                }
+            }
+        },
+        snap,
+    )
+    updated = patched["outdoor_game_slots"]["collective_1"]
+    # The source identity is byte-identical to before.
+    for key in (
+        "source_kind",
+        "daily_plan_id",
+        "content_id",
+        "content_version",
+        "content_hash",
+        "section",
+        "group_id",
+        "game_id",
+        "name",
+    ):
+        assert updated[key] == original[key], key
+    # Only the editable text changed.
+    assert updated["shared_objectives"] == "老师改写的目标"
+    assert updated["guidance_points"] == "老师改写的指导"
+    assert updated["focus_guidance"] == "老师改写的重点"
+    # The result is still a valid stored document (re-validated on save).
+    w.validate_content(patched)
+
+
+def test_teacher_override_of_focus_keeps_source_and_partial_edit_keeps_rest():
+    base = _snapshot()
+    content = w.apply_patch(
+        _with_slot(base), {"focus_area": _selector(_candidate(base, "focus"))}, base
+    )
+    original = copy.deepcopy(content["focus_area"])
+    patched = w.apply_patch(
+        content,
+        {"focus_area": {"source_kind": "teacher_override", "guidance": "只改指导"}},
+        base,
+    )
+    updated = patched["focus_area"]
+    for key in (
+        "source_kind",
+        "daily_plan_id",
+        "content_id",
+        "content_version",
+        "content_hash",
+        "section",
+        "group_id",
+        "game_id",
+        "context_kind",
+        "area",
+        "name",
+    ):
+        assert updated[key] == original[key], key
+    assert updated["guidance"] == "只改指导"
+    # A field the teacher did not touch keeps its stored value.
+    assert updated["support_strategy"] == original["support_strategy"]
+
+
+def test_teacher_override_cannot_change_provenance_or_target():
+    snap = _snapshot()
+    content = _with_slot(snap)
+    original = content["outdoor_game_slots"]["collective_1"]
+    for forged in (
+        {"source_kind": "teacher_override", "game_id": "other-game"},
+        {"source_kind": "teacher_override", "content_version": 999},
+        {"source_kind": "teacher_override", "daily_plan_id": "other-plan"},
+    ):
+        with pytest.raises(w.WeeklyContentError):
+            w.apply_patch(
+                content, {"outdoor_game_slots": {"collective_1": forged}}, snap
+            )
+    # A plain daily_plan echo is not a valid full selector (it lacks the
+    # selector identity keys) and is refused, so it can never be mistaken for an
+    # in-place override.
+    echoed = copy.deepcopy(original)
+    with pytest.raises(w.WeeklyContentError):
+        w.apply_patch(content, {"outdoor_game_slots": {"collective_1": echoed}}, snap)
+    # An override on an empty slot is refused rather than inventing a source.
+    empty = w.new_content(snap)
+    with pytest.raises(w.WeeklyContentError):
+        w.apply_patch(
+            empty,
+            {
+                "outdoor_game_slots": {
+                    "collective_1": {
+                        "source_kind": "teacher_override",
+                        "name": "无来源",
+                    }
+                }
+            },
+            snap,
+        )
+
+
+def test_teacher_override_of_ai_item_keeps_ai_provenance():
+    snap = _snapshot()
+    content = _with_ai_games(snap)
+    ai = content["outdoor_game_slots"]["collective_2"]
+    assert ai["source_kind"] == "ai_supplement"
+    patched = w.apply_patch(
+        content,
+        {
+            "outdoor_game_slots": {
+                "collective_2": {
+                    "source_kind": "teacher_override",
+                    "name": ai["name"],
+                    "guidance_points": "老师补充的 AI 项指导",
+                }
+            }
+        },
+        snap,
+    )
+    updated = patched["outdoor_game_slots"]["collective_2"]
+    for key in (
+        "source_kind",
+        "ai_item_id",
+        "candidate_id",
+        "input_id",
+        "basis_keys",
+        "name",
+    ):
+        assert updated[key] == ai[key], key
+    assert updated["guidance_points"] == "老师补充的 AI 项指导"
+    w.validate_content(patched)
+from app.local import weekly_plan_sources as sources
+
+
+def test_weekly_activity_title_drops_age_class_prefix_only():
+    assert sources.activity_title_for_week("中班语言：牵牛花") == "语言：牵牛花"
+    assert sources.activity_title_for_week("大班科学：影子") == "科学：影子"
+    assert sources.activity_title_for_week("小班美术：颜色") == "美术：颜色"
+    assert sources.activity_title_for_week("美好的礼貌用语") == "美好的礼貌用语"
+    assert sources.activity_title_for_week("中班的小花园") == "中班的小花园"
+    assert sources.activity_title_for_week("大班的一天") == "大班的一天"
+    assert sources.activity_title_for_week("中班语言：牵牛花") == "语言：牵牛花"
+    assert sources.activity_title_for_week("中班 语言：牵牛花") == "语言：牵牛花"
+    assert sources.activity_title_for_week("中班语言:牵牛花") == "语言:牵牛花"
+    assert sources.activity_title_for_week("大班 科学：影子") == "科学：影子"
+    assert sources.activity_title_for_week(None) is None
+
+
+def test_weekly_activity_title_keeps_natural_names_with_activity_words():
+    # Codex 复验：这些词是题名的一部分，不是领域标签，年龄班必须保留原文。
+    for title in (
+        "中班游戏的一天",
+        "大班体育节",
+        "小班游戏日",
+        "中班活动室的秘密",
+        "大班主题活动：秋收",
+        "托班音乐游戏",
+        "中班体育活动",
+    ):
+        assert sources.activity_title_for_week(title) == title, title
+    # 只有被冒号闭合的标签才算年龄班后的领域标签。
+    assert sources.activity_title_for_week("中班游戏：老鹰捉小鸡") == "游戏：老鹰捉小鸡"
+    assert sources.activity_title_for_week("大班体育：跳绳") == "体育：跳绳"
+
+def test_weekly_activity_title_domain_is_never_guessed():
+    assert sources.activity_title_domain("中班语言：牵牛花") == "语言"
+    assert sources.activity_title_domain("社会：合作") == "社会"
+    assert sources.activity_title_domain("美好的礼貌用语") is None
+    assert sources.activity_title_domain("牵牛花") is None
+    assert sources.activity_title_domain("语言：") is None

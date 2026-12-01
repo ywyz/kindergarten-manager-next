@@ -25,7 +25,8 @@ Ownership and scope (2026-10-30 parallel session):
 Coverage produced by one default seeding:
 
 - profile, class, term, two calendar revisions, class game revisions,
-  settings and committed configuration receipts;
+  settings, one desktop-preferences row (guide/share/autosave/sync/visibility)
+  and committed configuration receipts;
 - one daily plan with four business versions, AI adoption/baseline/provenance
   and a whole-plan restore receipt;
 - public/indoor/outdoor observations, each with at least two retained history
@@ -69,7 +70,20 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from PIL import Image, ImageDraw
-from sqlalchemy import Date, DateTime, JSON, func, select
+from sqlalchemy import (
+    Boolean,
+    Column,
+    Date,
+    DateTime,
+    Integer,
+    JSON,
+    MetaData,
+    String,
+    Table,
+    func,
+    select,
+    text,
+)
 from sqlalchemy.orm import Session
 
 from app.local import (
@@ -90,6 +104,10 @@ from app.local import (
 )
 from app.local.weekly_plan_tokens import scope_hash
 from app.local.base import LocalBase, utc_now
+from app.local.desktop_preferences_api import (
+    DesktopPreferencesOut,
+    write_preferences,
+)
 from app.local.models import (
     LocalAIAttempt,
     LocalAICandidate,
@@ -512,7 +530,16 @@ EXPECTED_DERIVATIVE_PURPOSES = ("ai", "export")
 # 600"; a larger cap still allows tuning without becoming unbounded.
 MAX_CAPACITY_PHOTOS = 2000
 
-_SPLIT_CANDIDATE = {
+SPLIT_RAW_LESSON = (
+    "活动主题：秋天的树叶\n"
+    "活动目标：观察树叶的形状与颜色\n"
+    "活动准备：各种树叶、放大镜\n"
+    "活动重点：有序观察\n"
+    "活动难点：比较异同\n"
+    "活动过程：\n"
+    "一、导入\n二、观察\n三、比较"
+)
+SPLIT_CANDIDATE = {
     "group_activity": {
         "theme": "秋天的树叶",
         "objectives": "观察树叶的形状与颜色",
@@ -552,6 +579,56 @@ RUNTIME_FIELD_EXCLUSIONS: dict[tuple[str, str], str] = {
     ),
     ("local_observation_export_snapshots", "session_scope_hash"): (
         "page-session binding digest; a restore must establish a new session"
+    ),
+}
+
+# The desktop preferences API deliberately uses SQL rather than an ORM model,
+# so this table is enumerated explicitly for fingerprint coverage instead of
+# being inferred from ``LocalBase.metadata``.  The spec must match the 0026
+# migration exactly; a column drift becomes db_only/metadata_only and changes
+# the fingerprint rather than being silently ignored.
+FINGERPRINT_EXTRA_TABLES: dict[str, Table] = {
+    "local_desktop_preferences": Table(
+        "local_desktop_preferences",
+        MetaData(),
+        Column("profile_id", String(32), primary_key=True),
+        Column("auto_save_minutes", Integer(), nullable=False),
+        Column("todo_sync_minutes", Integer(), nullable=False),
+        Column("first_run_guide_seen", Boolean(), nullable=False),
+        Column("daily_share_choice", String(8), nullable=False),
+        Column("show_completed_todos", Boolean(), nullable=False),
+        Column("updated_at", DateTime(), nullable=False),
+    ),
+    # 0027: the self-reset receipt table is also SQL-only (profile-independent),
+    # so it is enumerated explicitly to match the migration exactly.
+    "local_reset_receipts": Table(
+        "local_reset_receipts",
+        MetaData(),
+        Column("request_id", String(36), primary_key=True),
+        Column("generation_hash", String(64), nullable=False),
+        Column("summary_json", JSON(), nullable=False),
+        Column("created_at", DateTime(), nullable=False),
+    ),
+    # 0028: the in-flight reset marker (request id + single-purpose token).
+    "local_reset_pending": Table(
+        "local_reset_pending",
+        MetaData(),
+        Column("singleton", Integer(), primary_key=True),
+        Column("request_id", String(36), nullable=False),
+        Column("verify_token", String(128), nullable=False),
+        Column("generation_hash", String(64), nullable=False),
+        Column("created_at", DateTime(), nullable=False),
+    ),
+    # 0029: the non-secret collaboration link hint (profile + service ids only),
+    # declared exactly as the migration creates it so the strict table-set check
+    # still enumerates every real table and never relaxes.
+    "local_collaboration_hint": Table(
+        "local_collaboration_hint",
+        MetaData(),
+        Column("profile_id", String(32), primary_key=True),
+        Column("school_id", String(36), nullable=False),
+        Column("teacher_id", String(36), nullable=False),
+        Column("linked_at", DateTime(), nullable=False),
     ),
 }
 
@@ -986,8 +1063,65 @@ def _insert_old_photo_links(con, observation_id, profile_id, version_id,
          _sha256_bytes(specs[0]["derivatives"][0]["payload"])),
     )
 
-def create_old_0007_fixture(db_path: Path, data_dir: Path) -> None:
-    """Create the frozen synthetic 0007 archive without any new ORM writes."""
+def _align_old_prompt_bundles(conn: sqlite3.Connection) -> None:
+    """Opt-in: align synthetic 0007 defaults with this build's manifest.
+
+    This deliberately rewrites frozen 0007 prompt-bundle content/hashes.  It is
+    only for current weekly-AI business tests that need normal registration of
+    this build's weekly prompts; it must never be used by original 0007 package
+    fidelity or restore tests.  The default fixture leaves every frozen row
+    byte-for-byte untouched.
+    """
+    from app.local.prompt_bundles import PROMPT_BUNDLE_MANIFEST
+
+    for item in PROMPT_BUNDLE_MANIFEST:
+        conn.execute(
+            "UPDATE local_prompt_bundles SET input_schema_json = ?, "
+            "output_schema_json = ?, guidance_defaults_json = ?, "
+            "bundle_hash = ? WHERE task_type = ? AND contract_version = ? "
+            "AND default_revision = ?",
+            (
+                json.dumps(
+                    item["input_schema_json"],
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ),
+                json.dumps(
+                    item["output_schema_json"],
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ),
+                json.dumps(
+                    item["guidance_defaults_json"],
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ),
+                item["bundle_hash"],
+                item["task_type"],
+                item["contract_version"],
+                item["default_revision"],
+            ),
+        )
+
+
+def create_old_0007_fixture(
+    db_path: Path,
+    data_dir: Path,
+    *,
+    align_default_prompts: bool = False,
+) -> None:
+    """Create the frozen synthetic 0007 archive without any new ORM writes.
+
+    ``align_default_prompts=False`` (the default) preserves the original 0007
+    prompt-bundle rows and is the only mode valid for original archive/fidelity
+    and plaintext/password restore tests.  Passing ``True`` is an explicit
+    opt-in for later current-build weekly-AI business tests: it rewrites the
+    same-key default bundles to this build's manifest so the normal prompt sync
+    can register weekly prompts and backfill their personal heads.
+    """
     from alembic import command
     from app.local.migrate import alembic_config
 
@@ -1001,6 +1135,8 @@ def create_old_0007_fixture(db_path: Path, data_dir: Path) -> None:
     con = sqlite3.connect(str(db_path))
     try:
         con.executescript(old_0007_data_sql())
+        if align_default_prompts:
+            _align_old_prompt_bundles(con)
         con.commit()
     finally:
         con.close()
@@ -1317,6 +1453,59 @@ def _finalize_unknown_claim(session: Session, claim: Any) -> None:
 # ---------------------------------------------------------------------------
 
 
+def save_split_baseline(
+    session: Session,
+    runtime: Any,
+    *,
+    plan_id: str,
+    expected_content_version: int,
+    target_grade: str,
+) -> dict[str, Any]:
+    """Run the real split task/adopt path and save its content version.
+
+    The caller must have created the plan with ``SPLIT_RAW_LESSON`` so the
+    candidate is a legal cleanup of the original lesson.
+    """
+    task, created = ai_task_service.create_task(
+        session,
+        plan_id=plan_id,
+        task_type="daily_lesson_split",
+        expected_content_version=expected_content_version,
+        target_grade=target_grade,
+        request_id=_request_id(),
+    )
+    if not created:
+        raise FixtureError("the daily plan split task was not created")
+    claim = _claim_exact(session, runtime, task["id"])
+    _finalize_success_claim(session, claim, SPLIT_CANDIDATE)
+    candidate = session.scalars(
+        select(LocalAICandidate).where(LocalAICandidate.task_id == task["id"])
+    ).one()
+    preview = ai_adoption.preview_adoption(
+        session,
+        plan_id=plan_id,
+        candidate_id=candidate.id,
+        expected_content_version=expected_content_version,
+        selected_targets=["group_activity"],
+        edited_candidate=SPLIT_CANDIDATE,
+    )
+    adopted = ai_adoption.adopt(
+        session,
+        plan_id=plan_id,
+        candidate_id=candidate.id,
+        expected_content_version=expected_content_version,
+        preview_token=preview["preview_token"],
+        request_id=_request_id(),
+    )
+    if adopted["content_version"] != expected_content_version + 1:
+        raise FixtureError("daily plan split baseline did not advance the content version")
+    return {
+        "task_id": task["id"],
+        "candidate_id": candidate.id,
+        "content_version": adopted["content_version"],
+    }
+
+
 def seed_existing_runtime(
     runtime: Any,
     *,
@@ -1442,7 +1631,7 @@ def seed_existing_runtime(
         plan, created = daily_plan_service.create_or_open(
             session,
             plan_date=FIXTURE_PLAN_DATE,
-            raw_lesson_plan="原始教案：秋天的树叶（合成夹具）",
+            raw_lesson_plan=SPLIT_RAW_LESSON,
             adopted_content={
                 "group_activity": {"process": "一、导入\n二、观察"},
                 "reflection": "初始反思",
@@ -1452,41 +1641,16 @@ def seed_existing_runtime(
             raise FixtureError("the fixture daily plan unexpectedly already existed")
         plan_id = plan["id"]
 
-        task, created = ai_task_service.create_task(
+        split = save_split_baseline(
             session,
+            runtime,
             plan_id=plan_id,
-            task_type="daily_lesson_split",
             expected_content_version=1,
             target_grade=FIXTURE_CLASS_GRADE,
-            request_id=_request_id(),
         )
-        if not created:
-            raise FixtureError("the daily plan AI task was not created")
-        split_task_id = task["id"]
-        split_claim = _claim_exact(session, runtime, split_task_id)
-        _finalize_success_claim(session, split_claim, _SPLIT_CANDIDATE)
-        split_candidate = session.scalars(
-            select(LocalAICandidate).where(LocalAICandidate.task_id == split_task_id)
-        ).one()
-        split_candidate_id = split_candidate.id
-
-        preview = ai_adoption.preview_adoption(
-            session,
-            plan_id=plan_id,
-            candidate_id=split_candidate_id,
-            expected_content_version=1,
-            selected_targets=["group_activity"],
-            edited_candidate=_SPLIT_CANDIDATE,
-        )
-        adopted = ai_adoption.adopt(
-            session,
-            plan_id=plan_id,
-            candidate_id=split_candidate_id,
-            expected_content_version=1,
-            preview_token=preview["preview_token"],
-            request_id=_request_id(),
-        )
-        if adopted["content_version"] != 2:
+        split_task_id = split["task_id"]
+        split_candidate_id = split["candidate_id"]
+        if split["content_version"] != 2:
             raise FixtureError("daily plan adoption did not create version 2")
 
         current_plan = daily_plan_service.get_plan(session, plan_id=plan_id)
@@ -1826,6 +1990,23 @@ def seed_existing_runtime(
                     for asset_id in capacity_asset_ids
                 ],
             )
+
+        # Desktop UI preferences are business/archive state too (guide/share
+        # choices, autosave/sync intervals, completed-todo visibility).  Seed a
+        # non-default row so every fingerprint and restore comparison exercises
+        # the real 0026 table rather than an empty migration artefact.
+        write_preferences(
+            session,
+            profile_id,
+            DesktopPreferencesOut(
+                autoSaveMinutes=10,
+                todoSyncMinutes=30,
+                firstRunGuideSeen=True,
+                dailyShareChoice="enabled",
+                showCompletedTodos=True,
+            ),
+        )
+        session.commit()
 
         evidence = _build_evidence(
             session,
@@ -2242,7 +2423,9 @@ def _credential_evidence(session: Session, runtime: Any) -> dict[str, Any]:
 
 
 def _business_table_names() -> tuple[str, ...]:
-    return tuple(sorted(LocalBase.metadata.tables))
+    return tuple(
+        sorted(set(LocalBase.metadata.tables) | set(FINGERPRINT_EXTRA_TABLES))
+    )
 
 
 def database_fingerprint(
@@ -2340,7 +2523,13 @@ def _table_fingerprint(
     quoted = '"' + table_name.replace('"', '""') + '"'
     info = connection.execute(f"PRAGMA table_info({quoted})").fetchall()
     db_columns = [str(row[1]) for row in info]
-    metadata_table = LocalBase.metadata.tables[table_name]
+    metadata_table = LocalBase.metadata.tables.get(table_name)
+    if metadata_table is None:
+        metadata_table = FINGERPRINT_EXTRA_TABLES.get(table_name)
+    if metadata_table is None:
+        raise FixtureFingerprintError(
+            f"no metadata declared for business table {table_name}"
+        )
     metadata_columns = [str(column.name) for column in metadata_table.columns]
     type_map = {
         str(column.name): column.type for column in metadata_table.columns
@@ -2576,6 +2765,18 @@ def _semantic_counts(connection: sqlite3.Connection) -> dict[str, int]:
         ).fetchone()[0]
     )
     counts["local_ai_candidates.total"] = counts["local_ai_candidates"]
+    counts["local_desktop_preferences.daily_share_choice.enabled"] = int(
+        connection.execute(
+            "SELECT COUNT(*) FROM local_desktop_preferences "
+            "WHERE daily_share_choice = 'enabled'"
+        ).fetchone()[0]
+    )
+    counts["local_desktop_preferences.auto_save_minutes.10"] = int(
+        connection.execute(
+            "SELECT COUNT(*) FROM local_desktop_preferences "
+            "WHERE auto_save_minutes = 10"
+        ).fetchone()[0]
+    )
     return counts
 
 
@@ -2767,6 +2968,35 @@ def _validate_business_reads(session: Session, evidence: FixtureEvidence) -> Non
         )
         if not history["content"]:
             raise FixtureError("daily plan history content is empty")
+    preference_rows = session.execute(
+        text(
+            "SELECT profile_id, auto_save_minutes, todo_sync_minutes, "
+            "first_run_guide_seen, daily_share_choice, show_completed_todos "
+            "FROM local_desktop_preferences ORDER BY profile_id"
+        )
+    ).mappings().all()
+    if len(preference_rows) != 1:
+        raise FixtureError(
+            "desktop preferences must contain exactly one seeded profile"
+        )
+    preference = preference_rows[0]
+    if preference["profile_id"] != evidence.profile_id:
+        raise FixtureError("desktop preferences belong to another profile")
+    if preference["auto_save_minutes"] not in (0, 1, 5, 10, 15, 30):
+        raise FixtureError("desktop autosave interval is not allowed")
+    if preference["todo_sync_minutes"] not in (0, 5, 15, 30, 60):
+        raise FixtureError("desktop todo sync interval is not allowed")
+    if preference["daily_share_choice"] not in (
+        "unset",
+        "enabled",
+        "disabled",
+    ):
+        raise FixtureError("desktop share choice is not allowed")
+    if preference["first_run_guide_seen"] not in (0, 1):
+        raise FixtureError("desktop guide flag is not boolean")
+    if preference["show_completed_todos"] not in (0, 1):
+        raise FixtureError("desktop completed-todo flag is not boolean")
+
     plan_restore = session.scalars(select(LocalDailyPlanRestore)).one()
     if (
         plan_restore.source_content_version,

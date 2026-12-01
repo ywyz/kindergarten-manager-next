@@ -8,6 +8,7 @@ from datetime import date, timedelta
 
 import pytest
 
+from app.local import ai_task_service
 from app.local import weekly_ai_contracts as c
 from app.local import weekly_ai_contracts as contracts
 from app.local import weekly_ai_inputs as inputs
@@ -141,6 +142,69 @@ def _wire_items(manifest: dict) -> list[dict]:
     ]
 
 
+def test_suggested_materials_without_focus_adopt_through_existing_flow():
+    snapshot, _selected = _selected_content()
+    content = w.new_content(snapshot)  # no focus_area, no selected slots
+    manifest = _manifest(content, snapshot)
+    basis = m.build_materials_basis(grade="small", content=content)
+    assert basis["selected"]["focus_area"] is None
+    wire = [{"text": "彩纸", "origin": "suggested", "evidence_refs": []}]
+    items = m.materialize_materials_items(wire, server_manifest=manifest)
+    provenance = m.build_materials_provenance(
+        candidate_id="candidate-suggested",
+        candidate_hash="a" * 64,
+        input_id="input-suggested",
+        execution_id="execution-suggested",
+        contract_version=1,
+        dependency_hash="b" * 64,
+        basis=basis,
+        items=items,
+        original_text="彩纸",
+        adopter_profile_id="profile-1",
+        adopted_draft_id="draft-2",
+        adopted_draft_version=2,
+        adopted_at="2026-11-03T00:00:00+00:00",
+    )
+    adopted = w.apply_weekly_ai_adoption(
+        content,
+        target="materials",
+        candidate_value={"items": wire},
+        adoption={
+            "candidate_id": provenance["candidate_id"],
+            "candidate_hash": provenance["candidate_hash"],
+            "input_id": provenance["input_id"],
+            "execution_id": provenance["execution_id"],
+            "contract_version": provenance["contract_version"],
+            "dependency_hash": provenance["dependency_hash"],
+            "adopter_profile_id": provenance["adopter_profile_id"],
+            "adopted_draft_id": provenance["adopted_draft_id"],
+            "adopted_draft_version": provenance["adopted_draft_version"],
+            "adopted_at": provenance["adopted_at"],
+        },
+        basis=basis,
+        server_manifest=manifest,
+    )
+    assert adopted["materials"] == "彩纸"
+    assert adopted["materials_provenance"]["items"][0]["origin"] == "suggested"
+    assert adopted["materials_provenance"]["basis"]["selected"]["focus_area"] is None
+    m.validate_materials_provenance(
+        adopted["materials_provenance"],
+        materials=adopted["materials"],
+        content=adopted,
+    )
+    with pytest.raises(w.WeeklyContentError):
+        m.materialize_materials_items(
+            [
+                {
+                    "text": "伪来源",
+                    "origin": "suggested",
+                    "evidence_refs": [{"source_handle": "m1"}],
+                }
+            ],
+            server_manifest=manifest,
+        )
+
+
 def test_selected_and_materials_basis_are_exact_and_context_bounded():
     snapshot, content = _selected_content()
     selected = m.build_selected_basis(grade="small", content=content)
@@ -167,9 +231,12 @@ def test_selected_and_materials_basis_are_exact_and_context_bounded():
     assert basis["calendar"] is None
     assert basis["config"] == []  # no selected AI item in this fixture
 
-    with pytest.raises(w.WeeklyContentError) as exc:
-        m.build_materials_basis(grade="small", content=w.new_content(snapshot))
-    assert exc.value.code == "MATERIAL_CONTEXT_REQUIRED"
+    no_focus_basis = m.build_materials_basis(
+        grade="small", content=w.new_content(snapshot)
+    )
+    assert no_focus_basis["selected"]["focus_area"] is None
+    assert no_focus_basis["theme"] is None
+    assert no_focus_basis["config"] == []
 
 
 def test_materialize_items_attaches_typed_source_and_rejects_fake_evidence():
@@ -197,6 +264,61 @@ def test_synthesis_uses_one_newline_and_no_trailing_newline():
     assert m.synthesize_materials_text([{"text": "a"}, {"text": "b"}]) == "a\nb"
     with pytest.raises(w.WeeklyContentError):
         m.synthesize_materials_text([{"text": ""}])
+
+
+def test_no_focus_provenance_rejects_extracted_material_even_with_handle():
+    snapshot = _snapshot()
+    content = w.new_content(snapshot)
+    content = w.apply_patch(
+        content,
+        {
+            "outdoor_game_slots": {
+                "collective_1": _selector(_candidate(snapshot, "collective")),
+            }
+        },
+        snapshot,
+    )
+    manifest = _manifest(content, snapshot)
+    handle = next(
+        key
+        for key, entry in manifest["handles"].items()
+        if entry["kind"] in ("morning_game", "post_group_game")
+    )
+    name = manifest["handles"][handle]["name"]
+    wire = [
+        {
+            "text": name,
+            "origin": "extracted",
+            "evidence_refs": [
+                {
+                    "source_handle": handle,
+                    "field_path": "name",
+                    "start": 0,
+                    "end": len(name),
+                    "quote": name,
+                }
+            ],
+        }
+    ]
+    items = m.materialize_materials_items(wire, server_manifest=manifest)
+    basis = m.build_materials_basis(grade="small", content=content)
+    assert basis["selected"]["focus_area"] is None
+    with pytest.raises(w.WeeklyContentError):
+        m.build_materials_provenance(
+            candidate_id="candidate-extracted",
+            candidate_hash="a" * 64,
+            input_id="input-extracted",
+            execution_id="execution-extracted",
+            contract_version=1,
+            dependency_hash="b" * 64,
+            basis=basis,
+            items=items,
+            original_text=m.synthesize_materials_text(items),
+            adopter_profile_id="profile-1",
+            adopted_draft_id="draft-2",
+            adopted_draft_version=2,
+            adopted_at="2026-11-03T00:00:00+00:00",
+        )
 
 
 def test_build_and_validate_materials_provenance_exact_keys():
@@ -728,3 +850,179 @@ def test_materials_schema_revision_and_guidance_are_complete():
     instructions = bundle["guidance_defaults_json"]["instructions"]
     for term in ("text", "origin", "evidence_refs", "Unicode", "20000"):
         assert term in instructions
+    # The published r1 bundle identity excludes this newer no-focus rule; it
+    # travels as a fixed per-task execution instruction instead.
+    assert "selection.focus_area" not in instructions
+    system_text = ai_task_service._render_system_text(
+        "weekly_materials_generate",
+        bundle["contract_version"],
+        bundle["output_schema_json"],
+        bundle["guidance_defaults_json"],
+    )
+    assert "当 selection.focus_area 为 null 时" in system_text
+    assert "所有 items 都必须是 origin=suggested 且 evidence_refs=[]" in system_text
+
+
+def test_materials_payload_carries_public_week_activities_only():
+    """The materials request tells the model which activities the week needs.
+
+    Real output regressed to ``items=[]`` because the request carried only the
+    grade and a possibly empty theme.  The payload now includes the week's
+    teaching-day activity text through a *public* projection that can be rebuilt
+    exactly from the frozen draft — the morning-talk topic, the collective theme
+    and the teacher's own entries.  It never includes a local dependency id, a
+    content hash, child data, a reflection or the raw lesson plan, and it does
+    not invent a field (such as the collective objectives) that the saved draft
+    does not retain.
+    """
+    snapshot, content = _selected_content()
+    projection = inputs.project_weekly_input(
+        "weekly_materials_generate", _raw(snapshot, content), content
+    )
+    payload = projection.payload
+    days = payload["week_days"]
+    assert days, "a week with saved teaching activities must produce day context"
+    for day in days:
+        assert set(day) == {
+            "date",
+            "morning_talk_topic",
+            "group_activity_theme",
+            "teacher_entered",
+        }
+        # No internal identity leaks into the provider payload.
+        for forbidden in (
+            "daily_plan_id",
+            "content_id",
+            "content_hash",
+            "content_version",
+            "group_id",
+            "game_id",
+            "group_activity_objectives",
+            "group_activity_process",
+            "reflection",
+        ):
+            assert forbidden not in repr(day), forbidden
+    # The frozen dependency manifest still carries its private references.
+    assert "handles" in projection.server_manifest
+
+
+def test_legacy_paid_materials_snapshot_without_week_days_still_validates():
+    """A materials input paid for before this change stays readable.
+
+    The stored payload is the exact shape that was sent then: it has
+    ``weekly_context`` but no ``week_days`` key.  Validation must accept it
+    against the legacy payload rather than reject it as "projection mismatch",
+    so an already-generated candidate can still be adopted without re-paying.
+    """
+    snapshot, content = _selected_content()
+    projection = inputs.project_weekly_input(
+        "weekly_materials_generate", _raw(snapshot, content), content
+    )
+    stored = copy.deepcopy(projection.payload)
+    stored.pop("week_days", None)
+    # This fixture has a chosen focus area, so there is no suggestion context to
+    # adjust; the legacy shape is exactly "current minus week_days".
+    assert "suggestion_context" not in stored
+    validated = inputs.validate_stored_weekly_input(
+        "weekly_materials_generate",
+        stored,
+        projection.dependencies,
+        content,
+        plan_identity=projection.server_manifest["plan"],
+    )
+    assert "week_days" not in validated.payload
+
+
+def test_legacy_materials_snapshot_before_week_context_also_validates():
+    snapshot, content = _selected_content()
+    projection = inputs.project_weekly_input(
+        "weekly_materials_generate", _raw(snapshot, content), content
+    )
+    stored = copy.deepcopy(projection.payload)
+    stored.pop("week_days", None)
+    stored.pop("weekly_context", None)
+    validated = inputs.validate_stored_weekly_input(
+        "weekly_materials_generate",
+        stored,
+        projection.dependencies,
+        content,
+        plan_identity=projection.server_manifest["plan"],
+    )
+    assert "week_days" not in validated.payload
+    assert "weekly_context" not in validated.payload
+
+
+def test_legacy_materials_snapshot_keeps_suggestion_context_without_new_flag():
+    """The real older shape kept ``suggestion_context`` minus only the new flag.
+
+    A paid materials snapshot from before this change *does* carry
+    ``suggestion_context`` (mode/reason/grade/theme/has_selected_context) but has
+    no ``has_week_activities`` and no ``week_days``.  That exact shape must
+    validate; only those two keys are tolerated as absent, nothing else.
+    """
+    snapshot, content = _selected_content()
+    # The suggestion context only exists when no focus area is chosen.
+    content = w.new_content(snapshot)
+    projection = inputs.project_weekly_input(
+        "weekly_materials_generate", _raw(snapshot, content), content
+    )
+    stored = copy.deepcopy(projection.payload)
+    stored.pop("week_days", None)
+    context = stored["suggestion_context"]
+    assert "has_week_activities" in context, "fixture must start from new shape"
+    context.pop("has_week_activities")
+    # The old shape still has the rest of the suggestion context.
+    assert set(context) == {
+        "mode",
+        "reason",
+        "grade",
+        "grade_label",
+        "theme",
+        "has_selected_context",
+    }
+    validated = inputs.validate_stored_weekly_input(
+        "weekly_materials_generate",
+        stored,
+        projection.dependencies,
+        content,
+        plan_identity=projection.server_manifest["plan"],
+    )
+    assert "week_days" not in validated.payload
+    assert "has_week_activities" not in validated.payload["suggestion_context"]
+
+
+def test_legacy_relaxation_applies_only_to_materials():
+    """Only the materials task gets the *new* key tolerance.
+
+    Every weekly task keeps its pre-existing contract: a snapshot stored before
+    the program-owned week context (current shape minus ``weekly_context``) is
+    still accepted exactly.  But a non-materials task must *not* get the new
+    materials-only tolerance for a missing ``week_days``/``has_week_activities``.
+    """
+    snapshot, content = _selected_content()
+    projection = inputs.project_weekly_input(
+        "weekly_key_week_focus", _raw(snapshot, content), content
+    )
+    stored = copy.deepcopy(projection.payload)
+    # A removed current field must be refused for a non-materials task.
+    stored.pop("days", None)
+    with pytest.raises(Exception):
+        inputs.validate_stored_weekly_input(
+            "weekly_key_week_focus",
+            stored,
+            projection.dependencies,
+            content,
+            plan_identity=projection.server_manifest["plan"],
+        )
+
+    # ...but the original no-week-context compatibility is preserved.
+    without_context = copy.deepcopy(projection.payload)
+    without_context.pop("weekly_context", None)
+    validated = inputs.validate_stored_weekly_input(
+        "weekly_key_week_focus",
+        without_context,
+        projection.dependencies,
+        content,
+        plan_identity=projection.server_manifest["plan"],
+    )
+    assert "weekly_context" not in validated.payload

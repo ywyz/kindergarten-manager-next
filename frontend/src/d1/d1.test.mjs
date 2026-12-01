@@ -11,6 +11,7 @@ import {
   applyServerIdentity,
   baselineFromPlan,
   buildSavePayload,
+  buildSavePayloadWithPristineSections,
   contentProjection,
   isDirty,
   markTemp,
@@ -92,6 +93,70 @@ assert.equal(normalizeRaw('a\r\nb\rc\n'), 'a\nb\nc\n')
   assert.equal(isDirty(form, '', baseline), false)
   form.morning_games.reverse()
   assert.equal(isDirty(form, '', baseline), true)
+}
+
+// --- sparse untouched sections keep their exact stored subtree --------------
+{
+  const adopted = {
+    morning_games: [
+      {
+        group_id: 'g1',
+        group_kind: 'collective',
+        games: [{ game_id: 'x1', name: 'A' }],
+        focus_guidance: '指导',
+        shared_objectives: '目标',
+      },
+      {
+        group_id: 'g2',
+        group_kind: 'free_choice',
+        games: [{ game_id: 'x2', name: 'B' }],
+        guidance_points: '要点',
+      },
+    ],
+    morning_talk: { topic: '旧话题' },
+    group_activity: { theme: '旧主题', preparation: '旧准备' },
+  }
+  const form = serverToForm(adopted)
+  // The bound form made every missing optional field ''.  A normal save
+  // projection would echo those fields; the sparse-preserving payload keeps
+  // the exact server subtree and ids.
+  assert.equal(form.morning_games[0].guidance_points, '')
+  const payload = buildSavePayloadWithPristineSections(
+    form,
+    '',
+    adopted,
+  )
+  assert.deepEqual(payload.adopted_content.morning_games, adopted.morning_games)
+  assert.deepEqual(payload.adopted_content.morning_talk, adopted.morning_talk)
+  assert.deepEqual(payload.adopted_content.group_activity, adopted.group_activity)
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(
+      payload.adopted_content.morning_games[0],
+      'guidance_points',
+    ),
+    false,
+  )
+
+  // A real edit keeps the live normalized section; an imported section keeps
+  // the live form even when its public text is identical.
+  form.morning_games[1].guidance_points = '新要点'
+  const edited = buildSavePayloadWithPristineSections(form, '', adopted)
+  assert.equal(edited.adopted_content.morning_games[1].guidance_points, '新要点')
+  form.morning_games[1].guidance_points = '要点'
+  const imported = buildSavePayloadWithPristineSections(
+    form,
+    '',
+    adopted,
+    ['morning_games'],
+  )
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(
+      imported.adopted_content.morning_games[0],
+      'guidance_points',
+    ),
+    true,
+    'an imported section keeps the bound live form for provenance-only saves',
+  )
 }
 
 // --- late-input identity backfill ------------------------------------------

@@ -70,6 +70,11 @@ class _PreviewRecord:
     package_path: Path
     verified: VerifiedSnapshot
     package_sha256: str
+    # The verified package password, kept only for the duration of this
+    # operation so the opted-in portable AI key can be re-sealed onto the
+    # target machine after install.  It is never returned to any DTO or log and
+    # is cleared when the preview is released.
+    password: str | None = None
 
 
 @dataclass
@@ -79,6 +84,11 @@ class _PreparedRecord:
     new_group: dict[str, Any]
     operation_identity: tuple[int, int]
     snapshot_id: str
+    # Optional teacher-opted-in sealed AI section (ciphertext only) and the
+    # verified package password, carried so install() can re-seal the provider
+    # key under this machine's credential root.  Neither is ever returned.
+    ai_portable: dict[str, Any] | None = None
+    package_password: str | None = None
 
 
 def _utc_text() -> str:
@@ -114,6 +124,8 @@ def _read_preview_meta(db_path: Path, credential_root: Path) -> dict[str, Any]:
             ("daily_plans", "local_daily_plans"),
             ("observations", "local_observation_records"),
             ("assets", "local_observation_assets"),
+            ("listening_records", "local_listening_records"),
+            ("listening_assets", "local_listening_assets"),
         ):
             try:
                 value = connection.execute(
@@ -179,9 +191,64 @@ def _read_preview_meta(db_path: Path, credential_root: Path) -> dict[str, Any]:
         connection.close()
 
 
+def _apply_todo_sync_consent_reset(db_path: Path) -> int:
+    """Neutralize restored Nextcloud linkage rows in the prepared copy.
+
+    A restored profile must never talk to the origin (or any other)
+    Nextcloud account by itself: the linkage is data, but the consent to use
+    machine credentials is per-machine.  After install sync is disabled, the
+    list binding cleared, and every link detached (local todos retained,
+    nothing pushed); rows with malformed URLs/hrefs are deleted outright so
+    a corrupt package can never send a task to another server.
+    """
+    connection = sqlite3.connect(backup_fs.extended(db_path))
+    changed = 0
+    try:
+        tables = {
+            str(row[0])
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        if "local_todo_sync_settings" in tables:
+            cursor = connection.execute(
+                "DELETE FROM local_todo_sync_settings "
+                "WHERE TRIM(server_url) = '' "
+                "OR server_url NOT LIKE 'https://%' "
+                "OR length(server_url) > 2048"
+            )
+            changed += int(cursor.rowcount or 0)
+            connection.execute(
+                "UPDATE local_todo_sync_settings "
+                "SET enabled = 0, list_href = NULL, list_name = NULL, "
+                "setting_version = setting_version + 1, updated_at = ?",
+                (_utc_text(),),
+            )
+        if "local_todo_sync_links" in tables:
+            cursor = connection.execute(
+                "DELETE FROM local_todo_sync_links "
+                "WHERE TRIM(remote_href) = '' OR remote_href NOT LIKE '/%' "
+                "OR length(remote_href) > 2048 "
+                "OR INSTR(remote_href, '\\') > 0 "
+                "OR INSTR(remote_href, '..') > 0"
+            )
+            changed += int(cursor.rowcount or 0)
+            connection.execute(
+                "UPDATE local_todo_sync_links SET remote_missing = 1, "
+                "remote_etag = NULL"
+            )
+        if changed or "local_todo_sync_settings" in tables:
+            connection.commit()
+            connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            connection.commit()
+        return changed
+    finally:
+        connection.close()
+
+
 def _apply_auth_cleanup(db_path: Path) -> int:
     """Expire one-time observation restore previews in the prepared copy."""
-    connection = sqlite3.connect(str(db_path))
+    connection = sqlite3.connect(backup_fs.extended(db_path))
     try:
         exists = connection.execute(
             "SELECT name FROM sqlite_master WHERE type='table' "
@@ -492,6 +559,12 @@ class RestoreCore:
                 "daily_plans": int(meta["counts"].get("daily_plans", 0)),
                 "observations": int(meta["counts"].get("observations", 0)),
                 "assets": int(meta["counts"].get("assets", 0)),
+                "listening_records": int(
+                    meta["counts"].get("listening_records", 0)
+                ),
+                "listening_assets": int(
+                    meta["counts"].get("listening_assets", 0)
+                ),
             }
         )
         warnings: list[str] = []
@@ -527,6 +600,7 @@ class RestoreCore:
                 package_path=path,
                 verified=verified,
                 package_sha256=package_sha,
+                password=password,
             )
             self._states[operation_id] = "preview"
         return dto
@@ -643,6 +717,7 @@ class RestoreCore:
                 cancel=cancel,
             )
             auth_count = _apply_auth_cleanup(db_target)
+            _apply_todo_sync_consent_reset(db_target)
             _remove_empty_sidecars(db_target)
             copied_db = file_identity(db_target)
             resources = list(verified.manifest.get("resources") or [])
@@ -716,6 +791,8 @@ class RestoreCore:
                     new_group=new_group,
                     operation_identity=operation_identity,
                     snapshot_id=str(record.verified.manifest.get("snapshot_id") or ""),
+                    ai_portable=record.verified.manifest.get("ai_portable"),
+                    package_password=record.password,
                 )
                 self._states[preview.operation_id] = "prepared"
             return dto
@@ -859,18 +936,45 @@ class RestoreCore:
                     "保护副本可用空间不足",
                 )
             self._progress(progress, "protection", 0, 1, "protection")
-            protection = self._service().capture_maintenance_protection(
-                lease=lease,
-                output=paths.protection_path,
-                cancel=cancel,
-                progress=self._snap_progress(progress),
-            )
-            protection_verified = self._service().verify(
-                paths.protection_path,
-                password=None,
-                cancel=cancel,
-                progress=self._snap_progress(progress),
-            )
+            # The protection copy is captured from the *current* archive and
+            # is the only thing standing between the teacher and an
+            # unrecoverable switch.  A refusal here (for example a database
+            # the validator does not accept) must surface as its own fixed,
+            # actionable code: nothing live has changed yet, so the archive is
+            # untouched and an ordinary retry is the next action.  Busy and
+            # cancel are the core's own outcomes and keep their codes.
+            try:
+                protection = self._service().capture_maintenance_protection(
+                    lease=lease,
+                    output=paths.protection_path,
+                    cancel=cancel,
+                    progress=self._snap_progress(progress),
+                )
+                protection_verified = self._service().verify(
+                    paths.protection_path,
+                    password=None,
+                    cancel=cancel,
+                    progress=self._snap_progress(progress),
+                )
+            except RestoreFailure:
+                raise
+            except (
+                backup_barrier.SnapshotBusy,
+                backup_barrier.SnapshotCancelled,
+            ):
+                raise
+            except Exception as exc:  # noqa: BLE001 - controlled refusal
+                raise RestoreFailure(
+                    "RESTORE_PROTECTION_FAILED",
+                    "protection",
+                    "恢复前保护副本创建失败，当前档案未更改；"
+                    "请检查磁盘空间后重试",
+                    details={
+                        "backup_code": str(
+                            getattr(exc, "code", "BACKUP_FAILED")
+                        )
+                    },
+                ) from exc
             journal = restore_journal.set_phase(
                 paths,
                 journal,
@@ -946,7 +1050,7 @@ class RestoreCore:
                 if not first_change:
                     self._check_cancel(cancel)
                 source = restore_group.live_db_path(paths, name)
-                if source.exists():
+                if backup_fs.source_exists(source):
                     restore_group.move_live_component_to_old(paths, name)
                     if not first_change:
                         first_change = True
@@ -1018,6 +1122,14 @@ class RestoreCore:
             journal = restore_journal.terminal_journal(paths, journal)
             terminal_done = True
             self._fault("after_terminal_journal")
+            # The restore group is now the authority; only after the terminal
+            # journal may the optional portable AI key be re-sealed under this
+            # machine's credential root.  A reseal problem never rolls back an
+            # already-installed profile — it is reported as a warning so the
+            # teacher can re-enter the key if needed.
+            reseal = self._reseal_portable_ai(prepared.operation_id)
+            if reseal is not None:
+                warnings.append(reseal)
             try:
                 restore_journal.write_receipt(paths, journal)
                 restore_journal.archive_terminal(paths, journal)
@@ -1221,6 +1333,54 @@ class RestoreCore:
                 self._completed[operation_id] = (prepared.prepared_id, result)
             return result
         raise AssertionError("install returned without result")
+
+    def _reseal_portable_ai(self, operation_id: str) -> str | None:
+        """Re-seal the optional portable AI key onto this machine after install.
+
+        The package carried the provider key sealed under the *backup* password
+        (never DPAPI).  Once the restored database is live, the active AI
+        credential row points at a source-machine key this machine cannot open,
+        so we decrypt with the backup password and write a fresh DPAPI master
+        key + ciphertext under the *target* credential root.  Returns a warning
+        key on refusal; never raises, since the profile is already installed.
+        """
+        record = self._prepared.get(operation_id)
+        if record is None or record.ai_portable is None:
+            return None
+        if not record.package_password:
+            return "ai_key_needs_password"
+        db_path = Path(self.runtime.db_path)
+        try:
+            from app.local import ai_portable_backup
+
+            connection = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
+            try:
+                row = connection.execute(
+                    "SELECT s.profile_id, s.database_uuid "
+                    "FROM local_ai_state s LIMIT 1"
+                ).fetchone()
+                profile_id = str(row[0]) if row is not None else None
+                database_uuid = str(row[1]) if row is not None else None
+            finally:
+                connection.close()
+            if not profile_id or not database_uuid:
+                return "ai_key_no_target_profile"
+            ai_portable_backup.restore_section(
+                db_path=db_path,
+                profile_id=profile_id,
+                database_uuid=database_uuid,
+                credential_root=Path(self.runtime.credential_root),
+                section=record.ai_portable,
+                password=record.package_password,
+            )
+        except Exception as exc:  # noqa: BLE001 - installed profile is final
+            code = getattr(exc, "code", None)
+            if code == "AI_PORTABLE_PASSWORD_INVALID":
+                return "ai_key_password_mismatch"
+            if code == "AI_PORTABLE_NO_TARGET":
+                return "ai_key_no_target_profile"
+            return "ai_key_reseal_failed"
+        return None
 
     def reopen(self) -> ReopenResult:
         operation_id = self._active_operation or ""

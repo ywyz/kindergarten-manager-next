@@ -25,6 +25,7 @@ import {
   type WeeklyGameChoice,
   type WeeklyGamePatch,
   type WeeklyPatch,
+  type WeeklyUiError,
   type WeeklyWriteResult,
   type WeeklyDetail,
 } from './weekly'
@@ -55,6 +56,8 @@ export interface WeeklyEditorOptions {
   editorEpoch?: number
   settle?: () => Promise<void>
   requestId?: () => string
+  /** Read-only daily-follow rows used for the form; stored draft stays as baseline. */
+  viewContent?: WeeklyDraftContent
 }
 
 export interface WeeklyWriteTicket {
@@ -71,12 +74,29 @@ export interface WeeklyWriteTicket {
   ack_missing?: boolean
   ack_stale?: boolean
   note?: string | null
+  source_confirmation_id?: string | null
 }
 
 export interface WeeklyWriteOutcome {
   result: 'saved' | 'conflict' | 'failed' | 'indeterminate' | 'unchanged'
   write?: WeeklyWriteResult
   message?: string
+}
+
+/**
+ * Teacher-facing save notice. Known write failures keep the projected,
+ * backend-safe reason and point at the existing save action; unknown results
+ * keep the explicit query/original-retry wording instead of inviting a resend.
+ */
+export function weeklySaveNotice(outcome: SaveOutcome, failure: WeeklyUiError | null): string {
+  if (outcome === 'saved' || outcome === 'unchanged') return '已保存'
+  if (outcome === 'conflict') {
+    const reason = failure?.message
+    return reason ? `${reason}；当前输入已保留` : '周计划版本冲突，已保留本地输入'
+  }
+  if (outcome === 'indeterminate') return failure?.message ?? '保存结果未确认，请核对原请求'
+  const reason = failure?.message ?? '请核对后重试'
+  return `保存失败：${reason}${reason.includes('已保留') ? '；' : '。当前输入已保留，'}请修正后点“保存”重试。`
 }
 
 
@@ -106,6 +126,73 @@ function selectorFromGame(game: WeeklyGameChoice): WeeklyGamePatch {
     shared_objectives: game.shared_objectives,
     guidance_points: game.guidance_points,
     focus_guidance: game.focus_guidance,
+  }
+}
+
+function sameDailyIdentity(
+  left: { daily_plan_id: string; content_id: string; content_version: number; content_hash: string; section: string; group_id: string; game_id: string },
+  right: { daily_plan_id: string; content_id: string; content_version: number; content_hash: string; section: string; group_id: string; game_id: string },
+): boolean {
+  return left.daily_plan_id === right.daily_plan_id
+    && left.content_id === right.content_id
+    && left.content_version === right.content_version
+    && left.content_hash === right.content_hash
+    && left.section === right.section
+    && left.group_id === right.group_id
+    && left.game_id === right.game_id
+}
+
+function sameGameSource(before: WeeklyGameChoice, after: WeeklyGameChoice): boolean {
+  if (before.source_kind !== after.source_kind) return false
+  if (before.source_kind === 'daily_plan' && after.source_kind === 'daily_plan') {
+    return sameDailyIdentity(before, after)
+  }
+  if (before.source_kind === 'ai_supplement' && after.source_kind === 'ai_supplement') {
+    return before.ai_item_id === after.ai_item_id
+      && before.candidate_id === after.candidate_id
+      && before.input_id === after.input_id
+      && sameValue(before.basis_keys, after.basis_keys)
+  }
+  if (before.source_kind === 'manual' && after.source_kind === 'manual') {
+    return before.manual_item_id === after.manual_item_id
+      && (before.manual_item_id !== null || before.client_key === after.client_key)
+  }
+  return false
+}
+
+function sameFocusSource(before: WeeklyFocusChoice, after: WeeklyFocusChoice): boolean {
+  if (before.source_kind !== after.source_kind) return false
+  if (before.source_kind === 'daily_plan' && after.source_kind === 'daily_plan') {
+    return sameDailyIdentity(before, after)
+  }
+  if (before.source_kind === 'ai_supplement' && after.source_kind === 'ai_supplement') {
+    return before.ai_item_id === after.ai_item_id
+      && before.candidate_id === after.candidate_id
+      && before.input_id === after.input_id
+      && sameValue(before.basis_keys, after.basis_keys)
+  }
+  return false
+}
+
+function slotOverride(game: WeeklyGameChoice) {
+  return {
+    source_kind: 'teacher_override' as const,
+    name: game.name ?? '',
+    shared_objectives: game.shared_objectives,
+    guidance_points: game.guidance_points,
+    focus_guidance: game.focus_guidance,
+  }
+}
+
+function focusOverride(focus: WeeklyFocusChoice) {
+  return {
+    source_kind: 'teacher_override' as const,
+    context_kind: focus.context_kind,
+    area: focus.area,
+    name: focus.name,
+    objectives: focus.objectives,
+    guidance: focus.guidance,
+    support_strategy: focus.support_strategy,
   }
 }
 
@@ -150,13 +237,23 @@ export function weeklyPatchFrom(
     const before = baseline.outdoor_game_slots[key]
     const after = current.outdoor_game_slots[key]
     if (!sameValue(before, after)) {
-      slots[key] = after === null ? null : selectorFromGame(after)
+      slots[key] = after === null
+        ? null
+        : before
+          && after.source_kind !== 'manual'
+          && sameGameSource(before, after)
+          ? slotOverride(after)
+          : selectorFromGame(after)
     }
   }
   if (Object.keys(slots).length) patch.outdoor_game_slots = slots
 
   if (!sameValue(baseline.focus_area, current.focus_area)) {
-    patch.focus_area = current.focus_area === null ? null : selectorFromFocus(current.focus_area)
+    patch.focus_area = current.focus_area === null
+      ? null
+      : baseline.focus_area && sameFocusSource(baseline.focus_area, current.focus_area)
+        ? focusOverride(current.focus_area)
+        : selectorFromFocus(current.focus_area)
   }
 
   const columns: Partial<WeeklyDraftContent['weekly_columns']> = {}
@@ -250,9 +347,18 @@ export class WeeklyEditorController {
   private flightCounter = 0
   private refreshToken = 0
   private confirmToken = 0
+  private confirmationBinding: {
+    token: string
+    planId: string
+    identity: string
+    inputRevision: number
+    expectedDraftVersion: number
+    sourceConfirmationId: string | null
+  } | null = null
   private retryPromise: Promise<WeeklyWriteResult | null> | null = null
   private lastTicket: WeeklyWriteTicket | null = null
   private lastOperation: WeeklyWriteResult | null = null
+  private lastFailure: WeeklyUiError | null = null
   private unknown = false
   private acceptedDraft: { id: string; version: number; content_hash: string } | null = null
   private factsPending = false
@@ -267,7 +373,9 @@ export class WeeklyEditorController {
 
   constructor(options: WeeklyEditorOptions) {
     this.detail = options.detail
-    this.form = cloneWeekly(options.detail.draft.content)
+    this.form = cloneWeekly(
+      options.viewContent ?? options.detail.draft.content,
+    )
     this.baseline = cloneWeekly(options.detail.draft.content)
     this.loadedVersion = options.detail.draft.version
     this.editorEpoch = options.editorEpoch ?? 0
@@ -297,6 +405,7 @@ export class WeeklyEditorController {
 
   getLoadedDraftVersion(): number { return this.loadedVersion }
   getLastOperation(): WeeklyWriteResult | null { return this.lastOperation }
+  getLastFailure(): WeeklyUiError | null { return this.lastFailure }
   getSelectedConfirmation(): WeeklyConfirmationSummary | null { return this.selectedConfirmation }
 
   setSelectedConfirmation(confirmation: WeeklyConfirmationSummary | null): void {
@@ -349,6 +458,8 @@ export class WeeklyEditorController {
   private endBusy(reason: string): void { this.busyReasons.delete(reason); this.notify() }
 
   private applyConfirmation(confirmation: WeeklyConfirmationSummary): void {
+    const currentVersion = this.detail.plan.current_confirmed_version ?? 0
+    if (confirmation.version < currentVersion) return
     this.selectedConfirmation = confirmation
     this.detail = {
       ...this.detail,
@@ -426,6 +537,7 @@ export class WeeklyEditorController {
       }
     }
     this.status = 'idle'
+    this.lastFailure = null
     return true
   }
 
@@ -438,8 +550,15 @@ export class WeeklyEditorController {
     this.beginBusy(busyReason)
     this.status = 'saving'
     const work = (async (): Promise<SaveOutcome> => {
+      this.lastFailure = null
       try {
-        try { await this.settle() } catch { if (this.identity() === entryIdentity) this.status = 'idle'; return 'failed' }
+        try { await this.settle() } catch (error) {
+          if (this.identity() === entryIdentity) {
+            this.status = 'idle'
+            this.lastFailure = projectWeeklyError(error)
+          }
+          return 'failed'
+        }
         if (this.identity() !== entryIdentity) return 'failed'
         const patch = weeklyPatchFrom(this.baseline, this.form)
         if (weeklyPatchIsEmpty(patch)) { this.status = 'idle'; return 'unchanged' }
@@ -455,11 +574,15 @@ export class WeeklyEditorController {
             request_id: ticket.request_id, expected_draft_version: ticket.expected_version, patch,
           })
           if (this.identity() !== ticket.identity) return 'failed'
-          if (!this.applySaved(result, ticket)) return 'conflict'
+          if (!this.applySaved(result, ticket)) {
+            this.lastFailure = { code: 'WEEKLY_INVALID', message: '保存回执与本地草稿不一致，请核对后重试', retry: 'none' }
+            return 'conflict'
+          }
           return 'saved'
         } catch (error) {
           if (this.identity() !== ticket.identity) return 'failed'
           const projected = projectWeeklyError(error)
+          this.lastFailure = projected
           if (projected.code === 'WEEKLY_UNKNOWN') { this.unknown = true; this.status = 'unknown'; return 'indeterminate' }
           if (projected.code === 'WEEKLY_VERSION_CONFLICT' || projected.retry === 'reload') { this.status = 'conflict'; return 'conflict' }
           this.status = 'idle'
@@ -480,9 +603,11 @@ export class WeeklyEditorController {
     this.savePromise = null
     this.lastTicket = null
     this.lastOperation = null
+    this.lastFailure = null
     this.unknown = false
     this.busyReasons.clear()
     this.confirmToken = 0
+    this.confirmationBinding = null
     this.retryPromise = null
     this.refreshToken = 0
     this.status = 'idle'
@@ -559,6 +684,7 @@ async refreshSources(preview: WeeklyRefreshPreview): Promise<WeeklyWriteOutcome>
       if (this.identity() !== entryIdentity) return null
       this.lastOperation = result
       this.unknown = false
+      this.lastFailure = null
       this.status = 'idle'
       const ticket = this.lastTicket
       if (
@@ -574,13 +700,15 @@ async refreshSources(preview: WeeklyRefreshPreview): Promise<WeeklyWriteOutcome>
         ) {
           this.applySaved(result, ticket)
         } else if (ticket.action === 'confirm' && result.confirmation) {
-          if (result.confirmation) this.applyConfirmation(result.confirmation)
+          if (result.draft) this.applySaved(result, ticket)
+          this.applyConfirmation(result.confirmation)
         }
       }
       return result
     } catch (error) {
       if (this.identity() !== entryIdentity) return null
       const projected = projectWeeklyError(error)
+      this.lastFailure = projected
       if (projected.code === 'WEEKLY_OPERATION_NOT_FOUND') {
         this.unknown = true
         this.status = 'unknown'
@@ -612,6 +740,7 @@ async refreshSources(preview: WeeklyRefreshPreview): Promise<WeeklyWriteOutcome>
           if (this.identity() !== ticket.identity) return null
           this.lastOperation = result
           this.unknown = false
+          this.lastFailure = null
           this.status = 'idle'
           if (result.draft && this.loadedVersion <= ticket.expected_version) {
             this.applySaved(result, ticket)
@@ -627,6 +756,7 @@ async refreshSources(preview: WeeklyRefreshPreview): Promise<WeeklyWriteOutcome>
           if (this.identity() !== ticket.identity) return null
           this.lastOperation = result
           this.unknown = false
+          this.lastFailure = null
           this.status = 'idle'
           if (result.draft && this.loadedVersion <= ticket.expected_version) this.applySaved(result, ticket)
           return result
@@ -639,18 +769,22 @@ async refreshSources(preview: WeeklyRefreshPreview): Promise<WeeklyWriteOutcome>
             ack_missing: ticket.ack_missing ?? false,
             ack_stale: ticket.ack_stale ?? false,
             note: ticket.note ?? null,
+            source_confirmation_id: ticket.source_confirmation_id ?? null,
           })
           if (this.identity() !== ticket.identity) return null
           this.lastOperation = result
+          if (result.draft) this.applySaved(result, ticket)
           if (result.confirmation) this.applyConfirmation(result.confirmation)
           this.unknown = false
-          this.status = 'idle'
+          this.lastFailure = null
+          if (this.status !== 'conflict') this.status = 'idle'
           return result
         }
         return null
       } catch (error) {
         if (this.identity() !== ticket.identity) return null
         const projected = projectWeeklyError(error)
+        this.lastFailure = projected
         if (projected.code === 'WEEKLY_UNKNOWN') {
           this.unknown = true
           this.status = 'unknown'
@@ -689,7 +823,7 @@ async refreshSources(preview: WeeklyRefreshPreview): Promise<WeeklyWriteOutcome>
     }
   }
 
-  async confirmationPreview(): Promise<WeeklyConfirmationPreview> {
+  async confirmationPreview(sourceConfirmationId?: string): Promise<WeeklyConfirmationPreview> {
     const confirmationReason = `confirmation-preview:${++this.flightCounter}`
     this.beginBusy(confirmationReason)
     const identity = this.identity()
@@ -700,9 +834,23 @@ async refreshSources(preview: WeeklyRefreshPreview): Promise<WeeklyWriteOutcome>
       if (this.identity() !== identity || this.inputRevision !== revision) {
         throw new Error('周计划内容已变化，请重新确认')
       }
-      const preview = await this.api.confirmationPreview(this.detail.plan.id, this.loadedVersion)
+      const expectedDraftVersion = this.loadedVersion
+      const planId = this.detail.plan.id
+      const preview = await this.api.confirmationPreview(
+        planId,
+        expectedDraftVersion,
+        sourceConfirmationId,
+      )
       if (this.identity() !== identity || this.inputRevision !== revision) {
         throw new Error('周计划内容已变化，请重新确认')
+      }
+      this.confirmationBinding = {
+        token: preview.preview_token,
+        planId,
+        identity,
+        inputRevision: revision,
+        expectedDraftVersion,
+        sourceConfirmationId: sourceConfirmationId ?? null,
       }
       return preview
     } finally {
@@ -713,19 +861,37 @@ async refreshSources(preview: WeeklyRefreshPreview): Promise<WeeklyWriteOutcome>
   async confirm(
     preview: WeeklyConfirmationPreview,
 
-    options: { ack_missing?: boolean; ack_stale?: boolean; note?: string | null } = {},
+    options: { ack_missing?: boolean; ack_stale?: boolean; note?: string | null; source_confirmation_id?: string | null } = {},
   ): Promise<WeeklyWriteOutcome> {
     if (this.confirmToken) return { result: 'indeterminate', message: '确认正在处理' }
+    const identity = this.identity()
+    const revision = this.inputRevision
+    const binding = this.confirmationBinding
+    if (
+      binding
+      && (
+        binding.token !== preview.preview_token
+        || binding.planId !== this.detail.plan.id
+        || binding.identity !== identity
+        || binding.inputRevision !== revision
+        || (options.source_confirmation_id ?? null) !== binding.sourceConfirmationId
+      )
+    ) {
+      return { result: 'failed', message: '确认预览已失效，请重新确认' }
+    }
+    if (options.source_confirmation_id && !binding) {
+      return { result: 'failed', message: '另存预览未绑定，请重新选择历史确认' }
+    }
+    const expectedDraftVersion =
+      binding?.expectedDraftVersion ?? preview.target.draft_version
     const confirmId = ++this.flightCounter
     const confirmReason = `confirming:${confirmId}`
     this.confirmToken = confirmId
     this.beginBusy(confirmReason)
-    const identity = this.identity()
-    const revision = this.inputRevision
     const ticket: WeeklyWriteTicket = {
       request_id: this.makeRequestId(),
       identity,
-      expected_version: preview.target.draft_version,
+      expected_version: expectedDraftVersion,
       input_revision: revision,
       sequence: this.sequence + 1,
       action: 'confirm',
@@ -734,6 +900,7 @@ async refreshSources(preview: WeeklyRefreshPreview): Promise<WeeklyWriteOutcome>
       ack_missing: options.ack_missing ?? false,
       ack_stale: options.ack_stale ?? false,
       note: options.note ?? null,
+      source_confirmation_id: options.source_confirmation_id ?? null,
     }
     this.sequence = ticket.sequence
     this.lastTicket = ticket
@@ -742,18 +909,34 @@ async refreshSources(preview: WeeklyRefreshPreview): Promise<WeeklyWriteOutcome>
     try {
       const result = await this.api.confirm(this.detail.plan.id, {
         request_id: ticket.request_id,
-        expected_draft_version: preview.target.draft_version,
+        expected_draft_version: ticket.expected_version,
         context_token: ticket.context_token!,
         ack_missing: ticket.ack_missing!,
         ack_stale: ticket.ack_stale!,
         note: ticket.note ?? null,
+        source_confirmation_id: ticket.source_confirmation_id ?? null,
       })
       if (this.identity() !== identity) return { result: 'failed' }
       if (!result.confirmation) return { result: 'failed' }
-      this.applyConfirmation(result.confirmation)
-      this.lastOperation = result
-      this.unknown = false
-      this.status = 'idle'
+      if (result.draft) {
+        if (!this.applySaved(result, ticket)) {
+          this.applyConfirmation(result.confirmation)
+          this.lastOperation = result
+          this.lastFailure = {
+            code: 'WEEKLY_INVALID',
+            message: '确认已写入新草稿，但回执与当前输入不一致，请核对后刷新',
+            retry: 'reload',
+          }
+          this.status = 'conflict'
+          return { result: 'conflict', write: result }
+        }
+        this.applyConfirmation(result.confirmation)
+      } else {
+        this.applyConfirmation(result.confirmation)
+        this.lastOperation = result
+        this.unknown = false
+        this.status = 'idle'
+      }
       return { result: 'saved', write: result }
     } catch (error) {
       if (this.identity() !== identity) return { result: 'failed' }
@@ -816,6 +999,7 @@ export interface WeeklyConfirmDecision {
   ack_missing: boolean
   ack_stale: boolean
   note?: string | null
+  source_confirmation_id?: string | null
 }
 
 export type WeeklyQ3Result =

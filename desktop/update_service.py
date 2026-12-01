@@ -10,6 +10,8 @@ import hashlib
 import http.client
 import json
 import os
+import queue
+import re
 import secrets
 import shutil
 import socket
@@ -40,6 +42,81 @@ TOTAL_DOWNLOAD_SECONDS = 30 * 60.0
 CHUNK = 64 * 1024
 MAX_REDIRECTS = 0
 MAX_GITHUB_REDIRECTS = update_github.MAX_GITHUB_REDIRECTS
+UPDATE_CHANNELS = ("stable", "preview")
+
+# Bounded parallel Range download for the large package ZIP (2026-11-26).
+# The existing accelerator (the fixed mirror prefix, then the official
+# origin) stays the only trust boundary: every segment request walks the
+# same validated hop chain with the same strict TLS checks.  A server that
+# does not answer 206 with an exact Content-Range, or a segment that stays
+# unreliable after bounded retries, falls back to the consistent
+# single-stream whole-package download; a mis-spliced package is never
+# silently accepted (every segment is length-checked and the assembled
+# whole is digest-checked against the signed manifest).
+PARALLEL_MAX_WORKERS = 4
+PARALLEL_MIN_SEGMENT_BYTES = 4 * 1024 * 1024
+PARALLEL_MAX_SEGMENTS = 48
+SEGMENT_ATTEMPTS = 3
+
+_CONTENT_RANGE_RE = re.compile(r"^bytes ([0-9]+)-([0-9]+)/([0-9]+)$")
+
+
+def _plan_ranges(total: int) -> list[tuple[int, int]]:
+    """Cover ``[0, total)`` with bounded, reasonably sized byte ranges."""
+    if total <= 0:
+        return []
+    segments = max(
+        1,
+        min(
+            PARALLEL_MAX_SEGMENTS,
+            (total + PARALLEL_MIN_SEGMENT_BYTES - 1) // PARALLEL_MIN_SEGMENT_BYTES,
+        ),
+    )
+    base = total // segments
+    remainder = total % segments
+    ranges: list[tuple[int, int]] = []
+    start = 0
+    for index in range(segments):
+        size = base + (1 if index < remainder else 0)
+        end = start + size - 1
+        ranges.append((start, end))
+        start = end + 1
+    return ranges
+
+
+def _content_range_matches(
+    header: str | None, start: int, end: int, total: int
+) -> bool:
+    """Strictly validate one ``Content-Range`` answer."""
+    if not header:
+        return False
+    match = _CONTENT_RANGE_RE.fullmatch(header.strip())
+    if match is None:
+        return False
+    got_start, got_end, got_total = (
+        int(match.group(1)),
+        int(match.group(2)),
+        int(match.group(3)),
+    )
+    return got_start == start and got_end == end and got_total == total
+
+
+def _classify_update_code(error_code: object, fallback: str) -> str:
+    """Map one update code onto the shared finite diagnostics vocabulary.
+
+    Codes already part of the fixed vocabulary pass through; other update
+    failures merge into the check/download family fallback.  Module-level
+    so the recording path never depends on a manager instance.
+    """
+    try:
+        from app.diagnostics_contract import normalize_error_code
+
+        return normalize_error_code(str(error_code or ""), fallback)
+    except Exception:  # noqa: BLE001 - recording never blocks updates
+        return fallback
+PREVIEW_PAGE_SIZE = update_github.PREVIEW_RELEASES_PER_PAGE
+PREVIEW_MAX_PAGES = update_github.PREVIEW_RELEASES_MAX_PAGES
+CHANNEL_PREFERENCE_NAME = "channel-preference.json"
 
 
 class UpdateError(RuntimeError):
@@ -52,6 +129,42 @@ class UpdateError(RuntimeError):
 class UpdateCancelled(UpdateError):
     def __init__(self):
         super().__init__("UPDATE_CANCELLED", "更新下载已取消")
+
+
+def _read_channel_preference(path: Path) -> str | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    channel = data.get("channel")
+    return channel if channel in UPDATE_CHANNELS else None
+
+
+def _write_channel_preference(path: Path, channel: str) -> None:
+    """Atomically persist the local check preference outside the data root."""
+    parent = path.parent
+    ensure_safe_path(parent)
+    parent.mkdir(parents=True, exist_ok=True)
+    ensure_safe_path(path)
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(6)}.tmp")
+    data = json.dumps(
+        {"schema_version": 1, "channel": channel},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    try:
+        with tmp.open("xb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
 
 
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
@@ -201,8 +314,13 @@ def _open_url(
     read_timeout: float = READ_TIMEOUT,
     *,
     deadline: float | None = None,
+    extra_headers: dict[str, str] | None = None,
 ):
-    """Open one fixed GitHub URL, following only bounded allowed redirects."""
+    """Open one fixed GitHub URL, following only bounded allowed redirects.
+
+    ``extra_headers`` is used by the bounded parallel segment transport to
+    carry one strict ``Range`` request; it never widens the hop validation.
+    """
     current = url
     for redirect_no in range(MAX_GITHUB_REDIRECTS + 1):
         try:
@@ -216,6 +334,9 @@ def _open_url(
         conn.putheader("Host", parts.netloc)
         conn.putheader("Accept", "application/json, application/octet-stream")
         conn.putheader("Accept-Encoding", "identity")
+        if extra_headers:
+            for name, value in extra_headers.items():
+                conn.putheader(name, value)
         conn.putheader("Connection", "close")
         conn.putheader("User-Agent", "KindergartenManager/0.1.0")
         conn.endheaders()
@@ -236,6 +357,121 @@ def _open_url(
             continue
         return conn, response, sock
     raise UpdateError("UPDATE_DOWNLOAD_INVALID", "GitHub 跳转次数超限")
+
+
+def _open_release_file_url(
+    source: ReleaseSource,
+    url: str,
+    read_timeout: float = READ_TIMEOUT,
+    *,
+    deadline: float | None = None,
+):
+    """Open one release file: fixed mirror prefix first, official fallback.
+
+    Release files (the signed manifest and the package zip) are requested
+    from the fixed mirror prefix of the original public GitHub URL.  A mirror
+    transport failure or a non-200 answer falls back to the official
+    ``github.com`` URL, so every hop is validated exactly as before and the
+    official origin's final status or error always decides the outcome.
+    """
+    candidates = update_github.release_download_urls(source, url)
+    for index, candidate in enumerate(candidates):
+        last = index == len(candidates) - 1
+        try:
+            conn, response, sock = _open_url(
+                source, candidate, read_timeout, deadline=deadline
+            )
+        except UpdateCancelled:
+            raise
+        except Exception:  # noqa: BLE001 - try the official URL next
+            if last:
+                raise
+            continue
+        if response.status == 200 or last:
+            # The official origin's answer always decides when the mirror
+            # does not return the file itself.
+            return conn, response, sock
+        _close_io(response=response, sock=sock, conn=conn)
+    raise UpdateError("UPDATE_DOWNLOAD_INVALID", "没有可用的更新下载地址")
+
+
+def _open_range_url(
+    source: ReleaseSource,
+    url: str,
+    start: int,
+    end: int,
+    read_timeout: float = READ_TIMEOUT,
+    *,
+    deadline: float | None = None,
+):
+    """Open one fixed release URL with a strict byte-range request.
+
+    Same candidate order and hop validation as the whole-file download; the
+    official origin's answer decides when the mirror does not answer 206.
+    """
+    candidates = update_github.release_download_urls(source, url)
+    for index, candidate in enumerate(candidates):
+        last = index == len(candidates) - 1
+        try:
+            conn, response, sock = _open_url(
+                source,
+                candidate,
+                read_timeout,
+                deadline=deadline,
+                extra_headers={"Range": f"bytes={start}-{end}"},
+            )
+        except UpdateCancelled:
+            raise
+        except Exception:  # noqa: BLE001 - try the official URL next
+            if last:
+                raise
+            continue
+        if response.status == 206 or last:
+            return conn, response, sock
+        _close_io(response=response, sock=sock, conn=conn)
+    raise UpdateError("UPDATE_DOWNLOAD_INVALID", "没有可用的更新下载地址")
+
+
+def _probe_range_total(
+    source: ReleaseSource,
+    url: str,
+    expected_total: int,
+    read_timeout: float = READ_TIMEOUT,
+    *,
+    deadline: float | None = None,
+) -> int | None:
+    """Probe Range support with a ``bytes=0-0`` request.
+
+    Returns the declared total only for a strict 206 answer whose
+    ``Content-Range`` is exactly ``bytes 0-0/<expected_total>``.  A 200
+    answer, a missing/foreign Content-Range or a different total means the
+    whole-package path stays authoritative (it re-validates the declared
+    size itself), so ``None`` requests that consistent fallback.
+    """
+    try:
+        conn, response, sock = _open_range_url(
+            source, url, 0, 0, read_timeout, deadline=deadline
+        )
+    except UpdateCancelled:
+        raise
+    except Exception:  # noqa: BLE001 - unusable Range → whole-file fallback
+        return None
+    try:
+        if response.status != 206:
+            return None
+        if not _content_range_matches(
+            response.getheader("Content-Range"), 0, 0, expected_total
+        ):
+            return None
+        # Drain the single-byte body so the connection closes cleanly.
+        _read_exact(response, 1, sock=sock, deadline=deadline, read_timeout=read_timeout)
+        return expected_total
+    except UpdateCancelled:
+        raise
+    except Exception:  # noqa: BLE001 - unusable Range → whole-file fallback
+        return None
+    finally:
+        _close_io(response=response, sock=sock, conn=conn)
 
 
 def _read_exact(
@@ -357,6 +593,8 @@ class UpdateManager:
         data_dir: str | Path | None = None,
         credential_root: str | Path | None = None,
         allow_install: bool = True,
+        install_block_reason: str | None = None,
+        channel_preference_path: str | Path | None = None,
     ):
         self.identity = identity
         self.source = source
@@ -372,6 +610,15 @@ class UpdateManager:
             Path(staging_root) if staging_root is not None else _default_staging_root()
         )
         self.allow_install = bool(allow_install)
+        self.install_block_reason = (
+            None if self.allow_install else install_block_reason
+        )
+        self._channel_preference_path = (
+            Path(channel_preference_path)
+            if channel_preference_path is not None
+            else self.staging_root.parent / CHANNEL_PREFERENCE_NAME
+        )
+        self._channel_error: str | None = None
         self._release: update_github.GitHubRelease | None = None
         self._manifest_source: ReleaseSource | None = None
         self._lock = threading.RLock()
@@ -390,9 +637,12 @@ class UpdateManager:
         self._active_connection = None
         self._active_response = None
         self._active_socket = None
+        # Live parallel-segment transports; cancel/shutdown interrupt each.
+        self._segment_ios: list[tuple[Any, Any, Any]] = []
         self._closed = False
         self._generation = 0
         self._validate_initial_state()
+        self._channel = self._initial_channel()
 
     def _validate_initial_state(self) -> None:
         if not self.enabled:
@@ -414,6 +664,29 @@ class UpdateManager:
         if not self.source.configured:
             self._state = "unconfigured"
             self._reason = "UPDATE_CHANNEL_UNCONFIGURED"
+
+    def _available_channels(self) -> tuple[str, ...]:
+        if self.source is not None and self.source.provider == "github":
+            return UPDATE_CHANNELS
+        if self.source is not None and self.source.channel in UPDATE_CHANNELS:
+            return (self.source.channel,)
+        return ("stable",)
+
+    def _initial_channel(self) -> str:
+        preferred = _read_channel_preference(self._channel_preference_path)
+        available = self._available_channels()
+        if preferred in available:
+            return preferred
+        if self.identity.channel in available:
+            return self.identity.channel
+        return available[0]
+
+    def _channel_switch_available(self) -> bool:
+        return not self._closed and self._state not in (
+            "checking",
+            "downloading",
+            "verifying",
+        )
 
     @staticmethod
     def _paths_overlap(left: Path, right: Path) -> bool:
@@ -442,7 +715,7 @@ class UpdateManager:
                 release = self._release
                 target = {
                     "app_id": "kindergarten-manager-next",
-                    "channel": "stable",
+                    "channel": release.channel,
                     "version": release.version,
                     "build_id": "",
                     "platform": "windows",
@@ -472,10 +745,58 @@ class UpdateManager:
                 "install_available": False,
                 "download_available": bool(self._manifest and self.allow_install),
                 "allow_install": self.allow_install,
+                "install_block_reason": (
+                    None if self.allow_install else self.install_block_reason
+                ),
                 "download_id": self._download_id,
+                "installed_channel": self.identity.channel,
+                "check_channel": self._channel,
+                "available_channels": list(self._available_channels()),
+                "channel_switch_available": self._channel_switch_available(),
+                "channel_switch_error": self._channel_error,
             }
 
     def state(self) -> dict[str, Any]:
+        return self._snapshot()
+
+    def set_channel(self, channel: object) -> dict[str, Any]:
+        if not isinstance(channel, str) or channel not in UPDATE_CHANNELS:
+            with self._lock:
+                self._channel_error = "UPDATE_CHANNEL_INVALID"
+            return self._snapshot()
+        with self._lock:
+            if self._closed:
+                return self._snapshot()
+            if channel not in self._available_channels():
+                self._channel_error = "UPDATE_CHANNEL_UNAVAILABLE"
+                return self._snapshot()
+            if not self._channel_switch_available():
+                self._channel_error = "UPDATE_CHANNEL_SWITCH_BUSY"
+                return self._snapshot()
+            if channel == self._channel:
+                self._channel_error = None
+                return self._snapshot()
+            try:
+                _write_channel_preference(self._channel_preference_path, channel)
+            except (OSError, PathSafetyError):
+                self._channel_error = "UPDATE_CHANNEL_PREFERENCE_WRITE"
+                return self._snapshot()
+            self._channel = channel
+            self._generation += 1
+            self._release = None
+            self._manifest = None
+            self._manifest_source = None
+            self._metadata_raw = None
+            self._progress_downloaded = 0
+            self._progress_total = 0
+            self._staging_dir = None
+            self._download_id = None
+            if self._state not in ("disabled", "unconfigured", "closed"):
+                self._state = "idle"
+            self._reason = "UPDATE_CHANNEL_SWITCHED"
+            self._error_code = None
+            self._error_message = None
+            self._channel_error = None
         return self._snapshot()
 
     def install_payload(self) -> dict[str, Any]:
@@ -508,10 +829,67 @@ class UpdateManager:
         error_message: str | None = None,
     ) -> None:
         with self._lock:
+            previous = self._state
             self._state = state
             self._reason = reason
             self._error_code = error_code
             self._error_message = error_message
+            self._channel_error = None
+        self._record_update_event(previous, state, error_code)
+
+    def _record_update_event(
+        self, previous: str, state: str, error_code: str | None
+    ) -> None:
+        """One fixed diagnostics event per terminal discovery/download result.
+
+        Recorded at the time the outcome is reached, never on reads.  Only
+        terminal transitions out of the check/download phases produce an
+        event; intermediate phases and foreign transitions are ignored.  The
+        event carries nothing but the fixed event type, time, result and the
+        operation's code classified onto the shared finite vocabulary.
+        """
+        try:
+            from app.local import diagnostics
+        except Exception:  # noqa: BLE001 - diagnostics never block updates
+            return
+        try:
+            if previous == "checking":
+                if state in ("up_to_date", "available", "no_release"):
+                    diagnostics.record("update_check", "ok")
+                elif state == "failed":
+                    diagnostics.record(
+                        "update_check",
+                        "failed",
+                        _classify_update_code(
+                            error_code, "UPDATE_CHECK_FAILED"
+                        ),
+                    )
+            elif previous in ("downloading", "verifying"):
+                if state == "ready":
+                    diagnostics.record("update_download", "ok")
+                elif state == "failed":
+                    diagnostics.record(
+                        "update_download",
+                        "failed",
+                        _classify_update_code(
+                            error_code, "UPDATE_DOWNLOAD_FAILED"
+                        ),
+                    )
+                elif state == "cancelled":
+                    diagnostics.record("update_download", "canceled")
+            elif previous == "available":
+                # A synchronous download-initiation refusal (staging safety
+                # or an unavailable staging root) is a real download failure.
+                if state == "failed":
+                    diagnostics.record(
+                        "update_download",
+                        "failed",
+                        _classify_update_code(
+                            error_code, "UPDATE_DOWNLOAD_FAILED"
+                        ),
+                    )
+        except Exception:  # noqa: BLE001 - never hinder the state machine
+            return
 
     def _is_current(self, generation: int) -> bool:
         with self._lock:
@@ -533,10 +911,12 @@ class UpdateManager:
         with self._lock:
             if self._closed or generation != self._generation:
                 return False
+            previous = self._state
             self._state = state
             self._reason = reason
             self._error_code = error_code
             self._error_message = error_message
+            self._channel_error = None
             if manifest is not None:
                 self._manifest = manifest
             if downloaded is not None:
@@ -545,7 +925,8 @@ class UpdateManager:
                 self._progress_total = total
             if staging_dir is not None:
                 self._staging_dir = staging_dir
-            return True
+        self._record_update_event(previous, state, error_code)
+        return True
 
     def check(self) -> dict[str, Any]:
         if not self.enabled:
@@ -561,19 +942,28 @@ class UpdateManager:
             self._reason = None
             self._error_code = None
             self._error_message = None
+            self._channel_error = None
             self._generation += 1
             generation = self._generation
+            channel = self._channel
             self._thread = threading.Thread(
                 target=self._check_worker,
-                args=(generation,),
+                args=(generation, channel),
                 daemon=True,
             )
             self._thread.start()
         return self._snapshot()
 
-    def _check_worker(self, generation: int) -> None:
+    def _check_worker(self, generation: int, channel: str) -> None:
         if self.source is not None and self.source.provider == "github":
-            self._check_github(generation, time.monotonic() + self.total_timeout)
+            if channel == "preview":
+                self._check_github_preview(
+                    generation, time.monotonic() + self.total_timeout
+                )
+            else:
+                self._check_github(
+                    generation, time.monotonic() + self.total_timeout
+                )
             return
         conn = None
         response = None
@@ -629,6 +1019,7 @@ class UpdateManager:
                 self._error_message = None
                 self._progress_downloaded = 0
                 self._progress_total = 0
+            self._record_update_event("checking", "available", None)
         except ManifestError as exc:
             if not self._is_current(generation):
                 return
@@ -641,6 +1032,7 @@ class UpdateManager:
                     self._reason = None
                     self._error_code = None
                     self._error_message = None
+                self._record_update_event("checking", "up_to_date", None)
             else:
                 self._set("failed", error_code=exc.code, error_message=exc.message)
         except (TimeoutError, socket.timeout):
@@ -676,6 +1068,7 @@ class UpdateManager:
     def _check_github(self, generation: int, deadline: float) -> None:
         conn = response = sock = None
         conn2 = response2 = sock2 = None
+        release = None
         try:
             assert self.source is not None
             with self._lock:
@@ -733,6 +1126,7 @@ class UpdateManager:
                     self._reason = "UPDATE_ASSETS_MISSING"
                     self._error_code = "UPDATE_ASSETS_MISSING"
                     self._error_message = "该 Release 缺少固定清单或完整包资产"
+                self._record_update_event("checking", "available", None)
                 return
             if not self.source.public_keys:
                 with self._lock:
@@ -744,6 +1138,7 @@ class UpdateManager:
                     self._reason = "UPDATE_TRUST_UNCONFIGURED"
                     self._error_code = "UPDATE_TRUST_UNCONFIGURED"
                     self._error_message = "尚未配置发行公钥；发现新版但暂不可安全下载"
+                self._record_update_event("checking", "available", None)
                 return
             manifest_source = update_github.manifest_source(
                 release,
@@ -754,7 +1149,7 @@ class UpdateManager:
                 connect_port=self.source.connect_port,
                 server_hostname=self.source.server_hostname,
             )
-            conn2, response2, sock2 = _open_url(
+            conn2, response2, sock2 = _open_release_file_url(
                 manifest_source,
                 manifest_source.metadata_url(),
                 self.read_timeout,
@@ -770,6 +1165,7 @@ class UpdateManager:
                     self._reason = "UPDATE_ASSETS_MISSING"
                     self._error_code = "UPDATE_ASSETS_MISSING"
                     self._error_message = "该 Release 的签名清单资产不可用；暂不可下载"
+                self._record_update_event("checking", "available", None)
                 return
             if response2.status != 200:
                 raise UpdateError(
@@ -801,9 +1197,29 @@ class UpdateManager:
                 self._reason = None
                 self._error_code = None
                 self._error_message = None
+            self._record_update_event("checking", "available", None)
         except ManifestError as exc:
             if exc.code == "UPDATE_NO_NEW_VERSION":
-                self._publish(generation, "up_to_date")
+                if release is not None:
+                    # The selected Release was strictly newer, but its signed
+                    # manifest claims an equal/older version: this is a
+                    # mismatch, not a genuine up-to-date result.
+                    self._publish(
+                        generation,
+                        "failed",
+                        error_code="UPDATE_METADATA_INVALID",
+                        error_message="签名清单版本未高于当前版本或与 Release 不一致",
+                    )
+                else:
+                    self._publish(
+                        generation, "up_to_date", reason="UPDATE_NO_NEW_VERSION"
+                    )
+            elif exc.code == "UPDATE_STABLE_BELOW_INSTALLED":
+                self._publish(
+                    generation,
+                    "up_to_date",
+                    reason="UPDATE_STABLE_BELOW_INSTALLED",
+                )
             elif exc.code == "UPDATE_NO_RELEASE":
                 self._publish(
                     generation,
@@ -850,6 +1266,236 @@ class UpdateManager:
             _close_io(response=response2, sock=sock2, conn=conn2)
             _close_io(response=response, sock=sock, conn=conn)
 
+    def _check_github_preview(self, generation: int, deadline: float) -> None:
+        releases: list[update_github.GitHubRelease] = []
+        preview_count = 0
+        complete = False
+        conn2 = response2 = sock2 = None
+        try:
+            assert self.source is not None and self.source.provider == "github"
+            with self._lock:
+                if self._closed or generation != self._generation:
+                    return
+                self._release = None
+                self._manifest = None
+                self._manifest_source = None
+                self._metadata_raw = None
+                self._progress_downloaded = 0
+                self._progress_total = 0
+            for page in range(1, PREVIEW_MAX_PAGES + 1):
+                conn = response = sock = None
+                try:
+                    url = (
+                        f"{update_github.GITHUB_API_ORIGIN}"
+                        f"{update_github.GITHUB_RELEASES_PATH}"
+                        f"?per_page={PREVIEW_PAGE_SIZE}&page={page}"
+                    )
+                    conn, response, sock = _open_url(
+                        self.source,
+                        url,
+                        self.read_timeout,
+                        deadline=deadline,
+                    )
+                    if response.status == 404:
+                        if page == 1:
+                            self._publish(
+                                generation,
+                                "no_release",
+                                reason="UPDATE_NO_RELEASE",
+                            )
+                            return
+                        complete = True
+                        break
+                    if response.status in (403, 429):
+                        self._publish(
+                            generation,
+                            "failed",
+                            error_code="UPDATE_RATE_LIMITED",
+                            error_message="GitHub API 限流或暂时拒绝请求，请稍后重试",
+                        )
+                        return
+                    if response.status != 200:
+                        raise UpdateError(
+                            "UPDATE_METADATA_UNAVAILABLE",
+                            f"GitHub Release 列表 HTTP {response.status}",
+                        )
+                    raw = _read_exact(
+                        response,
+                        update_github.MAX_RELEASES_PAGE_BYTES,
+                        sock=sock,
+                        deadline=deadline,
+                        read_timeout=self.read_timeout,
+                    )
+                finally:
+                    _close_io(response=response, sock=sock, conn=conn)
+                if not self._is_current(generation):
+                    return
+                page_releases, item_count, page_preview_count = (
+                    update_github.parse_preview_release_page(raw)
+                )
+                releases.extend(page_releases)
+                preview_count += page_preview_count
+                if item_count < PREVIEW_PAGE_SIZE:
+                    complete = True
+                    break
+            if not complete:
+                self._publish(
+                    generation,
+                    "incomplete",
+                    reason="UPDATE_CHECK_INCOMPLETE",
+                    error_code="UPDATE_CHECK_INCOMPLETE",
+                    error_message="预览渠道发布列表未取全，本次检查不完整",
+                )
+                return
+            if preview_count == 0:
+                self._publish(
+                    generation,
+                    "no_release",
+                    reason="UPDATE_NO_RELEASE",
+                )
+                return
+            selected = update_github.select_preview_release(
+                releases, self.identity.version
+            )
+            if selected is None:
+                self._publish(
+                    generation,
+                    "up_to_date",
+                    reason="UPDATE_NO_NEW_VERSION",
+                )
+                return
+            with self._lock:
+                if self._closed or generation != self._generation:
+                    return
+                self._release = selected
+                self._manifest = None
+                self._manifest_source = None
+                self._metadata_raw = None
+                self._progress_downloaded = 0
+                self._progress_total = 0
+                self._reason = None
+                self._error_code = None
+                self._error_message = None
+            if not selected.assets_complete:
+                self._publish(
+                    generation,
+                    "available",
+                    reason="UPDATE_ASSETS_MISSING",
+                    error_code="UPDATE_ASSETS_MISSING",
+                    error_message="该预览 Release 缺少固定清单或完整包资产",
+                )
+                return
+            if not self.source.public_keys:
+                self._publish(
+                    generation,
+                    "available",
+                    reason="UPDATE_TRUST_UNCONFIGURED",
+                    error_code="UPDATE_TRUST_UNCONFIGURED",
+                    error_message="尚未配置发行公钥；无法验证预览签名清单",
+                )
+                return
+            manifest_source = update_github.manifest_source(
+                selected,
+                self.source.public_keys,
+                test_only=self.source.test_only,
+                ca_pem=self.source.ca_pem,
+                connect_host=self.source.connect_host,
+                connect_port=self.source.connect_port,
+                server_hostname=self.source.server_hostname,
+            )
+            conn2, response2, sock2 = _open_release_file_url(
+                manifest_source,
+                manifest_source.metadata_url(),
+                self.read_timeout,
+                deadline=deadline,
+            )
+            if response2.status == 404:
+                self._publish(
+                    generation,
+                    "available",
+                    reason="UPDATE_ASSETS_MISSING",
+                    error_code="UPDATE_ASSETS_MISSING",
+                    error_message="该预览 Release 的签名清单资产不可用；暂不可下载",
+                )
+                return
+            if response2.status != 200:
+                raise UpdateError(
+                    "UPDATE_METADATA_UNAVAILABLE",
+                    f"GitHub 预览签名清单 HTTP {response2.status}",
+                )
+            manifest_raw = _read_exact(
+                response2,
+                MAX_METADATA_BYTES,
+                sock=sock2,
+                deadline=deadline,
+                read_timeout=self.read_timeout,
+            )
+            manifest = parse_signed_manifest(
+                manifest_raw,
+                manifest_source,
+                self.identity.version,
+                self.identity.database_revision,
+            )
+            update_github.validate_manifest_binding(manifest, selected)
+            with self._lock:
+                if self._closed or generation != self._generation:
+                    return
+                self._release = selected
+                self._manifest = manifest
+                self._manifest_source = manifest_source
+                self._metadata_raw = manifest_raw
+                self._state = "available"
+                self._reason = None
+                self._error_code = None
+                self._error_message = None
+            self._record_update_event("checking", "available", None)
+        except ManifestError as exc:
+            if exc.code == "UPDATE_NO_NEW_VERSION":
+                self._publish(
+                    generation,
+                    "failed",
+                    error_code="UPDATE_METADATA_INVALID",
+                    error_message="签名清单版本未高于当前版本或与预览 Release 不一致",
+                )
+            else:
+                self._publish(
+                    generation,
+                    "failed",
+                    error_code=exc.code,
+                    error_message=exc.message,
+                )
+        except (TimeoutError, socket.timeout):
+            self._publish(
+                generation,
+                "failed",
+                error_code="UPDATE_DOWNLOAD_TIMEOUT",
+                error_message="GitHub 预览检查响应超过总期限",
+            )
+        except UpdateError as exc:
+            self._publish(
+                generation,
+                "failed",
+                error_code=exc.code,
+                error_message=exc.message,
+            )
+        except Exception:  # noqa: BLE001 - bounded user-facing failure
+            if self._is_current(generation) and time.monotonic() > deadline:
+                self._publish(
+                    generation,
+                    "failed",
+                    error_code="UPDATE_DOWNLOAD_TIMEOUT",
+                    error_message="GitHub 预览检查响应超过总期限",
+                )
+            else:
+                self._publish(
+                    generation,
+                    "failed",
+                    error_code="UPDATE_CHECK_FAILED",
+                    error_message="检查 GitHub 预览版更新失败",
+                )
+        finally:
+            _close_io(response=response2, sock=sock2, conn=conn2)
+
     def download(self) -> dict[str, Any]:
         with self._lock:
             if (
@@ -868,6 +1514,9 @@ class UpdateManager:
                 self._error_code = isolation_error
                 self._error_message = "更新暂存目录与数据或凭据根重叠，已拒绝下载"
                 self._reason = None
+                self._record_update_event(
+                    "available", "failed", self._error_code
+                )
                 return self._snapshot()
             try:
                 ensure_safe_path(self.staging_root)
@@ -879,6 +1528,9 @@ class UpdateManager:
                 self._error_code = "UPDATE_STAGING_UNSAFE"
                 self._error_message = "更新暂存路径包含链接或重解析点，已拒绝写入"
                 self._reason = None
+                self._record_update_event(
+                    "available", "failed", self._error_code
+                )
                 return self._snapshot()
             except OSError:
                 self._staging_dir = None
@@ -886,6 +1538,9 @@ class UpdateManager:
                 self._error_code = "UPDATE_STAGING_UNAVAILABLE"
                 self._error_message = "更新暂存目录不可用，已拒绝下载"
                 self._reason = None
+                self._record_update_event(
+                    "available", "failed", self._error_code
+                )
                 return self._snapshot()
             self._cancel.clear()
             self._progress_downloaded = 0
@@ -917,82 +1572,38 @@ class UpdateManager:
             deadline = time.monotonic() + self.total_timeout
             if self.source.provider == "github":
                 assert self._manifest_source is not None
-                conn, response, sock = _open_url(
-                    self._manifest_source,
-                    self._manifest_source.package_url(manifest.package_url),
-                    self.read_timeout,
-                    deadline=deadline,
+                package_url = self._manifest_source.package_url(
+                    manifest.package_url
                 )
-                with self._lock:
-                    if self._closed or generation != self._generation:
-                        conn.close()
-                        return
-                    self._active_connection = conn
-                    self._active_response = response
-                    self._active_socket = sock
+                # Bounded parallel Range transport through the same fixed
+                # mirror/official candidates; a consistent whole-package
+                # download follows whenever the segments prove unusable.
+                digest_hex = self._parallel_package_download(
+                    generation,
+                    self._manifest_source,
+                    package_url,
+                    manifest,
+                    staging_dir,
+                    deadline,
+                )
+                if digest_hex is None:
+                    digest_hex = self._whole_file_download(
+                        generation,
+                        self._manifest_source,
+                        package_url,
+                        manifest,
+                        part,
+                        deadline,
+                    )
             else:
-                conn = _request(
+                digest_hex = self._whole_file_download(
+                    generation,
                     self.source,
                     manifest.package_url,
-                    self.read_timeout,
-                    deadline=deadline,
+                    manifest,
+                    part,
+                    deadline,
                 )
-                with self._lock:
-                    if self._closed or generation != self._generation:
-                        conn.close()
-                        return
-                    self._active_connection = conn
-                _set_socket_timeout(conn.sock, self.read_timeout, deadline)
-                response = conn.getresponse()
-                sock = _response_socket(response, conn)
-            with self._lock:
-                if self._closed or generation != self._generation:
-                    return
-                self._active_response = response
-                self._active_socket = sock
-            _set_socket_timeout(sock, self.read_timeout, deadline)
-            if response.status != 200:
-                raise UpdateError("UPDATE_DOWNLOAD_FAILED", f"下载 HTTP {response.status}")
-            length = response.getheader("Content-Length")
-            if length is None:
-                raise UpdateError("UPDATE_DOWNLOAD_INVALID", "下载响应缺少 Content-Length")
-            try:
-                size = int(length)
-            except ValueError:
-                raise UpdateError("UPDATE_DOWNLOAD_INVALID", "下载大小不合法") from None
-            if size != manifest.package_size or size > MAX_PACKAGE_BYTES:
-                raise UpdateError("UPDATE_PACKAGE_MISMATCH", "下载大小与发行元数据不符")
-            digest = hashlib.sha256()
-            downloaded = 0
-            with part.open("xb") as handle:
-                while downloaded < size:
-                    if self._cancel.is_set() or not self._is_current(generation):
-                        raise UpdateCancelled()
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise UpdateError("UPDATE_DOWNLOAD_TIMEOUT", "下载超过总期限")
-                    if sock is not None:
-                        sock.settimeout(min(self.read_timeout, remaining))
-                    chunk = response.read1(min(CHUNK, size - downloaded))
-                    if not chunk:
-                        if time.monotonic() > deadline:
-                            raise UpdateError("UPDATE_DOWNLOAD_TIMEOUT", "下载超过总期限")
-                        raise UpdateError("UPDATE_DOWNLOAD_INVALID", "下载提前结束")
-                    if time.monotonic() > deadline:
-                        raise UpdateError("UPDATE_DOWNLOAD_TIMEOUT", "下载超过总期限")
-                    handle.write(chunk)
-                    digest.update(chunk)
-                    downloaded += len(chunk)
-                    with self._lock:
-                        if self._closed or generation != self._generation:
-                            raise UpdateCancelled()
-                        self._progress_downloaded = downloaded
-                handle.flush()
-                os.fsync(handle.fileno())
-            if self._cancel.is_set() or not self._is_current(generation):
-                raise UpdateCancelled()
-            if digest.hexdigest() != manifest.package_sha256:
-                raise UpdateError("UPDATE_PACKAGE_MISMATCH", "下载 SHA-256 与发行元数据不符")
             if self._cancel.is_set() or not self._is_current(generation):
                 raise UpdateCancelled()
             part.replace(package)
@@ -1076,6 +1687,384 @@ class UpdateManager:
                 if self._active_socket is sock:
                     self._active_socket = None
 
+    # -- bounded parallel Range transport ---------------------------------
+
+    def _register_segment_io(self, conn, response, sock) -> tuple:
+        entry = (conn, response, sock)
+        with self._lock:
+            self._segment_ios.append(entry)
+        return entry
+
+    def _unregister_segment_io(self, entry: tuple) -> None:
+        with self._lock:
+            try:
+                self._segment_ios.remove(entry)
+            except ValueError:
+                pass
+
+    def _download_one_segment(
+        self,
+        generation: int,
+        source: ReleaseSource,
+        url: str,
+        start: int,
+        end: int,
+        total: int,
+        part_path: Path,
+        deadline: float,
+    ) -> None:
+        """Download exactly ``[start, end]`` into ``part_path``.
+
+        Each attempt is a fresh strict 206 request with an exact
+        ``Content-Range``; a short/long body or a foreign range is a failed
+        attempt, never a silently accepted splice.  ``SEGMENT_ATTEMPTS``
+        bounded retries use a new connection each time.
+        """
+        expected = end - start + 1
+        last_error: Exception | None = None
+        for _attempt in range(SEGMENT_ATTEMPTS):
+            if self._cancel.is_set() or not self._is_current(generation):
+                raise UpdateCancelled()
+            conn = response = sock = None
+            entry = None
+            try:
+                conn, response, sock = _open_range_url(
+                    source,
+                    url,
+                    start,
+                    end,
+                    self.read_timeout,
+                    deadline=deadline,
+                )
+                entry = self._register_segment_io(conn, response, sock)
+                with self._lock:
+                    if self._closed or generation != self._generation:
+                        raise UpdateCancelled()
+                if response.status != 206:
+                    raise UpdateError(
+                        "UPDATE_DOWNLOAD_INVALID", "分段响应不是 206"
+                    )
+                if not _content_range_matches(
+                    response.getheader("Content-Range"), start, end, total
+                ):
+                    raise UpdateError(
+                        "UPDATE_DOWNLOAD_INVALID", "分段 Content-Range 不合法"
+                    )
+                downloaded = 0
+                with part_path.open("wb") as handle:
+                    while downloaded < expected:
+                        if self._cancel.is_set() or not self._is_current(generation):
+                            raise UpdateCancelled()
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise UpdateError(
+                                "UPDATE_DOWNLOAD_TIMEOUT", "下载超过总期限"
+                            )
+                        if sock is not None:
+                            sock.settimeout(min(self.read_timeout, remaining))
+                        chunk = response.read1(min(CHUNK, expected - downloaded))
+                        if not chunk:
+                            raise UpdateError(
+                                "UPDATE_DOWNLOAD_INVALID", "分段提前结束"
+                            )
+                        if time.monotonic() > deadline:
+                            raise UpdateError(
+                                "UPDATE_DOWNLOAD_TIMEOUT", "下载超过总期限"
+                            )
+                        handle.write(chunk)
+                        downloaded += len(chunk)
+                        with self._lock:
+                            if self._closed or generation != self._generation:
+                                raise UpdateCancelled()
+                            self._progress_downloaded += len(chunk)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                if downloaded != expected:
+                    raise UpdateError(
+                        "UPDATE_DOWNLOAD_INVALID", "分段长度不正确"
+                    )
+                return
+            except UpdateCancelled:
+                raise
+            except Exception as exc:  # noqa: BLE001 - retry this segment
+                last_error = exc
+            finally:
+                if entry is not None:
+                    self._unregister_segment_io(entry)
+                _close_io(response=response, sock=sock, conn=conn)
+            # A failed attempt leaves no partial splice behind.
+            try:
+                part_path.unlink()
+            except OSError:
+                pass
+        raise UpdateError(
+            "UPDATE_DOWNLOAD_INVALID",
+            f"分段下载多次失败（{last_error.__class__.__name__}）",
+        )
+
+    def _parallel_package_download(
+        self,
+        generation: int,
+        source: ReleaseSource,
+        url: str,
+        manifest: UpdateManifest,
+        staging_dir: Path,
+        deadline: float,
+    ) -> str | None:
+        """Try the bounded parallel Range download of the package.
+
+        Returns the assembled, digest-verified hex digest on success, or
+        ``None`` when this attempt proved unusable (no strict Range answer
+        or unreliable segments) and the consistent whole-package download
+        must run instead.  A teacher cancel raises ``UpdateCancelled``; a
+        mis-spliced or invalid package raises instead of being accepted.
+        """
+        total = _probe_range_total(
+            source,
+            url,
+            manifest.package_size,
+            self.read_timeout,
+            deadline=deadline,
+        )
+        if total is None:
+            return None
+        if self._cancel.is_set() or not self._is_current(generation):
+            raise UpdateCancelled()
+        ranges = _plan_ranges(total)
+        if not ranges:
+            return None
+        segment_paths = [
+            staging_dir / f"package.zip.seg-{index:03d}"
+            for index in range(len(ranges))
+        ]
+        pending: queue.Queue[int] = queue.Queue()
+        for index in range(len(ranges)):
+            pending.put(index)
+        failures: list[BaseException] = []
+        failure_lock = threading.Lock()
+
+        def stop_requested() -> bool:
+            if self._cancel.is_set() or not self._is_current(generation):
+                return True
+            with failure_lock:
+                return bool(failures)
+
+        def worker() -> None:
+            while not stop_requested():
+                try:
+                    index = pending.get_nowait()
+                except queue.Empty:
+                    return
+                start, end = ranges[index]
+                try:
+                    self._download_one_segment(
+                        generation,
+                        source,
+                        url,
+                        start,
+                        end,
+                        total,
+                        segment_paths[index],
+                        deadline,
+                    )
+                except UpdateCancelled as exc:
+                    with failure_lock:
+                        failures.append(exc)
+                    return
+                except Exception as exc:  # noqa: BLE001 - bounded per segment
+                    with failure_lock:
+                        failures.append(exc)
+                    return
+
+        workers = [
+            threading.Thread(
+                target=worker,
+                name=f"update-parallel-{generation}-{index}",
+                daemon=True,
+            )
+            for index in range(min(PARALLEL_MAX_WORKERS, len(ranges)))
+        ]
+        for thread in workers:
+            thread.start()
+        for thread in workers:
+            thread.join()
+        try:
+            if failures:
+                for failure in failures:
+                    if isinstance(failure, UpdateCancelled):
+                        raise UpdateCancelled()
+                # The segments stayed unreliable: request the consistent
+                # whole-package download instead of accepting a splice.
+                return None
+            if self._cancel.is_set() or not self._is_current(generation):
+                raise UpdateCancelled()
+            # Assemble in order; every segment must be exactly its range
+            # length before one byte enters the package part file.
+            part = staging_dir / "package.zip.part"
+            digest = hashlib.sha256()
+            assembled = 0
+            with part.open("xb") as handle:
+                for (start, end), seg_path in zip(ranges, segment_paths):
+                    expected = end - start + 1
+                    try:
+                        size = seg_path.stat().st_size
+                    except OSError:
+                        raise UpdateError(
+                            "UPDATE_DOWNLOAD_INVALID", "分段文件缺失"
+                        ) from None
+                    if size != expected:
+                        raise UpdateError(
+                            "UPDATE_PACKAGE_MISMATCH", "分段长度与请求范围不符"
+                        )
+                    with seg_path.open("rb") as seg:
+                        while True:
+                            chunk = seg.read(CHUNK)
+                            if not chunk:
+                                break
+                            handle.write(chunk)
+                            digest.update(chunk)
+                            assembled += len(chunk)
+                handle.flush()
+                os.fsync(handle.fileno())
+            if assembled != manifest.package_size:
+                raise UpdateError(
+                    "UPDATE_PACKAGE_MISMATCH", "下载大小与发行元数据不符"
+                )
+            if digest.hexdigest() != manifest.package_sha256:
+                raise UpdateError(
+                    "UPDATE_PACKAGE_MISMATCH", "下载 SHA-256 与发行元数据不符"
+                )
+            return digest.hexdigest()
+        finally:
+            for seg_path in segment_paths:
+                try:
+                    seg_path.unlink()
+                except OSError:
+                    pass
+
+    # -- consistent whole-package download --------------------------------
+
+    def _whole_file_download(
+        self,
+        generation: int,
+        source: ReleaseSource,
+        url: str,
+        manifest: UpdateManifest,
+        part: Path,
+        deadline: float,
+    ) -> str:
+        """Single-stream whole-package download (the historical path).
+
+        Used directly for non-GitHub sources and as the consistent fallback
+        whenever the parallel segments prove unusable.  Returns the verified
+        digest hex; the part file is complete and fsynced on return.
+        """
+        conn = None
+        response = None
+        sock = None
+        try:
+            if source.provider == "github":
+                conn, response, sock = _open_release_file_url(
+                    source,
+                    url,
+                    self.read_timeout,
+                    deadline=deadline,
+                )
+                with self._lock:
+                    if self._closed or generation != self._generation:
+                        conn.close()
+                        raise UpdateCancelled()
+                    self._active_connection = conn
+                    self._active_response = response
+                    self._active_socket = sock
+            else:
+                conn = _request(
+                    source,
+                    url,
+                    self.read_timeout,
+                    deadline=deadline,
+                )
+                with self._lock:
+                    if self._closed or generation != self._generation:
+                        conn.close()
+                        raise UpdateCancelled()
+                    self._active_connection = conn
+                _set_socket_timeout(conn.sock, self.read_timeout, deadline)
+                response = conn.getresponse()
+                sock = _response_socket(response, conn)
+                with self._lock:
+                    if self._closed or generation != self._generation:
+                        raise UpdateCancelled()
+                    self._active_response = response
+                    self._active_socket = sock
+            _set_socket_timeout(sock, self.read_timeout, deadline)
+            if response.status != 200:
+                raise UpdateError(
+                    "UPDATE_DOWNLOAD_FAILED", f"下载 HTTP {response.status}"
+                )
+            length = response.getheader("Content-Length")
+            if length is None:
+                raise UpdateError(
+                    "UPDATE_DOWNLOAD_INVALID", "下载响应缺少 Content-Length"
+                )
+            try:
+                size = int(length)
+            except ValueError:
+                raise UpdateError("UPDATE_DOWNLOAD_INVALID", "下载大小不合法") from None
+            if size != manifest.package_size or size > MAX_PACKAGE_BYTES:
+                raise UpdateError("UPDATE_PACKAGE_MISMATCH", "下载大小与发行元数据不符")
+            digest = hashlib.sha256()
+            downloaded = 0
+            with part.open("xb") as handle:
+                while downloaded < size:
+                    if self._cancel.is_set() or not self._is_current(generation):
+                        raise UpdateCancelled()
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise UpdateError(
+                            "UPDATE_DOWNLOAD_TIMEOUT", "下载超过总期限"
+                        )
+                    if sock is not None:
+                        sock.settimeout(min(self.read_timeout, remaining))
+                    chunk = response.read1(min(CHUNK, size - downloaded))
+                    if not chunk:
+                        if time.monotonic() > deadline:
+                            raise UpdateError(
+                                "UPDATE_DOWNLOAD_TIMEOUT", "下载超过总期限"
+                            )
+                        raise UpdateError(
+                            "UPDATE_DOWNLOAD_INVALID", "下载提前结束"
+                        )
+                    if time.monotonic() > deadline:
+                        raise UpdateError(
+                            "UPDATE_DOWNLOAD_TIMEOUT", "下载超过总期限"
+                        )
+                    handle.write(chunk)
+                    digest.update(chunk)
+                    downloaded += len(chunk)
+                    with self._lock:
+                        if self._closed or generation != self._generation:
+                            raise UpdateCancelled()
+                        self._progress_downloaded = downloaded
+                handle.flush()
+                os.fsync(handle.fileno())
+            if self._cancel.is_set() or not self._is_current(generation):
+                raise UpdateCancelled()
+            if digest.hexdigest() != manifest.package_sha256:
+                raise UpdateError(
+                    "UPDATE_PACKAGE_MISMATCH", "下载 SHA-256 与发行元数据不符"
+                )
+            return digest.hexdigest()
+        finally:
+            _close_io(response=response, sock=sock, conn=conn)
+            with self._lock:
+                if self._active_connection is conn:
+                    self._active_connection = None
+                if self._active_response is response:
+                    self._active_response = None
+                if self._active_socket is sock:
+                    self._active_socket = None
+
     def cancel(self) -> dict[str, Any]:
         with self._lock:
             if self._state != "downloading":
@@ -1084,7 +2073,11 @@ class UpdateManager:
             conn = self._active_connection
             response = self._active_response
             sock = self._active_socket
+            segment_ios = list(self._segment_ios)
         _close_io(response=response, sock=sock, conn=conn)
+        # Interrupt every live parallel-segment transport the same way.
+        for seg_conn, seg_response, seg_sock in segment_ios:
+            _close_io(response=seg_response, sock=seg_sock, conn=seg_conn)
         return self._snapshot()
 
     def _clean_cancel(self, staging_dir: Path) -> None:
@@ -1120,7 +2113,10 @@ class UpdateManager:
             conn = self._active_connection
             response = self._active_response
             sock = self._active_socket
+            segment_ios = list(self._segment_ios)
         _close_io(response=response, sock=sock, conn=conn)
+        for seg_conn, seg_response, seg_sock in segment_ios:
+            _close_io(response=seg_response, sock=seg_sock, conn=seg_conn)
         if thread is not None:
             thread.join(timeout=5.0)
             return not thread.is_alive()
@@ -1130,4 +2126,6 @@ class UpdateManager:
 def _default_staging_root() -> Path:
     import update_paths
 
-    return update_paths.staging_root()
+    # A manager without an explicit process-confirmed install root must not
+    # borrow another preview registration's staging area.
+    return update_paths.neutral_staging_root()

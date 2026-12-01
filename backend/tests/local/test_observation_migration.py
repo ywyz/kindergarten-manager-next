@@ -17,7 +17,12 @@ from sqlalchemy.orm import sessionmaker
 
 from app.local import d1_digest, profile_service, prompt_bundles
 from app.local.errors import LocalDatabaseStateError, LocalStorageError
-from app.local.migrate import D1UpgradeGuard, alembic_config, ensure_local_schema
+from app.local.migrate import (
+    D1UpgradeGuard,
+    alembic_config,
+    ensure_local_schema,
+    head_revision,
+)
 from app.local.models import (
     LocalAIInput,
     LocalAITask,
@@ -150,7 +155,7 @@ class ObservationMigrationTests(LocalTestCase):
         db = runtime.db_path
         self.assertEqual(
             query_scalar(db, f"SELECT version_num FROM {LOCAL_VERSION_TABLE}"),
-            "20261102_0008_local_weekly_ai",
+            head_revision(),
         )
         self.assertEqual(query_rows(db, "PRAGMA foreign_key_check"), [])
         tables = {
@@ -168,12 +173,46 @@ class ObservationMigrationTests(LocalTestCase):
             self.assertIn(name, tables)
         observation_bundles = query_rows(
             db,
-            "SELECT task_type FROM local_prompt_bundles "
-            "WHERE task_type LIKE 'game_observation_%' ORDER BY task_type",
+            "SELECT task_type,contract_version,default_revision "
+            "FROM local_prompt_bundles WHERE task_type LIKE 'game_observation_%' "
+            "ORDER BY task_type,contract_version,default_revision",
         )
+        # The builtin r1 and r2 stay registered as historical bundle
+        # identities; r3 is the current default for both observation tasks.
         self.assertEqual(
-            [row["task_type"] for row in observation_bundles],
-            ["game_observation_generate", "game_observation_rewrite"],
+            observation_bundles,
+            [
+                {
+                    "task_type": "game_observation_generate",
+                    "contract_version": 1,
+                    "default_revision": 1,
+                },
+                {
+                    "task_type": "game_observation_generate",
+                    "contract_version": 1,
+                    "default_revision": 2,
+                },
+                {
+                    "task_type": "game_observation_generate",
+                    "contract_version": 1,
+                    "default_revision": 3,
+                },
+                {
+                    "task_type": "game_observation_rewrite",
+                    "contract_version": 1,
+                    "default_revision": 1,
+                },
+                {
+                    "task_type": "game_observation_rewrite",
+                    "contract_version": 1,
+                    "default_revision": 2,
+                },
+                {
+                    "task_type": "game_observation_rewrite",
+                    "contract_version": 1,
+                    "default_revision": 3,
+                },
+            ],
         )
         self.assertEqual(
             query_scalar(db, "SELECT count(*) FROM local_personal_prompt_heads"),
@@ -194,6 +233,53 @@ class ObservationMigrationTests(LocalTestCase):
         self.assertEqual(
             [row["task_type"] for row in heads],
             sorted(prompt_bundles.REGISTERED_TASK_TYPES),
+        )
+        observation_heads = query_rows(
+            db,
+            "SELECT task_type,required_contract_version,latest_default_revision "
+            "FROM local_personal_prompt_heads "
+            "WHERE task_type LIKE 'game_observation_%' ORDER BY task_type",
+        )
+        self.assertEqual(
+            observation_heads,
+            [
+                {
+                    "task_type": "game_observation_generate",
+                    "required_contract_version": 1,
+                    "latest_default_revision": 3,
+                },
+                {
+                    "task_type": "game_observation_rewrite",
+                    "required_contract_version": 1,
+                    "latest_default_revision": 3,
+                },
+            ],
+        )
+        observation_versions = query_rows(
+            db,
+            "SELECT h.task_type,v.revision,v.contract_version,"
+            "v.based_default_revision FROM local_personal_prompt_heads h "
+            "JOIN local_personal_prompt_versions v "
+            "ON v.profile_id=h.profile_id AND v.task_type=h.task_type "
+            "AND v.revision=h.current_revision "
+            "WHERE h.task_type LIKE 'game_observation_%' ORDER BY h.task_type",
+        )
+        self.assertEqual(
+            observation_versions,
+            [
+                {
+                    "task_type": "game_observation_generate",
+                    "revision": 1,
+                    "contract_version": 1,
+                    "based_default_revision": 3,
+                },
+                {
+                    "task_type": "game_observation_rewrite",
+                    "revision": 1,
+                    "contract_version": 1,
+                    "based_default_revision": 3,
+                },
+            ],
         )
 
     def test_real_0005_upgrade_preserves_old_digest_and_backfills_source(self):
@@ -272,7 +358,7 @@ class ObservationMigrationTests(LocalTestCase):
         self.assertEqual(query_rows(db, "PRAGMA foreign_key_check"), [])
         self.assertEqual(
             query_scalar(db, f"SELECT version_num FROM {LOCAL_VERSION_TABLE}"),
-            "20261102_0008_local_weekly_ai",
+            head_revision(),
         )
         new_daily_prompt_rows = query_rows(
             db,
@@ -282,15 +368,27 @@ class ObservationMigrationTests(LocalTestCase):
         )
         for row in old_prompt_rows:
             self.assertIn(row, new_daily_prompt_rows)
+        new_daily_versions = query_rows(
+            db,
+            "SELECT profile_id,task_type,revision,guidance_json "
+            "FROM local_personal_prompt_versions WHERE task_type LIKE 'daily_%' "
+            "ORDER BY task_type,revision",
+        )
+        old_task_types = {row["task_type"] for row in old_daily_version}
         self.assertEqual(
-            query_rows(
-                db,
-                "SELECT profile_id,task_type,revision,guidance_json "
-                "FROM local_personal_prompt_versions WHERE task_type LIKE 'daily_%' "
-                "ORDER BY task_type,revision",
-            ),
+            [row for row in new_daily_versions if row["task_type"] in old_task_types],
             old_daily_version,
         )
+        reflection_versions = [
+            row
+            for row in new_daily_versions
+            if row["task_type"] == "daily_reflection_generate"
+        ]
+        self.assertEqual(len(reflection_versions), 1)
+        self.assertEqual(reflection_versions[0]["revision"], 1)
+        self.assertIn("100", reflection_versions[0]["guidance_json"])
+        self.assertIn("200", reflection_versions[0]["guidance_json"])
+        self.assertIn("Markdown", reflection_versions[0]["guidance_json"])
         heads = {
             row["task_type"]
             for row in query_rows(
@@ -580,7 +678,7 @@ class ObservationMigrationTests(LocalTestCase):
         db = data_dir / "kindergarten.db"
         self.assertEqual(
             query_scalar(db, f"SELECT version_num FROM {LOCAL_VERSION_TABLE}"),
-            "20261102_0008_local_weekly_ai",
+            head_revision(),
         )
         self.assertEqual(
             query_scalar(
@@ -633,7 +731,7 @@ class ObservationMigrationTests(LocalTestCase):
         ensure_local_schema(restored)
         self.assertEqual(
             query_scalar(restored, f"SELECT version_num FROM {LOCAL_VERSION_TABLE}"),
-            "20261102_0008_local_weekly_ai",
+            head_revision(),
         )
         self.assertEqual(query_rows(restored, "PRAGMA foreign_key_check"), [])
 
@@ -641,21 +739,68 @@ class ObservationMigrationTests(LocalTestCase):
         self.addCleanup(normal.dispose)
         normal.prepare()
         self.assertIsNone(normal.prompt_sync_error)
+        # The historical r1/r2 bundle rows remain; the normal startup registers
+        # six observation bundle identities with r3 as the current default.
         self.assertEqual(
-            query_scalar(
+            query_rows(
                 db,
-                "SELECT count(*) FROM local_prompt_bundles "
-                "WHERE task_type LIKE 'game_observation_%'",
+                "SELECT task_type,contract_version,default_revision "
+                "FROM local_prompt_bundles "
+                "WHERE task_type LIKE 'game_observation_%' "
+                "ORDER BY task_type,contract_version,default_revision",
             ),
-            2,
+            [
+                {
+                    "task_type": "game_observation_generate",
+                    "contract_version": 1,
+                    "default_revision": 1,
+                },
+                {
+                    "task_type": "game_observation_generate",
+                    "contract_version": 1,
+                    "default_revision": 2,
+                },
+                {
+                    "task_type": "game_observation_generate",
+                    "contract_version": 1,
+                    "default_revision": 3,
+                },
+                {
+                    "task_type": "game_observation_rewrite",
+                    "contract_version": 1,
+                    "default_revision": 1,
+                },
+                {
+                    "task_type": "game_observation_rewrite",
+                    "contract_version": 1,
+                    "default_revision": 2,
+                },
+                {
+                    "task_type": "game_observation_rewrite",
+                    "contract_version": 1,
+                    "default_revision": 3,
+                },
+            ],
         )
         self.assertEqual(
-            query_scalar(
+            query_rows(
                 db,
-                "SELECT count(*) FROM local_personal_prompt_heads "
-                "WHERE task_type LIKE 'game_observation_%'",
+                "SELECT task_type,required_contract_version,latest_default_revision "
+                "FROM local_personal_prompt_heads "
+                "WHERE task_type LIKE 'game_observation_%' ORDER BY task_type",
             ),
-            2,
+            [
+                {
+                    "task_type": "game_observation_generate",
+                    "required_contract_version": 1,
+                    "latest_default_revision": 3,
+                },
+                {
+                    "task_type": "game_observation_rewrite",
+                    "required_contract_version": 1,
+                    "latest_default_revision": 3,
+                },
+            ],
         )
         normal.dispose()
 
@@ -788,10 +933,59 @@ class ObservationMigrationTests(LocalTestCase):
                 )
             }
             self.assertEqual(first_counts, {
-                "local_prompt_bundles": 2,
+                "local_prompt_bundles": 6,
                 "local_personal_prompt_versions": 2,
                 "local_personal_prompt_heads": 2,
             })
+            # The two current heads select the new default r3, and their
+            # initial personal snapshots are based on that same active bundle.
+            self.assertEqual(
+                query_rows(
+                    source,
+                    "SELECT task_type,required_contract_version,"
+                    "latest_default_revision FROM local_personal_prompt_heads "
+                    "WHERE task_type LIKE 'game_observation_%' "
+                    "ORDER BY task_type",
+                ),
+                [
+                    {
+                        "task_type": "game_observation_generate",
+                        "required_contract_version": 1,
+                        "latest_default_revision": 3,
+                    },
+                    {
+                        "task_type": "game_observation_rewrite",
+                        "required_contract_version": 1,
+                        "latest_default_revision": 3,
+                    },
+                ],
+            )
+            self.assertEqual(
+                query_rows(
+                    source,
+                    "SELECT h.task_type,v.revision,v.contract_version,"
+                    "v.based_default_revision FROM local_personal_prompt_heads h "
+                    "JOIN local_personal_prompt_versions v "
+                    "ON v.profile_id=h.profile_id AND v.task_type=h.task_type "
+                    "AND v.revision=h.current_revision "
+                    "WHERE h.task_type LIKE 'game_observation_%' "
+                    "ORDER BY h.task_type",
+                ),
+                [
+                    {
+                        "task_type": "game_observation_generate",
+                        "revision": 1,
+                        "contract_version": 1,
+                        "based_default_revision": 3,
+                    },
+                    {
+                        "task_type": "game_observation_rewrite",
+                        "revision": 1,
+                        "contract_version": 1,
+                        "based_default_revision": 3,
+                    },
+                ],
+            )
             prompt_bundles.sync_prompt_bundles(session)
             second_counts = {
                 table: query_scalar(

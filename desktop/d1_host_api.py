@@ -51,6 +51,7 @@ from datetime import datetime, timezone
 import webview
 
 import d1_paths
+from app.local import release_profile as release_profiles
 
 BRIDGE_PROTOCOL = 1
 CLOSE_TIMEOUT_SECONDS = 30.0
@@ -58,6 +59,7 @@ MAX_DOCX_BYTES = 30 * 1024 * 1024
 # Observation export uses a separate restricted channel: the page never
 # sends Base64 bytes, and the host streams from the fixed loopback endpoint.
 MAX_OBSERVATION_EXPORT_BYTES = 128 * 1024 * 1024
+MAX_LISTENING_EXPORT_BYTES = 256 * 1024 * 1024
 WEEKLY_EXPORT_MAX_BYTES = 128 * 1024 * 1024
 WEEKLY_EXPORT_MIME = (
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -71,6 +73,10 @@ OBSERVATION_EXPORT_TIMEOUT_SECONDS = 120.0
 OBSERVATION_EXPORT_JSON_TIMEOUT_SECONDS = 30.0
 OBSERVATION_EXPORT_JSON_DEADLINE_SECONDS = 30.0
 OBSERVATION_EXPORT_JSON_LIMIT = 256 * 1024
+LISTENING_EXPORT_MIME = (
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+)
+LISTENING_EXPORT_TIMEOUT_SECONDS = 120.0
 
 # The complete set of bridge endpoints exposed to the page. Every other
 # attribute (coordinators, notification helpers) stays private (``_``) so
@@ -80,6 +86,7 @@ BRIDGE_ALLOWED_ENDPOINTS = frozenset(
         "get_bootstrap",
         "get_app_identity",
         "check_for_update",
+        "set_update_channel",
         "start_update_download",
         "cancel_update_download",
         "install_update",
@@ -95,6 +102,20 @@ BRIDGE_ALLOWED_ENDPOINTS = frozenset(
         "confirm_restore",
         "query_maintenance",
         "cancel_maintenance",
+        "get_backup_schedule",
+        "set_backup_schedule",
+        "choose_backup_schedule_folder",
+        "webdav_get_config",
+        "save_webdav_config",
+        "webdav_list_versions",
+        "start_webdav_backup",
+        "start_webdav_download",
+        "release_webdav_selection",
+        "nextcloud_get_config",
+        "save_nextcloud_config",
+        "nextcloud_list_versions",
+        "start_nextcloud_backup",
+        "start_nextcloud_download",
         "complete_close",
         "get_close_state",
         "save_docx",
@@ -102,6 +123,8 @@ BRIDGE_ALLOWED_ENDPOINTS = frozenset(
         "save_observation_export",
         "get_observation_export_result",
         "reconcile_observation_export_result",
+        "save_listening_export",
+        "get_listening_export_result",
         "save_weekly_export",
         "get_weekly_export_result",
     }
@@ -130,6 +153,11 @@ _SAVE_DIALOG = getattr(
 _OPEN_DIALOG = getattr(
     getattr(webview, "FileDialog", None), "OPEN", getattr(webview, "OPEN_DIALOG", 1)
 )
+_FOLDER_DIALOG = getattr(
+    getattr(webview, "FileDialog", None),
+    "FOLDER",
+    getattr(webview, "FOLDER_DIALOG", 3),
+)
 _WORD_TYPES = ("Word 文档 (*.docx)",)
 _ALLOWED_SUFFIX = ".docx"
 
@@ -147,6 +175,109 @@ def _host_log(message: str) -> None:
             handle.flush()
     except OSError:
         pass
+
+
+def _diagnostics_record(
+    event_type: str, result: str, error_code: str | None = None
+) -> None:
+    """Best-effort fixed-shape diagnostic event; never blocks the host.
+
+    The bounded ring lives in ``app.local.diagnostics`` (same process as the
+    local API server thread).  Every failure of the recording itself is
+    swallowed: diagnostics must never hinder the business operation.
+    """
+    try:
+        from app.local import diagnostics
+
+        diagnostics.record(event_type, result, error_code)
+    except Exception:  # noqa: BLE001 - diagnostics never hinder business
+        pass
+
+
+# The real fixed host errors kept verbatim for export_word events; every
+# other save/export failure classifies as EXPORT_FAILED (the detailed code
+# stays in the operation result the teacher already sees).
+_EXPORT_WORD_CODE_FALLBACK = "EXPORT_FAILED"
+
+
+def _selection_is_encrypted(path: Path) -> bool:
+    """True when the chosen backup needs a password, for either container type.
+
+    A full Format 1 package and an incremental container both carry a fixed
+    mode byte; each is read by its own parser here, so a plaintext
+    incremental never shows a password prompt.
+
+    A file that is too short to parse often is a copy still being produced or
+    a hand-made header; for the *hint only* the legacy header prefix decides
+    the mode (the real strict validation happens at verify).  Anything else
+    unreadable stays "encrypted", the safe default.
+    """
+    try:
+        from app.local import backup_format, backup_incremental
+    except Exception:  # noqa: BLE001 - backend unavailable in a bare host
+        return True
+    try:
+        with path.open("rb") as handle:
+            raw = handle.read(backup_format.HEADER_LEN)
+        size = path.stat().st_size
+    except OSError:
+        return True
+    if raw[:8] == backup_incremental._MAGIC:  # noqa: SLF001 - fixed container magic
+        try:
+            info = backup_incremental.inspect_incremental(path)
+        except Exception:  # noqa: BLE001 - malformed stays "encrypted"
+            return True
+        if not isinstance(info, dict):
+            return True
+        return int(info.get("mode", backup_format.MODE_PASSWORD)) == (
+            backup_format.MODE_PASSWORD
+        )
+    if len(raw) >= 11 and raw[:8] == backup_format.MAGIC:
+        # The legacy prefix check still answers the mode when the file is too
+        # short to parse fully; the verify step remains the strict gate.
+        if len(raw) >= backup_format.HEADER_LEN:
+            try:
+                header = backup_format.parse_header(raw, file_size=size)
+            except Exception:  # noqa: BLE001 - malformed stays "encrypted"
+                return True
+            return header.mode == backup_format.MODE_PASSWORD
+        return raw[10] != backup_format.MODE_PLAINTEXT
+    return True
+
+
+def _export_word_code(code: object) -> str:
+    try:
+        from app.diagnostics_contract import normalize_error_code
+
+        return normalize_error_code(
+            str(code or "") or _EXPORT_WORD_CODE_FALLBACK,
+            _EXPORT_WORD_CODE_FALLBACK,
+        )
+    except Exception:  # noqa: BLE001 - recording never hinders business
+        return _EXPORT_WORD_CODE_FALLBACK
+
+
+def _record_export_word_result(result: dict | None) -> None:
+    """One export_word event per terminal host Word-save outcome.
+
+    The event reuses the operation's existing fixed, desensitized status and
+    code — nothing else is recorded (no filename, path or payload detail).
+    Pending and unrecognized shapes are not terminal outcomes and record
+    nothing.
+    """
+    status = str(((result or {}).get("status")) or "")
+    if status == "saved":
+        _diagnostics_record("export_word", "ok")
+    elif status == "canceled":
+        _diagnostics_record("export_word", "canceled")
+    elif status == "unknown":
+        _diagnostics_record(
+            "export_word", "unknown", _export_word_code(result.get("code"))
+        )
+    elif status == "failed":
+        _diagnostics_record(
+            "export_word", "failed", _export_word_code(result.get("code"))
+        )
 
 
 class _SaveDialogError(RuntimeError):
@@ -996,6 +1127,60 @@ def _base_name(name: str) -> str:
     return os.path.basename(name.replace("\\", "/"))
 
 
+_LISTENING_ID = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
+_LISTENING_INVALID = set('<>:"/\\|?*')
+_LISTENING_MAX_FILENAME = 160
+_LISTENING_RESERVED = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{index}" for index in range(1, 10)),
+    *(f"LPT{index}" for index in range(1, 10)),
+    "CONIN$",
+    "CONOUT$",
+}
+
+
+def _listening_reserved(name: str) -> bool:
+    stem = name[:-5] if name.lower().endswith(".docx") else name
+    return stem.split(".", 1)[0].strip().upper() in _LISTENING_RESERVED
+
+
+def _listening_export_id(value: object) -> str:
+    if not isinstance(value, str) or _LISTENING_ID.fullmatch(value) is None:
+        raise ValueError("export_id")
+    return value
+
+
+def _listening_filename(value: object) -> str:
+    if value is None:
+        value = ""
+    if not isinstance(value, str):
+        raise ValueError("filename")
+    name = value.strip()
+    if not name:
+        name = "一对一倾听记录.docx"
+    if (
+        name != _base_name(name)
+        or name in (".", "..")
+        or len(name) > _LISTENING_MAX_FILENAME
+        or name.startswith(".")
+        or name.endswith(" ")
+        or name.endswith(".")
+        or any(
+            char in _LISTENING_INVALID or ord(char) < 32
+            for char in name
+        )
+    ):
+        raise ValueError("filename")
+    if not name.lower().endswith(_ALLOWED_SUFFIX):
+        name += _ALLOWED_SUFFIX
+    if len(name) > _LISTENING_MAX_FILENAME or _listening_reserved(name):
+        raise ValueError("filename")
+    return name
+
+
 def validate_docx_target(path: str) -> tuple[bool, str]:
     """The unified .docx suffix rule (case-insensitive on Windows)."""
     if not isinstance(path, str) or not path.strip():
@@ -1196,6 +1381,7 @@ def write_stream_atomic(
     *,
     expected_hash: str,
     expected_size: int,
+    max_bytes: int = MAX_OBSERVATION_EXPORT_BYTES,
 ) -> dict:
     """Stream a verified source file into a sibling temp + atomic replace.
 
@@ -1210,7 +1396,7 @@ def write_stream_atomic(
     if (
         not isinstance(expected_size, int)
         or expected_size <= 0
-        or expected_size > MAX_OBSERVATION_EXPORT_BYTES
+        or expected_size > max_bytes
         or not isinstance(expected_hash, str)
         or len(expected_hash) != 64
     ):
@@ -1436,8 +1622,11 @@ class D1HostApi:
         document_generation: int = 1,
         maintenance_notice: str | None = None,
         weekly_export_manager=None,
+        listening_export_manager=None,
+        release_profile: str = release_profiles.FULL,
     ):
         self._launch_token = launch_token
+        self._release_profile = release_profiles.normalize_profile(release_profile)
         self._window_getter = window_getter or self._default_window
         self._verify_save_dir = verify_save_dir or d1_paths.verify_save_dir()
         self._update_manager = update_manager
@@ -1452,6 +1641,7 @@ class D1HostApi:
         self._save_inflight = 0
         self._save_records: dict[str, dict] = {}
         self._observation_save_records: dict[str, dict] = {}
+        self._listening_save_records: dict[str, dict] = {}
         self._page_ready = False
         self._page_busy = False
         self._page_busy_seq = 0
@@ -1462,6 +1652,7 @@ class D1HostApi:
         self._close_coordinator: CloseCoordinator | None = None
         self._maintenance_host = maintenance_host
         self._weekly_export_manager = weekly_export_manager
+        self._listening_export_manager = listening_export_manager
         self._weekly_export_launch_id = (
             str(getattr(weekly_export_manager, "launch_id", "") or "")
             if weekly_export_manager is not None
@@ -1665,11 +1856,9 @@ class D1HostApi:
         path = Path(chosen[0] if isinstance(chosen, (list, tuple)) else chosen)
         encrypted = True
         try:
-            with path.open("rb") as handle:
-                head = handle.read(11)
-            encrypted = not (len(head) >= 11 and head[:8] == b"KGMBKP1\0" and head[10] == 1)
-        except OSError:
-            pass
+            encrypted = _selection_is_encrypted(path)
+        except Exception:  # noqa: BLE001 - an unreadable file stays "encrypted"
+            encrypted = True
         selection = host.register_selection(path, path.name, encrypted)
         return {"ok": True, "selection": selection}
 
@@ -1687,6 +1876,8 @@ class D1HostApi:
                 target_id=str(body.get("target_id") or ""),
                 password=body.get("password"),
                 explicit_plaintext=body.get("explicit_plaintext") is True,
+                backup_mode=str(body.get("backup_mode") or "full"),
+                include_ai_config=body.get("include_ai_config") is True,
             )
         except Exception as exc:
             return self._maintenance_error(exc)
@@ -1749,6 +1940,294 @@ class D1HostApi:
         except Exception:
             return {"accepted": False, "state": "unknown"}
 
+    # -- WebDAV (remote backup / cross-machine restore) -------------------
+    def webdav_get_config(self) -> dict:
+        """Display-safe local endpoint state; never the password."""
+        if self._retired:
+            return {"available": False, "config": {"configured": False}}
+        host = self._maintenance_host
+        if host is None:
+            return {"available": False, "config": {"configured": False}}
+        try:
+            return dict(host.webdav_config())
+        except Exception:  # noqa: BLE001 - status must stay a value
+            return {"available": False, "config": {"configured": False}}
+
+    def save_webdav_config(self, payload: object = None) -> dict:
+        guard = self._maintenance_guard()
+        if guard is not None:
+            return guard
+        host = self._maintenance_host
+        if host is None:
+            return {
+                "error": {
+                    "code": "HOST_CORE_UNAVAILABLE",
+                    "message": "维护服务尚未就绪",
+                }
+            }
+        body = payload if isinstance(payload, dict) else {}
+        try:
+            return host.save_webdav_config(
+                url=body.get("url"),
+                username=body.get("username"),
+                password=body.get("password"),
+            )
+        except Exception as exc:  # noqa: BLE001 - bounded host error
+            return self._maintenance_error(exc)
+
+    def webdav_list_versions(self) -> dict:
+        guard = self._maintenance_guard()
+        if guard is not None:
+            return guard
+        host = self._maintenance_host
+        if host is None:
+            return {
+                "error": {
+                    "code": "HOST_CORE_UNAVAILABLE",
+                    "message": "维护服务尚未就绪",
+                }
+            }
+        try:
+            return host.webdav_list_versions()
+        except Exception as exc:  # noqa: BLE001 - bounded host error
+            return self._maintenance_error(exc)
+
+    # -- independent Nextcloud backup target --------------------------------
+    def nextcloud_get_config(self) -> dict:
+        host = self._maintenance_host
+        if host is None:
+            return {"available": False, "config": {"configured": False}}
+        try:
+            return host.nextcloud_config()
+        except Exception:  # noqa: BLE001 - status stays a value
+            return {"available": False, "config": {"configured": False}}
+
+    def save_nextcloud_config(self, payload: object = None) -> dict:
+        guard = self._maintenance_guard()
+        if guard is not None:
+            return guard
+        host = self._maintenance_host
+        if host is None:
+            return {
+                "error": {
+                    "code": "HOST_CORE_UNAVAILABLE",
+                    "message": "维护服务尚未就绪",
+                }
+            }
+        body = payload if isinstance(payload, dict) else {}
+        try:
+            return host.save_nextcloud_config(
+                url=body.get("url"),
+                username=body.get("username"),
+                password=body.get("password"),
+            )
+        except Exception as exc:  # noqa: BLE001 - bounded host error
+            return self._maintenance_error(exc)
+
+    def nextcloud_list_versions(self) -> dict:
+        guard = self._maintenance_guard()
+        if guard is not None:
+            return guard
+        host = self._maintenance_host
+        if host is None:
+            return {
+                "error": {
+                    "code": "HOST_CORE_UNAVAILABLE",
+                    "message": "维护服务尚未就绪",
+                }
+            }
+        try:
+            return host.nextcloud_list_versions()
+        except Exception as exc:  # noqa: BLE001 - bounded host error
+            return self._maintenance_error(exc)
+
+    def start_nextcloud_backup(self, payload: object = None) -> dict:
+        guard = self._maintenance_guard()
+        if guard is not None:
+            return guard
+        host = self._maintenance_host
+        if host is None:
+            return {
+                "error": {
+                    "code": "HOST_CORE_UNAVAILABLE",
+                    "message": "维护服务尚未就绪",
+                }
+            }
+        body = payload if isinstance(payload, dict) else {}
+        try:
+            return host.start_nextcloud_backup(
+                request_id=str(body.get("request_id") or ""),
+                password=body.get("password"),
+                explicit_plaintext=body.get("explicit_plaintext") is True,
+                backup_mode=str(body.get("backup_mode") or "full"),
+                include_ai_config=body.get("include_ai_config") is True,
+            )
+        except Exception as exc:  # noqa: BLE001 - bounded host error
+            return self._maintenance_error(exc)
+
+    def start_nextcloud_download(self, payload: object = None) -> dict:
+        """Stage one Nextcloud version for restore (synchronous start)."""
+        guard = self._maintenance_guard()
+        if guard is not None:
+            return guard
+        host = self._maintenance_host
+        if host is None:
+            return {
+                "error": {
+                    "code": "HOST_CORE_UNAVAILABLE",
+                    "message": "维护服务尚未就绪",
+                }
+            }
+        body = payload if isinstance(payload, dict) else {}
+        try:
+            return host.start_nextcloud_download(
+                request_id=str(body.get("request_id") or ""),
+                version_name=str(body.get("version_name") or ""),
+                endpoint_fingerprint=str(body.get("endpoint_fingerprint") or ""),
+            )
+        except Exception as exc:  # noqa: BLE001 - bounded host error
+            return self._maintenance_error(exc)
+
+    def start_webdav_backup(self, payload: object = None) -> dict:
+        guard = self._maintenance_guard()
+        if guard is not None:
+            return guard
+        host = self._maintenance_host
+        if host is None:
+            return {
+                "error": {
+                    "code": "HOST_CORE_UNAVAILABLE",
+                    "message": "维护服务尚未就绪",
+                }
+            }
+        body = payload if isinstance(payload, dict) else {}
+        try:
+            return host.start_webdav_backup(
+                request_id=str(body.get("request_id") or ""),
+                password=body.get("password"),
+                explicit_plaintext=body.get("explicit_plaintext") is True,
+                backup_mode=str(body.get("backup_mode") or "full"),
+                include_ai_config=body.get("include_ai_config") is True,
+            )
+        except Exception as exc:  # noqa: BLE001 - bounded host error
+            return self._maintenance_error(exc)
+
+    # -- automatic backup schedule -----------------------------------------
+    def get_backup_schedule(self) -> dict:
+        if self._retired:
+            return {
+                "ok": False,
+                "error": {
+                    "code": "HOST_RETIRED",
+                    "message": "宿主已退休，请重新打开应用",
+                },
+            }
+        host = self._maintenance_host
+        if host is None:
+            return {
+                "ok": False,
+                "error": {
+                    "code": "HOST_CORE_UNAVAILABLE",
+                    "message": "维护服务尚未就绪",
+                },
+            }
+        try:
+            return dict(host.get_backup_schedule())
+        except Exception as exc:  # noqa: BLE001 - bounded host error
+            return self._maintenance_error(exc)
+
+    def set_backup_schedule(self, payload: object = None) -> dict:
+        guard = self._maintenance_guard()
+        if guard is not None:
+            return guard
+        host = self._maintenance_host
+        if host is None:
+            return {
+                "error": {
+                    "code": "HOST_CORE_UNAVAILABLE",
+                    "message": "维护服务尚未就绪",
+                }
+            }
+        try:
+            return host.set_backup_schedule(payload)
+        except Exception as exc:  # noqa: BLE001 - bounded host error
+            return self._maintenance_error(exc)
+
+    def choose_backup_schedule_folder(self) -> dict:
+        guard = self._maintenance_guard()
+        if guard is not None:
+            return guard
+        host = self._maintenance_host
+        if host is None:
+            return {
+                "error": {
+                    "code": "HOST_CORE_UNAVAILABLE",
+                    "message": "维护服务尚未就绪",
+                }
+            }
+        try:
+            chosen = self._window().create_file_dialog(
+                _FOLDER_DIALOG,
+                allow_multiple=False,
+            )
+        except Exception:
+            return {
+                "error": {
+                    "code": "DIALOG_FAILED",
+                    "message": "无法打开文件夹选择，请重试",
+                }
+            }
+        if self._retired or not self._page_ready:
+            return {
+                "error": {
+                    "code": "HOST_RETIRED",
+                    "message": "宿主已退休，请重新打开应用",
+                }
+            }
+        if not chosen:
+            return {"ok": False, "canceled": True}
+        path = Path(chosen[0] if isinstance(chosen, (list, tuple)) else chosen)
+        try:
+            registered = host.register_schedule_folder(path, path.name)
+        except Exception as exc:  # noqa: BLE001 - bounded host error
+            return self._maintenance_error(exc)
+        return {"ok": True, **registered}
+
+    def start_webdav_download(self, payload: object = None) -> dict:
+        guard = self._maintenance_guard()
+        if guard is not None:
+            return guard
+        host = self._maintenance_host
+        if host is None:
+            return {
+                "error": {
+                    "code": "HOST_CORE_UNAVAILABLE",
+                    "message": "维护服务尚未就绪",
+                }
+            }
+        body = payload if isinstance(payload, dict) else {}
+        try:
+            return host.start_webdav_download(
+                request_id=str(body.get("request_id") or ""),
+                version_name=str(body.get("version_name") or ""),
+                endpoint_fingerprint=str(body.get("endpoint_fingerprint") or ""),
+            )
+        except Exception as exc:  # noqa: BLE001 - bounded host error
+            return self._maintenance_error(exc)
+
+    def release_webdav_selection(self, payload: object = None) -> dict:
+        """Release one handed-to-UI download staging selection."""
+        if self._retired:
+            return {"released": False}
+        host = self._maintenance_host
+        if host is None:
+            return {"released": False}
+        body = payload if isinstance(payload, dict) else {}
+        try:
+            return host.release_webdav_selection(body.get("selection_id"))
+        except Exception:  # noqa: BLE001 - release is best effort
+            return {"released": False}
+
     # -- session / bridge --------------------------------------------------
     def get_bootstrap(self) -> dict:
         if self._retired:
@@ -1767,6 +2246,10 @@ class D1HostApi:
                 "page_ticket": self._page_ticket,
                 "document_generation": self._document_generation,
                 "retired": False,
+                "release_profile": self._release_profile,
+                "allowed_modules": list(
+                    release_profiles.allowed_modules(self._release_profile)
+                ),
             }
             if self._maintenance_notice:
                 result["maintenance_notice"] = self._maintenance_notice
@@ -1920,6 +2403,16 @@ class D1HostApi:
         except Exception:  # noqa: BLE001 - unknown work is not idle
             return True
 
+    def _listening_busy_probe(self) -> bool:
+        """Captured app-generation listening activity, never runtime lookup."""
+        manager = self._listening_export_manager
+        if manager is None:
+            return False
+        try:
+            return bool(manager.has_active_work)
+        except Exception:  # noqa: BLE001 - unknown work is not idle
+            return True
+
     def _update_busy_probe(self) -> bool:
         """True while a source update check/download is still running.
 
@@ -1996,6 +2489,28 @@ class D1HostApi:
                 "error_message": "检查更新失败",
                 "install_available": False,
             }
+
+    def set_update_channel(self, channel: object = None) -> dict:
+        if not self._page_ready or self._update_manager is None:
+            return self._update_state_or_error()
+        coordinator = self._install_coordinator
+        if coordinator is not None:
+            try:
+                install_free = bool(coordinator.install_available())
+            except Exception:  # noqa: BLE001 - unknown handoff is not free
+                install_free = False
+            if not install_free:
+                result = self._update_state_or_error()
+                result["channel_switch_error"] = "UPDATE_CHANNEL_SWITCH_BUSY"
+                return result
+        try:
+            return self._merge_install_state(
+                self._update_manager.set_channel(channel)
+            )
+        except Exception:  # noqa: BLE001 - bridge never raises
+            result = self._update_state_or_error()
+            result["channel_switch_error"] = "UPDATE_CHANNEL_SWITCH_FAILED"
+            return result
 
     def start_update_download(self) -> dict:
         if not self._page_ready or self._update_manager is None:
@@ -2223,6 +2738,7 @@ class D1HostApi:
                 "code": "SAVE_FAILED",
                 "message": "保存失败：发生未预期的错误，请重试",
             }
+        _record_export_word_result(result)
         with self._save_lock:
             self._save_inflight -= 1
             record = self._save_records.get(request_id) or {}
@@ -2308,7 +2824,19 @@ class D1HostApi:
             }
 
     # -- restricted observation export host channel -----------------------
+    def _module_refusal(self, module: str) -> dict | None:
+        if release_profiles.module_enabled(self._release_profile, module):
+            return None
+        return {
+            "status": "failed",
+            "code": "MODULE_UNAVAILABLE",
+            "message": "该模块未在当前版本开放",
+        }
+
     def save_observation_export(self, payload: object = None) -> dict:
+        refusal = self._module_refusal("observations")
+        if refusal is not None:
+            return refusal
         refusal = self._native_io_refusal()
         if refusal is not None:
             return refusal
@@ -2391,6 +2919,7 @@ class D1HostApi:
                 "code": "EXPORT_SAVE_FAILED",
                 "message": "导出保存失败：发生未预期的错误，请重试",
             }
+        _record_export_word_result(result)
         forget = bool(result.pop("_forget", False))
         with self._save_lock:
             self._save_inflight -= 1
@@ -2404,6 +2933,9 @@ class D1HostApi:
         return result
 
     def get_observation_export_result(self, payload: object = None) -> dict:
+        refusal = self._module_refusal("observations")
+        if refusal is not None:
+            return refusal
         if not self._page_ready:
             return {"status": "unknown", "code": "BRIDGE_NOT_READY"}
         export_id = ""
@@ -2450,6 +2982,9 @@ class D1HostApi:
         this host process is re-sent idempotently. Read-only result queries
         remain in ``get_observation_export_result`` and never POST.
         """
+        refusal = self._module_refusal("observations")
+        if refusal is not None:
+            return refusal
         if not self._page_ready:
             return {"status": "unknown", "code": "BRIDGE_NOT_READY"}
         export_id = ""
@@ -2737,6 +3272,494 @@ class D1HostApi:
             return False
         return True
 
+    # -- restricted listening export host channel ------------------------
+    def save_listening_export(self, payload: object = None) -> dict:
+        refusal = self._module_refusal("listening")
+        if refusal is not None:
+            return refusal
+        refusal = self._native_io_refusal()
+        if refusal is not None:
+            return refusal
+        if not self._page_ready:
+            return {
+                "status": "failed",
+                "code": "BRIDGE_NOT_READY",
+                "message": "页面尚未完成桥接握手，已拒绝保存",
+            }
+        try:
+            return self._save_listening_export_inner(payload)
+        except Exception as exc:  # never raise across the JS bridge
+            _host_log(
+                f"listening export outer failure: {type(exc).__name__}"
+            )
+            return {
+                "status": "failed",
+                "code": "LISTENING_EXPORT_SAVE_FAILED",
+                "message": "倾听记录保存失败：发生未预期的错误，请重试",
+            }
+
+    def _save_listening_export_inner(self, payload: object) -> dict:
+        if not isinstance(payload, dict) or not set(payload) <= {
+            "export_id",
+            "filename",
+        }:
+            return {
+                "status": "failed",
+                "code": "INVALID_PAYLOAD",
+                "message": "倾听导出保存数据格式不正确",
+            }
+        try:
+            export_id = _listening_export_id(payload.get("export_id"))
+            filename = _listening_filename(payload.get("filename"))
+        except ValueError:
+            return {
+                "status": "failed",
+                "code": "INVALID_PAYLOAD",
+                "message": "倾听导出凭证或文件名不合法",
+            }
+        with self._save_lock:
+            existing = self._listening_save_records.get(export_id)
+            if existing is not None:
+                if existing.get("filename") != filename:
+                    return {
+                        "status": "failed",
+                        "code": "LISTENING_EXPORT_ATTEMPT_CONFLICT",
+                        "message": "同一倾听导出凭证已用于不同文件名",
+                    }
+                if existing.get("in_flight"):
+                    return {
+                        "status": "pending",
+                        "code": "SAVE_IN_PROGRESS",
+                        "message": "倾听记录保存仍在进行中",
+                    }
+                return dict(existing.get("result") or {"status": "unknown"})
+            self._listening_save_records[export_id] = {
+                "filename": filename,
+                "result": None,
+                "in_flight": True,
+            }
+            self._save_inflight += 1
+        try:
+            result = self._perform_listening_export(export_id, filename)
+        except _LocalApiError as exc:
+            _host_log(f"listening export local api: {exc.code}")
+            result = {
+                "status": "failed",
+                "code": exc.code,
+                "message": exc.message,
+            }
+            if exc.retryable:
+                result["_forget"] = True
+        except Exception as exc:  # noqa: BLE001
+            _host_log(
+                f"listening export inner failure: {type(exc).__name__}"
+            )
+            result = {
+                "status": "failed",
+                "code": "LISTENING_EXPORT_SAVE_FAILED",
+                "message": "倾听记录保存失败：发生未预期的错误，请重试",
+            }
+        _record_export_word_result(result)
+        forget = bool(result.pop("_forget", False))
+        with self._save_lock:
+            self._save_inflight -= 1
+            if forget:
+                self._listening_save_records.pop(export_id, None)
+            else:
+                record = self._listening_save_records.get(export_id) or {}
+                record["in_flight"] = False
+                record["result"] = dict(result)
+                self._listening_save_records[export_id] = record
+        return result
+
+    def get_listening_export_result(self, payload: object = None) -> dict:
+        refusal = self._module_refusal("listening")
+        if refusal is not None:
+            return refusal
+        if not self._page_ready:
+            return {"status": "unknown", "code": "BRIDGE_NOT_READY"}
+        export_id = ""
+        filename = ""
+        if not isinstance(payload, dict) or not set(payload) <= {
+            "export_id",
+            "filename",
+        }:
+            return {"status": "failed", "code": "INVALID_PAYLOAD"}
+        if isinstance(payload, dict):
+            export_id = str(payload.get("export_id") or "")
+            if payload.get("filename") is not None:
+                try:
+                    filename = _listening_filename(payload.get("filename"))
+                except ValueError:
+                    return {"status": "failed", "code": "INVALID_PAYLOAD"}
+        if not export_id:
+            return {"status": "unknown", "code": "UNKNOWN_EXPORT"}
+        with self._save_lock:
+            record = self._listening_save_records.get(export_id)
+            if record is None:
+                return {"status": "unknown", "code": "EXPORT_NOT_FOUND"}
+            if filename and filename != record.get("filename"):
+                return {
+                    "status": "failed",
+                    "code": "LISTENING_EXPORT_ATTEMPT_CONFLICT",
+                    "message": "同一倾听导出凭证已用于不同文件名",
+                }
+            if record.get("in_flight"):
+                return {
+                    "status": "pending",
+                    "code": "SAVE_IN_PROGRESS",
+                    "message": "倾听记录保存仍在进行中",
+                }
+            return dict(record.get("result") or {"status": "unknown"})
+
+    def _perform_listening_export(self, export_id: str, filename: str) -> dict:
+        quoted = urllib.parse.quote(export_id, safe="")
+        owner = secrets.token_urlsafe(18)
+        try:
+            pin = self._local_json(
+                "POST",
+                f"/api/listening-exports/{quoted}/pin",
+                {"owner": owner},
+            )
+        except _LocalApiError as exc:
+            exc.retryable = True
+            raise
+        expected_size = pin.get("bytes")
+        expected_hash = pin.get("sha256")
+        if (
+            not isinstance(expected_size, int)
+            or expected_size <= 0
+            or expected_size > MAX_LISTENING_EXPORT_BYTES
+            or not isinstance(expected_hash, str)
+            or len(expected_hash) != 64
+        ):
+            self._unpin_listening_export(export_id, owner)
+            return {
+                "status": "failed",
+                "code": "LISTENING_EXPORT_INVALID",
+                "message": "倾听导出凭证内容不合法",
+                "export_id": export_id,
+            }
+        temp_path: str | None = None
+        stage = "download"
+        try:
+            try:
+                temp_path, digest, size = self._download_listening_export(
+                    export_id
+                )
+            except _ExportDownloadError as exc:
+                self._unpin_listening_export(export_id, owner)
+                return {
+                    "status": "failed",
+                    "code": exc.code,
+                    "message": exc.message,
+                    "export_id": export_id,
+                }
+            if digest != expected_hash or size != expected_size:
+                self._unpin_listening_export(export_id, owner)
+                return {
+                    "status": "failed",
+                    "code": "LISTENING_EXPORT_INVALID",
+                    "message": "倾听导出凭证与下载内容不一致",
+                    "export_id": export_id,
+                }
+            stage = "dialog"
+            with self._save_mutex:
+                try:
+                    target = self._choose_target(filename)
+                except _SaveDialogError:
+                    self._unpin_listening_export(export_id, owner)
+                    return {
+                        "status": "failed",
+                        "code": "SAVE_DIALOG_FAILED",
+                        "message": "无法打开保存对话框，请重试",
+                        "export_id": export_id,
+                    }
+                if target is None:
+                    self._unpin_listening_export(export_id, owner)
+                    return {
+                        "status": "canceled",
+                        "export_id": export_id,
+                    }
+                refusal = self._native_io_refusal()
+                if refusal is not None:
+                    self._unpin_listening_export(export_id, owner)
+                    return {**refusal, "export_id": export_id}
+                stage = "write"
+                write_result = write_stream_atomic(
+                    target,
+                    temp_path,
+                    expected_hash=digest,
+                    expected_size=size,
+                    max_bytes=MAX_LISTENING_EXPORT_BYTES,
+                )
+            status = write_result.get("status")
+            if status == "saved":
+                self._unpin_listening_export(export_id, owner)
+                return {
+                    "status": "saved",
+                    "bytes": write_result.get("bytes"),
+                    "filename": Path(target).name,
+                    "export_id": export_id,
+                    "result_hash": digest,
+                }
+            if status == "unknown":
+                # Keep the export pinned: an unknown terminal result must not
+                # be reported as saved and must not be evicted underneath the
+                # teacher's file check.
+                return {
+                    "status": "unknown",
+                    "code": write_result.get("code") or "SAVE_RESULT_UNKNOWN",
+                    "message": write_result.get("message")
+                    or "保存结果无法确认，请核对目标文件",
+                    "export_id": export_id,
+                }
+            self._unpin_listening_export(export_id, owner)
+            return {
+                "status": "failed",
+                "code": write_result.get("code") or "SAVE_FAILED",
+                "message": write_result.get("message") or "文件写入失败",
+                "export_id": export_id,
+            }
+        except Exception as exc:  # noqa: BLE001 - unexpected stage failure
+            _host_log(
+                f"listening export stage failure: {type(exc).__name__}"
+            )
+            if stage in ("download", "dialog"):
+                self._unpin_listening_export(export_id, owner)
+                return {
+                    "status": "failed",
+                    "code": "LISTENING_EXPORT_SAVE_FAILED",
+                    "message": "倾听记录保存失败：发生未预期的错误，请重试",
+                    "export_id": export_id,
+                }
+            return {
+                "status": "unknown",
+                "code": "LISTENING_EXPORT_SAVE_UNKNOWN",
+                "message": "保存结果无法确认，请核对目标文件",
+                "export_id": export_id,
+            }
+        finally:
+            if temp_path is not None:
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
+
+    def _unpin_listening_export(self, export_id: str, owner: str) -> None:
+        try:
+            self._local_json(
+                "POST",
+                f"/api/listening-exports/"
+                f"{urllib.parse.quote(export_id, safe='')}/unpin",
+                {"owner": owner},
+            )
+        except Exception as exc:  # noqa: BLE001 - pin is advisory
+            _host_log(
+                f"listening export unpin failed: {type(exc).__name__}"
+            )
+
+    def _download_listening_export(
+        self, export_id: str
+    ) -> tuple[str, str, int]:
+        path = (
+            f"/api/listening-exports/"
+            f"{urllib.parse.quote(export_id, safe='')}/content"
+        )
+        headers = self._local_headers()
+        headers["Accept"] = LISTENING_EXPORT_MIME
+        connection = self._local_connection(
+            timeout=LISTENING_EXPORT_TIMEOUT_SECONDS
+        )
+        guard = _DeadlineGuard(
+            connection, LISTENING_EXPORT_TIMEOUT_SECONDS
+        )
+        deadline = time.monotonic() + LISTENING_EXPORT_TIMEOUT_SECONDS
+        per_socket = LISTENING_EXPORT_TIMEOUT_SECONDS
+        fd, temp_name = tempfile.mkstemp(
+            prefix="kgm-listening-export-", suffix=".docx"
+        )
+        total = 0
+        digest = ""
+        expected_digest = ""
+        expected_size: int | None = None
+        try:
+            try:
+                self._set_remaining_timeout(connection, deadline, per_socket)
+                connection.request("GET", path, headers=headers)
+                self._set_remaining_timeout(connection, deadline, per_socket)
+                response = connection.getresponse()
+                guard.attach_response(response)
+                status = response.status
+                if 300 <= status < 400:
+                    raise _ExportDownloadError(
+                        "EXPORT_LOCAL_API_REDIRECT",
+                        "本地导出服务返回了不允许的重定向",
+                    )
+                if status >= 400:
+                    raw = self._read_response_bounded(
+                        response,
+                        connection,
+                        deadline=deadline,
+                        per_socket=per_socket,
+                        limit=OBSERVATION_EXPORT_JSON_LIMIT,
+                    )
+                    code = "EXPORT_DOWNLOAD_FAILED"
+                    message = "下载倾听导出文件失败"
+                    try:
+                        parsed = json.loads(raw.decode("utf-8"))
+                        error = (
+                            parsed.get("error")
+                            if isinstance(parsed, dict)
+                            else None
+                        )
+                        if isinstance(error, dict):
+                            code = str(error.get("code") or code)
+                            message = str(error.get("message") or message)
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        pass
+                    raise _ExportDownloadError(code, message)
+                if status != 200:
+                    raise _ExportDownloadError(
+                        "EXPORT_DOWNLOAD_INVALID",
+                        "本地导出服务响应无效",
+                    )
+                mime = (
+                    str(response.getheader("Content-Type") or "")
+                    .split(";", 1)[0]
+                    .strip()
+                    .lower()
+                )
+                if mime != LISTENING_EXPORT_MIME:
+                    raise _ExportDownloadError(
+                        "EXPORT_DOWNLOAD_INVALID",
+                        "倾听导出文件类型无效",
+                    )
+                length_header = response.getheader("Content-Length")
+                if length_header is not None:
+                    try:
+                        expected_size = int(length_header)
+                    except ValueError:
+                        raise _ExportDownloadError(
+                            "EXPORT_DOWNLOAD_INVALID",
+                            "倾听导出文件长度无效",
+                        ) from None
+                    if (
+                        expected_size <= 0
+                        or expected_size > MAX_LISTENING_EXPORT_BYTES
+                    ):
+                        raise _ExportDownloadError(
+                            "EXPORT_TOO_LARGE",
+                            "倾听导出文件超过技术上限",
+                        )
+                expected_digest = str(
+                    response.getheader("X-Content-SHA256") or ""
+                )
+                if len(expected_digest) != 64:
+                    raise _ExportDownloadError(
+                        "EXPORT_DOWNLOAD_INVALID",
+                        "倾听导出文件缺少有效摘要",
+                    )
+                hasher = hashlib.sha256()
+                read1 = getattr(response, "read1", None)
+                with os.fdopen(fd, "wb") as handle:
+                    fd = -1
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError("listening export deadline")
+                        if connection.sock is not None:
+                            connection.sock.settimeout(
+                                min(per_socket, remaining)
+                            )
+                        want = min(
+                            OBSERVATION_EXPORT_CHUNK,
+                            MAX_LISTENING_EXPORT_BYTES + 1 - total,
+                        )
+                        if want <= 0:
+                            raise _ExportDownloadError(
+                                "EXPORT_TOO_LARGE",
+                                "倾听导出文件超过技术上限",
+                            )
+                        chunk = (
+                            read1(want)
+                            if read1 is not None
+                            else response.read(want)
+                        )
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > MAX_LISTENING_EXPORT_BYTES:
+                            raise _ExportDownloadError(
+                                "EXPORT_TOO_LARGE",
+                                "倾听导出文件超过技术上限",
+                            )
+                        hasher.update(chunk)
+                        handle.write(chunk)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                if time.monotonic() > deadline or guard.expired.is_set():
+                    raise TimeoutError("listening export deadline")
+                digest = hasher.hexdigest()
+            except _ExportDownloadError:
+                raise
+            except ValueError as exc:
+                raise _ExportDownloadError(
+                    "EXPORT_DOWNLOAD_INVALID",
+                    "倾听导出文件响应过大或无效",
+                ) from exc
+            except TimeoutError as exc:
+                raise _ExportDownloadError(
+                    "EXPORT_DOWNLOAD_TIMEOUT",
+                    "下载倾听导出文件超时",
+                ) from exc
+            except (OSError, http.client.HTTPException) as exc:
+                if guard.expired.is_set():
+                    raise _ExportDownloadError(
+                        "EXPORT_DOWNLOAD_TIMEOUT",
+                        "下载倾听导出文件超时",
+                    ) from exc
+                raise _ExportDownloadError(
+                    "EXPORT_TEMP_WRITE_FAILED",
+                    "写入倾听导出临时文件失败",
+                ) from exc
+            if total <= 0:
+                raise _ExportDownloadError(
+                    "EXPORT_DOWNLOAD_INVALID",
+                    "倾听导出文件为空",
+                )
+            if expected_size is not None and total != expected_size:
+                raise _ExportDownloadError(
+                    "EXPORT_DOWNLOAD_TRUNCATED",
+                    "倾听导出文件下载不完整",
+                )
+            if digest != expected_digest:
+                raise _ExportDownloadError(
+                    "EXPORT_DOWNLOAD_INVALID",
+                    "倾听导出文件摘要不一致",
+                )
+            problem = validate_docx_file(temp_name)
+            if problem is not None:
+                raise _ExportDownloadError(
+                    "EXPORT_DOWNLOAD_INVALID",
+                    "下载的倾听 Word 文件结构无效",
+                )
+            return temp_name, digest, total
+        except Exception:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                os.unlink(temp_name)
+            except OSError:
+                pass
+            raise
+        finally:
+            guard.cancel()
+            connection.close()
+
     def _weekly_manager_ready(self):
         manager = self._weekly_export_manager
         if manager is None or bool(getattr(manager, "is_closed", False)):
@@ -2826,6 +3849,7 @@ class D1HostApi:
             result = {"status": "failed", "code": "WEEKLY_EXPORT_SAVE_FAILED",
                       "message": "周计划导出保存失败，请重试",
                       "export_id": export_id, "filename": filename}
+        _record_export_word_result(result)
         receipt_hash = result.pop("_receipt_hash", None)
         terminal_payload = result.pop("_terminal_payload", None)
         with self._save_lock:

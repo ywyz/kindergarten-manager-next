@@ -41,6 +41,16 @@ export interface SaveObservationExportResult {
   receipt_pending?: boolean
 }
 
+export interface SaveListeningExportResult {
+  status: 'saved' | 'canceled' | 'failed' | 'pending' | 'unknown'
+  code?: string
+  message?: string
+  filename?: string
+  export_id?: string
+  bytes?: number
+  result_hash?: string
+}
+
 /**
  * Weekly native delivery result. This is deliberately strict: generation is
  * never reported as ``saved``; a lost reply is ``unknown`` and a durable
@@ -68,6 +78,10 @@ export interface HostApi {
     retired?: boolean
     /** Display-only restore completion/protection text; never a path capability. */
     maintenance_notice?: string
+    /** Trusted release capability: full or stable-plans. */
+    release_profile?: string
+    /** Module keys reachable in this release; absent means the full preview. */
+    allowed_modules?: string[]
     update_install?: {
       plan_id: string
       nonce: string
@@ -120,6 +134,14 @@ export interface HostApi {
     export_id: string
     filename?: string
   }) => Promise<SaveObservationExportResult>
+  save_listening_export?: (payload: {
+    export_id: string
+    filename: string
+  }) => Promise<SaveListeningExportResult>
+  get_listening_export_result?: (payload: {
+    export_id: string
+    filename?: string
+  }) => Promise<SaveListeningExportResult>
   reconcile_observation_export_result?: (payload: {
     export_id: string
     filename?: string
@@ -134,6 +156,7 @@ export interface HostApi {
   }) => Promise<SaveWeeklyExportResult>
   get_app_identity?: () => Promise<AppIdentity>
   check_for_update?: () => Promise<UpdateStatus>
+  set_update_channel?: (channel: string) => Promise<UpdateStatus>
   start_update_download?: () => Promise<UpdateStatus>
   cancel_update_download?: () => Promise<UpdateStatus>
   install_update?: () => Promise<{
@@ -167,6 +190,8 @@ export interface HostApi {
     target_id: string
     password: string | null
     explicit_plaintext: boolean
+    backup_mode?: 'full' | 'incremental'
+    include_ai_config?: boolean
   }) => Promise<MaintenanceOperationRef | { error: { code: string; message: string } }>
   start_restore_verify?: (payload: {
     request_id: string
@@ -531,6 +556,7 @@ function toStatus(raw: Record<string, unknown>): MaintenanceStatus {
   const preview = raw.preview as Record<string, unknown> | undefined
   const protection = raw.protection as { display_text?: string } | undefined
   const error = raw.error as Record<string, unknown> | undefined
+  const selection = raw.selection as Record<string, unknown> | undefined
   return {
     requestId: String(raw.request_id ?? ''),
     operationId: raw.operation_id ? String(raw.operation_id) : null,
@@ -547,6 +573,15 @@ function toStatus(raw: Record<string, unknown>): MaintenanceStatus {
         }
       : undefined,
     preview: preview ? toPreview(preview) : undefined,
+    // WebDAV download hand-off: the same opaque selection shape used by the
+    // native local chooser, with no path or credential.
+    selection: selection?.selection_id
+      ? {
+          selectionId: String(selection.selection_id),
+          displayName: String(selection.display_name ?? ''),
+          encrypted: selection.encrypted !== false,
+        }
+      : undefined,
     protection: protection?.display_text
       ? { displayText: String(protection.display_text) }
       : undefined,
@@ -616,6 +651,10 @@ export function createBackupRestoreHost(): BackupRestoreHost {
         target_id: input.targetId,
         password: input.password,
         explicit_plaintext: input.explicitPlaintext,
+        ...(input.backupMode ? { backup_mode: input.backupMode } : {}),
+        // Opt-in only: the key is never attached unless explicitly chosen, so
+        // an omitted/default request keeps the historical payload exactly.
+        ...(input.includeAiConfig === true ? { include_ai_config: true } : {}),
       })
       return toOperationRef(result)
     },

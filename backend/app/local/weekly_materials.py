@@ -195,8 +195,10 @@ def _config_refs_from_basis(config: Any) -> list[dict]:
     return refs
 
 
-def _ai_basis(item: Mapping[str, Any], content: Mapping[str, Any]) -> dict:
-    provenance = (content.get("ai_provenance") or {}).get("games")
+def _ai_basis(item: Mapping[str, Any], content: Mapping[str, Any], scope: str) -> dict:
+    provenance_map = content.get("ai_provenance") or {}
+    scoped = provenance_map.get(content_mod.SCOPED_GAMES_PROVENANCE_KEY) or {}
+    provenance = scoped.get(scope) or provenance_map.get("games")
     if provenance is None:
         _fail("AI 项缺少 games provenance", "ai_provenance.games")
     basis = provenance.get("basis") or {}
@@ -283,7 +285,7 @@ def build_selected_basis(*, grade: str, content: Mapping[str, Any]) -> dict:
             continue
         item = {"value": copy.deepcopy(slot), "ai_basis": None}
         if slot.get("source_kind") == "ai_supplement":
-            item["ai_basis"] = _ai_basis(slot, fixed)
+            item["ai_basis"] = _ai_basis(slot, fixed, key)
         slots[key] = item
     focus = fixed["focus_area"]
     if focus is None:
@@ -291,7 +293,7 @@ def build_selected_basis(*, grade: str, content: Mapping[str, Any]) -> dict:
     else:
         focus_item = {"value": copy.deepcopy(focus), "ai_basis": None}
         if focus.get("source_kind") == "ai_supplement":
-            focus_item["ai_basis"] = _ai_basis(focus, fixed)
+            focus_item["ai_basis"] = _ai_basis(focus, fixed, "focus_area")
     return {"outdoor_game_slots": slots, "focus_area": focus_item}
 
 
@@ -300,10 +302,14 @@ def _filter_configs(
 ) -> list[dict]:
     if not refs:
         return []
-    provenance = (content.get("ai_provenance") or {}).get("games")
-    if provenance is None:
-        return []
-    config = (provenance.get("basis") or {}).get("config") or []
+    provenance_map = content.get("ai_provenance") or {}
+    scoped = provenance_map.get(content_mod.SCOPED_GAMES_PROVENANCE_KEY) or {}
+    records = [provenance_map.get("games"), *scoped.values()]
+    config: list[dict] = []
+    for record in records:
+        if not isinstance(record, Mapping):
+            continue
+        config.extend((record.get("basis") or {}).get("config") or [])
     wanted = {
         (
             ref.get("revision_id"),
@@ -350,8 +356,9 @@ def _filter_configs(
 def build_materials_basis(*, grade: str, content: Mapping[str, Any]) -> dict:
     """Build BasisV1 for target ``materials`` from the saved selection."""
     fixed = content_mod.validate_content(content)
-    if fixed["focus_area"] is None:
-        _fail("材料任务必须有明确重点区域", "focus_area", code="MATERIAL_CONTEXT_REQUIRED")
+    # With no saved focus area the task remains valid: the provider may return
+    # only ``suggested`` items (empty evidence) from grade/theme/selected
+    # context, and the teacher still previews/adopts through the normal flow.
     selected = build_selected_basis(grade=grade, content=fixed)
     refs: list[dict] = []
     for item in selected["outdoor_game_slots"].values():
@@ -592,13 +599,15 @@ def _normalize_basis(value: Any) -> dict:
         _fail("basis grade 非法", "basis.grade")
     if data.get("theme") is not None or data.get("manual_text") is not None:
         _fail("materials basis 不使用 theme/manual_text", "basis")
-    if data.get("daily_sources") != []:
-        _fail("materials basis 不使用 daily_sources", "basis.daily_sources")
     if data.get("calendar") is not None:
         _fail("materials basis 不使用 calendar", "basis.calendar")
     selected = data.get("selected")
     if not isinstance(selected, Mapping):
         _fail("materials basis 必须有 selected", "basis.selected")
+    # ``daily_sources`` is a legitimate part of a materials basis (a changed week
+    # activity must stale an older material candidate).  It is not accepted
+    # blindly: the strict content-level normalizer validates every entry, its
+    # ordering and its own exact key set, and any deviation still fails here.
     normalized = content_mod._normalize_basis(
         data, "basis", expected_target="materials", grade=grade
     )
@@ -632,6 +641,15 @@ def build_materials_provenance(
         for index, item in enumerate(items)
     ]
     content_mod._validate_materials_evidence_basis(stored_items, normalized_basis)
+    selected = normalized_basis.get("selected") or {}
+    if selected.get("focus_area") is None:
+        for item in stored_items:
+            if item.get("origin") != "suggested" or item.get("evidence_refs"):
+                _fail(
+                    "无重点区域时材料只能为 suggested 且不得有证据",
+                    "items",
+                    code="WEEKLY_AI_OUTPUT_INVALID",
+                )
     if not isinstance(original_text, str):
         _fail("original_text 必须是字符串", "original_text")
     expected_text = synthesize_materials_text(stored_items)
@@ -676,9 +694,20 @@ def validate_materials_provenance(
     if fixed["materials"] != materials:
         _fail("materials 参数与 content 不一致", "materials")
     grade = fixed["source_manifest"]["header"]["grade"]
-    return content_mod._normalize_materials_provenance(
+    normalized = content_mod._normalize_materials_provenance(
         value, "materials_provenance", materials=materials, grade=grade
     )
+    if normalized is not None:
+        selected = normalized.get("basis", {}).get("selected") or {}
+        if selected.get("focus_area") is None:
+            for item in normalized.get("items") or []:
+                if item.get("origin") != "suggested" or item.get("evidence_refs"):
+                    _fail(
+                        "无重点区域时材料只能为 suggested 且不得有证据",
+                        "materials_provenance.items",
+                        code="WEEKLY_AI_OUTPUT_INVALID",
+                    )
+    return normalized
 
 
 __all__ = [

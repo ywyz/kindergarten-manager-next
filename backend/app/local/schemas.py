@@ -14,9 +14,24 @@ from pydantic import (
     ConfigDict,
     Field,
     StrictBool,
+    StrictInt,
     field_validator,
     model_validator,
 )
+
+
+class LocalResetSelfIn(BaseModel):
+    """Explicit "delete my own data and start over" request.
+
+    ``confirm`` must be exactly true: a missing or false value is refused, so a
+    stray or replayed request can never wipe a teacher's data by accident.  The
+    request id makes the operation safely retryable.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    request_id: str
+    confirm: bool = False
 
 
 class LocalInitializeIn(BaseModel):
@@ -38,6 +53,9 @@ class LocalDailyPlanCreateIn(BaseModel):
     plan_date: date
     raw_lesson_plan: str | None = None
     adopted_content: dict[str, Any] | None = None
+    # 2026-11-29 activity library: section-code -> {activity_id, version_no}.
+    # Omitted keeps the create contract; a new plan starts with no sources.
+    activity_sources: dict[str, dict[str, Any] | None] | None = None
     # D1B §10.1: pages must send the latest read configuration version;
     # omitting keeps the D1A call contract (the server still resolves the
     # current configuration inside the write lock).
@@ -57,6 +75,11 @@ class LocalDailyPlanPatchIn(BaseModel):
     expected_content_version: int = Field(..., ge=1, strict=True)
     raw_lesson_plan: str | None = None
     adopted_content: dict[str, Any] | None = None
+    # Overlay for sections actually brought in from the garden activity
+    # library.  Omitting the whole field inherits the current version's
+    # sources; a null value removes that section's source.  Sources are never
+    # part of adopted_content, Word or AI input.
+    activity_sources: dict[str, dict[str, Any] | None] | None = None
 
 
 class LocalPlanContentOut(BaseModel):
@@ -359,6 +382,8 @@ class ConfigTermUpdateIn(BaseModel):
     name: str
     start_date: date
     end_date: date
+    # Omitted preserves the existing client contract and means false.
+    update_existing_documents: bool | None = Field(default=None, strict=True)
 
 
 class ConfigCalendarOverrideIn(BaseModel):
@@ -520,6 +545,50 @@ class LocalClassGamesOut(BaseModel):
     change: dict[str, Any]
 
 
+class LocalConfigAITaskCreateIn(BaseModel):
+    """Start one class-game-config extraction on the formal AI lifecycle."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    request_id: str = Field(..., min_length=1, max_length=36)
+    expected_config_version: int = Field(..., ge=1, strict=True)
+    source_text: str = Field(..., min_length=1, max_length=20_000)
+
+    @field_validator("source_text")
+    @classmethod
+    def _source_text_not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("source_text 不能只包含空白")
+        return value
+
+
+class LocalConfigAITaskOut(BaseModel):
+    task_id: str
+    source_kind: Literal["class_game_config"]
+    status: str
+    reason: str | None
+    processing_certainty: str | None
+    candidate_id: str | None
+    allowed_actions: list[str]
+    retry_requires_ack: bool
+    config_version: int | None
+    created_at: str | None
+    updated_at: str | None
+
+
+class LocalConfigAILatestOut(BaseModel):
+    task: LocalConfigAITaskOut | None
+
+
+class LocalConfigAICandidateOut(BaseModel):
+    candidate_id: str
+    task_id: str
+    task_type: Literal["class_game_config_extract"]
+    raw_candidate: dict[str, Any]
+    source: dict[str, Any]
+    created_at: str | None
+
+
 class LocalAppearanceOut(BaseModel):
     """Appearance preference; version is independent of config_version."""
 
@@ -578,6 +647,15 @@ class WeeklyCreateIn(BaseModel):
     )
 
 
+class WeeklyActivityDomainIn(BaseModel):
+    """One teaching day whose unlabelled collective-activity title is judged."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    date: str = Field(..., min_length=10, max_length=10)
+    request_id: str | None = None
+
+
 class WeeklySaveIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -604,6 +682,9 @@ class WeeklyConfirmPreviewIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     expected_draft_version: int = Field(..., ge=1, strict=True)
+    source_confirmation_id: str | None = Field(
+        default=None, min_length=1, max_length=32
+    )
 
 
 class WeeklyConfirmIn(BaseModel):
@@ -615,6 +696,9 @@ class WeeklyConfirmIn(BaseModel):
     ack_missing: StrictBool = False
     ack_stale: StrictBool = False
     note: str | None = None
+    source_confirmation_id: str | None = Field(
+        default=None, min_length=1, max_length=32
+    )
 
 
 class LocalDailyExportIn(BaseModel):
@@ -776,11 +860,43 @@ class LocalPromptAdaptIn(BaseModel):
     guidance: dict[str, str]
 
 
+class LocalPromptPackageTaskOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    task_type: str
+    contract_version: int
+    default_revision: int
+
+
+class LocalPromptPackageStatusOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    configured: bool
+    state: str
+    active_source: str
+    release_sequence: int | None = None
+    published_at: str | None = None
+    notes: str | None = None
+    last_checked_at: str | None = None
+    last_result: str | None = None
+    message: str
+    allowed_tasks: list[str]
+    package_tasks: list[LocalPromptPackageTaskOut]
+    pending_sequence: int | None = None
+    client_version: str
+    prompt_sync_error: str | None = None
+
+
 # ---------------------------------------------------------------------------
 # D2 W3 AI tasks (engineering spec §5.1-§5.2)
 # ---------------------------------------------------------------------------
 
-AI_TASK_TYPES = ("daily_lesson_split", "daily_process_adapt", "daily_other_activities")
+AI_TASK_TYPES = (
+    "daily_lesson_split",
+    "daily_process_adapt",
+    "daily_other_activities",
+    "daily_reflection_generate",
+)
 
 
 class LocalAITaskCreateIn(BaseModel):
@@ -788,10 +904,44 @@ class LocalAITaskCreateIn(BaseModel):
 
     request_id: str
     task_type: Literal[
-        "daily_lesson_split", "daily_process_adapt", "daily_other_activities"
+        "daily_lesson_split",
+        "daily_process_adapt",
+        "daily_other_activities",
+        "daily_reflection_generate",
     ]
     expected_content_version: int = Field(..., ge=1, strict=True)
     target_grade: Literal["small", "middle", "large"]
+    # #20: adapt regeneration binds the original candidate and an optional
+    # teacher instruction; both are immutable task inputs.
+    base_candidate_id: str | None = Field(default=None, min_length=1, max_length=64)
+    revision_instruction: str | None = Field(default=None, max_length=500)
+    # #27: teacher-provided implementation material is the only evidence the
+    # model may use for what actually happened in class.
+    implementation_materials: str | None = Field(default=None, max_length=5000)
+    # 2026-11-17 feedback: one selected other-activity section, and an
+    # unsaved split candidate as the direct source of a pre-adoption adapt.
+    target_section: Literal[
+        "morning_games",
+        "morning_talk",
+        "post_group_games",
+        "afternoon_outdoor",
+    ] | None = None
+    source_candidate_id: str | None = Field(
+        default=None, min_length=1, max_length=64
+    )
+
+    @field_validator(
+        "base_candidate_id",
+        "revision_instruction",
+        "implementation_materials",
+        "source_candidate_id",
+    )
+    @classmethod
+    def _strip_optional_adapt_fields(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        text = value.strip()
+        return text or None
 
 
 class LocalAITaskActionIn(BaseModel):
@@ -1056,6 +1206,7 @@ class LocalObservationRestorePreviewIn(BaseModel):
         "keep_current", "assign_selected", "unassigned", "keep_history"
     ]
     selected_term_id: str | None = None
+    use_current_term_name: bool = Field(default=False, strict=True)
 
 
 class LocalObservationRestoreIn(BaseModel):
@@ -1069,6 +1220,7 @@ class LocalObservationRestoreIn(BaseModel):
         "keep_current", "assign_selected", "unassigned", "keep_history"
     ]
     selected_term_id: str | None = None
+    use_current_term_name: bool = Field(default=False, strict=True)
 
 
 class LocalObservationAITaskCreateIn(BaseModel):
@@ -1086,6 +1238,8 @@ class LocalObservationAITaskCreateIn(BaseModel):
         "analysis_evaluation",
         "support_strategy",
     ] | None = None
+    base_candidate_id: str | None = Field(default=None, min_length=1, max_length=64)
+    revision_instruction: str | None = Field(default=None, max_length=500)
 
 
 class LocalObservationAIAdoptionPreviewIn(BaseModel):
@@ -1095,6 +1249,10 @@ class LocalObservationAIAdoptionPreviewIn(BaseModel):
     expected_revision: int = Field(..., ge=1, strict=True)
     expected_hash: str = Field(..., min_length=64, max_length=64)
     selected_targets: list[str]
+    # #16: the teacher-edited full candidate. Omitted keeps the legacy raw
+    # candidate values for older clients, but when present every field is
+    # validated against the frozen output contract.
+    edited_candidate: dict[str, Any] | None = None
 
 
 class LocalObservationAIAdoptionIn(BaseModel):
@@ -1240,6 +1398,9 @@ class WeeklyAIGamesCreateIn(BaseModel):
 
     request_id: str
     expected_draft_version: int = Field(..., ge=1, strict=True)
+    game_scope: str | None = Field(default=None, min_length=1, max_length=20)
+    base_candidate_id: str | None = Field(default=None, min_length=1, max_length=64)
+    revision_instruction: str | None = Field(default=None, max_length=500)
 
 
 class WeeklyAIColumnsCreateIn(BaseModel):
@@ -1248,6 +1409,8 @@ class WeeklyAIColumnsCreateIn(BaseModel):
     request_id: str
     expected_draft_version: int = Field(..., ge=1, strict=True)
     selected_fields: list[WeeklyColumnKey] = Field(..., min_length=1, max_length=4)
+    base_candidate_id: str | None = Field(default=None, min_length=1, max_length=64)
+    revision_instruction: str | None = Field(default=None, max_length=500)
 
 
 class WeeklyAIMaterialsCreateIn(BaseModel):
@@ -1255,6 +1418,8 @@ class WeeklyAIMaterialsCreateIn(BaseModel):
 
     request_id: str
     expected_draft_version: int = Field(..., ge=1, strict=True)
+    base_candidate_id: str | None = Field(default=None, min_length=1, max_length=64)
+    revision_instruction: str | None = Field(default=None, max_length=500)
 
 
 class WeeklyAICreateTaskOut(BaseModel):
@@ -1290,6 +1455,7 @@ class WeeklyAITaskOut(BaseModel):
     source_id: str
     weekly_plan_id: str
     target: str
+    game_scope: str | None = None
     task_type: str
     status: str
     reason: str | None = None
@@ -1318,10 +1484,12 @@ class WeeklyAICandidateListItemOut(BaseModel):
     candidate_id: str
     task_id: str
     target: str
+    game_scope: str | None = None
     candidate_hash: str
     eligibility: str
     available_targets: list[str]
     create_operation_id: str | None = None
+    source_revision: int | None = None
     created_at: str | None = None
 
 
@@ -1346,6 +1514,10 @@ class WeeklyAISelectionIn(BaseModel):
 
     candidate_id: str
     target: WeeklyAITarget
+    # #16: optional teacher edit for this selected target. The server keeps
+    # source handles and material provenance authoritative; only the shapes
+    # accepted by the weekly target contract are applied.
+    edit: dict[str, Any] | None = None
 
 
 class WeeklyAISelectionOut(BaseModel):
@@ -1404,3 +1576,71 @@ class WeeklyAIOperationOut(BaseModel):
     status: str
     result: dict[str, Any]
     created_at: str
+
+
+# ---------------------------------------------------------------------------
+# One-to-one listening (L1)
+# ---------------------------------------------------------------------------
+
+
+class LocalListeningCreateIn(BaseModel):
+    """Create one record; class/profile are server-derived, never supplied."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    request_id: str
+    term_id: str
+    child_name: str
+
+
+class LocalListeningRecordPatchIn(BaseModel):
+    """Shared-name correction under the same revision/receipt protocol."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    request_id: str
+    expected_revision: int = Field(..., ge=1, strict=True)
+    child_name: str
+
+
+class LocalListeningGroupPatchIn(BaseModel):
+    """Only the submitted group fields change; explicit null clears one."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    group_id: str
+    work_date: str | None = None
+    listening_text: str | None = None
+
+
+class LocalListeningDomainPatchIn(BaseModel):
+    """Partial domain patch; omitted fields and omitted stars stay unchanged."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    request_id: str
+    expected_revision: int = Field(..., ge=1, strict=True)
+    observation_date: str | None = None
+    adult_count: str | None = None
+    child_age: str | None = None
+    goal: str | None = None
+    observation_area: str | None = None
+    overall_evaluation: str | None = None
+    support_strategy: str | None = None
+    groups: list[LocalListeningGroupPatchIn] | None = None
+    evaluation: dict[str, StrictInt | None] | None = None
+
+
+class LocalListeningReorderIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    request_id: str
+    expected_revision: int = Field(..., ge=1, strict=True)
+    group_ids: list[str]
+
+
+class LocalListeningPhotoRemoveIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    request_id: str
+    expected_revision: int = Field(..., ge=1, strict=True)

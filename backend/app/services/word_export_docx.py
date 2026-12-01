@@ -138,10 +138,6 @@ def _weekly_date_range(start: date, end: date) -> str:
     )
 
 
-def _joined(values) -> str:
-    return "；".join(v for v in values if isinstance(v, str) and v)
-
-
 def _game_names(group) -> str:
     if not isinstance(group, dict):
         return ""
@@ -280,15 +276,18 @@ def _make_run(text: str, red: bool, rPr_template):
 class _CellWriter:
     """Clears a table cell and writes deterministic paragraphs into it.
 
-    Formatting (paragraph and run properties) is cloned from the cell's own
-    template so the fixed layout is preserved while all sample text is
-    replaced. Paragraph auto-numbering is stripped so business content slots
+    Paragraph/run formatting defaults to the cell's own template. A caller
+    may supply another captured body format without changing the target cell
+    geometry. Paragraph auto-numbering is stripped so business content slots
     never inherit the template's numbering (spec slice-2 item 7).
     """
 
-    def __init__(self, cell):
+    def __init__(self, cell, *, format_template=None):
         self.cell = cell
-        self.pPr, self.rPr = _capture_templates(cell)
+        self.pPr, self.rPr = (
+            _capture_templates(cell)
+            if format_template is None else deepcopy(format_template)
+        )
         _strip_numbering(self.pPr)
         tcPr = cell.find(_w("tcPr"))
         for child in list(cell):
@@ -538,37 +537,31 @@ def _fill_daily_morning(row_body, morning_games):
     writer.line("自主游戏：" + _game_names(free_choice))
 
 
-def _fill_daily_morning_shared(row_group, morning_games):
+def _fill_daily_morning_shared(row_group, morning_games, *, selection_names=False):
+    """Local Word uses the focus group's details; default web keeps both groups."""
     collective = morning_games.get("collective")
     free_choice = morning_games.get("free_choice")
     writer = _CellWriter(_cells(row_group)[1])
-    writer.field(
-        "重点指导：",
-        _joined(
-            [
-                _morning_group_field(collective, "focus_guidance"),
-                _morning_group_field(free_choice, "focus_guidance"),
-            ]
-        ),
-    )
-    writer.field(
-        "活动目标：",
-        _joined(
-            [
-                _morning_group_field(collective, "shared_objectives"),
-                _morning_group_field(free_choice, "shared_objectives"),
-            ]
-        ),
-    )
-    writer.field(
-        "指导要点：",
-        _joined(
-            [
-                _morning_group_field(collective, "guidance_points"),
-                _morning_group_field(free_choice, "guidance_points"),
-            ]
-        ),
-    )
+
+    def group_values(label: str, field_name: str) -> None:
+        writer.line(label)
+        for name, group in (("集体游戏", collective), ("自主游戏", free_choice)):
+            value = _morning_group_field(group, field_name)
+            if value:
+                # ``field`` turns embedded newlines into real paragraphs;
+                # ``line`` would keep them inside one w:t, which Word shows
+                # as a single line (teacher report 2026-11-14).
+                writer.field(f"{name}：", value)
+
+    if selection_names:
+        writer.field("重点指导：", morning_games.get("focus_name"))
+        selected = morning_games.get("focus_group")
+        writer.field("活动目标：", _morning_group_field(selected, "shared_objectives"))
+        writer.field("指导要点：", _morning_group_field(selected, "guidance_points"))
+    else:
+        group_values("重点指导：", "focus_guidance")
+        group_values("活动目标：", "shared_objectives")
+        group_values("指导要点：", "guidance_points")
 
 
 def _fill_daily_talk(rows, talk):
@@ -592,7 +585,7 @@ def _fill_daily_activity(rows, activity, process):
     writer.runs_lines(process.get("runs"))
 
 
-def _fill_daily_post_block(block_rows, group):
+def _fill_daily_post_block(block_rows, group, *, selection_names=False):
     label = _DailyPostLabels.get(
         (group or {}).get("context_kind"), _DailyPostLabels["area"]
     )
@@ -600,12 +593,16 @@ def _fill_daily_post_block(block_rows, group):
 
     area = group.get("area") if isinstance(group, dict) else None
     games = _game_names(group)
-    area_text = "、".join(part for part in [area, games] if part)
     writer = _CellWriter(_cells(block_rows[0])[1])
-    writer.field("游戏区域：", area_text)
+    # Area and game names are separate detail fields; keep them on their own
+    # lines so a game name can never be mistaken for part of the area name.
+    writer.field("游戏区域：", area)
+    if not selection_names:
+        writer.field("游戏：", games)
 
     writer = _CellWriter(_cells(block_rows[1])[1])
-    writer.field("重点指导：", group.get("focus_guidance") if group else None)
+    focus_key = "focus_name" if selection_names else "focus_guidance"
+    writer.field("重点指导：", group.get(focus_key) if group else None)
     writer.field("活动目标：", group.get("objectives") if group else None)
     writer.field("指导要点：", group.get("guidance") if group else None)
 
@@ -613,13 +610,72 @@ def _fill_daily_post_block(block_rows, group):
     writer.field("支持策略：", group.get("support_strategy") if group else None)
 
 
-def _fill_daily_afternoon(block_rows, afternoon):
+def _nonempty_text(value) -> str:
+    return value if isinstance(value, str) and value.strip() else ""
+
+
+def _fill_daily_legacy_afternoon(block_rows, groups, *, selection_names=False):
+    """Render old upper-only outdoor groups once under the afternoon label.
+
+    The old upper block had ``post_group_games`` with context_kind=outdoor.
+    Its field labels and original group order are preserved here instead of
+    silently dropping the only teacher content.
+    """
+    area_writer = _CellWriter(_cells(block_rows[0])[1])
+    area_writer.line("来源：旧版日计划上方「户外游戏」栏（按原顺序带入）")
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        area = _nonempty_text(group.get("area"))
+        games = _game_names(group)
+        if area:
+            area_writer.line(f"游戏区域：{area}")
+        if games and not selection_names:
+            area_writer.line(f"游戏：{games}")
+
+    field_writer = _CellWriter(_cells(block_rows[1])[1])
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        for label, key in (
+            ("重点观察：" if selection_names else "重点指导：", "focus_name" if selection_names else "focus_guidance"),
+            ("活动目标：", "objectives"),
+            ("指导要点：", "guidance"),
+        ):
+            value = _nonempty_text(group.get(key))
+            if value:
+                field_writer.field(label, value)
+
+    support_writer = _CellWriter(_cells(block_rows[2])[1])
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        value = _nonempty_text(group.get("support_strategy"))
+        if value:
+            support_writer.field("支持策略：", value)
+
+
+def _fill_daily_afternoon(block_rows, afternoon, legacy_groups=None, *, selection_names=False):
+    if legacy_groups:
+        _fill_daily_legacy_afternoon(block_rows, legacy_groups, selection_names=selection_names)
+        return
     area = afternoon.get("area") if isinstance(afternoon, dict) else None
     games = _game_names(afternoon)
-    area_text = "、".join(part for part in [area, games] if part)
-    _CellWriter(_cells(block_rows[0])[1]).field("游戏区域：", area_text)
+    area_writer = _CellWriter(_cells(block_rows[0])[1])
+    area_writer.field("游戏区域：", area)
+    # Local daily Word shows one selected area; the default web contract
+    # keeps its selected game names and separate observation prose.
     writer = _CellWriter(_cells(block_rows[1])[1])
-    writer.field("重点观察：", afternoon.get("observation_focus") if afternoon else None)
+    focus = (afternoon or {}).get("focus_name") if selection_names else games
+    writer.field("重点观察：", focus)
+    observation = (
+        _nonempty_text(afternoon.get("observation_focus"))
+        if isinstance(afternoon, dict)
+        else ""
+    )
+    # Optional separate field: absent/blank stored text keeps no extra label.
+    if observation and not selection_names:
+        writer.field("观察要点：", observation)
     writer.field("活动目标：", afternoon.get("objectives") if afternoon else None)
     writer.field("指导要点：", afternoon.get("guidance") if afternoon else None)
     _CellWriter(_cells(block_rows[2])[1]).field(
@@ -639,8 +695,9 @@ def _build_daily_table(canonical_table, view):
     _set_cell_text(_cells(rows[1])[0], _daily_date_line(view["plan_date"]))
 
     morning = view.get("morning_games") or {}
+    selection_names = view.get("local_daily_selection_names") is True
     _fill_daily_morning(rows[2], morning)
-    _fill_daily_morning_shared(rows[3], morning)
+    _fill_daily_morning_shared(rows[3], morning, selection_names=selection_names)
     _fill_daily_talk([rows[4], rows[5]], view.get("morning_talk") or {})
     _fill_daily_activity(
         [rows[6], rows[7], rows[8], rows[9], rows[10], rows[11]],
@@ -657,7 +714,7 @@ def _build_daily_table(canonical_table, view):
     for index in range(max(1, len(post_groups))):
         block = [deepcopy(row) for row in canonical_block]
         group = post_groups[index] if index < len(post_groups) else None
-        _fill_daily_post_block(block, group)
+        _fill_daily_post_block(block, group, selection_names=selection_names)
         new_blocks.extend(block)
     _replace_block(table, start, end, new_blocks)
 
@@ -666,11 +723,24 @@ def _build_daily_table(canonical_table, view):
     offset = len(new_blocks) - (end - start)
     afternoon_start = _DAILY_AFTERNOON_BLOCK[0] + offset
     afternoon_rows = rows[afternoon_start:afternoon_start + 3]
-    _fill_daily_afternoon(afternoon_rows, view.get("afternoon_outdoor"))
+    # Capture before filling: a legacy block may have no support text. The
+    # local reflection inherits the same body format as this adjacent cell,
+    # rather than the template reflection's separate exact-20pt spacing.
+    reflection_format = (
+        _capture_templates(_cells(afternoon_rows[2])[1]) if selection_names else None
+    )
+    _fill_daily_afternoon(
+        afternoon_rows,
+        view.get("afternoon_outdoor"),
+        view.get("afternoon_outdoor_legacy") or [],
+        selection_names=selection_names,
+    )
     # The fixed label "一日活动反思：" already lives in the template's left
     # cell; the right cell only carries the reflection value (empty stays
     # empty, no label, no sample text backfilled).
-    _CellWriter(_cells(rows[afternoon_start + 3])[1]).field(
+    _CellWriter(
+        _cells(rows[afternoon_start + 3])[1], format_template=reflection_format
+    ).field(
         "", view.get("reflection")
     )
     return table
@@ -759,6 +829,39 @@ def _fill_weekly_outdoor(cell, slots):
     slot_line("自主游戏：", free_choice)
 
 
+# Rough number of full-width characters that still fit on one comfortable line
+# of the weekly focus cell at the template's font size.  Used only to decide how
+# many material items share a line, never to truncate text.
+_MATERIAL_LINE_BUDGET = 26
+
+
+def _compact_material_lines(text) -> list[str]:
+    """Lay a materials list out compactly without losing any item.
+
+    The confirmed-week materials section is plain text with one item per line.
+    When there are many real items, one line per item pushes the table onto a
+    second page for just a few short words.  This joins consecutive items onto
+    one line up to a comfortable width, keeping every item and its wording, so
+    the first page is used fully before a genuine continuation.  Nothing is
+    dropped, shortened or rewritten.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return []
+    items = [line.strip() for line in text.replace("\r\n", "\n").split("\n") if line.strip()]
+    lines: list[str] = []
+    current = ""
+    for item in items:
+        candidate = f"{current}、{item}" if current else item
+        if current and len(candidate) > _MATERIAL_LINE_BUDGET:
+            lines.append(current)
+            current = item
+        else:
+            current = candidate
+    if current:
+        lines.append(current)
+    return lines
+
+
 def _fill_weekly_focus(cell, focus, materials):
     writer = _CellWriter(cell)
     name = ""
@@ -766,14 +869,56 @@ def _fill_weekly_focus(cell, focus, materials):
         name = focus.get("area") or focus.get("name") or ""
     writer.field("本周重点指导区域：", name)
     writer.field("目标：", focus.get("objectives") if focus else None)
-    writer.field("材料：", materials)
+    material_lines = _compact_material_lines(materials)
+    if material_lines:
+        writer.line(f"材料：{material_lines[0]}")
+        for extra in material_lines[1:]:
+            writer.line(extra)
+    else:
+        writer.line("材料：")
     writer.field("指导：", focus.get("guidance") if focus else None)
     writer.field("支持策略：", focus.get("support_strategy") if focus else None)
 
 
-def _fill_weekly_column(cell, span: int, width: int, value) -> None:
+def _set_cant_split(row) -> None:
+    """Keep one weekly-table row on a single page.
+
+    The weekly table's last four rows are the short text columns.  When such a
+    row is split across a page break Word can push the row's label cell to the
+    next page while leaving it visually disconnected from its content, which is
+    what truncated the 生活习惯培养 title.  ``cantSplit`` keeps the label and its
+    content together; long content simply continues on the next page as a whole
+    row, never cut mid-title.
+    """
+    tr_pr = row.find(_w("trPr"))
+    if tr_pr is None:
+        tr_pr = etree.SubElement(row, _w("trPr"))
+        row.remove(tr_pr)
+        row.insert(0, tr_pr)
+    if tr_pr.find(_w("cantSplit")) is None:
+        etree.SubElement(tr_pr, _w("cantSplit"))
+
+
+def _lstrip_weekly_line_starts(value):
+    """Strip only the leading whitespace of each rendered 本周重点 line.
+
+    Teachers type literal numbered lines (``1.``/``2.`` …) and may paste
+    spaces, ideographic spaces or tabs at the start.  CRLF/CR line endings are
+    normalized to the writer's ``\n`` boundary, then each line is lstripped.
+    Interior spacing, trailing text, blank-line boundaries and the stored
+    source value stay untouched.
+    """
+    if not isinstance(value, str):
+        return value
+    normalized = value.replace("\r\n", "\n").replace("\r", "\n")
+    return "\n".join(line.lstrip() for line in normalized.split("\n"))
+
+
+def _fill_weekly_column(
+    cell, span: int, width: int, value, *, format_template=None
+) -> None:
     _set_grid_span(cell, span, width)
-    _CellWriter(cell).field("", value)
+    _CellWriter(cell, format_template=format_template).field("", value)
 
 
 def _build_weekly_table(canonical_table, view):
@@ -831,15 +976,31 @@ def _build_weekly_table(canonical_table, view):
         "home_cooperation",
     )
     weekly_columns = view.get("weekly_columns") or {}
+    # 本周重点's template cell carries Word's List Paragraph style (``a5``),
+    # whose 720-twip left indent offsets every exported paragraph.  Use the
+    # adjacent 环境创设 cell's plain body format instead so numbered lines and
+    # natural hard line breaks start at the same cell padding as the other
+    # short columns.  Leading whitespace is then stripped per 本周重点 line at
+    # render time; interior spacing, trailing text, blank-line boundaries and
+    # the stored source value are unchanged.  The other three columns keep
+    # their own templates and text.
+    plain_body_format = _capture_templates(_cells(rows[6])[1])
     # The merged cell starts at the second label column; the first 933-wide
     # label cell is already a separate cell in the same row.
     label_width = 920
     for row, key in zip(rows[5:9], column_keys):
+        _set_cant_split(row)
+        value = weekly_columns.get(key)
+        format_template = None
+        if key == "key_week_focus":
+            value = _lstrip_weekly_line_starts(value)
+            format_template = plain_body_format
         _fill_weekly_column(
             _cells(row)[1],
             count + 1,
             label_width + merged_width,
-            weekly_columns.get(key),
+            value,
+            format_template=format_template,
         )
     return table
 
@@ -970,9 +1131,16 @@ def generate_weekly_export_docx(views, *, template_path=None) -> bytes:
         class_text = " ".join(
             part for part in class_parts if isinstance(part, str) and part
         )
+        term_name = header.get("term_name")
+        term_text = (
+            f"学期：{term_name} "
+            if isinstance(term_name, str) and term_name
+            else ""
+        )
         _set_paragraph_text(
             theme_line,
             (
+                f"{term_text}"
                 f"主题名称：《{header.get('theme') or ''}》 "
                 f"班级：{class_text} "
                 f"第（{_cn_number(view['week_number'])}）周"

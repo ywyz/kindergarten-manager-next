@@ -98,7 +98,28 @@ def _weekly_candidate(payload: dict) -> dict:
         }
     if task_type == "weekly_materials_generate":
         return {"items": []}
-    return {"text": f"1. {task_type} 建议\n2. 第二条建议"}
+    return {"text": _weekly_column_text(task_type)}
+
+
+# Fixed item count per weekly text column (mirrors the production rule).  The
+# fake provider must answer a *new* generation in the real shape, otherwise the
+# production count check refuses it and a test that expects success would fail.
+_WEEKLY_COLUMN_COUNTS = {
+    "weekly_key_week_focus": 3,
+    "weekly_environment_setup": 3,
+    "weekly_habit_culture": 3,
+    "weekly_home_cooperation": 1,
+}
+
+
+def _weekly_column_text(task_type: str) -> str:
+    count = _WEEKLY_COLUMN_COUNTS.get(task_type, 3)
+    if count == 1:
+        return f"{task_type} 建议"
+    return "\n".join(
+        f"{index}. {task_type} 建议{index}" if index > 1 else f"1. {task_type} 建议"
+        for index in range(1, count + 1)
+    )
 
 
 def _weekly_send(conn, frame: dict) -> bool:

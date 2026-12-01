@@ -12,7 +12,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import vm from 'node:vm'
 import { fileURLToPath } from 'node:url'
-import { compileScript, parse } from '@vue/compiler-sfc'
+import { compileScript, compileTemplate, parse } from '@vue/compiler-sfc'
 import ts from 'typescript'
 import * as vue from 'vue'
 
@@ -170,6 +170,7 @@ function status(overrides = {}) {
 
 function makeHost(overrides = {}) {
   const calls = []
+  const webdavCalls = []
   let currentStatus = null
   const host = {
     getStartupMaintenanceState: async () => ({ state: 'ready' }),
@@ -207,11 +208,61 @@ function makeHost(overrides = {}) {
       calls.push({ name: 'cancelMaintenance', ref })
       return { accepted: true, state: 'cancelled' }
     },
+    getWebdavConfig: async () => {
+      webdavCalls.push({ name: 'getWebdavConfig' })
+      return {
+        available: true,
+        config: {
+          configured: true,
+          url: 'https://dav.example/backup/',
+          username: 'teacher',
+          passwordAvailable: true,
+        },
+      }
+    },
+    saveWebdavConfig: async (input) => {
+      webdavCalls.push({ name: 'saveWebdavConfig', input })
+      return {
+        ok: true,
+        config: {
+          configured: true,
+          url: input.url,
+          username: input.username,
+          passwordAvailable: true,
+        },
+      }
+    },
+    listWebdavVersions: async () => {
+      webdavCalls.push({ name: 'listWebdavVersions' })
+      return {
+        versions: [
+          {
+            name: 'kgm-backup-20261119T120000Z-' + 'a'.repeat(32) + '.kgmbackup',
+            size: 2048,
+            modifiedAt: 'Wed, 19 Nov 2026 12:00:00 GMT',
+          },
+        ],
+        endpointFingerprint: 'fingerprint-1',
+      }
+    },
+    startWebdavBackup: async (input) => {
+      webdavCalls.push({ name: 'startWebdavBackup', input })
+      return { requestId: input.requestId, operationId: 'webdav-backup-op', generation: 1 }
+    },
+    startWebdavDownload: async (input) => {
+      webdavCalls.push({ name: 'startWebdavDownload', input })
+      return { requestId: input.requestId, operationId: 'webdav-download-op', generation: 1 }
+    },
+    releaseWebdavSelection: async (selectionId) => {
+      webdavCalls.push({ name: 'releaseWebdavSelection', selectionId })
+      return { released: true }
+    },
   }
   Object.assign(host, overrides)
   return {
     host,
     calls,
+    webdavCalls,
     setStatus: (value) => {
       currentStatus = value
     },
@@ -243,6 +294,9 @@ async function testSetupOnlyOffersRestoreAndCancelLeavesIdle() {
   })
   assert.equal(state.canStartBackup.value, false)
   assert.equal(state.canStartRestore.value, true)
+  // The shared panel's setup title names both sources; the local action keeps
+  // its explicit local wording below.
+  assert.equal(state.title.value, '从备份恢复')
   await state.chooseBackupTarget()
   assert.equal(fake.calls.length, 0, 'setup must not offer backup')
   await state.chooseRestoreSource()
@@ -255,7 +309,7 @@ async function testSetupOnlyOffersRestoreAndCancelLeavesIdle() {
 
 async function testBackupPasswordChoiceNeverDowngrades() {
   const fake = makeHost()
-  const { state, unmount } = await mountPanel({ host: fake.host })
+  const { state, emitted, unmount } = await mountPanel({ host: fake.host })
   await state.chooseBackupTarget()
   assert.equal(state.phase.value, 'password')
   assert.equal(state.passwordChoice.value, null)
@@ -279,13 +333,29 @@ async function testBackupPasswordChoiceNeverDowngrades() {
   assert.equal(fake.calls.filter((c) => c.name === 'startBackup').length, 0)
 
   state.plaintextAcknowledged.value = true
+  // A plaintext backup never carries the AI key, even if the checkbox state
+  // were somehow left on: the panel only offers it for password packages.
+  state.includeAiConfig.value = true
   await state.submitCredentials()
   const start = lastStart(fake.calls, 'startBackup')
   assert.equal(start.password, null)
   assert.equal(start.explicitPlaintext, true)
+  assert.equal(
+    'includeAiConfig' in start ? start.includeAiConfig : false,
+    false,
+    'plaintext backup carries no AI key',
+  )
   assert.equal(state.phase.value, 'creating')
   assert.match(state.progressText.value, /创建完整备份/)
   assert.equal(state.password.value, '')
+  fake.setStatus(
+    status({ kind: 'backup', phase: 'completed', operationId: 'backup-op' }),
+  )
+  await new Promise((resolve) => setTimeout(resolve, 400))
+  await flush()
+  const completed = emitted.filter(([event]) => event === 'completed').at(-1)?.[1]
+  assert.equal(completed.kind, 'backup')
+  assert.equal(completed.target, 'local')
   unmount()
   ok('backup requires explicit password/plaintext choice and never downgrades')
 }
@@ -868,6 +938,59 @@ async function testBusyDoesNotDisableOwnCancel() {
   ok('own busy does not disable cancel or fabricate a percentage')
 }
 
+async function testEmbeddedIdleUnblocksShellWhileOperationsAndStandaloneStillBlock() {
+  // Production shell shape: Settings embeds the panel with open=true for the
+  // whole visit.  Idle must not emit blocking=true, or Settings → AI settings
+  // and every shell close/leave guard is refused.
+  const embeddedHarness = new Harness()
+  const embedded = embeddedHarness.mount({
+    embedded: true,
+    host: makeHost().host,
+  })
+  await vue.nextTick()
+  assert.equal(embedded.state.busy.value, false)
+  assert.equal(embedded.state.blocking.value, false)
+  assert.equal(embeddedHarness.events('busy').at(-1), false)
+  assert.equal(embeddedHarness.events('blocking').at(-1), false)
+  const shellLockedFromIdle = embeddedHarness.events('blocking').at(-1) === true
+  assert.equal(shellLockedFromIdle, false, 'idle entry keeps settings/AI reachable')
+  await flush()
+  assert.equal(embedded.state.blocking.value, false)
+
+  // A real unknown pending start and an active preview still lock the shell.
+  embedded.state.pendingRequestId.value = 'unknown-request'
+  await vue.nextTick()
+  assert.equal(embedded.state.busy.value, true)
+  assert.equal(embedded.state.blocking.value, true)
+  assert.equal(embeddedHarness.events('blocking').at(-1), true)
+  embedded.state.pendingRequestId.value = ''
+  embedded.state.phase.value = 'preview'
+  await vue.nextTick()
+  assert.equal(embedded.state.busy.value, true)
+  assert.equal(embedded.state.blocking.value, true)
+
+  // Terminal states unlock again; no permanent embedded lock remains.
+  embedded.state.phase.value = 'completed'
+  await vue.nextTick()
+  assert.equal(embedded.state.busy.value, false)
+  assert.equal(embedded.state.blocking.value, false)
+  assert.equal(embeddedHarness.events('blocking').at(-1), false)
+  embedded.unmount()
+
+  // The standalone dialog keeps its old idle-blocking behavior.
+  const standaloneHarness = new Harness()
+  const standalone = standaloneHarness.mount({
+    embedded: false,
+    host: makeHost().host,
+  })
+  await vue.nextTick()
+  assert.equal(standalone.state.busy.value, false)
+  assert.equal(standalone.state.blocking.value, true)
+  assert.equal(standaloneHarness.events('blocking').at(-1), true)
+  standalone.unmount()
+  ok('embedded idle leaves shell/AI reachable; pending/active and standalone still block')
+}
+
 async function testUnmountIgnoresLateStartReply() {
   const fake = makeHost()
   const pending = deferred()
@@ -945,6 +1068,343 @@ async function testNativeSelectionCancelIsNotFailure() {
   ok('native chooser cancel is silent idle, not success/failure')
 }
 
+// ---------------------------------------------------------------------------
+// WebDAV (remote backup / cross-machine restore)
+// ---------------------------------------------------------------------------
+
+async function testWebdavWrongPasswordKeepsConfigFormAndShowsError() {
+  const fake = makeHost()
+  fake.host.saveWebdavConfig = async (input) => {
+    fake.webdavCalls.push({ name: 'saveWebdavConfig', input })
+    throw new Error('WebDAV 用户名或密码不正确，或没有访问权限')
+  }
+  const { state, unmount } = await mountPanel({ host: fake.host })
+  state.openWebdavConfig()
+  state.webdavUrl.value = 'https://dav.example/backup/'
+  state.webdavUsername.value = 'teacher'
+  state.webdavPassword.value = 'wrong'
+  await state.saveWebdavConfigAction()
+  await flush()
+  assert.equal(state.webdavView.value, 'config')
+  assert.match(state.webdavError.value, /用户名或密码/)
+  assert.equal(state.webdavUrl.value, 'https://dav.example/backup/')
+  assert.equal(state.webdavUsername.value, 'teacher')
+  assert.equal(state.webdavPassword.value, 'wrong')
+  unmount()
+  ok('WebDAV wrong password keeps the form and shows the reason')
+}
+
+async function testWebdavEmptyVersionListIsUnderstandable() {
+  const fake = makeHost({
+    listWebdavVersions: async () => {
+      fake.webdavCalls.push({ name: 'listWebdavVersions' })
+      return { versions: [], endpointFingerprint: 'fingerprint-1' }
+    },
+  })
+  const { state, unmount } = await mountPanel({ host: fake.host })
+  await state.openWebdavVersions()
+  await flush()
+  assert.equal(state.webdavView.value, 'versions')
+  assert.equal(state.webdavError.value, '')
+  assert.match(state.webdavNotice.value, /还没有可恢复/)
+  assert.equal(state.webdavSelected.value, null)
+  unmount()
+  ok('empty WebDAV version list has a readable state')
+}
+
+async function testWebdavDownloadHandoffWrongPasswordRetryAndCancel() {
+  const fake = makeHost()
+  const { state, unmount } = await mountPanel({ host: fake.host })
+  const versionName = 'kgm-backup-20261119T120000Z-' + 'a'.repeat(32) + '.kgmbackup'
+  await state.openWebdavVersions()
+  await flush()
+  assert.equal(state.webdavVersions.value.length, 1)
+  state.selectWebdavVersion(state.webdavVersions.value[0])
+  fake.setStatus(
+    status({ phase: 'downloading', kind: 'restore', operationId: 'webdav-download-op' }),
+  )
+  await state.downloadWebdavVersion()
+  await new Promise((resolve) => setTimeout(resolve, 400))
+  await flush()
+
+  const selection = {
+    selectionId: 'webdav-sel-1',
+    displayName: versionName,
+    encrypted: true,
+  }
+  fake.setStatus(
+    status({
+      phase: 'downloaded',
+      kind: 'restore',
+      operationId: 'webdav-download-op',
+      selection,
+    }),
+  )
+  await new Promise((resolve) => setTimeout(resolve, 400))
+  await flush()
+  assert.equal(state.phase.value, 'password')
+  assert.equal(state.selection.value.selectionId, 'webdav-sel-1')
+  const downloadStart = fake.webdavCalls
+    .filter((call) => call.name === 'startWebdavDownload')
+    .at(-1)
+  assert.equal(downloadStart.input.versionName, versionName)
+  assert.equal(downloadStart.input.endpointFingerprint, 'fingerprint-1')
+
+  state.password.value = 'wrong'
+  await state.submitCredentials()
+  await flush()
+  const firstVerify = lastStart(fake.calls, 'startRestoreVerify')
+  assert.equal(firstVerify.selectionId, 'webdav-sel-1')
+
+  fake.setStatus(
+    status({
+      phase: 'password',
+      kind: 'restore',
+      operationId: 'restore-op',
+      error: {
+        code: 'WRONG_PASSWORD',
+        message: '密码不正确，请重新输入',
+        committed: false,
+        nextAction: 'retry_password',
+      },
+    }),
+  )
+  await new Promise((resolve) => setTimeout(resolve, 400))
+  await flush()
+  assert.equal(state.phase.value, 'password')
+  assert.equal(state.selection.value.selectionId, 'webdav-sel-1')
+  assert.equal(
+    fake.webdavCalls.filter((call) => call.name === 'releaseWebdavSelection').length,
+    0,
+  )
+
+  await state.cancel()
+  await flush()
+  const released = fake.webdavCalls
+    .filter((call) => call.name === 'releaseWebdavSelection')
+    .at(-1)
+  assert.equal(released.selectionId, 'webdav-sel-1')
+  assert.equal(state.phase.value, 'idle')
+  unmount()
+  ok('WebDAV download hands off, wrong password keeps it, cancel releases it')
+}
+
+async function testWebdavPlaintextDownloadShowsHintAndVerifiesDirectly() {
+  const fake = makeHost()
+  const { state, unmount } = await mountPanel({ host: fake.host })
+  const versionName = 'kgm-backup-20261119T120000Z-' + 'a'.repeat(32) + '.kgmbackup'
+  await state.openWebdavVersions()
+  await flush()
+  state.selectWebdavVersion(state.webdavVersions.value[0])
+  fake.setStatus(
+    status({ phase: 'downloading', kind: 'restore', operationId: 'webdav-download-op' }),
+  )
+  await state.downloadWebdavVersion()
+  await new Promise((resolve) => setTimeout(resolve, 400))
+  await flush()
+
+  // 2026-11-26 decision: a no-password remote package is a clear, explicitly
+  // shown state — the panel shows the hint and continues to verify without a
+  // password prompt, never silently treating it as encrypted.
+  fake.setStatus(
+    status({
+      phase: 'downloaded',
+      kind: 'restore',
+      operationId: 'webdav-download-op',
+      selection: {
+        selectionId: 'webdav-sel-plain',
+        displayName: versionName,
+        encrypted: false,
+      },
+    }),
+  )
+  await new Promise((resolve) => setTimeout(resolve, 400))
+  await flush()
+  assert.equal(state.selection.value.selectionId, 'webdav-sel-plain')
+  assert.match(state.webdavPlaintextNotice.value, /未加密/)
+  assert.match(state.webdavPlaintextNotice.value, /TLS/)
+  // The verify starts immediately with no password.
+  const verify = lastStart(fake.calls, 'startRestoreVerify')
+  assert.equal(verify.selectionId, 'webdav-sel-plain')
+  assert.equal(verify.password, null)
+  unmount()
+  ok('plaintext WebDAV download shows the clear hint and verifies without a password')
+}
+
+async function testWebdavBackupOffersPasswordOrAcknowledgedPlaintext() {
+  const fake = makeHost()
+  const { state, emitted, unmount } = await mountPanel({ host: fake.host })
+  await flush()
+  assert.equal(state.canStartWebdavBackup.value, true)
+  state.openWebdavBackupChoice()
+  assert.equal(state.phase.value, 'password')
+  // Neither choice made yet: submission is refused before any host call.
+  assert.equal(state.canSubmitCredentials.value, false)
+  await state.submitCredentials()
+  assert.equal(
+    fake.webdavCalls.filter((call) => call.name === 'startWebdavBackup').length,
+    0,
+  )
+  // A password backup uploads encrypted as before.
+  state.onPasswordMode('password')
+  state.password.value = 'pw'
+  assert.equal(state.canSubmitCredentials.value, true)
+  await state.submitCredentials()
+  await flush()
+  const start = fake.webdavCalls
+    .filter((call) => call.name === 'startWebdavBackup')
+    .at(-1)
+  assert.equal(start.input.password, 'pw')
+  assert.equal(start.input.explicitPlaintext, false)
+  assert.equal(state.phase.value, 'creating')
+  fake.setStatus(
+    status({ kind: 'backup', phase: 'completed', operationId: 'webdav-backup-op' }),
+  )
+  await new Promise((resolve) => setTimeout(resolve, 400))
+  await flush()
+  const completed = emitted.filter(([event]) => event === 'completed').at(-1)?.[1]
+  assert.equal(completed.kind, 'backup')
+  assert.equal(completed.target, 'webdav')
+
+  // 2026-11-26 decision: the plaintext option is offered for WebDAV too, but
+  // only an explicit acknowledgement submits it.
+  state.phase.value = 'idle'
+  state.openWebdavBackupChoice()
+  state.onPasswordMode('plaintext')
+  assert.equal(state.canSubmitCredentials.value, false)
+  await state.submitCredentials()
+  assert.equal(
+    fake.webdavCalls.filter((call) => call.name === 'startWebdavBackup').length,
+    1,
+  )
+  state.plaintextAcknowledged.value = true
+  assert.equal(state.canSubmitCredentials.value, true)
+  await state.submitCredentials()
+  await flush()
+  const plainStart = fake.webdavCalls
+    .filter((call) => call.name === 'startWebdavBackup')
+    .at(-1)
+  assert.equal(plainStart.input.password, null)
+  assert.equal(plainStart.input.explicitPlaintext, true)
+  assert.equal(state.phase.value, 'creating')
+  unmount()
+  ok('WebDAV backup offers password or explicitly acknowledged plaintext')
+}
+
+async function testSetupModeCanRestoreFromWebdav() {
+  const fake = makeHost()
+  const { state, unmount } = await mountPanel({ mode: 'setup', host: fake.host })
+  await flush()
+  assert.equal(state.canStartWebdavBackup.value, false)
+  assert.equal(state.canOpenWebdavVersions.value, true)
+  await state.openWebdavVersions()
+  assert.equal(state.webdavView.value, 'versions')
+  unmount()
+  ok('first setup can open WebDAV versions and restore')
+}
+
+async function testWebdavTemplateAlertsVisibleOutsideBranches() {
+  const source = fs.readFileSync(panelFile, 'utf8')
+  const configIndex = source.indexOf('data-d1="backup-webdav-config"')
+  const versionsIndex = source.indexOf('data-d1="backup-webdav-versions"')
+  const errorIndex = source.indexOf('data-d1="backup-webdav-error"')
+  const noticeIndex = source.indexOf('data-d1="backup-webdav-notice"')
+  assert.ok(configIndex > 0 && versionsIndex > 0)
+  assert.ok(errorIndex > 0 && noticeIndex > 0)
+  assert.ok(errorIndex < configIndex && errorIndex < versionsIndex)
+  assert.ok(noticeIndex < configIndex && noticeIndex < versionsIndex)
+  assert.match(source, /role="alert"/)
+  const { descriptor } = parse(source, { filename: panelFile })
+  const compiled = compileTemplate({
+    source: descriptor.template.content,
+    filename: panelFile,
+    id: 'backup-panel-webdav',
+  })
+  assert.equal(compiled.errors.length, 0, String(compiled.errors))
+  ok('WebDAV error/notice alerts stay visible in every WebDAV view')
+}
+
+async function testBackupModeAndAutomaticScheduleBridge() {
+  const source = fs.readFileSync(panelFile, 'utf8')
+  assert.doesNotMatch(source, /full_interval_days|完整备份间隔/, 'no automatic full cycle remains in the page')
+  const scheduleCalls = []
+  const fake = makeHost({
+    getBackupSchedule: async () => ({
+      enabled: false,
+      destination: 'local',
+      local_time: '02:00',
+      interval_hours: 24,
+      interval_days: 1,
+      encrypted: true,
+      last_success: null,
+      last_error: null,
+    }),
+    setBackupSchedule: async (input) => {
+      scheduleCalls.push({ name: 'set', input })
+      return {
+        enabled: input.enabled,
+        destination: input.destination,
+        local_time: input.local_time,
+        interval_hours: input.interval_hours,
+        interval_days: Math.max(1, Math.floor(input.interval_hours / 24) || 1),
+        folder_display: 'D:\\合成的备份文件夹',
+        encrypted: input.explicit_plaintext !== true,
+        last_success: '2026-11-28T02:00:00Z',
+        last_error: null,
+      }
+    },
+    chooseBackupScheduleFolder: async () => {
+      scheduleCalls.push({ name: 'folder' })
+      return { folderId: 'folder-1', displayName: 'D:\\合成的备份文件夹' }
+    },
+  })
+  const { state, unmount } = await mountPanel({ host: fake.host })
+  assert.equal(state.scheduleAvailable.value, true)
+  assert.equal(state.scheduleEnabled.value, false, 'the plan defaults to disabled')
+  await state.chooseScheduleFolder()
+  state.scheduleEnabled.value = true
+  state.scheduleTime.value = '03:30'
+  state.scheduleIntervalHours.value = 6
+  state.schedulePassword.value = 'schedule-pw'
+  await state.saveSchedule()
+  const saved = scheduleCalls.find((call) => call.name === 'set')?.input
+  assert.equal(saved.enabled, true)
+  assert.equal(saved.destination, 'local')
+  assert.equal(saved.folder_id, 'folder-1')
+  assert.equal(saved.local_time, '03:30')
+  assert.equal(saved.interval_hours, 6, 'the interval is sent in hours')
+  assert.equal('full_interval_days' in saved, false, 'the UI never sends an automatic full cycle')
+  assert.equal(saved.password, 'schedule-pw')
+  assert.equal(saved.explicit_plaintext, false)
+  assert.match(state.schedule?.value?.last_success ?? '', /2026-11-28/)
+
+  // Manual backup mode reaches both native starts without changing old fields.
+  state.backupMode.value = 'incremental'
+  await state.chooseBackupTarget()
+  state.passwordChoice.value = 'plaintext'
+  state.plaintextAcknowledged.value = true
+  await state.startBackup()
+  assert.equal(lastStart(fake.calls, 'startBackup')?.backupMode, 'incremental')
+  unmount()
+  ok('automatic schedule and incremental manual backup use the documented bridge fields')
+}
+
+async function testUnmountClearsWebdavPasswordAndReleasesSelection() {
+  const fake = makeHost()
+  const { state, unmount } = await mountPanel({ host: fake.host })
+  await flush()
+  state.webdavPassword.value = 'top-secret'
+  state.webdavSelectionId.value = 'webdav-sel-9'
+  unmount()
+  await flush()
+  assert.equal(state.webdavPassword.value, '')
+  const released = fake.webdavCalls
+    .filter((call) => call.name === 'releaseWebdavSelection')
+    .at(-1)
+  assert.equal(released.selectionId, 'webdav-sel-9')
+  ok('unmount clears the WebDAV password and releases delivered staging')
+}
+
 async function main() {
   const tests = [
     testSetupOnlyOffersRestoreAndCancelLeavesIdle,
@@ -964,9 +1424,19 @@ async function main() {
     testSwitchingCancelWaitsForTerminalState,
     testReopenFailIsCommittedNotUnchanged,
     testBusyDoesNotDisableOwnCancel,
+    testEmbeddedIdleUnblocksShellWhileOperationsAndStandaloneStillBlock,
     testUnmountIgnoresLateStartReply,
     testProtectionTextIsPlainAndNoVHtml,
     testNativeSelectionCancelIsNotFailure,
+    testWebdavWrongPasswordKeepsConfigFormAndShowsError,
+    testWebdavEmptyVersionListIsUnderstandable,
+    testWebdavDownloadHandoffWrongPasswordRetryAndCancel,
+    testWebdavPlaintextDownloadShowsHintAndVerifiesDirectly,
+    testWebdavBackupOffersPasswordOrAcknowledgedPlaintext,
+    testSetupModeCanRestoreFromWebdav,
+    testWebdavTemplateAlertsVisibleOutsideBranches,
+    testUnmountClearsWebdavPasswordAndReleasesSelection,
+    testBackupModeAndAutomaticScheduleBridge,
   ]
   for (const test of tests) {
     await test()
@@ -976,5 +1446,7 @@ async function main() {
 
 main().catch((error) => {
   console.error(error)
-  process.exitCode = 1
+  // A failed test may leave the panel's poll timer self-scheduling; exit
+  // now so the runner reports the failure instead of hanging the process.
+  process.exit(1)
 })

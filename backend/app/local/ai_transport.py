@@ -123,6 +123,10 @@ DETAIL = {
     "length_mismatch": "length_mismatch",
     "incomplete_body": "incomplete_body",
     "malformed_frame": "malformed_frame",
+    "malformed_response": "malformed_response",
+    "response_header_timeout": "response_header_timeout",
+    "reasoning_only": "reasoning_only",
+    "output_length": "output_length",
     "redirect": "redirect",
     "invalid_json_envelope": "invalid_json_envelope",
     "invalid_candidate_json": "invalid_candidate_json",
@@ -384,8 +388,34 @@ WEEKLY_TEXT_TASK_TYPES = frozenset(
     }
 )
 DAILY_TEXT_TASK_TYPES = frozenset(
-    {"daily_lesson_split", "daily_process_adapt", "daily_other_activities"}
+    {
+        "daily_lesson_split",
+        "daily_process_adapt",
+        "daily_other_activities",
+        "daily_reflection_generate",
+    }
 )
+LISTENING_TEXT_TASK_TYPES = frozenset(
+    {
+        "listening_note_draft",
+        "listening_domain_evaluate",
+        "listening_goal_suggest",
+    }
+)
+LISTENING_VISION_TASK_TYPES = frozenset(
+    {
+        "listening_note_draft",
+        "listening_domain_evaluate",
+        "listening_group_notes",
+        "listening_goal_suggest",
+    }
+)
+CONFIG_TEXT_TASK_TYPES = frozenset({"class_game_config_extract"})
+WEEKLY_DOMAIN_TEXT_TASK_TYPES = frozenset({"weekly_activity_domain"})
+CURRICULUM_TEXT_TASK_TYPES = frozenset(
+    {"curriculum_split", "curriculum_review", "curriculum_edit"}
+)
+DIRECTIONAL_TEXT_TASK_TYPES = frozenset({"directional_revision"})
 
 
 @dataclass(frozen=True)
@@ -406,6 +436,36 @@ DEFAULT_TEXT_RESPONSE_BUDGET = ResponseBudget(
     wire_max_bytes=RESPONSE_MAX_BYTES,
     content_max_bytes=RESPONSE_MAX_BYTES,
 )
+# Daily tasks used the frozen 1 MiB default even though the provider streams a
+# separate reasoning channel before the final JSON.  A long lesson plan can
+# legitimately produce more than 1 MiB of SSE framing/reasoning while the final
+# JSON stays below 1 MiB, so the attempt failed as body_too_large before the
+# answer was complete.  This budget keeps the final content at 1 MiB and gives
+# the wire/event/buffer/IPC layers their own bounded room, matching the already
+# verified weekly/listening shape.  No max_tokens is set: DeepSeek documents a
+# 64K thinking-mode default, and a smaller local cap would risk a length stop.
+DAILY_TEXT_RESPONSE_BUDGET = ResponseBudget(
+    max_tokens=None,
+    wire_max_bytes=16 * 1024 * 1024,
+    content_max_bytes=1_048_576,
+    event_max_bytes=2 * 1_048_576 + 16 * 1024,
+    buffer_max_bytes=2 * 1_048_576 + 16 * 1024,
+    result_ipc_max_bytes=6 * 1_048_576 + 16 * 1024,
+    require_terminal=True,
+)
+# The vision adapter streams the same reasoning/content envelope.  Its request
+# may carry up to 600 ordered images, so a long generate/reasoning stream must
+# not be mistaken for an oversized request response.  The final content and
+# non-SSE response remain at the old 1 MiB bounds.
+VISION_TEXT_RESPONSE_BUDGET = ResponseBudget(
+    max_tokens=None,
+    wire_max_bytes=16 * 1024 * 1024,
+    content_max_bytes=1_048_576,
+    event_max_bytes=2 * 1_048_576 + 16 * 1024,
+    buffer_max_bytes=2 * 1_048_576 + 16 * 1024,
+    result_ipc_max_bytes=6 * 1_048_576 + 16 * 1024,
+    require_terminal=True,
+)
 WEEKLY_TEXT_RESPONSE_BUDGET = ResponseBudget(
     max_tokens=16_384,
     wire_max_bytes=16 * 1024 * 1024,
@@ -415,6 +475,59 @@ WEEKLY_TEXT_RESPONSE_BUDGET = ResponseBudget(
     result_ipc_max_bytes=6 * 1_048_576 + 16 * 1024,
     require_terminal=True,
 )
+LISTENING_TEXT_RESPONSE_BUDGET = ResponseBudget(
+    max_tokens=16_384,
+    wire_max_bytes=16 * 1024 * 1024,
+    content_max_bytes=1_048_576,
+    event_max_bytes=2 * 1_048_576 + 16 * 1024,
+    buffer_max_bytes=2 * 1_048_576 + 16 * 1024,
+    result_ipc_max_bytes=6 * 1_048_576 + 16 * 1024,
+    require_terminal=True,
+)
+CONFIG_TEXT_RESPONSE_BUDGET = ResponseBudget(
+    max_tokens=8_192,
+    wire_max_bytes=4 * 1024 * 1024,
+    content_max_bytes=1_048_576,
+    event_max_bytes=2 * 1_048_576 + 16 * 1024,
+    buffer_max_bytes=2 * 1_048_576 + 16 * 1024,
+    result_ipc_max_bytes=2 * 1_048_576 + 16 * 1024,
+    require_terminal=True,
+)
+CURRICULUM_TEXT_RESPONSE_BUDGET = ResponseBudget(
+    max_tokens=16_384,
+    wire_max_bytes=16 * 1024 * 1024,
+    content_max_bytes=1_048_576,
+    event_max_bytes=2 * 1_048_576 + 16 * 1024,
+    buffer_max_bytes=2 * 1_048_576 + 16 * 1024,
+    result_ipc_max_bytes=6 * 1_048_576 + 16 * 1024,
+    require_terminal=True,
+)
+DIRECTIONAL_TEXT_RESPONSE_BUDGET = ResponseBudget(
+    max_tokens=16_384,
+    wire_max_bytes=16 * 1024 * 1024,
+    content_max_bytes=1_048_576,
+    event_max_bytes=2 * 1_048_576 + 16 * 1024,
+    buffer_max_bytes=2 * 1_048_576 + 16 * 1024,
+    result_ipc_max_bytes=6 * 1_048_576 + 16 * 1024,
+    require_terminal=True,
+)
+
+
+def text_json_mode(task_type: object, *, source_kind: object = None) -> bool:
+    """True only for the reviewed daily/curriculum JSON document tasks.
+
+    Weekly, listening, configuration and directional-revision requests keep
+    their existing body shape; this round only changes the daily and curriculum
+    structured-output paths (plus the observation vision path at its own
+    builder).  The flag is never derived from model/user input.
+    """
+    if not isinstance(task_type, str):
+        return False
+    if task_type in DAILY_TEXT_TASK_TYPES:
+        return source_kind is None or source_kind == "daily_plan"
+    if task_type in CURRICULUM_TEXT_TASK_TYPES:
+        return source_kind is None or source_kind == "curriculum_deliberation"
+    return False
 
 
 def text_response_budget(
@@ -430,7 +543,27 @@ def text_response_budget(
     if task_type in DAILY_TEXT_TASK_TYPES:
         if source_kind is not None and source_kind != "daily_plan":
             return None
-        return DEFAULT_TEXT_RESPONSE_BUDGET
+        return DAILY_TEXT_RESPONSE_BUDGET
+    if task_type in LISTENING_TEXT_TASK_TYPES:
+        if source_kind is not None and source_kind != "one_to_one_listening":
+            return None
+        return LISTENING_TEXT_RESPONSE_BUDGET
+    if task_type in CONFIG_TEXT_TASK_TYPES:
+        if source_kind is not None and source_kind != "class_game_config":
+            return None
+        return CONFIG_TEXT_RESPONSE_BUDGET
+    if task_type in WEEKLY_DOMAIN_TEXT_TASK_TYPES:
+        if source_kind is not None and source_kind != "daily_plan":
+            return None
+        return CONFIG_TEXT_RESPONSE_BUDGET
+    if task_type in CURRICULUM_TEXT_TASK_TYPES:
+        if source_kind is not None and source_kind != "curriculum_deliberation":
+            return None
+        return CURRICULUM_TEXT_RESPONSE_BUDGET
+    if task_type in DIRECTIONAL_TEXT_TASK_TYPES:
+        if source_kind is not None and source_kind != "directional_revision":
+            return None
+        return DIRECTIONAL_TEXT_RESPONSE_BUDGET
     return None
 
 
@@ -441,6 +574,7 @@ def build_request(
     user_text: str,
     stream: bool = True,
     max_tokens: int | None = None,
+    json_mode: bool = False,
 ) -> bytes:
     payload = {
         "model": model,
@@ -450,6 +584,11 @@ def build_request(
         ],
         "stream": bool(stream),
     }
+    if json_mode:
+        # One JSON-mode request only.  The local strict parser still decides
+        # whether the returned content is a valid candidate; this flag never
+        # permits a retry or a reasoning-only result.
+        payload["response_format"] = {"type": "json_object"}
     if max_tokens is not None:
         if (
             type(max_tokens) is not int
@@ -468,6 +607,7 @@ def build_vision_request(
     user_text: str,
     image_urls: Sequence[str],
     stream: bool = True,
+    json_mode: bool = False,
 ) -> bytes:
     """Standard chat-completions vision body with inline data URLs.
 
@@ -491,6 +631,10 @@ def build_vision_request(
         ],
         "stream": bool(stream),
     }
+    if json_mode:
+        # Observation tasks also return one strict JSON object; the flag is
+        # sent once and never changes the strict local candidate validation.
+        payload["response_format"] = {"type": "json_object"}
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
@@ -808,7 +952,22 @@ def send(
     provider_request_id: str | None = None
     length: int | None = None
     try:
-        response.begin()
+        try:
+            response.begin()
+        except (socket.timeout, TimeoutError):
+            return TransportResult(
+                UNKNOWN,
+                reason="timeout_after_dispatch",
+                sent=True,
+                detail=DETAIL["response_header_timeout"],
+            )
+        except (http.client.HTTPException, ValueError, OSError):
+            return TransportResult(
+                PROVIDER_ERROR,
+                reason="provider_error",
+                sent=True,
+                detail=DETAIL["malformed_response"],
+            )
         status = response.status
         provider_request_id = _sanitize_token(
             response.getheader("x-request-id") or response.getheader("openai-request-id"),
@@ -942,6 +1101,7 @@ def _read_stream(
     }
     done = False
     body_bytes = 0
+    reasoning_seen = False
 
     def emit(reasoning: str, content: str) -> None:
         if on_progress is None:
@@ -961,6 +1121,7 @@ def _read_stream(
 
     def apply_event(event_text: str) -> str | None:
         """Apply one data event; return an error detail or ``__done__``."""
+        nonlocal reasoning_seen
         if event_text.strip() == "[DONE]":
             return "__done__"
         try:
@@ -997,6 +1158,8 @@ def _read_stream(
         stopped_before = state["finish_reason"] is not None
         finish_reason = choice.get("finish_reason")
         if finish_reason is not None:
+            if finish_reason == "length":
+                return DETAIL["output_length"]
             if finish_reason != "stop":
                 return DETAIL["unexpected_finish"]
             state["finish_reason"] = "stop"
@@ -1039,6 +1202,7 @@ def _read_stream(
         if stopped_before and (reasoning or content):
             return DETAIL["stream_invalid"]
         if reasoning:
+            reasoning_seen = True
             emit(reasoning, "")
         if content:
             content_parts.append(content)
@@ -1203,6 +1367,24 @@ def _read_stream(
             provider_request_id=provider_request_id,
             detail=DETAIL["incomplete_body"],
         )
+    clean_terminal_framing = (
+        (expected_length is not None and body_bytes == expected_length)
+        or (chunked and bool(getattr(response, "isclosed", lambda: True)()))
+    )
+    if (
+        state["finish_reason"] != "stop"
+        and reasoning_seen
+        and not "".join(content_parts).strip()
+        and clean_terminal_framing
+    ):
+        return TransportResult(
+            OUTPUT_INVALID,
+            reason="output_invalid",
+            sent=True,
+            http_status=200,
+            provider_request_id=provider_request_id,
+            detail=DETAIL["reasoning_only"],
+        )
     if state["finish_reason"] != "stop":
         # [DONE] alone, a truncated stream, or a missing normal finish is not a
         # complete answer, regardless of any partial content received.
@@ -1224,6 +1406,15 @@ def _read_stream(
             detail=DETAIL["stream_truncated"],
         )
     content = "".join(content_parts)
+    if not content.strip() and reasoning_seen:
+        return TransportResult(
+            OUTPUT_INVALID,
+            reason="output_invalid",
+            sent=True,
+            http_status=200,
+            provider_request_id=provider_request_id,
+            detail=DETAIL["reasoning_only"],
+        )
     if len(content.encode("utf-8")) > limits.content_max_bytes:
         return TransportResult(
             OUTPUT_INVALID,
@@ -1307,7 +1498,12 @@ def _parse_success(
     if not isinstance(choice, dict):
         return TransportResult(OUTPUT_INVALID, reason="output_invalid", sent=sent, http_status=200, provider_request_id=provider_request_id, detail=DETAIL["choices_count"])
     if choice.get("finish_reason") != "stop":
-        return TransportResult(OUTPUT_INVALID, reason="output_invalid", sent=sent, http_status=200, provider_request_id=provider_request_id, detail=DETAIL["unexpected_finish"])
+        finish_detail = (
+            DETAIL["output_length"]
+            if choice.get("finish_reason") == "length"
+            else DETAIL["unexpected_finish"]
+        )
+        return TransportResult(OUTPUT_INVALID, reason="output_invalid", sent=sent, http_status=200, provider_request_id=provider_request_id, detail=finish_detail)
     message = choice.get("message")
     if not isinstance(message, dict):
         return TransportResult(OUTPUT_INVALID, reason="output_invalid", sent=sent, http_status=200, provider_request_id=provider_request_id, detail=DETAIL["choices_count"])
@@ -1353,13 +1549,20 @@ __all__ = [
     "TLS_INVALID",
     "UNKNOWN",
     "AUTH",
+    "CURRICULUM_TEXT_RESPONSE_BUDGET",
+    "CURRICULUM_TEXT_TASK_TYPES",
+    "DAILY_TEXT_RESPONSE_BUDGET",
     "DAILY_TEXT_TASK_TYPES",
+    "DIRECTIONAL_TEXT_TASK_TYPES",
     "DEFAULT_TEXT_RESPONSE_BUDGET",
     "DETAIL",
     "Prepared",
     "ResponseBudget",
     "WEEKLY_TEXT_RESPONSE_BUDGET",
     "WEEKLY_TEXT_TASK_TYPES",
+    "LISTENING_TEXT_TASK_TYPES",
+    "LISTENING_VISION_TASK_TYPES",
+    "text_json_mode",
     "text_response_budget",
     "TransportResult",
     "VISION_ATTEMPT_BUDGET_MS",
@@ -1368,6 +1571,7 @@ __all__ = [
     "VISION_IPC_FRAME_MAX",
     "VISION_MAX_IMAGES",
     "VISION_PROTOCOL_ID",
+    "VISION_TEXT_RESPONSE_BUDGET",
     "build_http_request",
     "build_request",
     "build_target",

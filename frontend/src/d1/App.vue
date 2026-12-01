@@ -7,9 +7,14 @@
  * (close / switch date / switch term / back to calendar / settings) go
  * through one coordinator; a failed or conflicted save keeps the page.
  */
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { apiGet, ApiError, apiPatch, setSessionToken } from './client'
+import { todoStore } from './todos'
+import { createTodoSyncRunner } from './todoSyncRunner'
+import { createTodoSyncStore, rememberWorkbenchSyncStatus } from './todoSync'
+import { desktopPreferences } from './desktopPreferences'
+import { createEditorAutoSave } from './editorAutoSave'
 import {
   BRIDGE_PROTOCOL,
   completeCloseWithFallback,
@@ -25,10 +30,12 @@ import {
 import {
   LeaveCoordinator,
   type BlockingDraft,
+  type SettingsDraftTarget,
+  type SettingsDraftTargetKind,
   type LeaveEditor,
   type SaveOutcome,
 } from './leave'
-import { isUpdateBusy, type UpdateStatus } from './update'
+import { effectiveInstallFailure, isUpdateBusy, type UpdateChannel, type UpdateStatus } from './update'
 import type { AiTaskList, LocalContext } from './types'
 import type { ObservationListItem } from './observation'
 import { isLiveTask } from './ai'
@@ -42,6 +49,8 @@ import {
 } from './theme'
 import ThemeToggle from './components/ThemeToggle.vue'
 import SetupView from './views/SetupView.vue'
+import SetupServicesStep from './views/SetupServicesStep.vue'
+import GuidanceOverlay from './views/GuidanceOverlay.vue'
 import WorkbenchView from './views/WorkbenchView.vue'
 import EditorView from './views/EditorView.vue'
 import ObservationsView from './views/ObservationsView.vue'
@@ -49,12 +58,18 @@ import ObservationEditorView from './views/ObservationEditorView.vue'
 import SettingsView from './views/SettingsView.vue'
 import UpdatePanel from './views/UpdatePanel.vue'
 import BackupRestorePanel from './views/BackupRestorePanel.vue'
+import FeedbackPanel from './views/FeedbackPanel.vue'
 import WeeklyPlansView from './views/WeeklyPlansView.vue'
 import WeeklyPlanEditorView from './views/WeeklyPlanEditorView.vue'
+import ListeningRecordsView from './views/ListeningRecordsView.vue'
+import ListeningEditorView from './views/ListeningEditorView.vue'
+import CurriculumPlansView from './views/CurriculumPlansView.vue'
+import CurriculumEditorView from './views/CurriculumEditorView.vue'
+import type { CurriculumContent } from './curriculum'
 
 type View =
   | { name: 'setup' }
-  | { name: 'workbench' }
+  | { name: 'workbench'; panel?: 'home' | 'todos' | 'daily' }
   | {
       name: 'editor'
       planDate: string
@@ -66,7 +81,16 @@ type View =
   | { name: 'observation-editor'; observationId: string }
   | { name: 'weekly-plans' }
   | { name: 'weekly-editor'; planId: string }
-  | { name: 'settings' }
+  | { name: 'listening-records'; termId?: string }
+  | { name: 'listening-editor'; recordId: string }
+  | { name: 'curriculum-plans' }
+  | {
+      name: 'curriculum-editor'
+      recordId: string
+      isNew: boolean
+      defaults?: CurriculumContent
+    }
+  | { name: 'settings'; section?: 'collaboration'; focusPrompt?: string }
 
 let pageTicket = ''
 const bootState = ref<'connecting' | 'uninitialized' | 'ready' | 'error'>(
@@ -76,16 +100,54 @@ const bootError = ref('')
 /** The one host instance captured by this page realm; never a later global. */
 const pageHost = ref<HostApi | null>(null)
 const context = ref<LocalContext | null>(null)
-const view = ref<View>({ name: 'workbench' })
+const view = ref<View>({ name: 'workbench', panel: 'home' })
+const guidanceView = computed(() => {
+  if (bootState.value === 'connecting' || bootState.value === 'error') return ''
+  if (bootState.value === 'uninitialized') return 'setup'
+  if (view.value.name === 'settings' && view.value.section === 'collaboration') {
+    return 'settings-collaboration'
+  }
+  return view.value.name
+})
+const guidanceSubview = computed(() =>
+  view.value.name === 'workbench' ? (view.value.panel ?? 'home') : '')
+
+/** Stable left-page navigation target for child editors' Teleport. */
+const PAGE_NAVIGATION_TARGET = '#d1-page-navigation'
+type DailyCalendarReturnState = {
+  month: string
+  termFilter: string | null
+  dailyView: 'calendar' | 'saved'
+}
+let dailyCalendarReturn: DailyCalendarReturnState | null = null
+/** The mounted workbench; its local todo editor joins the leave/close guard. */
+const workbenchRef = ref<{
+  reload?: () => Promise<void>
+  blockingDraft?: () => BlockingDraft | null
+  captureDailyCalendarState?: () => DailyCalendarReturnState
+  restoreDailyCalendarState?: (value: DailyCalendarReturnState | null) => void
+} | null>(null)
 /** Close-specific freeze: input stops before the allow leaves the page. */
 const closeLocked = ref(false)
 /** The finally allowed closing: never unlocked by late notifications. */
 const closeFinalAllowed = ref(false)
 /** The settings draft guard (unconfirmed preview/edit). */
 const settingsDraftActive = ref(false)
+const settingsDraftTargets = ref<SettingsDraftTarget[]>([])
+/** The mounted settings page; its exposed methods are the only bridge. */
+const settingsViewRef = ref<{
+  draftTargets?: () => SettingsDraftTarget[]
+  focusTarget?: (target: SettingsDraftTarget) => void
+  confirmEditor?: () => void
+  editorState?: () => { open: boolean; dirty: boolean; stale: boolean }
+} | null>(null)
+/** Latest structured blocked-draft notice, with direct per-target actions. */
+const blockedDraftNotice = ref<BlockingDraft | null>(null)
 /** B2 maintenance panel: independent from pageBusy/close lock. */
 const maintenanceHost = createBackupRestoreHost()
 const maintenanceOpen = ref(false)
+const setupReplayOpen = ref(false)
+const setupReplayBusy = ref(false)
 /** Display-only restore completion/protection text from the new host. */
 const maintenanceNotice = ref('')
 const maintenanceBusy = ref(false)
@@ -96,6 +158,31 @@ const maintenanceLocked = computed(
 const maintenanceMode = computed<'setup' | 'settings'>(() =>
   bootState.value === 'uninitialized' ? 'setup' : 'settings',
 )
+/** Page-level auto-save and optional Nextcloud todo sync runners. */
+const todoSyncRunnerStore = createTodoSyncStore()
+let autoSaveRunner: ReturnType<typeof createEditorAutoSave> | null = null
+let todoSyncRunner: ReturnType<typeof createTodoSyncRunner> | null = null
+
+/**
+ * Shared in-app online feedback (2026-11-22): ONE FeedbackPanel instance
+ * hosted by the shell for both entries — the workbench home 在线反馈 button
+ * and the settings 版本说明 entry. The dialog lives outside the view switch,
+ * so a draft or an unknown submission's fixed request id and receipt survive
+ * switching entries; the submit/receipt flow itself stays inside the panel.
+ */
+const feedbackOpen = ref(false)
+
+function openFeedback(): void {
+  feedbackOpen.value = true
+}
+
+function onSetupReplayBeforeClose(done: () => void): void {
+  if (setupReplayBusy.value) {
+    ElMessage.warning('设置正在保存：请等待结果或失败后再关闭')
+    return
+  }
+  done()
+}
 
 /**
  * Appearance lifecycle. The profile epoch changes only on a new profile or a
@@ -163,15 +250,124 @@ const weeklyEditorBusy = ref(false)
 const weeklyEditorRef = ref<{ resetForContext: () => void } | null>(null)
 let weeklyBridge: LeaveEditor | null = null
 let weeklyBridgePlanId: string | null = null
+/** Listening list create/unknown barrier; only the mounted list may set it. */
+const listeningListBusy = ref(false)
+const listeningTermId = ref<string | undefined>(undefined)
+const listeningListRef = ref<{ resetForContext: () => void } | null>(null)
+let listeningListBridge: LeaveEditor | null = null
+let listeningListOwner: string | null = null
+/** Listening editor write/unknown barrier, accepted only for its owner. */
+const listeningEditorBusy = ref(false)
+const listeningEditorRef = ref<{ resetForContext: () => void } | null>(null)
+let listeningEditorBridge: LeaveEditor | null = null
+let listeningEditorOwner: string | null = null
+/** Curriculum editor save/preview/export barrier, accepted only for its owner. */
+const curriculumEditorBusy = ref(false)
+const curriculumEditorRef = ref<{ resetForContext: () => void } | null>(null)
+let curriculumEditorBridge: LeaveEditor | null = null
+let curriculumEditorOwner: string | null = null
+const workbenchBusy = computed(() => todoStore.busy.value)
 const pageBusy = computed(
   () =>
+    workbenchBusy.value ||
     observationsBusy.value ||
     editorBusy.value ||
     weeklyListBusy.value ||
     weeklyEditorBusy.value ||
+    listeningListBusy.value ||
+    listeningEditorBusy.value ||
+    curriculumEditorBusy.value ||
     exportBusy.value,
 )
 
+type ModuleKey =
+  | 'workbench'
+  | 'todos'
+  | 'daily'
+  | 'weekly'
+  | 'observations'
+  | 'listening'
+  | 'curriculum'
+  | 'collaboration'
+  | 'settings'
+
+/** The highlighted module button for the mounted route. */
+const activeModule = computed<ModuleKey>(() => {
+  switch (view.value.name) {
+    case 'workbench':
+      if (view.value.panel === 'daily') return 'daily'
+      if (view.value.panel === 'todos') return 'todos'
+      return 'workbench'
+    case 'editor':
+      return 'daily'
+    case 'weekly-plans':
+    case 'weekly-editor':
+      return 'weekly'
+    case 'observations':
+    case 'observation-editor':
+      return 'observations'
+    case 'listening-records':
+    case 'listening-editor':
+      return 'listening'
+    case 'curriculum-plans':
+    case 'curriculum-editor':
+      return 'curriculum'
+    case 'settings':
+      return view.value.section === 'collaboration'
+        ? 'collaboration'
+        : 'settings'
+    default:
+      return 'workbench'
+  }
+})
+
+const MODULE_LABELS: Record<ModuleKey, string> = {
+  workbench: '工作台', todos: '个人待办', daily: '日计划', weekly: '周计划',
+  observations: '游戏观察', listening: '一对一倾听', curriculum: '课程审议',
+  collaboration: '在线协作', settings: '设置',
+}
+const ALL_MODULE_KEYS: ModuleKey[] = [
+  'workbench', 'todos', 'daily', 'weekly', 'observations', 'listening',
+  'curriculum', 'collaboration', 'settings',
+]
+/** Host-declared modules; the stable package omits hidden business modules. */
+const allowedModules = ref<Set<string>>(new Set(ALL_MODULE_KEYS))
+function moduleEnabled(module: ModuleKey): boolean {
+  return allowedModules.value.has(module)
+}
+function applyAllowedModules(value: unknown): void {
+  if (!Array.isArray(value)) {
+    allowedModules.value = new Set(ALL_MODULE_KEYS)
+    return
+  }
+  allowedModules.value = new Set(
+    value.filter((item): item is string => typeof item === 'string'),
+  )
+}
+const moduleNavExpanded = ref(true)
+const activeModuleLabel = computed(() => MODULE_LABELS[activeModule.value])
+/**
+ * One prominent 返回工作台 entry for every non-home page (2026-11-19 item 3).
+ * It reuses goModule('workbench'), so the module-nav blocked state and the
+ * unified leave coordinator (save/conflict/draft/close guards) still apply.
+ */
+const railBackVisible = computed(
+  () =>
+    !(
+      view.value.name === 'workbench' &&
+      (view.value.panel ?? 'home') === 'home'
+    ),
+)
+watch(
+  () => {
+    const current = view.value
+    return [current.name, current.name === 'workbench' ? current.panel : undefined] as const
+  },
+  ([name, panel]) => {
+    moduleNavExpanded.value = name === 'workbench' && (panel === undefined || panel === 'home')
+  },
+  { immediate: true },
+)
 let pageBusySeq = 0
 let pageBusyRetry: ReturnType<typeof setTimeout> | null = null
 let pageBusyAlive = true
@@ -213,12 +409,19 @@ watch(pageBusy, () => {
 /** D3-U U1 update panel; no install action exists in this slice. */
 const updateOpen = ref(false)
 const updateStatus = ref<UpdateStatus | null>(null)
+const updateChecking = ref(false)
+const updateSwitching = ref(false)
+const updateOperationBusy = computed(
+  () => updateChecking.value || updateSwitching.value,
+)
 /** U2: one install intent; cleared when the close attempt is canceled. */
 const installRequested = ref(false)
 const installError = ref('')
 let updatePollTimer: ReturnType<typeof setTimeout> | null = null
 let updateSeq = 0
 let updateStartupPending = false
+/** One proactive failed-install prompt per plan per window session. */
+const promptedInstallFailurePlans = new Set<string>()
 const activeCloseId = ref<string | null>(null)
 /**
  * Resolution of each close attempt, keyed by request id. A late reply or a
@@ -345,6 +548,7 @@ async function probeLiveSource(source: 'daily_plan' | 'game_observation'): Promi
 async function probeLiveTasks(): Promise<LiveProbe> {
   const daily = await probeLiveSource('daily_plan')
   if (daily === 'live') return 'live'
+  if (!moduleEnabled('observations')) return daily === 'unknown' ? 'unknown' : 'none'
   const observation = await probeLiveSource('game_observation')
   if (observation === 'live') return 'live'
   if (daily === 'unknown' || observation === 'unknown') return 'unknown'
@@ -354,7 +558,20 @@ async function probeLiveTasks(): Promise<LiveProbe> {
 let editorBridge: LeaveEditor | null = null
 
 /** The settings / candidate / weekly draft currently blocking every leave. */
+/** The exact structured target list for the current settings draft. */
+function currentSettingsTargets(): SettingsDraftTarget[] {
+  if (!isSettingsDraftBlocking()) return []
+  return settingsViewRef.value?.draftTargets?.() ?? []
+}
+
+/** Focus one structured target in the same mounted Settings instance. */
+function focusSettingsTarget(target: SettingsDraftTarget): void {
+  settingsViewRef.value?.focusTarget?.(target)
+}
+
 function currentBlockingDraft(): BlockingDraft | null {
+  const workbenchDraft = workbenchRef.value?.blockingDraft?.()
+  if (workbenchDraft) return workbenchDraft
   if (observationsBusy.value) {
     return {
       kind: 'material',
@@ -373,10 +590,43 @@ function currentBlockingDraft(): BlockingDraft | null {
       message: '周计划保存、确认或导出仍在进行：请等待结果后再离开当前页面',
     }
   }
+  if (listeningListBusy.value) {
+    return {
+      kind: 'listening',
+      message: '倾听记录创建仍在进行：请等待结果后再离开当前页面',
+    }
+  }
+  if (listeningEditorBusy.value) {
+    return {
+      kind: 'listening',
+      message: '倾听记录保存、照片提交或 Word 导出仍在进行：请等待结果后再离开当前页面',
+    }
+  }
+  if (curriculumEditorBusy.value) {
+    return {
+      kind: 'material',
+      message: '课程审议保存或 Word 导出仍在进行：请等待结果后再离开当前页面',
+    }
+  }
   if (isSettingsDraftBlocking()) {
+    const targets =
+      settingsDraftTargets.value.length > 0
+        ? settingsDraftTargets.value
+        : currentSettingsTargets()
+    const hasOnline = targets.some(
+      (target) => target.kind === 'online-collaboration',
+    )
+    const hasOther = targets.some(
+      (target) => target.kind !== 'online-collaboration',
+    )
     return {
       kind: 'settings',
-      message: '设置修改尚未确认：请先完成预览确认或取消编辑',
+      message: hasOnline
+        ? hasOther
+          ? '设置或在线协作尚未完成：请先完成设置预览/取消，或处理在线协作预览/回执'
+          : '在线协作尚未完成：请先处理预览或待核对写入'
+        : '设置修改尚未确认：请先完成预览确认或取消编辑',
+      targets,
     }
   }
   return editorBridge?.blockingDraft?.() ?? null
@@ -395,6 +645,140 @@ const describeSaveFailure = (outcome: SaveOutcome): string => {
   }
 }
 
+function isEditableShortcutTarget(target: EventTarget | null): boolean {
+  const element = target as HTMLElement | null
+  if (!element) return false
+  const tag = element.tagName?.toLowerCase()
+  return tag === 'input'
+    || tag === 'textarea'
+    || tag === 'select'
+    || element.isContentEditable === true
+}
+
+/**
+ * One save shortcut for every document editor.  The registered editor bridge
+ * owns the real save/conflict/failure path; settings/workbench/todo get a
+ * generic browser event so their own components can opt in without a cross-file
+ * write.  Ctrl+Z inside a text control is left to the browser's native undo and
+ * IME composition; outside a text control it dispatches an optional app undo.
+ */
+async function saveCurrentDocumentShortcut(): Promise<void> {
+  if (closeLocked.value || pageBusy.value || maintenanceLocked.value) return
+  if (editorBridge) {
+    const outcome = await editorBridge.saveCurrent()
+    if (outcome === 'saved' || outcome === 'unchanged') {
+      ElMessage.success(outcome === 'saved' ? '已保存当前文稿' : '当前文稿没有待保存修改')
+    } else if (outcome === 'indeterminate') {
+      ElMessage.warning('保存结果待核对：请先核对原请求，未自动重发')
+    } else if (outcome === 'conflict') {
+      ElMessage.warning('保存遇到版本冲突：当前输入已保留，请按页面提示处理')
+    } else {
+      ElMessage.warning('保存未完成：当前输入已保留，请按页面提示处理后重试')
+    }
+    return
+  }
+  if (view.value.name === 'settings') {
+    const editor = settingsViewRef.value?.editorState?.()
+    if (editor?.open && settingsViewRef.value?.confirmEditor) {
+      settingsViewRef.value.confirmEditor()
+      return
+    }
+  }
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('kgm-request-save'))
+  }
+}
+
+function onShortcutKeydown(event: KeyboardEvent): void {
+  if (event.defaultPrevented || event.altKey || event.shiftKey) return
+  if (!(event.ctrlKey || event.metaKey)) return
+  const key = event.key.toLowerCase()
+  if (key === 's') {
+    // Never let the embedded browser open its own Save Page dialog.
+    event.preventDefault()
+    event.stopPropagation()
+    void saveCurrentDocumentShortcut()
+    return
+  }
+  if (key === 'z') {
+    if (isEditableShortcutTarget(event.target)) return
+    event.preventDefault()
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('kgm-request-undo'))
+    }
+  }
+}
+
+/**
+ * Make a blocked settings action visibly fail at the top of the page. This is/**
+ * Make a blocked settings action visibly fail at the top of the page. This is
+ * called only when an action is refused, never for ordinary field edits or
+ * draft-target refreshes, so it does not fight scrolling or focus.
+ */
+function scrollBlockedDraftNoticeIntoView(): void {
+  void nextTick().then(() => {
+    if (typeof document === 'undefined') return
+    const element = document.querySelector(
+      '[data-d1="blocked-draft-notice"]',
+    ) as HTMLElement | null
+    element?.scrollIntoView?.({ block: 'center' })
+  })
+}
+
+/** Keep one shell-mounted notice for the exact structured draft. */
+function notifyBlockedDraft(draft: BlockingDraft): void {
+  const targets = draft.targets ?? []
+  blockedDraftNotice.value = targets.length > 0 ? { ...draft, targets } : null
+  if (blockedDraftNotice.value?.kind === 'settings') {
+    scrollBlockedDraftNoticeIntoView()
+  }
+}
+
+function blockedTargetKey(target: SettingsDraftTarget): string {
+  return `${target.kind}:${target.id ?? ''}`
+}
+
+const BLOCKED_TARGET_LABELS: Record<SettingsDraftTargetKind, string> = {
+  profile: '姓名与园所',
+  class: '当前班级',
+  term: '学期',
+  'new-term': '新增学期',
+  override: '日历例外',
+  preview: '影响预览',
+  'pending-confirm': '未确认提交回执',
+  'context-read': '最新配置读取',
+  'ai-config': 'AI 配置',
+  'ai-prompts': 'AI 指导',
+  'game-config': '班级游戏配置',
+  'online-collaboration': '在线协作（待核对或预览）',
+}
+
+function blockedTargetLabel(target: SettingsDraftTarget): string {
+  const base = BLOCKED_TARGET_LABELS[target.kind]
+  if (target.kind !== 'term') return base
+  const term = context.value?.terms.find((item) => item.id === target.id)
+  return term ? `${base}：${term.name}` : base
+}
+
+function dismissBlockedDraft(): void {
+  blockedDraftNotice.value = null
+}
+
+/** Focus one blocked target in place; this never confirms or cancels. */
+function goToBlockedTarget(target: SettingsDraftTarget): void {
+  if (view.value.name === 'settings') {
+    focusSettingsTarget(target)
+    return
+  }
+  if (blockedDraftNotice.value?.kind !== 'settings') return
+  void leaveForAction('settings', () =>
+    goSettings(target.kind === 'online-collaboration' ? 'collaboration' : undefined),
+  ).then((outcome) => {
+    if (outcome !== 'left') return
+    setTimeout(() => focusSettingsTarget(target), 0)
+  })
+}
+
 const coordinator = new LeaveCoordinator(
   {
     isDirty: () => editorBridge?.isDirty() ?? false,
@@ -409,6 +793,7 @@ const coordinator = new LeaveCoordinator(
   {
     describeFailure: describeSaveFailure,
     onFailure: (message) => ElMessage.warning(message),
+    onBlocked: (draft) => notifyBlockedDraft(draft),
   },
 )
 
@@ -511,12 +896,129 @@ function clearWeeklyState(): void {
   weeklyEditorBusy.value = false
 }
 
+function registerListeningList(owner: string | null, bridge: LeaveEditor | null): void {
+  if (bridge) {
+    listeningListBridge = bridge
+    listeningListOwner = owner
+    registerEditorFor(owner, bridge)
+    return
+  }
+  if (listeningListOwner === owner) {
+    if (editorBridge === listeningListBridge) {
+      editorBridge = null
+      editorBridgeOwner = null
+    }
+    listeningListBridge = null
+    listeningListOwner = null
+    listeningListBusy.value = false
+    registerEditorFor(owner, null)
+  }
+}
+
+function onListeningListBusy(payload: { owner: string; busy: boolean }): void {
+  if (view.value.name !== 'listening-records') return
+  if (payload.owner !== listeningListOwner) return
+  listeningListBusy.value = payload.busy
+}
+
+function registerListeningEditor(
+  owner: string | null,
+  bridge: LeaveEditor | null,
+): void {
+  if (bridge) {
+    listeningEditorBridge = bridge
+    listeningEditorOwner = owner
+    registerEditorFor(owner, bridge)
+    return
+  }
+  if (listeningEditorOwner === owner) {
+    if (editorBridge === listeningEditorBridge) {
+      editorBridge = null
+      editorBridgeOwner = null
+    }
+    listeningEditorBridge = null
+    listeningEditorOwner = null
+    listeningEditorBusy.value = false
+    registerEditorFor(owner, null)
+  }
+}
+
+function onListeningEditorBusy(payload: {
+  owner: string
+  busy: boolean
+}): void {
+  if (view.value.name !== 'listening-editor') return
+  if (payload.owner !== listeningEditorOwner) return
+  listeningEditorBusy.value = payload.busy
+}
+
+function clearListeningState(): void {
+  listeningListBusy.value = false
+  listeningEditorBusy.value = false
+  if (editorBridge === listeningListBridge || editorBridge === listeningEditorBridge) {
+    editorBridge = null
+    editorBridgeOwner = null
+  }
+  listeningListBridge = null
+  listeningListOwner = null
+  listeningEditorBridge = null
+  listeningEditorOwner = null
+}
+
+function registerCurriculumEditor(
+  owner: string | null,
+  bridge: LeaveEditor | null,
+): void {
+  if (bridge) {
+    curriculumEditorBridge = bridge
+    curriculumEditorOwner = owner
+    registerEditorFor(owner, bridge)
+    return
+  }
+  if (curriculumEditorOwner === owner) {
+    if (editorBridge === curriculumEditorBridge) {
+      editorBridge = null
+      editorBridgeOwner = null
+    }
+    curriculumEditorBridge = null
+    curriculumEditorOwner = null
+    curriculumEditorBusy.value = false
+    registerEditorFor(owner, null)
+  }
+}
+
+function onCurriculumEditorBusy(payload: {
+  owner: string
+  busy: boolean
+}): void {
+  if (view.value.name !== 'curriculum-editor') return
+  if (payload.owner !== curriculumEditorOwner) return
+  curriculumEditorBusy.value = payload.busy
+}
+
+function clearCurriculumState(): void {
+  curriculumEditorBusy.value = false
+  if (editorBridge === curriculumEditorBridge) {
+    editorBridge = null
+    editorBridgeOwner = null
+  }
+  curriculumEditorBridge = null
+  curriculumEditorOwner = null
+}
+
 function updateContext(next: LocalContext): void {
   context.value = next
   bootState.value = next.status === 'ready' ? 'ready' : 'uninitialized'
   if (next.status === 'uninitialized') view.value = { name: 'setup' }
-  else if (view.value.name === 'setup') view.value = { name: 'workbench' }
+  else if (view.value.name === 'setup') {
+    view.value = { name: 'workbench', panel: 'home' }
+  }
   initializeTheme(next)
+  if (next.status === 'ready' && next.profile?.id) {
+    void desktopPreferences.setProfile(next.profile.id)
+  } else {
+    desktopPreferences.clear()
+  }
 }
 
 async function reloadContext(): Promise<LocalContext> {
@@ -531,8 +1033,15 @@ async function onMaintenanceRecovered(): Promise<void> {
     // editor requests; the reload below reads the restored profile in a new
     // epoch. resetForContext itself never reads the retired runtime.
     weeklyEditorRef.value?.resetForContext()
+    listeningEditorRef.value?.resetForContext()
+    listeningListRef.value?.resetForContext()
+    curriculumEditorRef.value?.resetForContext()
     resetTheme('restore')
+    setupReplayOpen.value = false
     await reloadContext()
+    if (context.value?.profile?.id) {
+      await desktopPreferences.load(context.value.profile.id, true)
+    }
     maintenanceOpen.value = false
     ElMessage.success('恢复完成，已重新读取本地资料')
   } catch (err) {
@@ -540,9 +1049,18 @@ async function onMaintenanceRecovered(): Promise<void> {
   }
 }
 
-function onMaintenanceCompleted(completion: { kind: string }): void {
+function onMaintenanceCompleted(completion: {
+  kind: string
+  target?: 'local' | 'webdav' | 'nextcloud'
+}): void {
   if (completion.kind === 'backup') {
-    ElMessage.success('完整本地备份已创建')
+    ElMessage.success(
+      completion.target === 'webdav'
+        ? 'WebDAV 备份已创建'
+        : completion.target === 'nextcloud'
+          ? 'Nextcloud 备份已创建'
+          : '完整本地备份已创建',
+    )
   }
 }
 
@@ -551,11 +1069,35 @@ function openMaintenance(): void {
   if (maintenanceLocked.value) return
   const draft = currentBlockingDraft()
   if (draft) {
+    notifyBlockedDraft(draft)
     ElMessage.warning(draft.message)
     return
   }
   maintenanceOpen.value = true
 }
+
+/** Recompute the notice from the live structured targets. */
+function refreshBlockedNotice(): void {
+  if (!settingsDraftActive.value) {
+    blockedDraftNotice.value = null
+    return
+  }
+  if (blockedDraftNotice.value?.kind !== 'settings') return
+  const targets =
+    settingsDraftTargets.value.length > 0
+      ? settingsDraftTargets.value
+      : currentSettingsTargets()
+  blockedDraftNotice.value =
+    targets.length > 0
+      ? { ...blockedDraftNotice.value, targets }
+      : null
+}
+
+watch(
+  () => [settingsDraftActive.value, settingsDraftTargets.value] as const,
+  () => refreshBlockedNotice(),
+  { deep: true },
+)
 
 function isSettingsDraftBlocking(): boolean {
   return view.value.name === 'settings' && settingsDraftActive.value
@@ -563,9 +1105,13 @@ function isSettingsDraftBlocking(): boolean {
 
 async function requestLeave(
   action:
-    | { kind: 'calendar' | 'date' | 'term' | 'observations' | 'settings' }
+    | {
+        kind: 'calendar' | 'date' | 'term' | 'observations' | 'settings'
+        target_key?: string
+      }
     | { kind: 'close'; closeRequestId: string }
-    | { kind: 'weekly'; target_key: string },
+    | { kind: 'weekly'; target_key: string }
+    | { kind: 'listening'; target_key: string },
   run: () => Promise<'left' | 'stayed'> | 'left' | 'stayed',
 ): Promise<'left' | 'stayed' | 'busy'> {
   if (
@@ -581,6 +1127,15 @@ async function requestLeave(
     ElMessage.warning('备份/恢复操作进行中：请先完成或取消当前维护面板')
     return 'stayed'
   }
+  if (
+    workbenchBusy.value
+    && (action.kind === 'close' || action.kind === 'settings')
+  ) {
+    ElMessage.warning(
+      '个人待办写入或未决结果尚未核对：请先回到工作台个人待办查询或重试',
+    )
+    return 'stayed'
+  }
   // Candidate / settings drafts are checked inside the single leave
   // coordinator, *after* the body save (spec §5.4 ordering): settle → body
   // save → draft check → close handshake. No early short-circuit here.
@@ -590,12 +1145,16 @@ async function requestLeave(
 
 // --- navigation actions -----------------------------------------------------
 
-async function goWorkbench(): Promise<'left' | 'stayed'> {
+async function goWorkbench(
+  panel: 'home' | 'todos' | 'daily' = 'home',
+): Promise<'left' | 'stayed'> {
   editorBridge = null
   editorBridgeOwner = null
   weeklyListBusy.value = false
   clearWeeklyState()
-  view.value = { name: 'workbench' }
+  clearListeningState()
+  clearCurriculumState()
+  view.value = { name: 'workbench', panel }
   return 'left'
 }
 
@@ -606,9 +1165,118 @@ function onSettingsLeave(
   void leaveForAction('calendar', run)
 }
 
-async function goSettings(): Promise<'left' | 'stayed'> {
-  view.value = { name: 'settings' }
+async function goSettings(
+  section?: 'collaboration',
+): Promise<'left' | 'stayed'> {
+  clearListeningState()
+  view.value = section
+    ? { name: 'settings', section }
+    : { name: 'settings' }
   return 'left'
+}
+
+function openSettingsView(section?: 'collaboration'): void {
+  void leaveForAction('settings', () => goSettings(section))
+}
+
+async function openSettingsForPrompt(focusPrompt?: string): Promise<void> {
+  await leaveForAction('settings', () => {
+    view.value = { name: 'settings', focusPrompt }
+    return 'left'
+  })
+}
+
+function onEditorOpenSettings(focus?: string): void {
+  void openSettingsForPrompt(focus)
+}
+
+function onSettingsSection(section: 'collaboration' | null): void {
+  view.value = section
+    ? { name: 'settings', section }
+    : { name: 'settings' }
+}
+
+function moduleNavBlocked(): boolean {
+  if (closeLocked.value || closeFinalAllowed.value) {
+    ElMessage.warning('关闭请求处理中：窗口可能即将关闭，暂不可切换页面')
+    return true
+  }
+  return false
+}
+
+function moduleUnavailable(module: ModuleKey): boolean {
+  if (moduleEnabled(module)) return false
+  ElMessage.warning('该模块未在当前版本开放')
+  return true
+}
+
+/** Top-level module buttons reuse the existing route/leave guards. */
+async function goModule(module: ModuleKey): Promise<void> {
+  if (moduleNavBlocked() || moduleUnavailable(module)) return
+  if (module === 'workbench' || module === 'todos' || module === 'daily') {
+    const panel = module === 'workbench' ? 'home' : module
+    if (
+      view.value.name === 'workbench'
+      && (view.value.panel ?? 'home') === panel
+    ) {
+      return
+    }
+    // Workbench home/todos and the daily calendar are distinct pages; every
+    // switch goes through the existing leave coordinator. From the daily
+    // editor the 日计划 module returns to the calendar with the original
+    // calendar/saved tab, month and term filter restored.
+    await leaveForAction('calendar', () => goWorkbench(panel))
+    return
+  }
+  if (module === activeModule.value) return
+  if (module === 'weekly') {
+    await openWeeklyPlansFromWorkbench()
+    return
+  }
+  if (module === 'observations') {
+    await leaveForAction('observations', () => {
+      observationsBusy.value = false
+      weeklyListBusy.value = false
+      clearWeeklyState()
+      clearListeningState()
+      clearCurriculumState()
+      return 'left'
+    })
+    return
+  }
+  if (module === 'listening') {
+    await requestLeave(
+      { kind: 'listening', target_key: 'listening-list' },
+      async (): Promise<'left'> => {
+        listeningTermId.value = undefined
+        listeningListBusy.value = false
+        clearListeningState()
+        clearWeeklyState()
+        clearCurriculumState()
+        view.value = { name: 'listening-records' }
+        return 'left'
+      },
+    )
+    return
+  }
+  if (module === 'curriculum') {
+    await requestLeave(
+      { kind: 'calendar', target_key: 'curriculum-list' },
+      async (): Promise<'left'> => {
+        clearCurriculumState()
+        clearWeeklyState()
+        clearListeningState()
+        view.value = { name: 'curriculum-plans' }
+        return 'left'
+      },
+    )
+    return
+  }
+  if (view.value.name === 'settings') {
+    onSettingsSection(module === 'collaboration' ? 'collaboration' : null)
+    return
+  }
+  await openSettingsView(module === 'collaboration' ? 'collaboration' : undefined)
 }
 
 async function openEditor(
@@ -619,6 +1287,15 @@ async function openEditor(
 ): Promise<'left' | 'stayed'> {
   view.value = { name: 'editor', planDate, mode, planId, fromTermId }
   return 'left'
+}
+
+/** Workbench home → full personal-todo management, through the leave guard. */
+async function openTodosFromWorkbench(): Promise<void> {
+  if (closeLocked.value || closeFinalAllowed.value) {
+    ElMessage.warning('关闭请求处理中：窗口可能即将关闭，暂不可切换页面')
+    return
+  }
+  await leaveForAction('calendar', () => goWorkbench('todos'))
 }
 
 /** Workbench day/list navigation under the close-specific freeze (R1). */
@@ -632,6 +1309,7 @@ function openEditorFromWorkbench(
     ElMessage.warning('关闭请求处理中：窗口可能即将关闭，暂不可切换页面')
     return
   }
+  dailyCalendarReturn = workbenchRef.value?.captureDailyCalendarState?.() ?? null
   view.value = { name: 'editor', planDate: date, mode, planId, fromTermId: termId }
 }
 
@@ -693,7 +1371,137 @@ async function backFromWeeklyEditor(): Promise<void> {
   })
 }
 
+async function openListeningFromWorkbench(termId?: string): Promise<void> {
+  if (moduleUnavailable('listening')) return
+  if (closeLocked.value || closeFinalAllowed.value) {
+    ElMessage.warning('关闭请求处理中：窗口可能即将关闭，暂不可切换页面')
+    return
+  }
+  await requestLeave(
+    { kind: 'listening', target_key: 'listening-list' },
+    async (): Promise<'left'> => {
+      listeningTermId.value = termId
+      listeningListBusy.value = false
+      clearListeningState()
+      view.value = { name: 'listening-records', termId }
+      return 'left'
+    },
+  )
+}
+
+async function openListeningRecordFromList(recordId: string): Promise<void> {
+  if (moduleUnavailable('listening')) return
+  if (closeLocked.value || closeFinalAllowed.value) {
+    ElMessage.warning('关闭请求处理中：窗口可能即将关闭，暂不可切换页面')
+    return
+  }
+  await requestLeave(
+    { kind: 'listening', target_key: `listening-editor:${recordId}` },
+    async (): Promise<'left'> => {
+      listeningListBusy.value = false
+      view.value = { name: 'listening-editor', recordId }
+      return 'left'
+    },
+  )
+}
+
+async function backFromListeningList(): Promise<void> {
+  await requestLeave(
+    { kind: 'listening', target_key: 'listening-workbench' },
+    async (): Promise<'left'> => {
+      clearListeningState()
+      view.value = { name: 'workbench', panel: 'home' }
+      return 'left'
+    },
+  )
+}
+
+async function backFromListeningEditor(): Promise<void> {
+  await requestLeave(
+    { kind: 'listening', target_key: 'listening-list' },
+    async (): Promise<'left'> => {
+      clearListeningState()
+      listeningListBusy.value = false
+      view.value = { name: 'listening-records', termId: listeningTermId.value }
+      return 'left'
+    },
+  )
+}
+
+function openCurriculumFromWorkbench(): void {
+  if (moduleUnavailable('curriculum')) return
+  if (closeLocked.value || closeFinalAllowed.value) {
+    ElMessage.warning('关闭请求处理中：窗口可能即将关闭，暂不可切换页面')
+    return
+  }
+  clearCurriculumState()
+  view.value = { name: 'curriculum-plans' }
+}
+
+async function openCurriculumFromList(
+  recordId: string,
+  isNew: boolean,
+  defaults: CurriculumContent | null,
+): Promise<void> {
+  if (moduleUnavailable('curriculum')) return
+  if (closeLocked.value || closeFinalAllowed.value) {
+    ElMessage.warning('关闭请求处理中：窗口可能即将关闭，暂不可切换页面')
+    return
+  }
+  await requestLeave(
+    {
+      kind: 'calendar',
+      target_key: `curriculum-editor:${recordId}`,
+    },
+    async (): Promise<'left'> => {
+      clearCurriculumState()
+      view.value = {
+        name: 'curriculum-editor',
+        recordId,
+        isNew,
+        defaults: defaults ?? undefined,
+      }
+      return 'left'
+    },
+  )
+}
+
+function openCurriculumRecord(
+  recordId: string,
+  isNew: boolean,
+  defaults: CurriculumContent | null,
+): void {
+  void openCurriculumFromList(recordId, isNew, defaults)
+}
+
+async function backFromCurriculumList(): Promise<void> {
+  await requestLeave(
+    { kind: 'calendar', target_key: 'curriculum-workbench' },
+    async (): Promise<'left'> => {
+      clearCurriculumState()
+      view.value = { name: 'workbench', panel: 'home' }
+      return 'left'
+    },
+  )
+}
+
+async function backFromCurriculumEditor(): Promise<void> {
+  await requestLeave(
+    { kind: 'calendar', target_key: 'curriculum-list' },
+    async (): Promise<'left'> => {
+      clearCurriculumState()
+      view.value = { name: 'curriculum-plans' }
+      return 'left'
+    },
+  )
+}
+
+async function openSettingsFromListening(): Promise<void> {
+  await leaveForAction('settings', goSettings)
+}
+
 function openObservationsFromWorkbench(): void {
+  if (moduleUnavailable('observations')) return
   if (closeLocked.value || closeFinalAllowed.value) {
     ElMessage.warning('关闭请求处理中：窗口可能即将关闭，暂不可切换页面')
     return
@@ -705,6 +1513,7 @@ function openObservationsFromWorkbench(): void {
 }
 
 function requestObservationExport(item: ObservationListItem): void {
+  if (moduleUnavailable('observations')) return
   if (closeLocked.value || closeFinalAllowed.value) {
     ElMessage.warning('关闭请求处理中：窗口可能即将关闭，暂不可导出')
     return
@@ -718,6 +1527,7 @@ function requestObservationExport(item: ObservationListItem): void {
 }
 
 function openObservationFromList(observationId: string): void {
+  if (moduleUnavailable('observations')) return
   if (closeLocked.value || closeFinalAllowed.value) {
     ElMessage.warning('关闭请求处理中：窗口可能即将关闭，暂不可切换页面')
     return
@@ -740,28 +1550,47 @@ async function leaveForAction(
   }
   // The navigation itself only runs after the leave coordinator confirms the
   // save. ``date`` navigation is emitted by the editor's own run callback.
+  // The daily editor's 返回月历 shares the calendar kind with ordinary
+  // 返回工作台 actions; only the editor path restores the daily calendar.
+  const returnsToDailyCalendar = view.value.name === 'editor'
   const execute = async (): Promise<'left' | 'stayed'> => {
     if (kind === 'calendar') {
       editorBridge = null
       editorBridgeOwner = null
       weeklyListBusy.value = false
       clearWeeklyState()
-      view.value = { name: 'workbench' }
+      clearListeningState()
+      const restoreCalendar = returnsToDailyCalendar ? dailyCalendarReturn : null
+      dailyCalendarReturn = null
+      view.value = {
+        name: 'workbench',
+        panel: returnsToDailyCalendar ? 'daily' : 'home',
+      }
+      if (restoreCalendar) {
+        void nextTick(() => workbenchRef.value?.restoreDailyCalendarState?.(restoreCalendar))
+      }
     } else if (kind === 'observations') {
       editorBridge = null
       editorBridgeOwner = null
       weeklyListBusy.value = false
       clearWeeklyState()
+      clearListeningState()
       view.value = { name: 'observations' }
     } else if (kind === 'settings') {
       weeklyListBusy.value = false
       clearWeeklyState()
+      clearListeningState()
       view.value = { name: 'settings' }
     }
     const result = await run()
     return result ?? 'left'
   }
-  return requestLeave({ kind }, execute)
+  const result = await requestLeave({ kind }, execute)
+  if (result === 'left') {
+    blockedDraftNotice.value = null
+    settingsDraftTargets.value = []
+  }
+  return result
 }
 
 async function waitForExportIdle(timeoutMs = 120000): Promise<boolean> {
@@ -843,18 +1672,23 @@ async function finishClose(closeRequestId: string): Promise<'left' | 'stayed'> {
   // draft (or an open preview) created during the wait keeps the page — the
   // close never applies, posts or discards it (spec §11.3 / D2 §5.4).
   if (
+    workbenchBusy.value ||
     observationsBusy.value ||
     editorBusy.value ||
     weeklyListBusy.value ||
-    weeklyEditorBusy.value
+    weeklyEditorBusy.value ||
+    curriculumEditorBusy.value
   ) {
     ElMessage.warning(
-      '页面写操作仍在提交：已取消本次关闭并保留现场，请等待结果后重试',
+      workbenchBusy.value
+        ? '个人待办写入或未决结果尚未核对：已取消本次关闭，请回到工作台个人待办查询或重试'
+        : '页面写操作仍在提交：已取消本次关闭并保留现场，请等待结果后重试',
     )
     return 'stayed'
   }
   const draft = currentBlockingDraft()
   if (draft) {
+    notifyBlockedDraft(draft)
     ElMessage.warning(
       draft.kind === 'settings'
         ? '设置修改尚未确认：已取消本次关闭并保留设置输入，请先完成预览确认或取消编辑'
@@ -1193,14 +2027,48 @@ function clearUpdatePoll(): void {
   }
 }
 
+function preserveInstallFailure(
+  next: UpdateStatus,
+  previous: UpdateStatus | null,
+): UpdateStatus {
+  if (
+    !Object.prototype.hasOwnProperty.call(next, 'last_install_failure')
+    && previous?.last_install_failure
+  ) {
+    return {
+      ...next,
+      last_install_failure: previous.last_install_failure,
+    }
+  }
+  return next
+}
+
+function maybePromptInstallFailure(status: UpdateStatus | null): void {
+  const failure = effectiveInstallFailure(status)
+  if (!failure) return
+  if (promptedInstallFailurePlans.has(failure.plan_id)) return
+  promptedInstallFailurePlans.add(failure.plan_id)
+  // Reuse the existing panel; opening it never starts a download, retry,
+  // close or install by itself.
+  updateOpen.value = true
+}
+
 function applyUpdateStatus(next: unknown, seq: number): void {
   if (seq !== updateSeq) return
   if (!next || typeof next !== 'object') return
-  updateStatus.value = next as UpdateStatus
+  const merged = preserveInstallFailure(
+    next as UpdateStatus,
+    updateStatus.value,
+  )
+  updateStatus.value = merged
+  maybePromptInstallFailure(merged)
 }
 
 function scheduleUpdatePoll(): void {
   clearUpdatePoll()
+  // While a channel switch is being committed, this window must not start a
+  // poll that could race the host's authoritative switch snapshot.
+  if (updateSwitching.value) return
   // Poll while a host operation is in flight even if the panel was closed:
   // a startup check must still be able to prompt when it finishes.
   if (!isUpdateBusy(updateStatus.value)) return
@@ -1210,7 +2078,8 @@ function scheduleUpdatePoll(): void {
   }, 400)
 }
 
-async function refreshUpdateStatus(): Promise<void> {
+async function refreshUpdateStatus(): Promise<number | null> {
+  if (updateSwitching.value) return null
   const seq = ++updateSeq
   try {
     const next = await hostGlobal()?.api?.get_update_state?.()
@@ -1224,12 +2093,14 @@ async function refreshUpdateStatus(): Promise<void> {
     // state and let the next poll/manual check retry.
   }
   if (seq === updateSeq) scheduleUpdatePoll()
+  return seq === updateSeq ? seq : null
 }
 
 async function checkForUpdate(manual: boolean): Promise<void> {
   if (manual) updateOpen.value = true
-  if (isUpdateBusy(updateStatus.value)) return
+  if (updateOperationBusy.value || isUpdateBusy(updateStatus.value)) return
   if (!manual) updateStartupPending = true
+  updateChecking.value = true
   const seq = ++updateSeq
   try {
     const next = await hostGlobal()?.api?.check_for_update?.()
@@ -1244,21 +2115,40 @@ async function checkForUpdate(manual: boolean): Promise<void> {
   } catch {
     if (seq !== updateSeq) return
     updateStartupPending = false
+    // A network/check failure must not hide a local failed-install digest.
+    // Read the host's local snapshot once; if that also fails, keep the last
+    // bounded status rather than inventing a fresh one.
+    let local: UpdateStatus | null = null
+    try {
+      const raw = await hostGlobal()?.api?.get_update_state?.()
+      if (raw && typeof raw === 'object') local = raw as UpdateStatus
+    } catch {
+      local = null
+    }
+    if (seq !== updateSeq) return
+    const base = preserveInstallFailure(
+      local ?? updateStatus.value ?? ({} as UpdateStatus),
+      updateStatus.value,
+    )
     updateStatus.value = {
-      ...(updateStatus.value ?? {}),
+      ...base,
       state: 'failed',
       reason: 'UPDATE_CHECK_FAILED',
       error_code: 'UPDATE_CHECK_FAILED',
       error_message: '检查更新失败',
       install_available: false,
     } as UpdateStatus
+    maybePromptInstallFailure(updateStatus.value)
     updateOpen.value = true
+  } finally {
+    updateChecking.value = false
   }
   if (seq === updateSeq) scheduleUpdatePoll()
 }
 
 function openUpdateManual(): void {
   updateOpen.value = true
+  maybePromptInstallFailure(updateStatus.value)
   if (updateStatus.value?.state === 'idle' || updateStatus.value === null) {
     void checkForUpdate(true)
   } else {
@@ -1266,7 +2156,27 @@ function openUpdateManual(): void {
   }
 }
 
+/**
+ * Read the authoritative local status before starting network discovery. The
+ * local failed-install digest must become visible even when discovery later
+ * returns an ordinary failed object (without a digest) or never completes.
+ */
+async function startupUpdateRecovery(): Promise<void> {
+  let localSeq: number | null = null
+  try {
+    localSeq = await refreshUpdateStatus()
+  } catch {
+    localSeq = null
+  }
+  // Do not start a stale startup discovery after unmount or after a newer
+  // manual/channel operation has superseded the local read.
+  if (!pageBusyAlive) return
+  if (localSeq === null || updateSeq !== localSeq) return
+  void checkForUpdate(false)
+}
+
 async function downloadUpdate(): Promise<void> {
+  if (updateOperationBusy.value) return
   const seq = ++updateSeq
   try {
     const next = await hostGlobal()?.api?.start_update_download?.()
@@ -1283,6 +2193,7 @@ async function downloadUpdate(): Promise<void> {
       error_message: '下载更新失败',
       install_available: false,
     } as UpdateStatus
+    maybePromptInstallFailure(updateStatus.value)
   }
   if (seq === updateSeq) scheduleUpdatePoll()
 }
@@ -1302,8 +2213,82 @@ function retryUpdate(): void {
   void checkForUpdate(true)
 }
 
+async function switchUpdateChannel(channel: UpdateChannel): Promise<void> {
+  if (updateOperationBusy.value || isUpdateBusy(updateStatus.value)) return
+  // This is set synchronously before the first await: every check, download,
+  // install and second switch entry observes the commit in progress even if
+  // the synthetic host resolves replies out of order.
+  updateSwitching.value = true
+  const seq = ++updateSeq
+  try {
+    const next = await hostGlobal()?.api?.set_update_channel?.(channel)
+    if (seq !== updateSeq) return
+    applyUpdateStatus(next, seq)
+    updateStartupPending = false
+  } catch {
+    if (seq !== updateSeq) return
+    // The host may already have committed the switch even though the bridge
+    // reply was lost. Re-read its authoritative snapshot before showing the
+    // old channel as current.
+    let actual: unknown = null
+    try {
+      actual = await hostGlobal()?.api?.get_update_state?.()
+    } catch {
+      actual = null
+    }
+    if (seq !== updateSeq) return
+    updateStartupPending = false
+    const actualStatus = (
+      actual
+      && typeof actual === 'object'
+      && typeof (actual as { state?: unknown }).state === 'string'
+    )
+      ? (actual as UpdateStatus)
+      : null
+    if (actualStatus) {
+      // The host supplied its authoritative state. If it confirms the new
+      // channel, show it without a stale "switch failed" notice. If it is the
+      // exact old state (or an explicit failure), show the real state and let
+      // normal actions resume.
+      updateStatus.value = (
+        actualStatus.check_channel === channel
+        || actualStatus.state === 'failed'
+      )
+        ? actualStatus
+        : ({
+            ...actualStatus,
+            channel_switch_error: 'UPDATE_CHANNEL_SWITCH_FAILED',
+          } as UpdateStatus)
+    } else {
+      // Both the commit reply and the follow-up read were lost. Do not keep
+      // showing the pre-switch target or allow download/install/switch on an
+      // unknown host channel. The panel offers read-only refresh/recheck.
+      const previous = updateStatus.value
+      updateStatus.value = {
+        ...(previous ?? ({} as UpdateStatus)),
+        state: 'switch_unknown',
+        reason: 'UPDATE_CHANNEL_SWITCH_UNKNOWN',
+        target: null,
+        progress: { downloaded: 0, total: 0, percent: 0 },
+        release_notes: '',
+        error_code: 'UPDATE_CHANNEL_SWITCH_UNKNOWN',
+        error_message: null,
+        install_available: false,
+        download_available: false,
+        download_id: null,
+        channel_switch_available: false,
+        channel_switch_error: 'UPDATE_CHANNEL_SWITCH_UNKNOWN',
+      } as UpdateStatus
+    }
+  } finally {
+    updateSwitching.value = false
+  }
+  maybePromptInstallFailure(updateStatus.value)
+  if (seq === updateSeq) scheduleUpdatePoll()
+}
+
 async function installUpdate(): Promise<void> {
-  if (installRequested.value) return
+  if (updateOperationBusy.value || installRequested.value) return
   installError.value = ''
   installRequested.value = true
   try {
@@ -1354,6 +2339,7 @@ async function bootstrap(): Promise<void> {
     if (bootstrapInfo.launch_token) {
       setSessionToken(bootstrapInfo.launch_token)
     }
+    applyAllowedModules(bootstrapInfo.allowed_modules)
     pageTicket =
       typeof bootstrapInfo.page_ticket === 'string'
         ? bootstrapInfo.page_ticket
@@ -1396,9 +2382,11 @@ async function bootstrap(): Promise<void> {
         page_ticket: pageTicket || undefined,
       })
       ?.catch(() => undefined)
-    // Startup check is non-blocking; a missing/unconfigured channel or a
-    // network failure never prevents opening the workbench.
-    void checkForUpdate(false)
+    // Read the local authoritative status (including any failed-install
+    // digest) first, then start non-blocking network discovery. Neither a
+    // normal failed check object nor a delayed/failed discovery may hide the
+    // local digest or prevent the workbench from opening.
+    void startupUpdateRecovery()
   } catch (err) {
     bootState.value = 'error'
     if (err instanceof ApiError) {
@@ -1410,6 +2398,13 @@ async function bootstrap(): Promise<void> {
 }
 
 onBeforeUnmount(() => {
+  if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+    window.removeEventListener('keydown', onShortcutKeydown, true)
+  }
+  autoSaveRunner?.stop()
+  autoSaveRunner = null
+  todoSyncRunner?.stop()
+  todoSyncRunner = null
   updateSeq += 1
   clearUpdatePoll()
   pageBusyAlive = false
@@ -1429,6 +2424,34 @@ onBeforeUnmount(() => {
 })
 
 onMounted(() => {
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('keydown', onShortcutKeydown, true)
+  }
+  // The real WebView has a document/body; Node component harnesses may not.
+  // Do not keep test processes alive with background timers in that case.
+  if (typeof document !== 'undefined' && document.body) {
+    autoSaveRunner = createEditorAutoSave({
+      bridge: () => editorBridge,
+      intervalMinutes: () => desktopPreferences.state.autoSaveMinutes,
+      blocked: () =>
+        closeLocked.value
+        || pageBusy.value
+        || maintenanceLocked.value
+        || currentBlockingDraft() !== null,
+    })
+    autoSaveRunner.start()
+    todoSyncRunner = createTodoSyncRunner({
+      store: todoSyncRunnerStore,
+      intervalMinutes: () => desktopPreferences.state.todoSyncMinutes,
+      onSynced: async () => {
+        if (todoSyncRunnerStore.state.status) {
+          rememberWorkbenchSyncStatus(todoSyncRunnerStore.state.status)
+        }
+        if (context.value?.profile?.id) await todoStore.load(context.value.profile.id)
+      },
+    })
+    todoSyncRunner.start()
+  }
   // Verification hooks for the packaged selftest driver: state and view
   // introspection only (no bypass of any validation or save path).
   ;(window as unknown as { __d1App?: object }).__d1App = {
@@ -1454,6 +2477,7 @@ onMounted(() => {
     }),
     updateState: () => updateStatus.value,
     updateOpen: () => updateOpen.value,
+    updatePollActive: () => updatePollTimer !== null,
     closeUpdate: () => {
       updateOpen.value = false
     },
@@ -1463,6 +2487,8 @@ onMounted(() => {
     downloadUpdate: () => downloadUpdate(),
     cancelUpdate: () => cancelUpdate(),
     installUpdate: () => installUpdate(),
+    switchUpdateChannel: (channel: UpdateChannel) => switchUpdateChannel(channel),
+    updateSwitching: () => updateSwitching.value,
     installRequested: () => installRequested.value,
     installError: () => installError.value,
   }
@@ -1523,15 +2549,173 @@ onMounted(() => {
       @open-maintenance="openMaintenance"
     />
     <template v-else>
+      <div class="d1-shell">
+        <aside class="d1-left-rail" data-d1="left-rail" aria-label="左侧导航">
+          <el-button
+            v-if="railBackVisible"
+            class="d1-rail-back"
+            data-d1="rail-back-workbench"
+            :disabled="closeLocked"
+            @click="goModule('workbench')"
+          >
+            返回工作台
+          </el-button>
+          <div class="d1-rail-group">
+            <div class="d1-rail-heading d1-rail-heading-row">
+              <span>模块</span>
+              <el-button
+                link
+                size="small"
+                data-d1="module-nav-toggle"
+                :disabled="closeLocked"
+                @click="moduleNavExpanded = !moduleNavExpanded"
+              >
+                {{ moduleNavExpanded ? '收起' : '展开' }}
+              </el-button>
+            </div>
+            <nav
+              v-if="bootState === 'ready' && moduleNavExpanded"
+              class="kgm-module-nav"
+              data-d1="module-nav"
+              aria-label="应用模块"
+            >
+        <el-button
+          size="small"
+          data-d1="module-nav-workbench"
+          :type="activeModule === 'workbench' ? 'primary' : ''"
+          :class="{ 'kgm-module-nav-active': activeModule === 'workbench' }"
+          :aria-current="activeModule === 'workbench' ? 'page' : undefined"
+          :disabled="closeLocked"
+          @click="goModule('workbench')"
+        >
+          工作台
+        </el-button>
+        <el-button
+          size="small"
+          data-d1="module-nav-todos"
+          :type="activeModule === 'todos' ? 'primary' : ''"
+          :class="{ 'kgm-module-nav-active': activeModule === 'todos' }"
+          :aria-current="activeModule === 'todos' ? 'page' : undefined"
+          :disabled="closeLocked"
+          @click="goModule('todos')"
+        >
+          个人待办
+        </el-button>
+        <el-button
+          size="small"
+          data-d1="module-nav-daily"
+          :type="activeModule === 'daily' ? 'primary' : ''"
+          :class="{ 'kgm-module-nav-active': activeModule === 'daily' }"
+          :aria-current="activeModule === 'daily' ? 'page' : undefined"
+          :disabled="closeLocked"
+          @click="goModule('daily')"
+        >
+          日计划
+        </el-button>
+        <el-button
+          size="small"
+          data-d1="module-nav-weekly"
+          :type="activeModule === 'weekly' ? 'primary' : ''"
+          :class="{ 'kgm-module-nav-active': activeModule === 'weekly' }"
+          :aria-current="activeModule === 'weekly' ? 'page' : undefined"
+          :disabled="closeLocked"
+          @click="goModule('weekly')"
+        >
+          周计划
+        </el-button>
+        <el-button
+          v-if="moduleEnabled('observations')"
+          size="small"
+          data-d1="module-nav-observations"
+          :type="activeModule === 'observations' ? 'primary' : ''"
+          :class="{ 'kgm-module-nav-active': activeModule === 'observations' }"
+          :aria-current="activeModule === 'observations' ? 'page' : undefined"
+          :disabled="closeLocked"
+          @click="goModule('observations')"
+        >
+          游戏观察
+        </el-button>
+        <el-button
+          v-if="moduleEnabled('listening')"
+          size="small"
+          data-d1="module-nav-listening"
+          :type="activeModule === 'listening' ? 'primary' : ''"
+          :class="{ 'kgm-module-nav-active': activeModule === 'listening' }"
+          :aria-current="activeModule === 'listening' ? 'page' : undefined"
+          :disabled="closeLocked"
+          @click="goModule('listening')"
+        >
+          一对一倾听
+        </el-button>
+        <el-button
+          v-if="moduleEnabled('curriculum')"
+          size="small"
+          data-d1="module-nav-curriculum"
+          :type="activeModule === 'curriculum' ? 'primary' : ''"
+          :class="{ 'kgm-module-nav-active': activeModule === 'curriculum' }"
+          :aria-current="activeModule === 'curriculum' ? 'page' : undefined"
+          :disabled="closeLocked"
+          @click="goModule('curriculum')"
+        >
+          课程审议
+        </el-button>
+        <el-button
+          size="small"
+          data-d1="module-nav-collaboration"
+          :type="activeModule === 'collaboration' ? 'primary' : ''"
+          :class="{ 'kgm-module-nav-active': activeModule === 'collaboration' }"
+          :aria-current="activeModule === 'collaboration' ? 'page' : undefined"
+          :disabled="closeLocked"
+          @click="goModule('collaboration')"
+        >
+          在线协作
+        </el-button>
+        <el-button
+          size="small"
+          data-d1="module-nav-settings"
+          :type="activeModule === 'settings' ? 'primary' : ''"
+          :class="{ 'kgm-module-nav-active': activeModule === 'settings' }"
+          :aria-current="activeModule === 'settings' ? 'page' : undefined"
+          :disabled="closeLocked"
+          @click="goModule('settings')"
+        >
+          设置
+        </el-button>
+            </nav>
+            <div
+              v-if="bootState === 'ready' && !moduleNavExpanded"
+              class="d1-rail-current"
+              data-d1="module-nav-collapsed"
+            >
+              <div class="d1-rail-current-label">当前：{{ activeModuleLabel }}</div>
+            </div>
+          </div>
+          <div class="d1-rail-group">
+            <div class="d1-rail-heading">当前页面</div>
+            <div
+              id="d1-page-navigation"
+              class="d1-page-navigation"
+              data-d1="page-navigation"
+            ></div>
+          </div>
+        </aside>
+        <main class="d1-content">
       <WorkbenchView
         v-if="view.name === 'workbench'"
+        ref="workbenchRef"
         :context="context!"
+        :panel="view.panel ?? 'home'"
         :frozen="closeLocked"
+        :todo-store="todoStore"
+        @open-todos="() => void openTodosFromWorkbench()"
         @open-editor="openEditorFromWorkbench"
         @open-weekly-plans="() => void openWeeklyPlansFromWorkbench()"
         @open-observations="openObservationsFromWorkbench"
-        @open-settings="() => void leaveForAction('settings', goSettings)"
+        @open-listening="(termId) => void openListeningFromWorkbench(termId)"
+        @open-curriculum="openCurriculumFromWorkbench"
+        @open-settings="openSettingsView"
         @check-update="openUpdateManual"
+        @open-feedback="openFeedback"
         @reload-context="reloadContext"
       />
       <ObservationsView
@@ -1540,7 +2724,7 @@ onMounted(() => {
         :frozen="closeLocked"
         :preselect="observationsPreselect"
         @open-observation="openObservationFromList"
-        @back="() => (view = { name: 'workbench' })"
+        @back="() => (view = { name: 'workbench', panel: 'home' })"
         @busy="(value) => (observationsBusy = value)"
         @preselect-consumed="observationsPreselect = null"
       />
@@ -1550,14 +2734,69 @@ onMounted(() => {
         :context="context!"
         :observation-id="view.observationId"
         :frozen="closeLocked"
+        :navigation-target="PAGE_NAVIGATION_TARGET"
         @register-editor="registerEditor"
         @request-export="requestObservationExport"
         @leave="(kind, run) => void leaveForAction(kind, run)"
         @refresh-context="reloadContext"
         @busy="setEditorBusy"
       />
+      <ListeningRecordsView
+        v-else-if="view.name === 'listening-records'"
+        ref="listeningListRef"
+        :context="context!"
+        :initial-term-id="view.termId ?? listeningTermId"
+        :frozen="closeLocked"
+        :disabled="closeLocked || maintenanceLocked"
+        :profile-epoch="profileEpoch"
+        @open-record="(recordId) => void openListeningRecordFromList(recordId)"
+        @back="() => void backFromListeningList()"
+        @busy="onListeningListBusy"
+        @term-change="(termId) => (listeningTermId = termId)"
+        @register-editor="registerListeningList"
+      />
+      <ListeningEditorView
+        v-else-if="view.name === 'listening-editor'"
+        ref="listeningEditorRef"
+        :key="view.recordId"
+        :context="context!"
+        :record-id="view.recordId"
+        :frozen="closeLocked"
+        :disabled="closeLocked || maintenanceLocked"
+        :profile-epoch="profileEpoch"
+        :navigation-target="PAGE_NAVIGATION_TARGET"
+        @register-editor="registerListeningEditor"
+        @busy="onListeningEditorBusy"
+        @back="() => void backFromListeningEditor()"
+        @open-settings="() => void openSettingsFromListening()"
+      />
+      <CurriculumPlansView
+        v-else-if="view.name === 'curriculum-plans'"
+        :frozen="closeLocked"
+        :disabled="closeLocked || maintenanceLocked"
+        :profile-epoch="profileEpoch"
+        @back="() => void backFromCurriculumList()"
+        @open-record="openCurriculumRecord"
+      />
+      <CurriculumEditorView
+        v-else-if="view.name === 'curriculum-editor'"
+        ref="curriculumEditorRef"
+        :key="view.recordId"
+        :record-id="view.recordId"
+        :is-new="view.isNew"
+        :initial-defaults="view.defaults ?? null"
+        :frozen="closeLocked"
+        :disabled="closeLocked || maintenanceLocked"
+        :profile-epoch="profileEpoch"
+        :default-age-group="context?.class?.grade ?? ''"
+        :navigation-target="PAGE_NAVIGATION_TARGET"
+        @register-editor="registerCurriculumEditor"
+        @busy="onCurriculumEditorBusy"
+        @back="() => void backFromCurriculumEditor()"
+      />
       <div v-else-if="view.name === 'weekly-plans'" class="weekly-plans-page">
         <el-button
+          class="d1-page-back"
           data-d1="weekly-back"
           :disabled="closeLocked || maintenanceLocked"
           @click="() => void leaveForAction('calendar', goWorkbench)"
@@ -1578,6 +2817,7 @@ onMounted(() => {
         :disabled="closeLocked || maintenanceLocked"
         :profile-epoch="profileEpoch"
         :host="pageHost"
+        :navigation-target="PAGE_NAVIGATION_TARGET"
         @register-editor="registerWeeklyEditor"
         @busy="onWeeklyEditorBusy"
         @back="() => void backFromWeeklyEditor()"
@@ -1590,25 +2830,76 @@ onMounted(() => {
         :initial-mode="view.mode"
         :plan-id="view.planId"
         :frozen="closeLocked"
+        :navigation-target="PAGE_NAVIGATION_TARGET"
         @register-editor="registerEditor"
         @leave="(kind, run) => void leaveForAction(kind, run)"
+        @open-settings="onEditorOpenSettings"
         @open-editor="(date, mode, planId) => view = { name: 'editor', planDate: date, mode, planId }"
         @refresh-context="reloadContext"
         @export-busy="(value) => exportBusy = value"
       />
       <SettingsView
         v-else-if="view.name === 'settings'"
+        ref="settingsViewRef"
         :context="context!"
         :frozen="closeLocked"
-        @reload-context="reloadContext"
+        :section="view.section ?? null"
+        :focus-prompt="view.focusPrompt ?? ''"
+        :reload-context="reloadContext"
+        :update-status="updateStatus"
+        :navigation-target="PAGE_NAVIGATION_TARGET"
         @draft-active="(active) => settingsDraftActive = active"
+        @draft-targets="(targets) => settingsDraftTargets = targets"
+        @section="onSettingsSection"
         @leave="onSettingsLeave"
-        @open-maintenance="openMaintenance"
-      />
+        @replay-setup="setupReplayOpen = true"
+        @check-update="openUpdateManual"
+        @open-feedback="openFeedback"
+      >
+        <template #backup-panel>
+          <BackupRestorePanel
+            embedded
+            :open="true"
+            :mode="maintenanceMode"
+            :host="maintenanceHost"
+            :frozen="closeLocked"
+            @update:open="maintenanceOpen = $event"
+            @busy="maintenanceBusy = $event"
+            @blocking="maintenanceBlocking = $event"
+            @recovered="onMaintenanceRecovered"
+            @completed="onMaintenanceCompleted"
+          />
+        </template>
+      </SettingsView>
+        </main>
+      </div>
     </template>
 
+    <el-dialog
+      v-model="setupReplayOpen"
+      title="重新检查 AI 与 WebDAV 设置"
+      width="min(720px, 94vw)"
+      :close-on-click-modal="false"
+      :before-close="onSetupReplayBeforeClose"
+      destroy-on-close
+      data-d1="setup-replay-dialog"
+      @closed="setupReplayBusy = false"
+    >
+      <SetupServicesStep
+        mode="replay"
+        :frozen="closeLocked"
+        @busy="setupReplayBusy = $event"
+        @finished="
+          setupReplayOpen = false;
+          ElMessage.success('AI 与 WebDAV 设置已检查；未填写的凭据保持不变')
+        "
+      />
+    </el-dialog>
+
+    <!-- Standalone (setup/recovery) keeps the dialog path; normal Settings
+         embeds the same controller through the slot above. -->
     <BackupRestorePanel
-      v-if="maintenanceOpen && (bootState === 'uninitialized' || view.name === 'settings')"
+      v-if="maintenanceOpen && bootState === 'uninitialized'"
       :open="maintenanceOpen"
       :mode="maintenanceMode"
       :host="maintenanceHost"
@@ -1619,6 +2910,30 @@ onMounted(() => {
       @recovered="onMaintenanceRecovered"
       @completed="onMaintenanceCompleted"
     />
+
+    <GuidanceOverlay :view="guidanceView" :subview="guidanceSubview" />
+
+    <el-card
+      v-if="blockedDraftNotice"
+      class="section blocked-draft-notice"
+      shadow="never"
+      data-d1="blocked-draft-notice"
+    >
+      <template #header>当前有未完成的设置</template>
+      <p>{{ blockedDraftNotice.message }}</p>
+      <div class="blocked-targets">
+        <el-button
+          v-for="target in blockedDraftNotice.targets ?? []"
+          :key="blockedTargetKey(target)"
+          size="small"
+          :data-d1="`blocked-target-${blockedTargetKey(target)}`"
+          @click="goToBlockedTarget(target)"
+        >
+          前往处理：{{ blockedTargetLabel(target) }}
+        </el-button>
+      </div>
+      <el-button size="small" text @click="dismissBlockedDraft">稍后处理</el-button>
+    </el-card>
 
     <el-dialog
       :model-value="closeChoiceVisible"
@@ -1651,12 +2966,26 @@ onMounted(() => {
       v-model:open="updateOpen"
       :status="updateStatus"
       :frozen="closeLocked"
+      :operation-busy="updateOperationBusy"
+      :switching="updateSwitching"
       @check="() => void checkForUpdate(true)"
       @download="() => void downloadUpdate()"
       @cancel="() => void cancelUpdate()"
       @retry="retryUpdate"
       @install="() => void installUpdate()"
+      @switch-channel="(channel) => void switchUpdateChannel(channel)"
+      @refresh="() => void refreshUpdateStatus()"
     />
+
+    <el-dialog
+      v-model="feedbackOpen"
+      title="问题反馈"
+      width="640px"
+      :close-on-click-modal="false"
+      data-d1="feedback-dialog"
+    >
+      <FeedbackPanel :frozen="closeLocked" :open="feedbackOpen" />
+    </el-dialog>
   </div>
 </template>
 
@@ -1668,9 +2997,60 @@ body {
   font-family: 'Segoe UI', 'Microsoft YaHei', sans-serif;
 }
 .d1-page {
-  max-width: 1080px;
+  max-width: 2200px;
   margin: 0 auto;
-  padding: 20px 16px 64px;
+  padding: 20px clamp(16px, 1.5vw, 32px) 64px;
+}
+.d1-shell {
+  display: grid;
+  grid-template-columns: 240px minmax(0, 1fr);
+  gap: 20px;
+  align-items: start;
+  margin-top: 8px;
+  min-width: 0;
+}
+.d1-left-rail {
+  position: sticky;
+  top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+  max-height: calc(100vh - 24px);
+  padding-right: 2px;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+.d1-rail-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.d1-rail-heading {
+  padding: 0 4px;
+  color: var(--kgm-muted);
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+.d1-content {
+  min-width: 0;
+}
+@media (max-width: 900px) {
+  .d1-shell {
+    grid-template-columns: 200px minmax(0, 1fr);
+    gap: 14px;
+  }
+}
+@media (max-width: 640px) {
+  .d1-page {
+    padding: 12px 10px 48px;
+  }
+  .d1-shell {
+    grid-template-columns: 168px minmax(0, 1fr);
+    gap: 10px;
+  }
 }
 .d1-theme-bar {
   display: flex;
@@ -1691,5 +3071,30 @@ body {
 .maintenance-notice {
   margin-bottom: 12px;
   user-select: text;
+}
+.d1-rail-heading-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.d1-rail-current {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 6px 4px 10px;
+  border-bottom: 1px solid var(--kgm-line);
+}
+.d1-rail-current-label {
+  color: var(--kgm-muted);
+  font-size: 0.8rem;
+}
+.d1-rail-back {
+  width: 100%;
+  min-height: 42px;
+  margin-left: 0;
+  font-size: 0.95rem;
+  font-weight: 600;
 }
 </style>

@@ -9,10 +9,12 @@ from fastapi import APIRouter, Depends, Query, Request, Response, status
 from sqlalchemy.orm import Session
 
 from app.local import weekly_plan_service
-from app.local.api import _launch_id, _session_scope, get_session
+from app.local.api import _launch_id, _require_executor, _session_scope, get_session
+from app.local.diagnostics import records_save_event
 from app.local.errors import LocalValidationError
 from app.local.observation_api import _profile_id
 from app.local.schemas import (
+    WeeklyActivityDomainIn,
     WeeklyConfirmIn,
     WeeklyConfirmPreviewIn,
     WeeklyCreateIn,
@@ -92,6 +94,7 @@ def _query_date(value: str | None, label: str) -> date | None:
 @weekly_plans_router.get("", response_model=dict[str, Any])
 def weekly_list(
     term_id: str | None = None,
+    week_number: int | None = Query(default=None, ge=1),
     from_date: str | None = Query(default=None, alias="from"),
     to_date: str | None = Query(default=None, alias="to"),
     cursor: str | None = None,
@@ -103,6 +106,7 @@ def weekly_list(
             session,
             profile_id=_profile_id(session),
             term_id=term_id,
+            week_number=week_number,
             from_date=_query_date(from_date, "from"),
             to_date=_query_date(to_date, "to"),
             cursor=cursor,
@@ -137,7 +141,33 @@ def weekly_detail(
         )
 
 
+@weekly_plans_router.post(
+    "/{plan_id}/activity-domain", response_model=dict[str, Any]
+)
+def weekly_activity_domain(
+    plan_id: str,
+    data: WeeklyActivityDomainIn,
+    request: Request,
+    session: Session = Depends(get_session),
+):
+    """Judge an unlabelled collective-activity title for one teaching day."""
+    executor = _require_executor(request)
+    with storage_errors():
+        result = weekly_plan_service.resolve_activity_domain(
+            session,
+            runtime=request.app.state.runtime,
+            profile_id=_profile_id(session),
+            plan_id=plan_id,
+            date_text=data.date,
+            request_id=data.request_id,
+        )
+    if result.get("status") == "created":
+        executor.notify()
+    return result
+
+
 @weekly_plans_router.patch("/{plan_id}", response_model=dict[str, Any])
+@records_save_event("save_weekly_plan")
 def weekly_save(
     plan_id: str,
     data: WeeklySaveIn,
@@ -216,6 +246,7 @@ def weekly_confirmation_preview(
             session_scope_hash=_session_scope_hash(request),
             plan_id=plan_id,
             expected_draft_version=data.expected_draft_version,
+            source_confirmation_id=data.source_confirmation_id,
         )
 
 
@@ -242,6 +273,7 @@ def weekly_confirm(
             ack_missing=data.ack_missing,
             ack_stale=data.ack_stale,
             note=data.note,
+            source_confirmation_id=data.source_confirmation_id,
         )
 
 

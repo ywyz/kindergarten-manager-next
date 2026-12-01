@@ -35,11 +35,13 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from datetime import date, timedelta
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from sqlalchemy.orm import Session
 
+from app.daily_process_contract import normalize_daily_candidate
 from app.local.ai_provenance import resolve_baseline
 from app.local.errors import (
     LocalAiInputEmpty,
@@ -56,6 +58,7 @@ from app.local.models import (
     LocalDailyPlanContent,
     LocalTerm,
 )
+from app.local import config_ai_contracts
 from app.local.prompt_bundles import (
     TASK_TYPES,
     CandidateInvalid,
@@ -82,6 +85,28 @@ _OTHER_BOARDS = (
     "morning_talk",
     "post_group_games",
     "afternoon_outdoor",
+)
+
+_OTHER_SECTION_LABELS = {
+    "morning_games": "晨间活动",
+    "morning_talk": "晨间谈话",
+    "post_group_games": "活动后游戏",
+    "afternoon_outdoor": "下午户外",
+}
+
+
+def _require_other_section(value: object) -> str:
+    if value not in _OTHER_BOARDS:
+        raise LocalValidationError("target_section 不是可生成的日计划栏目")
+    return str(value)
+
+_REFLECTION_FIELDS = (
+    "theme",
+    "objectives",
+    "preparation",
+    "key_points",
+    "difficult_points",
+    "process",
 )
 
 HolidayProvider = Callable[[date], "tuple[bool, str | None]"]
@@ -313,11 +338,28 @@ def project_input(
     task_type: str,
     target_grade: object,
     holiday_provider: HolidayProvider | None = None,
+    base_candidate_id: str | None = None,
+    revision_instruction: str | None = None,
+    implementation_materials: str | None = None,
+    target_section: str | None = None,
+    source_candidate_id: str | None = None,
 ) -> ProjectedInput:
     """Build the immutable input projection for one task submission."""
     if task_type not in TASK_TYPES:
         raise LocalValidationError("不支持的日任务类型")
     grade = _require_grade(target_grade)
+    target_section_value = (
+        _require_other_section(target_section)
+        if target_section is not None
+        else None
+    )
+    effective_revision_instruction = revision_instruction
+    if target_section_value is not None and task_type != "daily_other_activities":
+        raise LocalValidationError("target_section 只适用于其他活动生成")
+    if source_candidate_id is not None and task_type != "daily_process_adapt":
+        raise LocalValidationError("source_candidate_id 只适用于过程适龄调整")
+    if source_candidate_id is not None and base_candidate_id is not None:
+        raise LocalValidationError("不能同时引用拆分来源和适龄原候选")
 
     if task_type == "daily_lesson_split":
         raw = _require_non_empty(content.raw_lesson_plan, "原始教案")
@@ -330,26 +372,138 @@ def project_input(
         target_hashes = {"group_activity": _digest(group_activity)}
         excerpt = {"raw_lesson_plan": raw}
     elif task_type == "daily_process_adapt":
-        dumped = parse_adopted_content(content.adopted_content).model_dump(
-            exclude_none=True
-        )
-        process = (dumped.get("group_activity") or {}).get("process")
-        process = _require_non_empty(process, "活动过程")
-        baseline_candidate_id, baseline = _baseline_reference(session, plan, content)
-        payload = {"process_source": process, "grade": grade}
-        dependencies = {
-            "process_source": process,
-            "grade": grade,
-            "baseline_candidate_id": baseline_candidate_id,
-            "split_baseline": baseline,
-        }
-        target_hashes = {"process": _digest(process)}
-        excerpt = {
-            "process": process,
-            "baseline_candidate_id": baseline_candidate_id,
-            "split_baseline": baseline,
-        }
-    else:  # daily_other_activities
+        if source_candidate_id is not None:
+            from app.local.models import LocalAICandidate
+
+            source = session.get(LocalAICandidate, source_candidate_id)
+            if (
+                source is None
+                or source.daily_plan_id != plan.id
+                or source.source_kind != "daily_plan"
+                or source.task_type != "daily_lesson_split"
+            ):
+                raise LocalValidationError("拆分来源候选不属于当前计划或任务类型")
+            source_raw = dict(source.raw_candidate_json or {})
+            source_group = source_raw.get("group_activity")
+            source_process = (
+                source_group.get("process")
+                if isinstance(source_group, dict)
+                else None
+            )
+            source_process = _require_non_empty(
+                source_process, "拆分候选过程"
+            )
+            from app.local.models import LocalAIInput
+
+            source_input = session.get(LocalAIInput, source.input_id)
+            if (
+                source_input is None
+                or source_input.task_type != "daily_lesson_split"
+                or source_input.source_kind != "daily_plan"
+                or source_input.daily_plan_id != plan.id
+            ):
+                raise LocalValidationError("拆分来源候选输入不可用")
+            if source_input.target_grade != grade:
+                raise LocalValidationError("拆分来源候选的目标年级与本次适龄不一致")
+            if source_input.content_version != content.version:
+                raise LocalValidationError("拆分来源候选绑定的保存内容版本已变化")
+            source_projected = project_input(
+                session,
+                plan=plan,
+                content=content,
+                task_type="daily_lesson_split",
+                target_grade=source_input.target_grade,
+                holiday_provider=holiday_provider,
+            )
+            if source_projected.dependency_hash != source_input.dependency_hash:
+                raise LocalValidationError("拆分来源候选的真实来源已变化")
+            payload = {
+                "process_source": source_process,
+                "grade": grade,
+                "split_baseline_process": source_process,
+            }
+            dependencies = {
+                "process_source": source_process,
+                "grade": grade,
+                "source_split_candidate_id": source_candidate_id,
+                "source_split_candidate_process": source_process,
+                "source_split_content_version": source_input.content_version,
+                "source_split_dependency_hash": source_input.dependency_hash,
+                "source_split_target_grade": source_input.target_grade,
+                "split_baseline": {
+                    "group_activity_process": source_process,
+                },
+                "pre_adoption_split": True,
+            }
+            if revision_instruction is not None:
+                payload["revision_instruction"] = revision_instruction
+                dependencies["revision_instruction"] = revision_instruction
+            target_hashes = {"process": _digest(source_process)}
+            excerpt = {
+                "process": source_process,
+                "source_split_candidate_id": source_candidate_id,
+                "source_split_candidate_process": source_process,
+            }
+            if revision_instruction is not None:
+                excerpt["revision_instruction"] = revision_instruction
+        else:
+            dumped = parse_adopted_content(content.adopted_content).model_dump(
+                exclude_none=True
+            )
+            process = (dumped.get("group_activity") or {}).get("process")
+            process = _require_non_empty(process, "活动过程")
+            baseline_candidate_id, baseline = _baseline_reference(
+                session, plan, content
+            )
+            payload = {"process_source": process, "grade": grade}
+            baseline_process = (
+                baseline.get("group_activity_process")
+                if isinstance(baseline, dict)
+                else None
+            )
+            if isinstance(baseline_process, str) and baseline_process.strip():
+                payload["split_baseline_process"] = baseline_process
+            dependencies = {
+                "process_source": process,
+                "grade": grade,
+                "baseline_candidate_id": baseline_candidate_id,
+                "split_baseline": baseline,
+            }
+            if revision_instruction is not None:
+                payload["revision_instruction"] = revision_instruction
+                dependencies["revision_instruction"] = revision_instruction
+            base_process: str | None = None
+            if base_candidate_id is not None:
+                from app.local.models import LocalAICandidate
+
+                candidate = session.get(LocalAICandidate, base_candidate_id)
+                if (
+                    candidate is None
+                    or candidate.daily_plan_id != plan.id
+                    or candidate.source_kind != "daily_plan"
+                    or candidate.task_type != "daily_process_adapt"
+                ):
+                    raise LocalValidationError("原候选不属于当前计划或任务类型")
+                raw = dict(candidate.raw_candidate_json or {})
+                raw_process = raw.get("process")
+                if not isinstance(raw_process, str) or raw_process.strip() == "":
+                    raise LocalValidationError("原候选正文不可用")
+                base_process = raw_process
+                payload["base_candidate_process"] = base_process
+                dependencies["base_candidate_id"] = base_candidate_id
+                dependencies["base_candidate_process"] = base_process
+            target_hashes = {"process": _digest(process)}
+            excerpt = {
+                "process": process,
+                "baseline_candidate_id": baseline_candidate_id,
+                "split_baseline": baseline,
+            }
+            if revision_instruction is not None:
+                excerpt["revision_instruction"] = revision_instruction
+            if base_candidate_id is not None:
+                excerpt["base_candidate_id"] = base_candidate_id
+                excerpt["base_candidate_process"] = base_process
+    elif task_type == "daily_other_activities":
         context, calendar_diagnostic = _calendar_context(
             session, plan, provider=holiday_provider
         )
@@ -376,6 +530,13 @@ def project_input(
             "game_config": game_config,
             "daily_plan_snapshot": snapshot,
         }
+        if target_section_value is not None:
+            # A targeted section is independent: unrelated boards must not
+            # invalidate or dirty its source fingerprint.
+            dependencies["daily_plan_snapshot"] = {
+                "group_activity": snapshot.get("group_activity"),
+                target_section_value: snapshot.get(target_section_value),
+            }
         target_hashes = {
             board: _digest(boards.get(board)) for board in _OTHER_BOARDS
         }
@@ -384,6 +545,100 @@ def project_input(
             "game_revision_id": game_revision_id,
             "holiday_context": context["holiday_context"],
         }
+        if target_section_value is not None:
+            label = _OTHER_SECTION_LABELS[target_section_value]
+            prefix = (
+                f"本次只生成「{label}」栏目；只返回该栏目，"
+                "其他三个栏目不得生成或修改。"
+            )
+            if revision_instruction is not None:
+                effective_revision_instruction = (
+                    f"{prefix}\n教师定向要求：{revision_instruction}"
+                )
+            else:
+                effective_revision_instruction = prefix
+            dependencies["target_section"] = target_section_value
+            dependencies["teacher_revision_instruction"] = revision_instruction
+            target_hashes = {
+                target_section_value: _digest(
+                    boards.get(target_section_value)
+                )
+            }
+            excerpt["target_section"] = target_section_value
+    else:  # daily_reflection_generate
+        materials = _require_non_empty(implementation_materials, "活动实施材料")
+        if len(materials) > 5000:
+            raise LocalValidationError("活动实施材料超过长度上限")
+        snapshot, _boards = _snapshot(content)
+        group = snapshot.get("group_activity") or {}
+        plan_group = {
+            key: group.get(key) if isinstance(group.get(key), str) else ""
+            for key in _REFLECTION_FIELDS
+        }
+        dumped = parse_adopted_content(content.adopted_content).model_dump(
+            exclude_none=True
+        )
+        current_reflection = dumped.get("reflection") or ""
+        payload = {
+            "plan_date": plan.plan_date.isoformat(),
+            "week_number": plan.week_number,
+            "weekday": plan.weekday,
+            "target_grade": grade,
+            "plan_snapshot": {"group_activity": plan_group},
+            "implementation_materials": materials,
+        }
+        dependencies = {
+            "plan_date": plan.plan_date.isoformat(),
+            "week_number": plan.week_number,
+            "weekday": plan.weekday,
+            "target_grade": grade,
+            "plan_snapshot": payload["plan_snapshot"],
+            "implementation_materials": materials,
+        }
+        if revision_instruction is not None:
+            payload["revision_instruction"] = revision_instruction
+            payload["current_reflection"] = current_reflection
+            dependencies["revision_instruction"] = revision_instruction
+            dependencies["current_reflection"] = current_reflection
+        target_hashes = {"reflection": _digest(current_reflection)}
+        excerpt = {
+            "plan_date": plan.plan_date.isoformat(),
+            "week_number": plan.week_number,
+            "weekday": plan.weekday,
+            "target_grade": grade,
+            "plan_snapshot": payload["plan_snapshot"],
+            "implementation_materials": materials,
+        }
+        if revision_instruction is not None:
+            excerpt["revision_instruction"] = revision_instruction
+            excerpt["current_reflection"] = current_reflection
+    if task_type not in (
+        "daily_process_adapt",
+        "daily_reflection_generate",
+    ) and effective_revision_instruction is not None:
+        payload["revision_instruction"] = effective_revision_instruction
+        dependencies["revision_instruction"] = effective_revision_instruction
+        excerpt["revision_instruction"] = effective_revision_instruction
+    if task_type not in (
+        "daily_process_adapt",
+        "daily_reflection_generate",
+    ) and base_candidate_id is not None:
+        from app.local.models import LocalAICandidate
+
+        candidate = session.get(LocalAICandidate, base_candidate_id)
+        if (
+            candidate is None
+            or candidate.daily_plan_id != plan.id
+            or candidate.source_kind != "daily_plan"
+            or candidate.task_type != task_type
+        ):
+            raise LocalValidationError("原候选不属于当前计划或任务类型")
+        dependencies["base_candidate_id"] = base_candidate_id
+        excerpt["base_candidate_id"] = base_candidate_id
+        base_candidate = normalize_daily_candidate(
+            task_type, _strip_ids(dict(candidate.raw_candidate_json or {}))
+        )
+        payload["base_candidate"] = base_candidate
     clean = _validated(task_type, payload)
     business = business_dependency_view(dependencies)
     dependencies = dict(dependencies)
@@ -407,6 +662,36 @@ def business_dependency_view(dependencies: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in dependencies.items() if not key.startswith("_")}
 
 
+def project_config_input(
+    *,
+    source_text: str,
+    class_id: str,
+    config_version: int,
+) -> dict[str, Any]:
+    """Project the pasted class-game text for the formal AI task lifecycle.
+
+    The input is text-only; the current class/config version is bound so a
+    task cannot be claimed after an unrelated settings update silently moved
+    the target.  No daily-plan content or candidate is involved.
+    """
+    payload = config_ai_contracts.validate_input({"source_text": source_text})
+    dependencies = {
+        "class_id": class_id,
+        "config_version": config_version,
+        "source_text": source_text,
+    }
+    return {
+        "payload": payload,
+        "dependencies": dependencies,
+        "dependency_hash": _digest(business_dependency_view(dependencies)),
+        "target_hashes": {},
+        "source_excerpt": {
+            "class_id": class_id,
+            "config_version": config_version,
+        },
+    }
+
+
 def dependency_matches(
     session: Session,
     *,
@@ -424,6 +709,8 @@ def dependency_matches(
     game revision, boards) breaks it.
     """
     try:
+        payload = dict(getattr(input_row, "payload_json", None) or {})
+        dependencies = dict(getattr(input_row, "dependencies_json", None) or {})
         projected = project_input(
             session,
             plan=plan,
@@ -431,10 +718,216 @@ def dependency_matches(
             task_type=input_row.task_type,
             target_grade=input_row.target_grade,
             holiday_provider=holiday_provider,
+            base_candidate_id=dependencies.get("base_candidate_id"),
+            revision_instruction=dependencies.get(
+                "teacher_revision_instruction",
+                payload.get("revision_instruction"),
+            ),
+            implementation_materials=payload.get("implementation_materials"),
+            target_section=dependencies.get("target_section"),
+            source_candidate_id=dependencies.get("source_split_candidate_id"),
         )
+
     except (LocalValidationError, LocalStorageError, CandidateInvalid, ValueError):
         return False
     return projected.dependency_hash == input_row.dependency_hash
+
+
+def daily_reflection_missing_boards(content: Any) -> list[str]:
+    """Activity boards that still have no content for the one-day reflection.
+
+    The one-day reflection may only be generated when every activity of the
+    day has been filled in (frontend and backend enforce the same board
+    rule): otherwise the model would have to invent the missing parts of an
+    already-happened day. Returns the missing board labels in display order;
+    an empty list means the gate passes.
+    """
+    try:
+        dumped = parse_adopted_content(content.adopted_content).model_dump(
+            exclude_none=True
+        )
+    except ContentValidationError:
+        return ["计划内容"]
+
+    def _text(value: Any) -> str:
+        return value.strip() if isinstance(value, str) else ""
+
+    def _game_names(games: Any) -> bool:
+        if not isinstance(games, list):
+            return False
+        return any(
+            _text(game.get("name")) for game in games if isinstance(game, dict)
+        )
+
+    def _groups_filled(groups: Any, extra_fields: tuple[str, ...]) -> bool:
+        if not isinstance(groups, list) or not groups:
+            return False
+        for group in groups:
+            if not isinstance(group, dict):
+                continue
+            if _game_names(group.get("games")) or _text(group.get("focus_guidance")):
+                return True
+            if any(_text(group.get(field)) for field in extra_fields):
+                return True
+        return False
+
+    missing: list[str] = []
+    if not _groups_filled(
+        dumped.get("morning_games"),
+        ("shared_objectives", "guidance_points"),
+    ):
+        missing.append("晨间活动")
+    talk = dumped.get("morning_talk")
+    if not isinstance(talk, dict) or (
+        _text(talk.get("topic")) == "" and _text(talk.get("questions")) == ""
+    ):
+        missing.append("晨间谈话")
+    group = dumped.get("group_activity")
+    if not isinstance(group, dict) or not any(
+        _text(group.get(field))
+        for field in (
+            "theme",
+            "objectives",
+            "preparation",
+            "key_points",
+            "difficult_points",
+            "process",
+        )
+    ):
+        missing.append("集体活动")
+    if not _groups_filled(
+        dumped.get("post_group_games"),
+        ("objectives", "guidance", "support_strategy"),
+    ):
+        missing.append("活动后游戏")
+    afternoon = dumped.get("afternoon_outdoor")
+    if not isinstance(afternoon, dict) or (
+        _text(afternoon.get("area")) == ""
+        and not _game_names(afternoon.get("games"))
+        and _text(afternoon.get("observation_focus")) == ""
+        and _text(afternoon.get("objectives")) == ""
+        and _text(afternoon.get("guidance")) == ""
+        and _text(afternoon.get("support_strategy")) == ""
+    ):
+        missing.append("下午户外")
+    return missing
+
+
+def candidate_replaced_targets(
+    task_type: str,
+    dependencies_json: Mapping[str, Any],
+    candidate_raw: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Generation-time pre-states of the values this candidate may replace.
+
+    Only task types whose replaceable value is *also* part of the dependency
+    fingerprint need a pre-state restore: other-activities (the board values
+    inside ``daily_plan_snapshot``) and a targeted reflection revision
+    (``current_reflection``). The adapt process is deliberately excluded —
+    the process is an input too, and a changed process is a real source
+    change (spec §9.3-4). An empty result means "nothing to restore".
+    """
+    deps = dependencies_json if isinstance(dependencies_json, Mapping) else {}
+    raw = candidate_raw if isinstance(candidate_raw, Mapping) else {}
+    if task_type == "daily_other_activities":
+        snapshot = deps.get("daily_plan_snapshot")
+        if not isinstance(snapshot, Mapping):
+            return {}
+        target = deps.get("target_section")
+        if isinstance(target, str) and target in _OTHER_BOARDS:
+            return {target: snapshot.get(target)}
+        return {
+            board: snapshot.get(board)
+            for board in _OTHER_BOARDS
+            if raw.get(board) is not None
+        }
+    if task_type == "daily_reflection_generate":
+        # Without a revision instruction the reflection is never part of the
+        # dependency fingerprint, so the plain dependency check already stays
+        # valid and no restore is needed.
+        if "current_reflection" not in deps:
+            return {}
+        return {"reflection": deps.get("current_reflection")}
+    return {}
+
+
+def candidate_target_applied(
+    session: Session,
+    *,
+    plan: LocalDailyPlan,
+    content: LocalDailyPlanContent,
+    candidate: Any,
+    input_row: Any,
+    holiday_provider: HolidayProvider | None = None,
+) -> bool:
+    """True when the candidate was already applied with no further edit.
+
+    The direct-fill flow writes the generated boards/reflection into the
+    teacher's draft and a normal save stores them as a new version. The saved
+    value then differs from the generation-time pre-state *only* because the
+    candidate's own output replaced it, which must not be misread as a real
+    source change: the candidate stays adoptable (the adoption then recognises
+    identical content and commits no new version). A board that was blank at
+    generation time has absence as its legitimate frozen pre-state, so the
+    first direct fill of an initially empty board keeps the candidate
+    adoptable too.
+
+    Strictly protected states stay protected: any *other* dependency change
+    (raw lesson, collective activity, calendar, game configuration, plan
+    date/grade, instruction, implementation materials) fails the restored
+    re-projection, and a replaceable target that now differs from the
+    candidate's own output is a concurrent teacher edit. Both keep the
+    candidate view-only.
+    """
+    task_type = input_row.task_type
+    deps = dict(input_row.dependencies_json or {})
+    raw = dict(candidate.raw_candidate_json or {})
+    replaced = candidate_replaced_targets(task_type, deps, raw)
+    if not replaced:
+        return False
+    try:
+        dumped = parse_adopted_content(content.adopted_content).model_dump(
+            exclude_none=True
+        )
+    except ContentValidationError:
+        return False
+    # The current replaceable values must equal the candidate's own output
+    # (server-owned ids excluded): otherwise a real edit happened.
+    for key, pre_state in replaced.items():
+        candidate_value = raw.get(key)
+        if candidate_value is None:
+            return False
+        if task_type == "daily_reflection_generate" and key == "reflection":
+            if dumped.get("reflection") != candidate_value:
+                return False
+            continue
+        current_value = _strip_ids(dumped.get(key))
+        if canonical_json(current_value) != canonical_json(_strip_ids(candidate_value)):
+            return False
+    synthetic_adopted = dict(content.adopted_content or {})
+    for key, pre_state in replaced.items():
+        if isinstance(pre_state, (dict, list)) or (
+            isinstance(pre_state, str) and pre_state.strip()
+        ):
+            synthetic_adopted[key] = pre_state
+        else:
+            # A blank board's frozen generation-time pre-state is its
+            # absence; restore exactly that instead of a placeholder.
+            synthetic_adopted.pop(key, None)
+    # A plain value view over the projection inputs: never a copy of (or a
+    # write into) the ORM entity, and never a mutation of the live content.
+    view = SimpleNamespace(
+        raw_lesson_plan=content.raw_lesson_plan,
+        adopted_content=synthetic_adopted,
+        version=content.version,
+    )
+    return dependency_matches(
+        session,
+        plan=plan,
+        content=view,
+        input_row=input_row,
+        holiday_provider=holiday_provider,
+    )
 
 
 def source_excerpt(
@@ -455,11 +948,35 @@ def source_excerpt(
     if task_type == "daily_lesson_split":
         return {"raw_lesson_plan": payload.get("raw_lesson_plan")}
     if task_type == "daily_process_adapt":
-        return {
+        excerpt = {
             "process": payload.get("process_source"),
             "baseline_candidate_id": dependencies.get("baseline_candidate_id"),
             "split_baseline": dependencies.get("split_baseline"),
         }
+        if payload.get("revision_instruction") is not None:
+            excerpt["revision_instruction"] = payload.get("revision_instruction")
+        if dependencies.get("base_candidate_id") is not None:
+            excerpt["base_candidate_id"] = dependencies.get("base_candidate_id")
+        if dependencies.get("source_split_candidate_id") is not None:
+            excerpt["source_split_candidate_id"] = dependencies.get(
+                "source_split_candidate_id"
+            )
+            excerpt["source_split_candidate_process"] = dependencies.get(
+                "source_split_candidate_process"
+            )
+        return excerpt
+    if task_type == "daily_reflection_generate":
+        excerpt = {
+            "plan_date": payload.get("plan_date"),
+            "week_number": payload.get("week_number"),
+            "weekday": payload.get("weekday"),
+            "target_grade": payload.get("target_grade"),
+            "plan_snapshot": dependencies.get("plan_snapshot"),
+            "implementation_materials": payload.get("implementation_materials"),
+        }
+        if payload.get("revision_instruction") is not None:
+            excerpt["revision_instruction"] = payload.get("revision_instruction")
+        return excerpt
     calendar = payload.get("calendar_context")
     holiday = calendar.get("holiday_context") if isinstance(calendar, dict) else None
     return {
@@ -473,6 +990,7 @@ def source_excerpt(
         "game_config": dependencies.get("game_config"),
         "daily_plan_snapshot": dependencies.get("daily_plan_snapshot"),
         "holiday_context": holiday if isinstance(holiday, list) else [],
+        "target_section": dependencies.get("target_section"),
     }
 
 
@@ -506,6 +1024,8 @@ __all__ = [
     "ProjectedInput",
     "business_dependency_view",
     "calendar_coverage_warning",
+    "candidate_replaced_targets",
+    "candidate_target_applied",
     "dependency_matches",
     "source_excerpt",
     "holiday_context",

@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
+import copy
 import unittest
 import uuid
 from datetime import date
 
-from app.local import daily_plan_service, profile_service, weekly_plan_service
+from app.local import (
+    daily_plan_service,
+    profile_service,
+    weekly_plan_content,
+    weekly_plan_service,
+    weekly_plan_snapshot as snapshots,
+)
 from app.local.errors import (
     LocalWeeklyInvalid,
     LocalWeeklyOperationConflict,
+    LocalWeeklyPreviewStale,
     LocalWeeklySourceChanged,
     LocalWeeklyVersionConflict,
 )
@@ -17,8 +25,10 @@ from app.local.models import (
     LocalProfile,
     LocalSettings,
     LocalTerm,
+    LocalWeeklyPlanConfirmation,
     LocalWeeklyPlanOperation,
 )
+from app.local.migrate import head_revision
 from app.local.normalize import normalize_initialization
 from app.local.weekly_plan_tokens import scope_hash
 from sqlalchemy import select
@@ -312,6 +322,290 @@ class WeeklyPlanServiceTests(LocalTestCase):
         )
         self.assertEqual(detail["draft"]["content"]["theme"], "后来主题")
 
+    def test_reissue_confirmation_appends_current_term_name_without_draft_write(self) -> None:
+        self._create_daily()
+        result, _ = self._create()
+        plan_id = result["weekly_plan_id"]
+        first = self._confirm(plan_id, 1)
+        source = weekly_plan_service.get_confirmation(
+            self.session,
+            profile_id=self.profile.id,
+            plan_id=plan_id,
+            confirmation_id=first["confirmation"]["id"],
+        )["snapshot"]
+        self.assertEqual(source["term_name"], "秋季学期")
+        before_draft = weekly_plan_service.get_detail(
+            self.session, profile_id=self.profile.id, plan_id=plan_id
+        )["draft"]
+
+        self.term.name = "新学期"
+        self.session.commit()
+        preview = weekly_plan_service.confirmation_preview(
+            self.session,
+            runtime=self.runtime,
+            profile_id=self.profile.id,
+            launch_id=self.launch,
+            session_scope_hash=self.scope,
+            plan_id=plan_id,
+            expected_draft_version=before_draft["version"],
+            source_confirmation_id=first["confirmation"]["id"],
+        )
+        target = preview["target"]
+        self.assertEqual(target["term_name"], "新学期")
+        self.assertEqual(
+            target["reissued_from_confirmation_id"],
+            first["confirmation"]["id"],
+        )
+        for key in (
+            "content",
+            "header",
+            "creation_context",
+            "date_range",
+            "columns",
+            "facts",
+            "draft_id",
+            "draft_version",
+            "content_hash",
+        ):
+            self.assertEqual(target[key], source[key], key)
+        self.assertNotEqual(
+            snapshots.snapshot_hash(target), first["confirmation"]["snapshot_hash"]
+        )
+
+        request_id = str(uuid.uuid4())
+        confirmed = weekly_plan_service.confirm(
+            self.session,
+            runtime=self.runtime,
+            profile_id=self.profile.id,
+            launch_id=self.launch,
+            session_scope_hash=self.scope,
+            request_id=request_id,
+            plan_id=plan_id,
+            expected_draft_version=before_draft["version"],
+            context_token=preview["preview_token"],
+            ack_missing=True,
+            ack_stale=True,
+            source_confirmation_id=first["confirmation"]["id"],
+        )
+        replayed = weekly_plan_service.confirm(
+            self.session,
+            runtime=self.runtime,
+            profile_id=self.profile.id,
+            launch_id=self.launch,
+            session_scope_hash=self.scope,
+            request_id=request_id,
+            plan_id=plan_id,
+            expected_draft_version=before_draft["version"],
+            context_token=preview["preview_token"],
+            ack_missing=True,
+            ack_stale=True,
+            source_confirmation_id=first["confirmation"]["id"],
+        )
+        self.assertTrue(replayed["replayed"])
+        self.assertEqual(
+            replayed["confirmation"]["id"], confirmed["confirmation"]["id"]
+        )
+        duplicate = weekly_plan_service.confirm(
+            self.session,
+            runtime=self.runtime,
+            profile_id=self.profile.id,
+            launch_id=self.launch,
+            session_scope_hash=self.scope,
+            request_id=str(uuid.uuid4()),
+            plan_id=plan_id,
+            expected_draft_version=before_draft["version"],
+            context_token=preview["preview_token"],
+            ack_missing=True,
+            ack_stale=True,
+            source_confirmation_id=first["confirmation"]["id"],
+        )
+        self.assertTrue(duplicate["replayed"])
+        self.assertEqual(
+            duplicate["confirmation"]["id"], confirmed["confirmation"]["id"]
+        )
+        self.assertEqual(confirmed["confirmation"]["version"], 2)
+        self.assertEqual(confirmed["confirmation"]["term_name"], "新学期")
+        self.assertEqual(
+            confirmed["confirmation"]["reissued_from_confirmation_id"],
+            first["confirmation"]["id"],
+        )
+        detail = weekly_plan_service.get_detail(
+            self.session, profile_id=self.profile.id, plan_id=plan_id
+        )
+        self.assertEqual(detail["plan"]["current_confirmed_version"], 2)
+        self.assertEqual(detail["draft"], before_draft)
+        old = weekly_plan_service.get_confirmation(
+            self.session,
+            profile_id=self.profile.id,
+            plan_id=plan_id,
+            confirmation_id=first["confirmation"]["id"],
+        )
+        self.assertEqual(old["snapshot"], source)
+        self.assertEqual(
+            old["confirmation"]["snapshot_hash"],
+            first["confirmation"]["snapshot_hash"],
+        )
+
+    def test_reissue_rejects_same_name_source_swap_and_late_changes(self) -> None:
+        self._create_daily()
+        result, _ = self._create()
+        plan_id = result["weekly_plan_id"]
+        first = self._confirm(plan_id, 1)
+        other = self._confirm(plan_id, 1)
+        self.term.name = "新学期"
+        self.session.commit()
+        preview = weekly_plan_service.confirmation_preview(
+            self.session,
+            runtime=self.runtime,
+            profile_id=self.profile.id,
+            launch_id=self.launch,
+            session_scope_hash=self.scope,
+            plan_id=plan_id,
+            expected_draft_version=1,
+            source_confirmation_id=first["confirmation"]["id"],
+        )
+        second = weekly_plan_service.confirm(
+            self.session,
+            runtime=self.runtime,
+            profile_id=self.profile.id,
+            launch_id=self.launch,
+            session_scope_hash=self.scope,
+            request_id=str(uuid.uuid4()),
+            plan_id=plan_id,
+            expected_draft_version=1,
+            context_token=preview["preview_token"],
+            ack_missing=True,
+            ack_stale=True,
+            source_confirmation_id=first["confirmation"]["id"],
+        )
+        with self.assertRaises(LocalWeeklyInvalid):
+            weekly_plan_service.confirmation_preview(
+                self.session,
+                runtime=self.runtime,
+                profile_id=self.profile.id,
+                launch_id=self.launch,
+                session_scope_hash=self.scope,
+                plan_id=plan_id,
+                expected_draft_version=1,
+                source_confirmation_id=second["confirmation"]["id"],
+            )
+
+        # A different ordinary confirmation is a different source even when
+        # the current term name is equal.
+        swapped = weekly_plan_service.confirmation_preview(
+            self.session,
+            runtime=self.runtime,
+            profile_id=self.profile.id,
+            launch_id=self.launch,
+            session_scope_hash=self.scope,
+            plan_id=plan_id,
+            expected_draft_version=1,
+            source_confirmation_id=first["confirmation"]["id"],
+        )
+        with self.assertRaises(LocalWeeklyPreviewStale):
+            weekly_plan_service.confirm(
+                self.session,
+                runtime=self.runtime,
+                profile_id=self.profile.id,
+                launch_id=self.launch,
+                session_scope_hash=self.scope,
+                request_id=str(uuid.uuid4()),
+                plan_id=plan_id,
+                expected_draft_version=1,
+                context_token=swapped["preview_token"],
+                ack_missing=True,
+                ack_stale=True,
+                source_confirmation_id=other["confirmation"]["id"],
+            )
+
+        # A late draft edit changes the bound current draft version.
+        late = weekly_plan_service.confirmation_preview(
+            self.session,
+            runtime=self.runtime,
+            profile_id=self.profile.id,
+            launch_id=self.launch,
+            session_scope_hash=self.scope,
+            plan_id=plan_id,
+            expected_draft_version=1,
+            source_confirmation_id=first["confirmation"]["id"],
+        )
+        weekly_plan_service.save_draft(
+            self.session,
+            profile_id=self.profile.id,
+            request_id=str(uuid.uuid4()),
+            plan_id=plan_id,
+            expected_draft_version=1,
+            patch={"theme": "晚到编辑"},
+        )
+        with self.assertRaises(LocalWeeklyVersionConflict):
+            weekly_plan_service.confirm(
+                self.session,
+                runtime=self.runtime,
+                profile_id=self.profile.id,
+                launch_id=self.launch,
+                session_scope_hash=self.scope,
+                request_id=str(uuid.uuid4()),
+                plan_id=plan_id,
+                expected_draft_version=1,
+                context_token=late["preview_token"],
+                ack_missing=True,
+                ack_stale=True,
+                source_confirmation_id=first["confirmation"]["id"],
+            )
+
+        # A term rename after preview changes the target snapshot name.
+        renamed = weekly_plan_service.confirmation_preview(
+            self.session,
+            runtime=self.runtime,
+            profile_id=self.profile.id,
+            launch_id=self.launch,
+            session_scope_hash=self.scope,
+            plan_id=plan_id,
+            expected_draft_version=2,
+            source_confirmation_id=first["confirmation"]["id"],
+        )
+        self.term.name = "更新学期"
+        self.session.commit()
+        with self.assertRaises(LocalWeeklyPreviewStale):
+            weekly_plan_service.confirm(
+                self.session,
+                runtime=self.runtime,
+                profile_id=self.profile.id,
+                launch_id=self.launch,
+                session_scope_hash=self.scope,
+                request_id=str(uuid.uuid4()),
+                plan_id=plan_id,
+                expected_draft_version=2,
+                context_token=renamed["preview_token"],
+                ack_missing=True,
+                ack_stale=True,
+                source_confirmation_id=first["confirmation"]["id"],
+            )
+
+        # A snapshot whose own weekly_plan_id differs from the plan is rejected
+        # even when its row hash was recomputed.
+        source_row = self.session.get(
+            LocalWeeklyPlanConfirmation, first["confirmation"]["id"]
+        )
+        tampered = copy.deepcopy(source_row.snapshot_json)
+        tampered["weekly_plan_id"] = "z" * 22
+        source_row.snapshot_json = tampered
+        source_row.snapshot_hash = snapshots.snapshot_hash(tampered)
+        self.session.commit()
+        with self.assertRaises(
+            weekly_plan_service.LocalWeeklyConfirmationNotFound
+        ):
+            weekly_plan_service.confirmation_preview(
+                self.session,
+                runtime=self.runtime,
+                profile_id=self.profile.id,
+                launch_id=self.launch,
+                session_scope_hash=self.scope,
+                plan_id=plan_id,
+                expected_draft_version=2,
+                source_confirmation_id=first["confirmation"]["id"],
+            )
+
     def test_confirmation_preview_target_is_the_persisted_snapshot(self) -> None:
         self._create_daily()
         result, _ = self._create()
@@ -351,10 +645,12 @@ class WeeklyPlanServiceTests(LocalTestCase):
                 "date_range",
                 "columns",
                 "facts",
+                "term_name",
             },
         )
         self.assertEqual(target["draft_id"], saved["draft"]["id"])
         self.assertEqual(target["draft_version"], saved["draft"]["version"])
+        self.assertEqual(target["term_name"], "秋季学期")
         self.assertEqual(target["content"]["theme"], "目标")
         self.assertTrue(target["date_range"]["start"] <= target["date_range"]["end"])
         self.assertEqual(len(target["columns"]), 5)
@@ -389,7 +685,7 @@ class WeeklyPlanServiceTests(LocalTestCase):
             {"confirmation", "snapshot", "note", "confirmed_by", "confirmed_at"},
         )
 
-    def test_stale_source_is_reported_from_live_snapshot(self) -> None:
+    def test_daily_source_follows_live_saved_value(self) -> None:
         daily_id = self._create_daily()
         result, _ = self._create()
         plan_id = result["weekly_plan_id"]
@@ -405,13 +701,224 @@ class WeeklyPlanServiceTests(LocalTestCase):
         detail = weekly_plan_service.get_detail(
             self.session, profile_id=self.profile.id, plan_id=plan_id
         )
-        self.assertTrue(detail["facts"]["stale_sources"])
-        self.assertTrue(
+        self.assertTrue(detail["daily_follow"]["changed"])
+        self.assertEqual(
+            detail["draft"]["content_hash"],
+            weekly_plan_content.content_hash(detail["draft"]["content"]),
+            "stored draft hash always matches its stored content",
+        )
+        self.assertNotEqual(
+            detail["daily_follow"]["content_hash"],
+            detail["draft"]["content_hash"],
+        )
+        row = next(
+            item
+            for item in detail["daily_follow"]["deterministic"]
+            if item["date"] == PLAN_DATE.isoformat()
+        )
+        self.assertEqual(row["source"]["morning_talk_topic"], "改过的主题")
+        self.assertEqual(row["source"]["content_version"], 2)
+        self.assertEqual(row["effective"]["morning_talk_topic"], "改过的主题")
+        stored_row = next(
+            item
+            for item in detail["draft"]["content"]["deterministic"]
+            if item["date"] == PLAN_DATE.isoformat()
+        )
+        self.assertEqual(
+            stored_row["effective"]["morning_talk_topic"], "秋天的树叶"
+        )
+        self.assertFalse(
             any(
-                fact.get("old_ref") and fact.get("new_ref")
+                fact.get("field_path", "").startswith("deterministic[")
                 for fact in detail["facts"]["stale_sources"]
             )
         )
+
+    def test_confirmation_materializes_followed_draft_without_manual_edit(self) -> None:
+        daily_id = self._create_daily()
+        result, _ = self._create()
+        plan_id = result["weekly_plan_id"]
+        current = daily_plan_service.get_plan(self.session, plan_id=daily_id)
+        adopted = dict(current["content"]["adopted_content"])
+        adopted["morning_talk"] = {"topic": "预确认最新晨谈", "questions": "问题"}
+        daily_plan_service.save(
+            self.session,
+            plan_id=daily_id,
+            expected_content_version=current["content"]["version"],
+            adopted_content=adopted,
+        )
+        preview = weekly_plan_service.confirmation_preview(
+            self.session,
+            runtime=self.runtime,
+            profile_id=self.profile.id,
+            launch_id=self.launch,
+            session_scope_hash=self.scope,
+            plan_id=plan_id,
+            expected_draft_version=1,
+        )
+        row = next(
+            item
+            for item in preview["target"]["content"]["deterministic"]
+            if item["date"] == PLAN_DATE.isoformat()
+        )
+        self.assertEqual(row["source"]["morning_talk_topic"], "预确认最新晨谈")
+        self.assertEqual(row["effective"]["morning_talk_topic"], "预确认最新晨谈")
+        self.assertEqual(preview["target"]["draft_version"], 2)
+        confirmed = weekly_plan_service.confirm(
+            self.session,
+            runtime=self.runtime,
+            profile_id=self.profile.id,
+            launch_id=self.launch,
+            session_scope_hash=self.scope,
+            request_id=str(uuid.uuid4()),
+            plan_id=plan_id,
+            expected_draft_version=1,
+            context_token=preview["preview_token"],
+            ack_missing=True,
+            ack_stale=True,
+            note=None,
+        )
+        self.assertEqual(confirmed["draft"]["version"], 2)
+        self.assertEqual(confirmed["confirmation"]["draft_version"], 2)
+        snapshot = weekly_plan_service.get_confirmation(
+            self.session,
+            profile_id=self.profile.id,
+            plan_id=plan_id,
+            confirmation_id=confirmed["confirmation"]["id"],
+        )["snapshot"]
+        snapshot_row = next(
+            item
+            for item in snapshot["content"]["deterministic"]
+            if item["date"] == PLAN_DATE.isoformat()
+        )
+        self.assertEqual(snapshot_row["effective"]["morning_talk_topic"], "预确认最新晨谈")
+        detail = weekly_plan_service.get_detail(
+            self.session, profile_id=self.profile.id, plan_id=plan_id
+        )
+        self.assertEqual(detail["draft"]["version"], 2)
+        self.assertFalse(detail["daily_follow"]["changed"])
+        self.assertEqual(
+            detail["draft"]["content_hash"],
+            detail["daily_follow"]["content_hash"],
+        )
+        detail_row = next(
+            item
+            for item in detail["draft"]["content"]["deterministic"]
+            if item["date"] == PLAN_DATE.isoformat()
+        )
+        self.assertEqual(
+            detail_row["effective"]["morning_talk_topic"], "预确认最新晨谈"
+        )
+
+    def test_explicit_override_and_clear_survive_daily_follow_and_old_confirmation(self) -> None:
+        daily_id = self._create_daily()
+        result, _ = self._create()
+        plan_id = result["weekly_plan_id"]
+        first = self._confirm(plan_id, 1)
+        first_id = first["confirmation"]["id"]
+        first_history = weekly_plan_service.get_confirmation(
+            self.session,
+            profile_id=self.profile.id,
+            plan_id=plan_id,
+            confirmation_id=first_id,
+        )
+        first_snapshot = copy.deepcopy(first_history["snapshot"])
+
+        saved = weekly_plan_service.save_draft(
+            self.session,
+            profile_id=self.profile.id,
+            request_id=str(uuid.uuid4()),
+            plan_id=plan_id,
+            expected_draft_version=1,
+            patch={
+                "deterministic_overrides": {
+                    PLAN_DATE.isoformat(): {
+                        "morning_talk_topic": "教师保留",
+                        "group_activity_theme": "",
+                    }
+                }
+            },
+        )
+        self.assertEqual(saved["draft"]["version"], 2)
+
+        current = daily_plan_service.get_plan(self.session, plan_id=daily_id)
+        adopted = dict(current["content"]["adopted_content"])
+        adopted["morning_talk"] = {"topic": "最新晨谈", "questions": "问题"}
+        adopted["group_activity"] = {
+            "theme": "最新集体活动",
+            "objectives": "观察",
+            "process": "看一看",
+        }
+        daily_plan_service.save(
+            self.session,
+            plan_id=daily_id,
+            expected_content_version=current["content"]["version"],
+            adopted_content=adopted,
+        )
+        self.session.expire_all()
+
+        detail = weekly_plan_service.get_detail(
+            self.session, profile_id=self.profile.id, plan_id=plan_id
+        )
+        self.assertTrue(detail["daily_follow"]["changed"])
+        row = next(
+            item
+            for item in detail["daily_follow"]["deterministic"]
+            if item["date"] == PLAN_DATE.isoformat()
+        )
+        self.assertEqual(row["source"]["morning_talk_topic"], "最新晨谈")
+        self.assertEqual(row["source"]["content_version"], 2)
+        self.assertEqual(row["override"]["morning_talk_topic"], "教师保留")
+        self.assertEqual(row["effective"]["morning_talk_topic"], "教师保留")
+        self.assertEqual(row["override"]["group_activity_theme"], "")
+        self.assertEqual(row["effective"]["group_activity_theme"], "")
+
+        saved_again = weekly_plan_service.save_draft(
+            self.session,
+            profile_id=self.profile.id,
+            request_id=str(uuid.uuid4()),
+            plan_id=plan_id,
+            expected_draft_version=2,
+            patch={"theme": "跨日保存"},
+        )
+        self.assertEqual(saved_again["draft"]["version"], 3)
+        persisted = saved_again["draft"]["content"]["deterministic"]
+        persisted_row = next(
+            item for item in persisted if item["date"] == PLAN_DATE.isoformat()
+        )
+        self.assertEqual(persisted_row["source"]["morning_talk_topic"], "最新晨谈")
+        self.assertEqual(persisted_row["effective"]["morning_talk_topic"], "教师保留")
+        self.assertEqual(persisted_row["effective"]["group_activity_theme"], "")
+
+        confirmed = self._confirm(plan_id, 3)
+        history = weekly_plan_service.get_confirmation(
+            self.session,
+            profile_id=self.profile.id,
+            plan_id=plan_id,
+            confirmation_id=confirmed["confirmation"]["id"],
+        )
+        target_row = next(
+            item
+            for item in history["snapshot"]["content"]["deterministic"]
+            if item["date"] == PLAN_DATE.isoformat()
+        )
+        self.assertEqual(target_row["source"]["morning_talk_topic"], "最新晨谈")
+        self.assertEqual(target_row["effective"]["morning_talk_topic"], "教师保留")
+        self.assertEqual(target_row["effective"]["group_activity_theme"], "")
+
+        unchanged = weekly_plan_service.get_confirmation(
+            self.session,
+            profile_id=self.profile.id,
+            plan_id=plan_id,
+            confirmation_id=first_id,
+        )
+        self.assertEqual(unchanged["snapshot"], first_snapshot)
+        old_row = next(
+            item
+            for item in unchanged["snapshot"]["content"]["deterministic"]
+            if item["date"] == PLAN_DATE.isoformat()
+        )
+        self.assertEqual(old_row["effective"]["morning_talk_topic"], "秋天的树叶")
 
     def test_refresh_updates_resolvable_source_and_preserves_manual_text(self) -> None:
         daily_id = self._create_daily()
@@ -631,7 +1138,7 @@ class WeeklyPlanServiceTests(LocalTestCase):
             require_current=True,
             scratch_dir=self.tmp_root,
         )
-        self.assertEqual(facts["revision"], "20261102_0008_local_weekly_ai")
+        self.assertEqual(facts["revision"], head_revision())
 
     def test_version_conflict_and_explicit_reselect_validation(self) -> None:
         self._create_daily()
@@ -667,6 +1174,107 @@ class WeeklyPlanServiceTests(LocalTestCase):
                         }
                     }
                 },
+            )
+
+
+class WeeklySelectorValidationTests(unittest.TestCase):
+    """A teacher override is never treated as a reselect of day content."""
+
+    @staticmethod
+    def _snapshot(source: dict | None) -> dict:
+        groups = []
+        if source is not None:
+            groups = [
+                {
+                    "group_id": source["group_id"],
+                    "group_kind": "collective",
+                    "games": [
+                        {"game_id": source["game_id"], "name": source["name"]}
+                    ],
+                    "shared_objectives": None,
+                    "guidance_points": None,
+                    "focus_guidance": None,
+                }
+            ]
+        return {"days": [{"source": source, "morning_groups": groups}]}
+
+    def _source(self, **overrides) -> dict:
+        source = {
+            "daily_plan_id": "plan-1",
+            "content_id": "content-1",
+            "content_version": 1,
+            "content_hash": "a" * 64,
+            "group_id": "group-1",
+            "game_id": "game-1",
+            "name": "跳圈圈",
+        }
+        source.update(overrides)
+        return source
+
+    def test_teacher_override_is_accepted_even_when_the_day_source_changed(self):
+        # The saved source is an *older* version than the current day snapshot.
+        snapshot = self._snapshot(self._source(content_version=2))
+        stored_selector = {
+            "source_kind": "daily_plan",
+            "daily_plan_id": "plan-1",
+            "content_id": "content-1",
+            "content_version": 1,
+            "content_hash": "a" * 64,
+            "section": "morning_games",
+            "group_id": "group-1",
+            "game_id": "game-1",
+        }
+        # A plain reselect of that stale version is still refused.
+        with self.assertRaises(LocalWeeklySourceChanged):
+            weekly_plan_service._validate_selectors(
+                {"outdoor_game_slots": {"collective_1": dict(stored_selector)}},
+                snapshot,
+            )
+        # A teacher override of the same stored item is accepted: it keeps the
+        # stored identity and only replaces text.
+        weekly_plan_service._validate_selectors(
+            {
+                "outdoor_game_slots": {
+                    "collective_1": {
+                        "source_kind": "teacher_override",
+                        "name": "改名的集体游戏",
+                    }
+                }
+            },
+            snapshot,
+        )
+
+    def test_teacher_override_focus_is_not_a_reselect(self):
+        snapshot = {"days": []}
+        weekly_plan_service._validate_selectors(
+            {
+                "focus_area": {
+                    "source_kind": "teacher_override",
+                    "guidance": "只改指导",
+                }
+            },
+            snapshot,
+        )
+
+    def test_a_genuine_selector_without_a_matching_source_is_still_refused(self):
+        snapshot = self._snapshot(self._source(content_version=1))
+        with self.assertRaises(LocalWeeklySourceChanged):
+            weekly_plan_service._validate_selectors(
+                {
+                    "outdoor_game_slots": {
+                        "collective_1": {
+                            "source_kind": "daily_plan",
+                            "daily_plan_id": "plan-1",
+                            "content_id": "content-1",
+                            "content_version": 1,
+                            "content_hash": "a" * 64,
+                            "section": "morning_games",
+                            "group_id": "group-1",
+                            "game_id": "other-game",
+                        }
+                    }
+                },
+                snapshot,
             )
 
 

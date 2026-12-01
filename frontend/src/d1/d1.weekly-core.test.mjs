@@ -65,6 +65,7 @@ function loadTs(file, overrides = {}) {
 
 const weekly = loadTs(path.join(d1Dir, 'weekly.ts'))
 const editor = loadTs(path.join(d1Dir, 'weekly-editor.ts'))
+const leave = loadTs(path.join(d1Dir, 'leave.ts'))
 let passed = 0
 function ok(name) { passed += 1; console.log(`  ok - ${name}`) }
 function jsonEqual(actual, expected) { assert.equal(JSON.stringify(actual), JSON.stringify(expected)) }
@@ -111,10 +112,10 @@ function makeContent(overrides = {}) {
   }
 }
 
-function makeDetail(version = 1, content = makeContent()) {
+function makeDetail(version = 1, content = makeContent(), planId = 'plan-1') {
   return {
     plan: {
-      id: 'plan-1', term_id: 'term-1', week_anchor_date: '2026-11-02',
+      id: planId, term_id: 'term-1', week_anchor_date: '2026-11-02',
       week_number_snapshot: 10,
       header: {
         school_name: '幼儿园', class_name: '一班', grade: 'middle',
@@ -130,11 +131,11 @@ function makeDetail(version = 1, content = makeContent()) {
   }
 }
 
-function writeResult(version, content, confirmation = null, requestId = `req-${version}`) {
+function writeResult(version, content, confirmation = null, requestId = `req-${version}`, planId = 'plan-1') {
   return {
     request_id: requestId,
     status: 'committed',
-    weekly_plan_id: 'plan-1',
+    weekly_plan_id: planId,
     draft: { id: 'draft-1', version, content_hash: `hash-${version}`, content },
     confirmation,
     replayed: false,
@@ -178,12 +179,13 @@ function makeApi() {
 function manualGame(clientKey, name) {
   return { source_kind: 'manual', manual_item_id: null, client_key: clientKey, daily_plan_id: null, content_id: null, content_version: null, content_hash: null, section: null, group_id: null, game_id: null, name, shared_objectives: null, guidance_points: null, focus_guidance: null }
 }
-function makeController(version = 1, content = makeContent()) {
+function makeController(version = 1, content = makeContent(), viewContent = undefined) {
   const api = makeApi()
   let request = 0
   const controller = new editor.WeeklyEditorController({
     detail: makeDetail(version, content), api, editorEpoch: 1,
     requestId: () => `request-${++request}`,
+    viewContent,
   })
   return { api, controller }
 }
@@ -217,6 +219,103 @@ function makeController(version = 1, content = makeContent()) {
   assert.equal('focus_area' in patch, false)
   assert.equal('deterministic_overrides' in patch, false)
   ok('unchanged historical selectors are not re-sent')
+}
+
+{
+  const dailyGame = {
+    source_kind: 'daily_plan', manual_item_id: null,
+    daily_plan_id: 'd1', content_id: 'c1', content_version: 1, content_hash: 'h1',
+    section: 'morning_games', group_id: 'g1', game_id: 'game1',
+    name: '旧游戏', shared_objectives: '旧目标', guidance_points: '旧指导',
+    focus_guidance: '旧重点',
+  }
+  const aiGame = {
+    source_kind: 'ai_supplement', manual_item_id: null,
+    ai_item_id: 'ai-1', candidate_id: 'cand-1', input_id: 'input-1',
+    basis_keys: ['game:1'],
+    daily_plan_id: null, content_id: null, content_version: null, content_hash: null,
+    section: null, group_id: null, game_id: null,
+    name: 'AI 游戏', shared_objectives: 'AI 目标', guidance_points: 'AI 指导',
+    focus_guidance: 'AI 重点',
+  }
+  const focus = {
+    source_kind: 'daily_plan', manual_item_id: null,
+    daily_plan_id: 'd1', content_id: 'c1', content_version: 1, content_hash: 'h1',
+    section: 'post_group_games', group_id: 'g2', game_id: 'game2',
+    context_kind: 'area', area: '区域', name: '区域游戏',
+    objectives: '目标', guidance: '指导', support_strategy: '支持',
+  }
+  const aiFocus = {
+    source_kind: 'ai_supplement', manual_item_id: null,
+    ai_item_id: 'ai-focus-1', candidate_id: 'cand-focus-1', input_id: 'input-focus-1',
+    basis_keys: ['focus:1'],
+    daily_plan_id: null, content_id: null, content_version: null, content_hash: null,
+    section: null, group_id: null, game_id: null,
+    context_kind: 'outdoor', area: '户外', name: 'AI 重点',
+    objectives: 'AI 目标', guidance: 'AI 指导', support_strategy: 'AI 支持',
+  }
+  const baseline = makeContent({
+    outdoor_game_slots: { collective_1: dailyGame, collective_2: aiGame, free_choice_1: null },
+    focus_area: focus,
+  })
+  const current = weekly.cloneWeekly(baseline)
+  current.outdoor_game_slots.collective_1.shared_objectives = '教师改目标'
+  current.outdoor_game_slots.collective_2.name = '教师改 AI 名称'
+  current.focus_area.guidance = '教师改指导'
+  const patch = editor.weeklyPatchFrom(baseline, current)
+  jsonEqual(patch.outdoor_game_slots.collective_1, {
+    source_kind: 'teacher_override', name: '旧游戏', shared_objectives: '教师改目标',
+    guidance_points: '旧指导', focus_guidance: '旧重点',
+  })
+  jsonEqual(patch.outdoor_game_slots.collective_2, {
+    source_kind: 'teacher_override', name: '教师改 AI 名称', shared_objectives: 'AI 目标',
+    guidance_points: 'AI 指导', focus_guidance: 'AI 重点',
+  })
+  jsonEqual(patch.focus_area, {
+    source_kind: 'teacher_override', context_kind: 'area', area: '区域', name: '区域游戏',
+    objectives: '目标', guidance: '教师改指导', support_strategy: '支持',
+  })
+  assert.equal(Object.keys(patch.outdoor_game_slots.collective_1).includes('daily_plan_id'), false)
+  assert.equal(Object.keys(patch.outdoor_game_slots.collective_2).includes('ai_item_id'), false)
+
+  const aiBaseline = makeContent({ focus_area: aiFocus })
+  const aiCurrent = weekly.cloneWeekly(aiBaseline)
+  aiCurrent.focus_area.support_strategy = '教师改 AI 支持'
+  const aiPatch = editor.weeklyPatchFrom(aiBaseline, aiCurrent)
+  jsonEqual(aiPatch.focus_area, {
+    source_kind: 'teacher_override', context_kind: 'outdoor', area: '户外', name: 'AI 重点',
+    objectives: 'AI 目标', guidance: 'AI 指导', support_strategy: '教师改 AI 支持',
+  })
+  assert.equal(Object.keys(aiPatch.focus_area).includes('ai_item_id'), false)
+  ok('teacher_override sends only editable text and keeps daily/AI provenance out of the patch')
+}
+
+{
+  const stored = makeContent()
+  stored.deterministic[0] = {
+    ...stored.deterministic[0],
+    source_state: 'saved',
+    source: {
+      daily_plan_id: 'dp1', content_id: 'old-content', content_version: 1,
+      content_hash: 'h1', morning_talk_topic: '旧晨谈', group_activity_theme: '旧活动',
+    },
+    effective: { morning_talk_topic: '旧晨谈', group_activity_theme: '旧活动' },
+  }
+  const projected = weekly.cloneWeekly(stored)
+  projected.deterministic[0].source = {
+    daily_plan_id: 'dp1', content_id: 'new-content', content_version: 2,
+    content_hash: 'h2', morning_talk_topic: '最新晨谈', group_activity_theme: '最新活动',
+  }
+  projected.deterministic[0].effective = {
+    morning_talk_topic: '最新晨谈', group_activity_theme: '最新活动',
+  }
+  const { controller } = makeController(1, stored, projected)
+  assert.equal(controller.getContent().deterministic[0].effective.morning_talk_topic, '最新晨谈')
+  assert.equal(controller.isDirty(), false)
+  controller.updateContent((draft) => { draft.theme = '只改主题' })
+  assert.equal(controller.isDirty(), true)
+  jsonEqual(editor.weeklyPatchFrom(stored, controller.getContent()), { theme: '只改主题' })
+  ok('read-only daily projection drives the form without pretending the stored draft hash changed')
 }
 
 {
@@ -575,7 +674,45 @@ function q3Generated() {
   assert.equal(network.code, 'WEEKLY_UNKNOWN')
   assert.equal(network.retry, 'query')
   assert.equal(network.message, '提交结果未确认，请先核对原请求')
+
+  const duplicate = weekly.projectWeeklyError(
+    new clientStub.ApiError(
+      422,
+      '同类别同名游戏不能占两个集体槽',
+      'WEEKLY_INVALID',
+      { field_path: 'content.outdoor_game_slots.collective_2' },
+    ),
+  )
+  assert.equal(duplicate.code, 'WEEKLY_INVALID')
+  assert.match(duplicate.message, /同类别同名游戏不能占两个集体槽/)
+  assert.match(duplicate.message, /集体游戏二/)
+  assert.equal(duplicate.message.includes('WEEKLY_INVALID'), false)
+  const duplicateNotice = editor.weeklySaveNotice('failed', duplicate)
+  assert.match(duplicateNotice, /同类别同名游戏不能占两个集体槽/)
+  assert.match(duplicateNotice, /集体游戏二/)
+  assert.match(duplicateNotice, /当前输入已保留/)
+
+  const dayField = weekly.projectWeeklyError(
+    new clientStub.ApiError(
+      422,
+      '晨间谈话不能为空',
+      'WEEKLY_INVALID',
+      { field_path: 'content.deterministic[2026-11-03].override.morning_talk_topic' },
+    ),
+  )
+  assert.match(dayField.message, /2026-11-03 晨谈/)
+
+  const internal = weekly.projectWeeklyError(
+    new clientStub.ApiError(422, 'RAW_INTERNAL_IMPLEMENTATION', 'WEEKLY_INVALID', {
+      field_path: 'content.opaque.path',
+    }),
+  )
+  assert.equal(internal.message, '周计划内容无效，请核对后重试')
+  assert.equal(internal.message.includes('RAW_INTERNAL_IMPLEMENTATION'), false)
+  assert.equal(weekly.weeklyErrorFieldLabel('content.weekly_columns.home_cooperation'), '家园共育')
+  assert.equal(weekly.weeklyErrorFieldLabel('content.opaque.path'), null)
   ok('range no-match projects a precise message without raw backend text')
+  ok('WEEKLY_INVALID keeps the real rule and names the exact field without raw codes')
   ok('errors project to Chinese semantic messages without raw JSON')
 }
 
@@ -1165,3 +1302,201 @@ function q3Generated() {
   await retrying
   ok('new manual retry keeps the original fingerprint and client_key unchanged')
 }
+
+const secondPlanFocus = {
+  source_kind: 'daily_plan', manual_item_id: null,
+  daily_plan_id: 'dp2', content_id: 'c2', content_version: 1, content_hash: 'h2',
+  section: 'post_group_games', group_id: 'g2', game_id: 'game2',
+  context_kind: 'area', area: '积木区', name: '第二周重点', objectives: '目标',
+  guidance: '指导', support_strategy: '支持',
+}
+function secondPlanController() {
+  const api = makeApi()
+  let request = 0
+  const controller = new editor.WeeklyEditorController({
+    detail: makeDetail(1, makeContent(), 'plan-2'),
+    api, editorEpoch: 7, requestId: () => `second-plan-${++request}`,
+  })
+  return { api, controller }
+}
+function leaveBridge(controller) {
+  return {
+    isDirty: () => controller.isDirty(),
+    identity: () => controller.identity(),
+    settle: () => controller.settle(),
+    saveCurrent: () => controller.saveCurrent(),
+    blockingDraft: () => controller.blockingDraft(),
+  }
+}
+
+{
+  const { api, controller } = secondPlanController()
+  controller.updateContent((draft) => { draft.focus_area = secondPlanFocus })
+  const saving = controller.saveCurrent(); await tick()
+  api.saveQueue[0].reject(new clientStub.ApiError(503, 'raw storage detail', 'LOCAL_STORAGE_ERROR'))
+  assert.equal(await saving, 'failed')
+  assert.equal(controller.getLastFailure().code, 'LOCAL_STORAGE_ERROR')
+  assert.equal(controller.getLastFailure().message, '本地存储异常，当前输入已保留')
+  assert.equal(controller.isDirty(), true)
+  assert.equal(controller.getContent().focus_area.name, '第二周重点')
+  assert.equal(controller.hasUnknown(), false)
+  const notice = editor.weeklySaveNotice('failed', controller.getLastFailure())
+  assert.match(notice, /本地存储异常/)
+  assert.match(notice, /当前输入已保留/)
+  assert.match(notice, /“保存”/)
+  assert.deepEqual(api.saveInputs.map((entry) => entry.planId), ['plan-2'])
+
+  const coordinator = new leave.LeaveCoordinator(leaveBridge(controller))
+  let leftCount = 0
+  const denied = coordinator.requestLeave({
+    kind: 'close', closeRequestId: 'close-denied',
+    run: async () => { leftCount += 1; return 'left' },
+  })
+  await tick()
+  assert.equal(api.saveInputs.length, 2)
+  api.saveQueue[1].reject(new clientStub.ApiError(503, 'raw storage detail', 'LOCAL_STORAGE_ERROR'))
+  assert.equal(await denied, 'stayed')
+  assert.equal(leftCount, 0)
+  assert.equal(api.saveInputs.every((entry) => entry.planId === 'plan-2'), true)
+
+  const retry = controller.saveCurrent(); await tick()
+  api.saveQueue[2].resolve(writeResult(2, makeContent({ focus_area: secondPlanFocus }), null, api.saveInputs[2].input.request_id, 'plan-2'))
+  assert.equal(await retry, 'saved')
+  assert.equal(controller.getLastFailure(), null)
+  assert.equal(controller.isDirty(), false)
+
+  const left = coordinator.requestLeave({
+    kind: 'close', closeRequestId: 'close-after',
+    run: async () => { leftCount += 1; return 'left' },
+  })
+  assert.equal(await left, 'left')
+  assert.equal(leftCount, 1)
+  assert.equal(api.saveInputs.length, 3)
+  assert.equal(api.saveInputs.every((entry) => entry.planId === 'plan-2'), true)
+  ok('known save failure keeps second-plan input, shows the projected reason, denies close, then saves and closes after explicit retry')
+}
+
+{
+  const { api, controller } = secondPlanController()
+  controller.updateContent((draft) => { draft.theme = '第二周待核对' })
+  const saving = controller.saveCurrent(); await tick()
+  api.saveQueue[0].reject(new clientStub.ApiError(0, 'network lost'))
+  assert.equal(await saving, 'indeterminate')
+  const failure = controller.getLastFailure()
+  assert.equal(failure.code, 'WEEKLY_UNKNOWN')
+  assert.equal(failure.retry, 'query')
+  assert.equal(editor.weeklySaveNotice('indeterminate', failure), '提交结果未确认，请先核对原请求')
+  assert.equal(controller.hasUnknown(), true)
+  assert.equal(controller.blockingDraft()?.kind, 'weekly')
+
+  const coordinator = new leave.LeaveCoordinator(leaveBridge(controller))
+  let left = false
+  assert.equal(await coordinator.requestLeave({
+    kind: 'close', closeRequestId: 'unknown-denied',
+    run: async () => { left = true; return 'left' },
+  }), 'stayed')
+  assert.equal(left, false)
+  assert.equal(api.saveInputs.length, 1)
+
+  const query = controller.queryOperation(); await tick()
+  assert.equal(api.saveInputs.length, 1)
+  api.operationQueue[0].pending.resolve(writeResult(2, makeContent({ theme: '第二周待核对' }), null, api.saveInputs[0].input.request_id, 'plan-2'))
+  const found = await query
+  assert.equal(found.draft.version, 2)
+  assert.equal(controller.hasUnknown(), false)
+  assert.equal(controller.getLastFailure(), null)
+  assert.equal(await coordinator.requestLeave({
+    kind: 'close', closeRequestId: 'unknown-after',
+    run: async () => { left = true; return 'left' },
+  }), 'left')
+  assert.equal(left, true)
+  assert.equal(api.saveInputs.length, 1)
+  ok('unknown save exposes query/original-retry only, never auto-resends, and closes after explicit query on the second plan')
+}
+
+{
+  const api = makeApi()
+  let request = 0
+  const controller = new editor.WeeklyEditorController({
+    detail: makeDetail(1, makeContent(), 'plan-2'),
+    api, editorEpoch: 7, requestId: () => `stale-${++request}`,
+  })
+  controller.updateContent((draft) => { draft.theme = '旧身份' })
+  const oldSave = controller.saveCurrent(); await tick()
+  controller.resetForContext('restore', 8)
+  controller.updateContent((draft) => { draft.theme = '新身份' })
+  const newSave = controller.saveCurrent(); await tick()
+  assert.equal(api.saveInputs.length, 2)
+  api.saveQueue[1].reject(new clientStub.ApiError(503, 'raw storage detail', 'LOCAL_STORAGE_ERROR'))
+  assert.equal(await newSave, 'failed')
+  assert.equal(controller.getLastFailure().code, 'LOCAL_STORAGE_ERROR')
+  api.saveQueue[0].reject(new clientStub.ApiError(0, 'late old save'))
+  assert.equal(await oldSave, 'failed')
+  assert.equal(controller.getLastFailure().code, 'LOCAL_STORAGE_ERROR')
+  assert.equal(controller.hasUnknown(), false)
+  ok('retired-identity stale completion cannot overwrite the new identity failure')
+}
+
+{
+  const view = fs.readFileSync(path.join(d1Dir, 'views', 'WeeklyPlanEditorView.vue'), 'utf8')
+  assert.match(view, /weeklySaveNotice/)
+  assert.match(view, /getLastFailure/)
+  assert.match(view, /queryOperation/)
+  assert.match(view, /retryOriginal/)
+  assert.match(view, /async function queryOperation\(\): Promise<void> \{\s*const current = controller/)
+  assert.match(view, /async function retryOriginal\(\): Promise<void> \{\s*const current = controller/)
+  assert.match(view, /saveForLeave/)
+  assert.match(view, /saveCurrent: \(\): Promise<SaveOutcome> => saveForLeave\(\)/)
+  ok('editor save notice wires the projected failure and keeps query/original retry as the only unknown actions')
+}
+{
+  const { api, controller } = makeController(2)
+  const targetContent = makeContent()
+  const preview = {
+    target: {
+      draft_version: 1,
+      date_range: { start: '2026-11-02', end: '2026-11-08' },
+      header: makeDetail().plan.header,
+      content: targetContent,
+      facts: { missing: [], stale_sources: [], warnings: [] },
+      term_name: '秋季学期',
+      reissued_from_confirmation_id: 'hist-1',
+    },
+    target_hash: 'hist-hash',
+    preview_token: 'reissue-token',
+  }
+  const previewPending = controller.confirmationPreview('hist-1')
+  await tick()
+  api.previewQueue[0].resolve(preview)
+  const accepted = await previewPending
+  assert.equal(accepted.preview_token, 'reissue-token')
+  const rejected = await controller.confirm(
+    { ...accepted, preview_token: 'stale-token' },
+    { source_confirmation_id: 'hist-1' },
+  )
+  assert.equal(rejected.result, 'failed')
+  assert.equal(controller.snapshot().busy, false)
+  assert.equal(controller.snapshot().status, 'idle')
+  assert.equal(api.confirmQueue.length, 0)
+  const retryPreviewPending = controller.confirmationPreview('hist-1')
+  await tick()
+  api.previewQueue[1].resolve(preview)
+  const retryPreview = await retryPreviewPending
+  const confirming = controller.confirm(retryPreview, { source_confirmation_id: 'hist-1' })
+  assert.equal(api.confirmQueue[0].input.expected_draft_version, 2)
+  assert.equal(api.confirmQueue[0].input.source_confirmation_id, 'hist-1')
+  api.confirmQueue[0].pending.resolve(writeResult(2, makeContent(), {
+    id: 'confirmation-new', version: 3, draft_version: 2, snapshot_hash: 'new-hash', term_name: '秋季学期',
+  }))
+  assert.equal((await confirming).result, 'saved')
+  assert.equal(controller.getDetail().draft.version, 2)
+  assert.equal(controller.getDetail().confirmed.id, 'confirmation-new')
+  assert.equal(controller.getDetail().plan.current_confirmed_version, 3)
+  ok('reissue confirm keeps the current saved draft version while source snapshot v1 stays historical')
+}
+
+assert.equal(weekly.weeklyTitleDomain("语言：牵牛花"), "语言")
+assert.equal(weekly.weeklyTitleDomain("美好的礼貌用语"), null)
+assert.equal(weekly.weeklyTitleWithDomain("美好的礼貌用语", "社会"), "社会：美好的礼貌用语")
+assert.equal(weekly.weeklyTitleWithDomain("语言：牵牛花", "社会"), "语言：牵牛花")
+ok("weekly activity titles keep an existing domain and never keyword-guess one")

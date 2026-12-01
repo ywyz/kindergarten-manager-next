@@ -41,6 +41,36 @@ CONTEXT_KINDS = ("area", "outdoor", "special_room")
 GRADES = ("small", "middle", "large")
 TARGETS = ("games", *contracts.COLUMN_FIELDS, "materials")
 TASK_TARGETS = dict(contracts.TASK_TARGETS)
+GRADE_LABELS = {"small": "小班", "middle": "中班", "large": "大班"}
+WEEKLY_STAGE = "kindergarten"
+WEEKLY_STAGE_LABEL = "幼儿园"
+WEEKLY_AGE_GUIDANCE = (
+    "本任务属于幼儿园周计划；所有活动、表述、材料和家园建议必须符合本班幼儿"
+    "年龄适宜性，避免小学化、中学化、考试、作业或学科训练场景。"
+)
+
+
+def _weekly_context(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Program-owned minimal week context from the validated raw manifest.
+
+    It intentionally carries no profile/class/term IDs, teacher names or other
+    internal identifiers; only the kindergarten stage, class grade, term bounds
+    and the current Monday-Sunday week range.
+    """
+    anchor = date.fromisoformat(raw["week_anchor_date"])
+    grade = raw["header"]["grade"]
+    return {
+        "stage": WEEKLY_STAGE,
+        "stage_label": WEEKLY_STAGE_LABEL,
+        "grade": grade,
+        "grade_label": GRADE_LABELS[grade],
+        "term_start": raw["term_start"],
+        "term_end": raw["term_end"],
+        "week_number": raw["week_number"],
+        "week_start": anchor.isoformat(),
+        "week_end": (anchor + timedelta(days=6)).isoformat(),
+        "age_guidance": WEEKLY_AGE_GUIDANCE,
+    }
 
 RAW_KEYS = frozenset(
     {
@@ -1087,50 +1117,59 @@ def _games_payload(
     morning_handles: Mapping[tuple[str, str, str], str],
     post_handles: Mapping[tuple[str, str, str], str],
     config_handles: Mapping[int, str],
+    game_scope: str | None = None,
 ) -> dict:
     days: list[dict] = []
+    include_morning = game_scope in (None, "collective_1", "collective_2", "free_choice_1")
+    include_post = game_scope in (None, "focus_area")
     for raw_day in raw["days"]:
         if raw_day["day_state"] != "teaching":
             continue
         mornings = []
-        for group in raw_day["morning_groups"]:
-            mornings.append(
-                {
-                    "group_kind": group["group_kind"],
-                    "games": [
-                        {
-                            "source_handle": morning_handles[
-                                (raw_day["date"], group["group_id"], game["game_id"])
-                            ],
-                            "name": game["name"],
-                        }
-                        for game in group["games"]
-                    ],
-                    "shared_objectives": group.get("shared_objectives"),
-                    "guidance_points": group.get("guidance_points"),
-                    "focus_guidance": group.get("focus_guidance"),
-                }
-            )
+        if include_morning:
+            for group in raw_day["morning_groups"]:
+                if game_scope in ("collective_1", "collective_2") and group["group_kind"] != "collective":
+                    continue
+                if game_scope == "free_choice_1" and group["group_kind"] != "free_choice":
+                    continue
+                mornings.append(
+                    {
+                        "group_kind": group["group_kind"],
+                        "games": [
+                            {
+                                "source_handle": morning_handles[
+                                    (raw_day["date"], group["group_id"], game["game_id"])
+                                ],
+                                "name": game["name"],
+                            }
+                            for game in group["games"]
+                        ],
+                        "shared_objectives": group.get("shared_objectives"),
+                        "guidance_points": group.get("guidance_points"),
+                        "focus_guidance": group.get("focus_guidance"),
+                    }
+                )
         posts = []
-        for group in raw_day["post_group_groups"]:
-            posts.append(
-                {
-                    "context_kind": group["context_kind"],
-                    "area": group.get("area"),
-                    "games": [
-                        {
-                            "source_handle": post_handles[
-                                (raw_day["date"], group["group_id"], game["game_id"])
-                            ],
-                            "name": game["name"],
-                        }
-                        for game in group["games"]
-                    ],
-                    "objectives": group.get("objectives"),
-                    "guidance": group.get("guidance"),
-                    "support_strategy": group.get("support_strategy"),
-                }
-            )
+        if include_post:
+            for group in raw_day["post_group_groups"]:
+                posts.append(
+                    {
+                        "context_kind": group["context_kind"],
+                        "area": group.get("area"),
+                        "games": [
+                            {
+                                "source_handle": post_handles[
+                                    (raw_day["date"], group["group_id"], game["game_id"])
+                                ],
+                                "name": game["name"],
+                            }
+                            for game in group["games"]
+                        ],
+                        "objectives": group.get("objectives"),
+                        "guidance": group.get("guidance"),
+                        "support_strategy": group.get("support_strategy"),
+                    }
+                )
         days.append(
             {
                 "date": raw_day["date"],
@@ -1138,13 +1177,27 @@ def _games_payload(
                 "post_group_games": posts,
             }
         )
-    return {
+    payload = {
         "schema_version": 1,
         "task_type": "weekly_games_select",
         "grade": raw["header"]["grade"],
+        "weekly_context": _weekly_context(raw),
         "days": days,
         "config": _config_payload(raw["game_config"], config_handles),
     }
+    if game_scope is not None:
+        payload["game_scope"] = game_scope
+        label = {
+            "collective_1": "集体游戏一",
+            "collective_2": "集体游戏二",
+            "free_choice_1": "自选游戏",
+            "focus_area": "重点区域",
+        }[game_scope]
+        payload["scope_instruction"] = (
+            f"本次只生成“{label}”。其它户外槽和重点区域必须输出 null，"
+            "不得补写、替换或建议其他栏目。"
+        )
+    return payload
 
 
 def _focus_payload(raw: Mapping[str, Any], content: Mapping[str, Any]) -> dict:
@@ -1176,6 +1229,7 @@ def _focus_payload(raw: Mapping[str, Any], content: Mapping[str, Any]) -> dict:
         "schema_version": 1,
         "task_type": "weekly_key_week_focus",
         "grade": raw["header"]["grade"],
+        "weekly_context": _weekly_context(raw),
         "theme": content["theme"],
         "days": days,
         "teacher_text": content["weekly_columns"]["key_week_focus"],
@@ -1194,6 +1248,7 @@ def _environment_payload(
         "schema_version": 1,
         "task_type": "weekly_environment_setup",
         "grade": raw["header"]["grade"],
+        "weekly_context": _weekly_context(raw),
         "theme": content["theme"],
         "selection": _selected_payload(selected, handles),
         "config": _config_payload(config, config_handles),
@@ -1228,6 +1283,7 @@ def _habit_payload(raw: Mapping[str, Any], content: Mapping[str, Any]) -> dict:
         "schema_version": 1,
         "task_type": "weekly_habit_culture",
         "grade": raw["header"]["grade"],
+        "weekly_context": _weekly_context(raw),
         "theme": content["theme"],
         "days": days,
         "teacher_text": content["weekly_columns"]["habit_culture"],
@@ -1270,6 +1326,7 @@ def _home_payload(
         "schema_version": 1,
         "task_type": "weekly_home_cooperation",
         "grade": raw["header"]["grade"],
+        "weekly_context": _weekly_context(raw),
         "theme": content["theme"],
         "group_activities": group_activities,
         "teacher_entered": teacher_entered,
@@ -1289,21 +1346,94 @@ def _materials_payload(
     handles: Mapping[str, str],
     config: Mapping[str, Any],
     config_handles: Mapping[int, str],
+    *,
+    include_week_days: bool = True,
 ) -> dict:
     ref_to_handle = {
         (location["kind"], location["name"], location["occurrence"]): config_handles[index]
         for index, location in enumerate(config.get("locations") or [])
         if index in config_handles
     }
-    return {
+    payload = {
         "schema_version": 1,
         "task_type": "weekly_materials_generate",
         "grade": raw["header"]["grade"],
+        "weekly_context": _weekly_context(raw),
+        # The week's own teaching activities, projected to *public* text only:
+        # each teaching day's morning-talk topic, collective-activity theme and
+        # objectives plus the teacher's own weekly-draft entries.  This is the
+        # same public projection the focus task uses — it carries no local
+        # dependency ids, no content hash, no child data, no reflection and no raw
+        # lesson plan, so it is safe for the provider payload while the frozen
+        # dependency manifest stays internal.
+        "week_days": _material_week_days(raw, content) if include_week_days else None,
         "selection": _material_selected_payload(
             selected_basis, handles, ref_to_handle
         ),
         "config": _config_payload(config, config_handles),
     }
+    if "week_days" in payload and payload["week_days"] is None:
+        # An older materials schema had no week-activity key at all.
+        payload.pop("week_days")
+    if selected_basis.get("focus_area") is None:
+        # Payload-only suggestion context; the frozen basis/provenance schema
+        # is unchanged and still has no focus entry in this mode.  The theme row
+        # may be empty; the caller must still be able to answer from the week's
+        # activities, and this context never adds a fixed item count.
+        payload["suggestion_context"] = {
+            "mode": "suggested",
+            "reason": "no_focus_area",
+            "grade": raw["header"]["grade"],
+            "grade_label": GRADE_LABELS[raw["header"]["grade"]],
+            "theme": content["theme"],
+            "has_selected_context": any(
+                item is not None
+                for item in (selected_basis.get("outdoor_game_slots") or {}).values()
+            ),
+        }
+        if include_week_days:
+            payload["suggestion_context"]["has_week_activities"] = bool(
+                payload.get("week_days")
+            )
+    return payload
+
+
+def _material_week_days(
+    raw: Mapping[str, Any], content: Mapping[str, Any]
+) -> list[dict]:
+    """Public per-day activity text for the materials task.
+
+    Only the fields the *frozen draft itself* retains are projected: the day,
+    its morning-talk topic, the collective activity theme and the teacher's own
+    weekly-draft overrides.  The saved draft does not keep the collective
+    objectives/process text, so those are deliberately not invented here — that
+    omission is exactly what kept this projection stable across a rebuild (an
+    earlier version emitted objectives from the live source and a rebuild had to
+    drop them, so the stored payload no longer matched its projection).
+    No local dependency id, content hash, child data, reflection or raw lesson
+    plan crosses this boundary.
+    """
+    days: list[dict] = []
+    for raw_day in raw["days"]:
+        if raw_day["day_state"] != "teaching":
+            continue
+        source = raw_day["source"]
+        entered = _teacher_entered(content, raw_day["date"])
+        if source is None and not any(entered.values()):
+            continue
+        days.append(
+            {
+                "date": raw_day["date"],
+                "morning_talk_topic": (
+                    source.get("morning_talk_topic") if source else None
+                ),
+                "group_activity_theme": (
+                    source.get("group_activity_theme") if source else None
+                ),
+                "teacher_entered": entered,
+            }
+        )
+    return days
 
 
 def _habit_basis_morning_groups(groups: Sequence[Mapping[str, Any]]) -> list[dict]:
@@ -1434,6 +1564,8 @@ def _dependency_view(
     content: Mapping[str, Any],
     selected: Mapping[str, Any] | None,
     server_manifest: Mapping[str, Any],
+    *,
+    include_material_days: bool = True,
 ) -> dict:
     grade = raw["header"]["grade"]
     view: dict[str, Any] = {
@@ -1473,6 +1605,17 @@ def _dependency_view(
     elif task_type == "weekly_materials_generate":
         view["selected"] = copy.deepcopy(dict(selected or {}))
         view["config"] = _task_config(raw, content, selected, task_type)
+        # A changed weekly activity must stale an earlier materials candidate, so
+        # the dependency records the week's own activity text.  It uses the
+        # daily-basis shape (the only validated form here) built from the frozen
+        # draft, so it rebuilds exactly on a reopen and never depends on the live
+        # daily plan.  An older snapshot predating this key is rebuilt with an
+        # empty list so its stored dependency still matches exactly.
+        view["daily_sources"] = (
+            _daily_sources(raw, content, mode="focus")
+            if include_material_days
+            else []
+        )
     else:
         _fail("不支持的周任务类型", "task_type")
     return view
@@ -1664,14 +1807,267 @@ def target_hash(content: Mapping[str, Any], target: object) -> str:
     ).hexdigest()
 
 
+def game_scope_target_projection(content: Mapping[str, Any], scope: str) -> dict:
+    fixed = weekly_plan_content.validate_content(content)
+    if scope not in ("collective_1", "collective_2", "free_choice_1", "focus_area"):
+        _fail("game_scope 非法", "game_scope")
+    if scope == "focus_area":
+        value = copy.deepcopy(fixed["focus_area"])
+    else:
+        value = copy.deepcopy(fixed["outdoor_game_slots"].get(scope))
+    scoped = (
+        (fixed.get("ai_provenance") or {}).get(
+            weekly_plan_content.SCOPED_GAMES_PROVENANCE_KEY
+        )
+        or {}
+    ).get(scope)
+    adoption = (
+        {
+            "candidate_id": scoped["candidate_id"],
+            "candidate_hash": scoped["candidate_hash"],
+            "adopted_value_hash": scoped["adopted_value_hash"],
+            "manual_edited": scoped["manual_edited"],
+        }
+        if scoped
+        else None
+    )
+    return {
+        "schema_version": 1,
+        "target": "games",
+        "game_scope": scope,
+        "value": value,
+        "adoption": adoption,
+    }
+
+
+def game_scope_target_hash(content: Mapping[str, Any], scope: str) -> str:
+    return hashlib.sha256(
+        _canonical(game_scope_target_projection(content, scope)).encode("utf-8")
+    ).hexdigest()
+
+
+REVISION_INSTRUCTION_MAX_CHARS = 500
+REQUEST_EXTRA_KEYS = frozenset({"base_candidate", "revision_instruction"})
+
+
+def minimal_candidate_value(target: str, candidate_value: Mapping[str, Any]) -> dict:
+    """Original suggestion as a minimal text body, without local source ids."""
+    value = dict(candidate_value)
+    if target in contracts.COLUMN_FIELDS:
+        text = value.get("text")
+        if not isinstance(text, str):
+            _fail("原候选栏目正文不可用", "base_candidate.text")
+        return {"text": text}
+    if target == "materials":
+        items = value.get("items")
+        if not isinstance(items, list):
+            _fail("原候选材料项不可用", "base_candidate.items")
+        result = []
+        for index, item in enumerate(items):
+            if not isinstance(item, Mapping):
+                _fail("原候选材料项不可用", f"base_candidate.items[{index}]")
+            text = item.get("text")
+            origin = item.get("origin")
+            if not isinstance(text, str) or not isinstance(origin, str):
+                _fail("原候选材料项不可用", f"base_candidate.items[{index}]")
+            result.append({"text": text, "origin": origin})
+        return {"items": result}
+    if target != "games":
+        _fail("target 非法", "target")
+    slots = value.get("outdoor_game_slots")
+    if not isinstance(slots, Mapping):
+        _fail("原候选游戏槽不可用", "base_candidate.outdoor_game_slots")
+    minimal_slots: dict[str, Any] = {}
+    for key in contracts.OUTDOOR_KEYS:
+        item = slots.get(key)
+        if not isinstance(item, Mapping):
+            minimal_slots[key] = None
+            continue
+        minimal_slots[key] = {
+            "name": item.get("name"),
+            "shared_objectives": item.get("shared_objectives") or "",
+            "guidance_points": item.get("guidance_points") or "",
+            "focus_guidance": item.get("focus_guidance") or "",
+        }
+    focus = value.get("focus_area")
+    minimal_focus = None
+    if isinstance(focus, Mapping):
+        minimal_focus = {
+            "name": focus.get("name"),
+            "objectives": focus.get("objectives") or "",
+            "guidance": focus.get("guidance") or "",
+            "support_strategy": focus.get("support_strategy") or "",
+        }
+    return {
+        "outdoor_game_slots": minimal_slots,
+        "focus_area": minimal_focus,
+    }
+
+
+def validate_base_candidate(task_type: str, value: object) -> dict:
+    """Validate the minimal original suggestion by task and legal fields."""
+    if task_type not in contracts.TASK_TARGETS:
+        _fail("base_candidate task_type 不合法", "base_candidate.task_type")
+    if not isinstance(value, Mapping):
+        _fail("base_candidate 必须是对象", "base_candidate")
+    data = dict(value)
+    target = contracts.TASK_TARGETS[task_type]
+    if target in contracts.COLUMN_FIELDS:
+        if set(data) != {"text"}:
+            _fail("base_candidate 栏目字段不合法", "base_candidate")
+        contracts._text(
+            data.get("text"),
+            "base_candidate.text",
+            maximum=contracts.MAX_AI_TEXT_CHARS,
+            nonempty=True,
+        )
+        return data
+    if target == "materials":
+        if set(data) != {"items"}:
+            _fail("base_candidate 材料字段不合法", "base_candidate")
+        items = data.get("items")
+        if not isinstance(items, list) or len(items) > contracts.MAX_MATERIAL_ITEMS:
+            _fail("base_candidate.items 不合法", "base_candidate.items")
+        total = 0
+        for index, item in enumerate(items):
+            path = f"base_candidate.items[{index}]"
+            if not isinstance(item, Mapping) or set(item) != {"text", "origin"}:
+                _fail("base_candidate 材料项字段不合法", path)
+            text = contracts._text(
+                item.get("text"),
+                f"{path}.text",
+                maximum=contracts.MAX_MATERIAL_ITEM_TEXT,
+                nonempty=True,
+            )
+            if item.get("origin") not in ("extracted", "suggested"):
+                _fail("base_candidate 材料项 origin 不合法", f"{path}.origin")
+            total += len(text) + (1 if index else 0)
+        if total > contracts.MAX_MATERIAL_SYNTHESIS:
+            _fail("base_candidate 材料正文超限", "base_candidate.items")
+        return data
+    if target != "games":
+        _fail("base_candidate target 不合法", "base_candidate")
+    if set(data) != {"outdoor_game_slots", "focus_area"}:
+        _fail("base_candidate 游戏字段不合法", "base_candidate")
+    slots = data.get("outdoor_game_slots")
+    if not isinstance(slots, Mapping) or set(slots) != set(contracts.OUTDOOR_KEYS):
+        _fail("base_candidate 游戏槽不合法", "base_candidate.outdoor_game_slots")
+    names: set[str] = set()
+    for key in contracts.OUTDOOR_KEYS:
+        item = slots.get(key)
+        path = f"base_candidate.outdoor_game_slots.{key}"
+        if item is None:
+            continue
+        if not isinstance(item, Mapping) or set(item) != {
+            "name",
+            "shared_objectives",
+            "guidance_points",
+            "focus_guidance",
+        }:
+            _fail("base_candidate 游戏槽字段不合法", path)
+        name = contracts._text(
+            item.get("name"),
+            f"{path}.name",
+            maximum=contracts.MAX_NAME_CHARS,
+            nonempty=True,
+        )
+        if key in ("collective_1", "collective_2"):
+            if name in names:
+                _fail("base_candidate 集体游戏名称重复", path)
+            names.add(name)
+        for field in ("shared_objectives", "guidance_points", "focus_guidance"):
+            contracts._text(
+                item.get(field),
+                f"{path}.{field}",
+                maximum=contracts.MAX_AI_TEXT_CHARS,
+            )
+    focus = data.get("focus_area")
+    if focus is not None:
+        if not isinstance(focus, Mapping) or set(focus) != {
+            "name",
+            "objectives",
+            "guidance",
+            "support_strategy",
+        }:
+            _fail("base_candidate 重点区域字段不合法", "base_candidate.focus_area")
+        contracts._text(
+            focus.get("name"),
+            "base_candidate.focus_area.name",
+            maximum=contracts.MAX_NAME_CHARS,
+            nonempty=True,
+        )
+        for field in ("objectives", "guidance", "support_strategy"):
+            contracts._text(
+                focus.get(field),
+                f"base_candidate.focus_area.{field}",
+                maximum=contracts.MAX_AI_TEXT_CHARS,
+            )
+    return data
+
+
+def _normalize_request_extras(
+    *,
+    base_candidate: object,
+    revision_instruction: object,
+    task_type: str | None = None,
+) -> tuple[dict | None, str | None]:
+    base = dict(base_candidate) if isinstance(base_candidate, Mapping) else base_candidate
+    if base is not None and not isinstance(base, dict):
+        _fail("base_candidate 必须是对象", "base_candidate")
+    if revision_instruction is None:
+        instruction = None
+    elif not isinstance(revision_instruction, str):
+        _fail("revision_instruction 必须是字符串", "revision_instruction")
+    else:
+        instruction = revision_instruction.strip() or None
+        if instruction is not None and len(instruction) > REVISION_INSTRUCTION_MAX_CHARS:
+            _fail("revision_instruction 超过长度上限", "revision_instruction")
+    if instruction is not None and base is None:
+        _fail("定向修改要求必须绑定原候选", "revision_instruction")
+    if base is not None:
+        if task_type is None:
+            _fail("base_candidate 缺少任务类型", "base_candidate")
+        validate_base_candidate(task_type, base)
+    return base, instruction
+
+
+def _with_request_extras(
+    payload: dict[str, Any],
+    base_candidate: object,
+    revision_instruction: object,
+    *,
+    task_type: str | None = None,
+) -> dict[str, Any]:
+    base, instruction = _normalize_request_extras(
+        base_candidate=base_candidate,
+        revision_instruction=revision_instruction,
+        task_type=task_type,
+    )
+    result = dict(payload)
+    if base is not None:
+        result["base_candidate"] = copy.deepcopy(base)
+    if instruction is not None:
+        result["revision_instruction"] = instruction
+    return result
+
+
 def project_weekly_input(
     task_type: object,
     raw_manifest: Mapping[str, Any],
     saved_content: Mapping[str, Any],
+    *,
+    base_candidate: object = None,
+    revision_instruction: object = None,
+    game_scope: object = None,
 ) -> ProjectedWeeklyInput:
     """Project one frozen weekly task input from A's raw manifest."""
     if task_type not in contracts.TASK_TARGETS:
         _fail("不支持的周任务类型", "task_type")
+    if game_scope is not None:
+        if task_type != "weekly_games_select":
+            _fail("game_scope 只适用于周游戏生成", "game_scope")
+        if game_scope not in contracts.GAME_SCOPES:
+            _fail("game_scope 不合法", "game_scope")
     raw = validate_raw_manifest(raw_manifest)
     saved = weekly_plan_content.validate_content(saved_content)
     _check_saved_against_raw(raw, saved)
@@ -1679,12 +2075,6 @@ def project_weekly_input(
     grade = raw["header"]["grade"]
     selected: dict | None = None
     if task_type in ("weekly_environment_setup", "weekly_materials_generate"):
-        if task_type == "weekly_materials_generate" and saved["focus_area"] is None:
-            _fail(
-                "材料任务必须有明确重点区域",
-                "focus_area",
-                code="MATERIAL_CONTEXT_REQUIRED",
-            )
         selected = _resolved_selected_basis(raw, saved)
     handles_mapping, handles, filtered_config = _build_handles(
         task_type, raw, saved, selected
@@ -1724,7 +2114,7 @@ def project_weekly_input(
         config_handles = {
             index: f"c{index + 1}" for index in range(len(config.get("locations") or []))
         }
-        payload = _games_payload(raw, saved, morning_handles, post_handles, config_handles)
+        payload = _games_payload(raw, saved, morning_handles, post_handles, config_handles, game_scope)
     elif task_type == "weekly_key_week_focus":
         payload = _focus_payload(raw, saved)
     elif task_type == "weekly_environment_setup":
@@ -1758,6 +2148,9 @@ def project_weekly_input(
     business = build_business_dependency_view(dependencies)
     if set(business) != set(BUSINESS_DEPENDENCY_KEYS):
         _fail("dependencies 业务键不匹配", "dependencies")
+    payload = _with_request_extras(
+        payload, base_candidate, revision_instruction, task_type=task_type
+    )
     if _size(payload) > MAX_PAYLOAD_BYTES:
         _fail("模型 payload 超过 1MiB", "payload", code="WEEKLY_CONTENT_TOO_LARGE")
     if _size(dependencies) > MAX_DEPENDENCIES_BYTES:
@@ -1834,9 +2227,34 @@ def build_ai_facts(
             }
         )
 
+    def mark_game_scope_stale(scope: str, reason: str) -> None:
+        if scope == "focus_area":
+            focus = fixed["focus_area"]
+            if focus is not None and focus.get("source_kind") == "ai_supplement":
+                fact(
+                    stale,
+                    "stale_source",
+                    "focus_area",
+                    details={"reason": reason},
+                )
+            return
+        slot = fixed["outdoor_game_slots"].get(scope)
+        if slot is not None and slot.get("source_kind") == "ai_supplement":
+            fact(
+                stale,
+                "stale_source",
+                f"outdoor_game_slots.{scope}",
+                details={"reason": reason},
+            )
+
     def mark_target_stale(target: str, reason: str) -> None:
         if target == "games":
+            scoped = (fixed.get("ai_provenance") or {}).get(
+                weekly_plan_content.SCOPED_GAMES_PROVENANCE_KEY
+            ) or {}
             for key in weekly_plan_content.OUTDOOR_SLOT_KEYS:
+                if key in scoped:
+                    continue
                 slot = fixed["outdoor_game_slots"].get(key)
                 if slot is not None and slot.get("source_kind") == "ai_supplement":
                     fact(
@@ -1846,7 +2264,11 @@ def build_ai_facts(
                         details={"reason": reason},
                     )
             focus = fixed["focus_area"]
-            if focus is not None and focus.get("source_kind") == "ai_supplement":
+            if (
+                "focus_area" not in scoped
+                and focus is not None
+                and focus.get("source_kind") == "ai_supplement"
+            ):
                 fact(
                     stale,
                     "stale_source",
@@ -1863,6 +2285,8 @@ def build_ai_facts(
 
     provenance = fixed.get("ai_provenance") or {}
     for target, adoption in provenance.items():
+        if target == weekly_plan_content.SCOPED_GAMES_PROVENANCE_KEY:
+            continue
         if adoption is None:
             continue
         if adoption.get("contract_version") != 1:
@@ -1887,38 +2311,58 @@ def build_ai_facts(
         ):
             continue
         mark_target_stale(target, "ai_basis_changed")
+    scoped_provenance = provenance.get(
+        weekly_plan_content.SCOPED_GAMES_PROVENANCE_KEY
+    ) or {}
+    for scope, adoption in scoped_provenance.items():
+        if adoption.get("contract_version") != 1:
+            fact(
+                warnings,
+                "ai_contract_obsolete",
+                f"ai_provenance.{weekly_plan_content.SCOPED_GAMES_PROVENANCE_KEY}.{scope}",
+                details={"contract_version": adoption.get("contract_version")},
+            )
+            continue
+        basis = adoption.get("basis") or {}
+        try:
+            current = _current_dependencies("weekly_games_select", raw, fixed)
+        except contracts.WeeklyAIContractError:
+            mark_game_scope_stale(scope, "ai_basis_unresolved")
+            continue
+        if _canonical(_comparison_view(_basis_view(basis), drop_manual_text=True)) == _canonical(
+            _comparison_view(_basis_view(current), drop_manual_text=True)
+        ):
+            continue
+        mark_game_scope_stale(scope, "ai_basis_changed")
     materials = fixed.get("materials_provenance")
     if materials is not None:
-        if fixed["focus_area"] is None:
-            fact(missing, "materials_context_missing", "materials_provenance.basis")
-        else:
-            current: dict | None
-            try:
-                current = _current_dependencies(
-                    "weekly_materials_generate", raw, fixed
-                )
-            except contracts.WeeklyAIContractError as exc:
-                if exc.code == "MATERIAL_CONTEXT_REQUIRED":
-                    fact(missing, "materials_context_missing", "materials_provenance.basis")
-                else:
-                    fact(
-                        stale,
-                        "stale_source",
-                        "materials_provenance.basis",
-                        details={"reason": "materials_basis_unresolved"},
-                    )
-                current = None
-            if current is not None and _canonical(
-                _comparison_view(_basis_view(materials["basis"]), drop_manual_text=True)
-            ) != _canonical(
-                _comparison_view(_basis_view(current), drop_manual_text=True)
-            ):
+        current: dict | None
+        try:
+            current = _current_dependencies(
+                "weekly_materials_generate", raw, fixed
+            )
+        except contracts.WeeklyAIContractError as exc:
+            if exc.code == "MATERIAL_CONTEXT_REQUIRED":
+                fact(missing, "materials_context_missing", "materials_provenance.basis")
+            else:
                 fact(
                     stale,
                     "stale_source",
                     "materials_provenance.basis",
-                    details={"reason": "materials_basis_changed"},
+                    details={"reason": "materials_basis_unresolved"},
                 )
+            current = None
+        if current is not None and _canonical(
+            _comparison_view(_basis_view(materials["basis"]), drop_manual_text=True)
+        ) != _canonical(
+            _comparison_view(_basis_view(current), drop_manual_text=True)
+        ):
+            fact(
+                stale,
+                "stale_source",
+                "materials_provenance.basis",
+                details={"reason": "materials_basis_changed"},
+            )
     return {"missing": missing, "stale_sources": stale, "warnings": warnings}
 
 
@@ -2006,8 +2450,18 @@ def _stored_raw_like(
                     "content_hash": source["content_hash"],
                     "morning_talk_topic": source.get("morning_talk_topic"),
                     "group_activity_theme": source.get("group_activity_theme"),
-                    "group_activity_objectives": None,
-                    "group_activity_process": None,
+                    # Keep the frozen values verbatim.  Blanking these to None
+                    # for a task whose dependency has no daily basis (materials)
+                    # changed the rebuilt payload from the stored one, so an
+                    # already-generated candidate or a restored snapshot was
+                    # refused as "projection mismatch".  The frozen row is the
+                    # authority for its own text fields.
+                    "group_activity_objectives": source.get(
+                        "group_activity_objectives"
+                    ),
+                    "group_activity_process": source.get(
+                        "group_activity_process"
+                    ),
                 }
                 if source
                 else None
@@ -2033,8 +2487,13 @@ def _stored_raw_like(
             "end": calendar["window_end"],
             "days": copy.deepcopy(calendar["days"]),
         }
+    source_manifest = frozen["source_manifest"]
     return {
-        "header": {"grade": frozen["source_manifest"]["header"]["grade"]},
+        "header": {"grade": source_manifest["header"]["grade"]},
+        "week_anchor_date": source_manifest["week_anchor_date"],
+        "week_number": source_manifest["week_number"],
+        "term_start": source_manifest["term_start"],
+        "term_end": source_manifest["term_end"],
         "days": [by_date[key] for key in sorted(by_date)],
         "game_config": _stored_config_from_basis(business.get("config"), frozen),
         "calendar_window": calendar_window,
@@ -2133,7 +2592,7 @@ def _stored_game_value(
 
 
 def _stored_game_handles(
-    manifest: Mapping[str, Any], business: Mapping[str, Any]
+    manifest: Mapping[str, Any], business: Mapping[str, Any], game_scope: str | None = None
 ) -> tuple[dict[tuple[str, str, str], str], dict[tuple[str, str, str], str], dict[int, str]]:
     used: set[str] = set()
     morning: dict[tuple[str, str, str], str] = {}
@@ -2169,8 +2628,11 @@ def _stored_game_handles(
                 post[key] = handle
                 used.add(handle)
     config = _stored_config_handles(manifest, business.get("config"), used)
-    if used != set(manifest["handles"]):
-        _stored_fail("存储输入存在未使用或缺失 handle", "dependencies")
+    if game_scope is None:
+        if used != set(manifest["handles"]):
+            _stored_fail("存储输入存在未使用或缺失 handle", "dependencies")
+    elif not used.issubset(set(manifest["handles"])):
+        _stored_fail("存储输入 handle 不属于 manifest", "dependencies")
     return morning, post, config
 
 
@@ -2198,6 +2660,66 @@ def _stored_selected_handles(
     return mapping, config
 
 
+# Optional day/game texts are stored as null by one projection and as "" by the
+# dependency basis (the basis normalizes absent text to an empty string).  Both
+# mean "no text", so a stored payload may differ from its rebuild only in that
+# exact null/"" equivalence at these declared optional leaves.  Keys, counts,
+# ids and every other value are still compared exactly, so a forged or edited
+# payload is still refused.
+_NULLABLE_TEXT_KEYS = frozenset(
+    {
+        "morning_talk_topic",
+        "group_activity_theme",
+        "group_activity_objectives",
+        "group_activity_process",
+        "shared_objectives",
+        "guidance_points",
+        "focus_guidance",
+        "area",
+        "objectives",
+        "guidance",
+        "support_strategy",
+    }
+)
+
+
+def _stored_optional_text_equal(actual: Any, expected: Any) -> bool:
+    """Only null and the empty string of the same declared leaf may agree.
+
+    Everything else — booleans, numbers, different numeric spellings, non-empty
+    text — keeps the original strict canonical-JSON identity, so this narrow
+    compatibility rule can never relax a real value comparison.
+    """
+    for value in (actual, expected):
+        if value is not None and not isinstance(value, str):
+            return False
+        if isinstance(value, str) and value != "":
+            return False
+    return True
+
+
+def _stored_payload_equal(
+    actual: Any, expected: Any, *, key: str | None = None
+) -> bool:
+    if isinstance(actual, Mapping) and isinstance(expected, Mapping):
+        if set(actual) != set(expected):
+            return False
+        return all(
+            _stored_payload_equal(actual[item], expected[item], key=item)
+            for item in actual
+        )
+    if isinstance(actual, list) and isinstance(expected, list):
+        if len(actual) != len(expected):
+            return False
+        return all(
+            _stored_payload_equal(left, right, key=key)
+            for left, right in zip(actual, expected)
+        )
+    if key in _NULLABLE_TEXT_KEYS and _stored_optional_text_equal(actual, expected):
+        return True
+    return _canonical(actual) == _canonical(expected)
+
+
 def _stored_payload_compare(
     *,
     task_type: str,
@@ -2210,9 +2732,61 @@ def _stored_payload_compare(
     if _size(actual) > MAX_PAYLOAD_BYTES:
         _stored_fail("存储输入 payload 超限", "payload")
     expected_copy = copy.deepcopy(dict(expected))
-    if _canonical(actual) != _canonical(expected_copy):
-        _stored_fail("存储输入 payload 与投影不一致", "payload")
-    return expected_copy
+    # Backward compatibility for *materials* snapshots only.  Before the week's
+    # own activity text was added, a materials payload carried neither
+    # ``week_days`` nor the nested ``suggestion_context.has_week_activities``
+    # flag; both were introduced together.  An already-paid snapshot must still
+    # validate against that exact older shape so it stays readable and adoptable
+    # without a re-generation.  No other task is relaxed: every other task's
+    # payload is still compared byte-for-byte against the current projection.
+    legacy_materials = task_type == "weekly_materials_generate"
+
+    def _accepted_shapes(value: dict) -> list[dict]:
+        """Every exact payload shape this task may have been stored under.
+
+        The pre-existing contract (unchanged for *every* weekly task) accepts a
+        snapshot persisted before the program-owned week context was introduced,
+        i.e. the current shape minus ``weekly_context``.  Only the materials task
+        additionally accepts the older shape without the new ``week_days`` and
+        ``suggestion_context.has_week_activities`` keys; no other task is relaxed.
+        """
+        current = copy.deepcopy(value)
+        without_context = copy.deepcopy(current)
+        without_context.pop("weekly_context", None)
+        if not legacy_materials:
+            return [current, without_context]
+        # Materials-only older shapes.  ``week_days`` and the nested
+        # ``suggestion_context.has_week_activities`` flag were introduced
+        # together; a snapshot may lack ``week_days`` while still carrying the
+        # week context, or lack the nested flag, or both.  Each candidate below
+        # is one exact shape built from the current projection; nothing else is
+        # altered and no other task is relaxed.
+        shapes: list[dict] = [current, without_context]
+        with_context_no_days = copy.deepcopy(current)
+        with_context_no_days.pop("week_days", None)
+        shapes.append(with_context_no_days)
+        with_context_no_days_no_flag = copy.deepcopy(with_context_no_days)
+        context = with_context_no_days_no_flag.get("suggestion_context")
+        if isinstance(context, dict):
+            context.pop("has_week_activities", None)
+            shapes.append(with_context_no_days_no_flag)
+        no_context_no_days = copy.deepcopy(without_context)
+        no_context_no_days.pop("week_days", None)
+        shapes.append(no_context_no_days)
+        no_flag_only = copy.deepcopy(current)
+        no_flag_context = no_flag_only.get("suggestion_context")
+        if isinstance(no_flag_context, dict):
+            no_flag_context.pop("has_week_activities", None)
+            shapes.append(no_flag_only)
+        return shapes
+
+    for shape in _accepted_shapes(expected_copy):
+        if _stored_payload_equal(actual, shape):
+            # Return what was stored, so receipt and candidate chain comparisons
+            # stay identical to the snapshot the teacher already paid for.
+            return copy.deepcopy(actual)
+    _stored_fail("存储输入 payload 与投影不一致", "payload")
+    raise AssertionError("unreachable")
 
 
 def _validate_stored_weekly_input_impl(
@@ -2232,9 +2806,16 @@ def _validate_stored_weekly_input_impl(
     allowed = set(BUSINESS_DEPENDENCY_KEYS) | {
         "_server_manifest",
         "_batch_snapshot_hash",
+        "_game_scope",
     }
     if not set(BUSINESS_DEPENDENCY_KEYS).issubset(deps) or set(deps) - allowed:
         _stored_fail("存储输入 dependencies 键不合法", "dependencies")
+    game_scope = deps.get("_game_scope")
+    if game_scope is not None:
+        if task_type != "weekly_games_select":
+            _stored_fail("存储输入 game_scope 只用于周游戏", "dependencies.game_scope")
+        if game_scope not in contracts.GAME_SCOPES:
+            _stored_fail("存储输入 game_scope 不合法", "dependencies.game_scope")
     if "_server_manifest" not in deps:
         _stored_fail("存储输入缺少 server manifest", "dependencies._server_manifest")
     if "_batch_snapshot_hash" in deps:
@@ -2265,12 +2846,25 @@ def _validate_stored_weekly_input_impl(
     basis_input = {
         key: business[key] for key in weekly_plan_content.BASIS_KEYS
     }
-    try:
-        normalized_basis = weekly_plan_content._normalize_basis(
-            basis_input, "dependencies", expected_target=target, grade=grade
+    # Identify a pre-week-activity materials snapshot by its *published shape*,
+    # not by whether normalization happens to raise: an old basis with an empty
+    # day list is perfectly valid, so a try/except would never see it.  The old
+    # shape is exact: materials, no ``week_days`` payload key, no nested
+    # ``has_week_activities`` flag, and an empty ``daily_sources`` dependency.
+    stored_payload = dict(payload) if isinstance(payload, Mapping) else {}
+    stored_context = stored_payload.get("suggestion_context")
+    legacy_materials_basis = (
+        task_type == "weekly_materials_generate"
+        and "week_days" not in stored_payload
+        and (
+            not isinstance(stored_context, Mapping)
+            or "has_week_activities" not in stored_context
         )
-    except weekly_plan_content.WeeklyContentError:
-        _stored_fail("存储输入 basis 不合法", "dependencies")
+        and basis_input.get("daily_sources") == []
+    )
+    normalized_basis = weekly_plan_content._normalize_basis(
+        basis_input, "dependencies", expected_target=target, grade=grade
+    )
     if _canonical(normalized_basis) != _canonical(basis_input):
         _stored_fail("存储输入 basis 被静默规范化", "dependencies")
     business = {**business, **normalized_basis}
@@ -2297,9 +2891,9 @@ def _validate_stored_weekly_input_impl(
         selected = None
     raw_like = _stored_raw_like(business, frozen)
     if task_type == "weekly_games_select":
-        morning, post, config_handles = _stored_game_handles(manifest, business)
+        morning, post, config_handles = _stored_game_handles(manifest, business, game_scope)
         expected_payload = _games_payload(
-            raw_like, frozen, morning, post, config_handles
+            raw_like, frozen, morning, post, config_handles, game_scope
         )
         expected_dependencies = _dependency_view(
             task_type, target, raw_like, frozen, None, manifest
@@ -2345,6 +2939,32 @@ def _validate_stored_weekly_input_impl(
         expected_dependencies = _dependency_view(
             task_type, target, raw_like, frozen, selected, manifest
         )
+    if legacy_materials_basis:
+        # An old materials snapshot predates the week-activity basis.  Its whole
+        # dependency and payload are rebuilt exactly as that *older schema* would
+        # have produced them (no week days at all), and the stored value must
+        # match that older projection byte-for-byte.  Nothing is copied from the
+        # stored payload to weaken the check.
+        selected_map, config_handles = _stored_selected_handles(manifest, business)
+        config = raw_like["game_config"]
+        expected_payload = _materials_payload(
+            raw_like,
+            frozen,
+            selected,
+            selected_map,
+            config,
+            config_handles,
+            include_week_days=False,
+        )
+        expected_dependencies = _dependency_view(
+            task_type,
+            target,
+            raw_like,
+            frozen,
+            selected,
+            manifest,
+            include_material_days=False,
+        )
     expected_dependencies["_server_manifest"] = copy.deepcopy(manifest)
     if "_batch_snapshot_hash" in deps:
         expected_dependencies["_batch_snapshot_hash"] = copy.deepcopy(
@@ -2353,6 +2973,17 @@ def _validate_stored_weekly_input_impl(
     expected_business = build_business_dependency_view(expected_dependencies)
     if _canonical(expected_business) != _canonical(business):
         _stored_fail("存储输入 dependencies 与投影不一致", "dependencies")
+    stored_extras = {
+        key: dict(payload).get(key)
+        for key in REQUEST_EXTRA_KEYS
+        if isinstance(payload, Mapping) and key in payload
+    }
+    expected_payload = _with_request_extras(
+        expected_payload,
+        stored_extras.get("base_candidate"),
+        stored_extras.get("revision_instruction"),
+        task_type=task_type,
+    )
     expected_payload = _stored_payload_compare(
         task_type=task_type,
         payload=payload,
@@ -2374,7 +3005,13 @@ def _validate_stored_weekly_input_impl(
         payload=copy.deepcopy(expected_payload),
         dependencies=copy.deepcopy(expected_dependencies),
         dependency_hash=dependency_hash(expected_dependencies),
-        target_hashes={target: target_hash(frozen, target)},
+        target_hashes={
+            target: (
+                game_scope_target_hash(frozen, game_scope)
+                if game_scope is not None
+                else target_hash(frozen, target)
+            )
+        },
         server_manifest=copy.deepcopy(manifest),
     )
 

@@ -16,14 +16,22 @@ import os
 import subprocess
 import sys
 import time
+import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import update_github
+import update_identity
 import update_install
 import update_paths
 import update_process
-from update_fs import PathSafetyError, ensure_safe_path, ensure_safe_tree
+from update_fs import (
+    PathSafetyError,
+    ensure_safe_path,
+    ensure_safe_tree,
+    has_multiple_hard_links,
+)
 from update_manifest import (
     ManifestError,
     parse_signed_manifest,
@@ -56,36 +64,178 @@ def _trusted_release_config_path() -> Path:
 
 
 def _check_product_layout(plan: update_install.InstallPlan) -> None:
-    """Product helper may only use the fixed managed install layout."""
-    install = update_paths.install_root().resolve()
-    app = update_paths.install_app_dir().resolve()
-    helper = update_paths.updater_exe().resolve()
-    staging = update_paths.staging_root().resolve()
-    if Path(plan.install_root).resolve() != install:
+    """Bind the frozen helper to its own registered/fixed managed root.
+
+    The plan is never trusted on its own.  The helper's actual executable path
+    (raw, reparse-checked) must be ``{root}/updater/KindergartenManagerUpdater.exe``
+    for a root that is the HKCU-registered install root or a fixed legacy root.
+    A copied helper, alias, different root or missing entry is refused.
+    """
+    if not getattr(sys, "frozen", False):
         raise update_install.InstallPlanError(
-            "INSTALL_PRODUCT_LAYOUT", "安装根不是固定受管目录"
+            "INSTALL_PRODUCT_LAYOUT", "源码更新器不能使用产品布局"
         )
-    if Path(plan.install_app_dir).resolve() != app:
+    helper_exe = update_paths.raw_path(sys.executable)
+    if not update_paths.is_safe_existing(helper_exe):
         raise update_install.InstallPlanError(
-            "INSTALL_PRODUCT_LAYOUT", "程序目录不是固定受管目录"
+            "INSTALL_PRODUCT_LAYOUT", "更新器自身路径不安全或不存在"
         )
-    if Path(plan.helper_path).resolve() != helper:
+    try:
+        if has_multiple_hard_links(helper_exe):
+            raise update_install.InstallPlanError(
+                "INSTALL_PRODUCT_LAYOUT", "更新器自身存在硬链接"
+            )
+    except PathSafetyError as exc:
         raise update_install.InstallPlanError(
-            "INSTALL_PRODUCT_LAYOUT", "更新器不是固定受信任入口"
+            "INSTALL_PRODUCT_LAYOUT", "无法核对更新器自身链接属性"
+        ) from exc
+    if helper_exe.name != "KindergartenManagerUpdater.exe" or helper_exe.parent.name != "updater":
+        raise update_install.InstallPlanError(
+            "INSTALL_PRODUCT_LAYOUT", "更新器不是受管 updater 入口"
         )
-    plan_staging = Path(plan.staging_dir).resolve()
-    if plan_staging != staging and staging not in plan_staging.parents:
+    own_root = helper_exe.parent.parent
+    resolved = update_paths.resolve_install_root(own_root / "app")
+    if resolved is None or not update_paths.same_path(resolved, own_root):
         raise update_install.InstallPlanError(
-            "INSTALL_PRODUCT_LAYOUT", "暂存目录不是固定受管目录"
+            "INSTALL_PRODUCT_LAYOUT", "更新器自身不在注册或稳定版受管根"
+        )
+    plan_install = update_paths.raw_path(plan.install_root)
+    if not update_paths.same_path(plan_install, own_root):
+        raise update_install.InstallPlanError(
+            "INSTALL_PRODUCT_LAYOUT", "安装根与更新器自身受管根不一致"
+        )
+    install, app, helper, staging = update_paths.managed_layout(own_root)
+    if not update_paths.same_path(plan.install_app_dir, app):
+        raise update_install.InstallPlanError(
+            "INSTALL_PRODUCT_LAYOUT", "程序目录不是受管布局的 app 目录"
+        )
+    if not update_paths.same_path(plan.helper_path, helper):
+        raise update_install.InstallPlanError(
+            "INSTALL_PRODUCT_LAYOUT", "更新器不是受管布局的固定入口"
+        )
+    plan_staging = update_paths.raw_path(plan.staging_dir)
+    if not update_paths.same_path(plan_staging, staging) and not str(
+        plan_staging
+    ).lower().startswith(str(staging).lower() + "\\"):
+        raise update_install.InstallPlanError(
+            "INSTALL_PRODUCT_LAYOUT", "暂存目录不是受管布局的同卷暂存目录"
         )
     if plan.new_app_command:
         raise update_install.InstallPlanError(
             "INSTALL_PRODUCT_LAYOUT", "产品安装计划不接受测试启动命令"
         )
-    if Path(plan.new_app_path).resolve() != (app / "KindergartenManager.exe").resolve():
+    if not update_paths.same_path(
+        plan.new_app_path, app / "KindergartenManager.exe"
+    ):
         raise update_install.InstallPlanError(
-            "INSTALL_PRODUCT_LAYOUT", "新版主入口不是固定受管入口"
+            "INSTALL_PRODUCT_LAYOUT", "新版主入口不是受管 app 入口"
         )
+
+
+_INSTALLED_IDENTITY_FIELDS = (
+    "app_id",
+    "app_name",
+    "channel",
+    "version",
+    "build_id",
+    "package_format",
+    "platform",
+    "arch",
+    "python",
+    "database_revision",
+)
+
+
+def _read_installed_identity(plan: update_install.InstallPlan) -> dict[str, str]:
+    """Read the actual old package identity from its managed program tree."""
+    app = Path(plan.install_app_dir)
+    try:
+        ensure_safe_path(app)
+        install_root = getattr(plan, "install_root", "")
+        if install_root:
+            app.resolve().relative_to(Path(install_root).resolve())
+    except (PathSafetyError, OSError, ValueError) as exc:
+        raise update_install.InstallPlanError(
+            "INSTALL_OLD_IDENTITY_UNSAFE", "旧程序身份路径越出受管安装根"
+        ) from exc
+    if not app.is_dir():
+        raise update_install.InstallPlanError(
+            "INSTALL_APP_MISSING", "旧程序目录缺失或不是目录"
+        )
+    identity_path = app / "_internal" / "build_identity.json"
+    try:
+        ensure_safe_path(identity_path)
+    except PathSafetyError as exc:
+        raise update_install.InstallPlanError(
+            "INSTALL_OLD_IDENTITY_UNSAFE", "旧程序身份路径包含链接或重解析点"
+        ) from exc
+    if identity_path.is_symlink() or not identity_path.is_file():
+        raise update_install.InstallPlanError(
+            "INSTALL_OLD_IDENTITY_INVALID", "旧程序 build_identity.json 缺失或不是普通文件"
+        )
+    try:
+        if has_multiple_hard_links(identity_path):
+            raise update_install.InstallPlanError(
+                "INSTALL_OLD_IDENTITY_UNSAFE", "旧程序身份文件存在硬链接"
+            )
+    except PathSafetyError as exc:
+        raise update_install.InstallPlanError(
+            "INSTALL_OLD_IDENTITY_UNSAFE", "无法核对旧程序身份文件链接"
+        ) from exc
+    try:
+        data = strict_json_loads(identity_path.read_bytes(), package=True)
+    except (OSError, ManifestError) as exc:
+        raise update_install.InstallPlanError(
+            "INSTALL_OLD_IDENTITY_INVALID", "旧程序 build_identity.json 无法读取"
+        ) from exc
+    if (
+        not isinstance(data, dict)
+        or set(data) != set(_INSTALLED_IDENTITY_FIELDS)
+        or not all(isinstance(data.get(key), str) and data.get(key) for key in _INSTALLED_IDENTITY_FIELDS)
+    ):
+        raise update_install.InstallPlanError(
+            "INSTALL_OLD_IDENTITY_INVALID", "旧程序 build_identity.json 字段不合法"
+        )
+    actual = {key: data[key] for key in _INSTALLED_IDENTITY_FIELDS}
+    if (
+        actual["app_id"] != "kindergarten-manager-next"
+        or actual["app_name"] != "KindergartenManager"
+        or actual["package_format"] != "pyinstaller-onedir-zip-v1"
+        or actual["platform"] != "windows"
+        or actual["arch"] != "x64"
+    ):
+        raise update_install.InstallPlanError(
+            "INSTALL_OLD_IDENTITY_INVALID", "旧程序固定身份字段不匹配"
+        )
+    if actual["channel"] not in ("stable", "preview"):
+        raise update_install.InstallPlanError(
+            "INSTALL_OLD_IDENTITY_INVALID", "旧程序渠道不合法"
+        )
+    try:
+        if (
+            update_identity.is_preview_version(actual["version"])
+            != (actual["channel"] == "preview")
+        ):
+            raise ValueError
+        update_identity.version_key(actual["version"])
+        if str(uuid.UUID(actual["build_id"])) != actual["build_id"].lower():
+            raise ValueError
+    except (ValueError, AttributeError):
+        raise update_install.InstallPlanError(
+            "INSTALL_OLD_IDENTITY_INVALID", "旧程序版本或 build ID 不合法"
+        ) from None
+    current = plan.current
+    if not isinstance(current, dict):
+        raise update_install.InstallPlanError(
+            "INSTALL_CURRENT_IDENTITY_INVALID", "安装计划的当前身份不合法"
+        )
+    for key in _INSTALLED_IDENTITY_FIELDS:
+        if current.get(key) != actual[key]:
+            raise update_install.InstallPlanError(
+                "INSTALL_CURRENT_IDENTITY_MISMATCH",
+                f"安装计划当前身份与旧程序实际身份不一致：{key}",
+            )
+    return actual
 
 
 def _load_manifest(
@@ -107,6 +257,20 @@ def _load_manifest(
         raise update_install.InstallPlanError(
             "INSTALL_SOURCE_UNCONFIGURED", "发行信任配置未配置"
         )
+    target_channel = plan.target.get("channel")
+    if target_channel not in ("stable", "preview"):
+        raise update_install.InstallPlanError(
+            "INSTALL_METADATA_INVALID", "安装目标渠道不合法"
+        )
+    if source.provider == "github":
+        # Only the fixed GitHub trust path may select stable/preview in the
+        # updater config; the signed manifest is still checked below.
+        source = replace(source, channel=target_channel)
+    elif target_channel != source.channel:
+        raise update_install.InstallPlanError(
+            "INSTALL_METADATA_MISMATCH", "固定更新源只接受其配置渠道"
+        )
+    actual = _read_installed_identity(plan)
     raw = strict_json_loads(Path(plan.metadata_path).read_bytes(), package=True)
     if not isinstance(raw, dict) or set(raw) != {"raw"} or not isinstance(
         raw.get("raw"), str
@@ -118,8 +282,8 @@ def _load_manifest(
     manifest = parse_signed_manifest(
         metadata,
         source,
-        str(plan.current.get("version", "")),
-        str(plan.current.get("database_revision", "")),
+        actual["version"],
+        actual["database_revision"],
     )
     if source.provider == "github":
         # The embedded updater config is the authority; the selected tag is
@@ -150,29 +314,117 @@ def _load_manifest(
     return manifest
 
 
+_DIAGNOSTIC_PATH_LIMIT = 160
+_DIAGNOSTIC_TYPE_LIMIT = 80
+
+
+def _relative_diagnostic_path(exc: OSError, roots: tuple[Path, ...]) -> str | None:
+    """Return a bounded path relative to a known safe root, never an absolute path."""
+    filename = getattr(exc, "filename", None)
+    if not isinstance(filename, str) or not filename:
+        return None
+    normalized = os.path.normpath(filename)
+    for root in roots:
+        try:
+            relative = os.path.relpath(normalized, os.path.normpath(str(root)))
+        except (OSError, ValueError):
+            continue
+        if relative == os.curdir or os.path.isabs(relative):
+            continue
+        if relative == os.pardir or relative.startswith(os.pardir + os.sep):
+            continue
+        text = relative.replace(os.sep, "/")
+        if not text:
+            continue
+        if any(ord(char) < 32 or ord(char) == 127 for char in text):
+            continue
+        if len(text) > _DIAGNOSTIC_PATH_LIMIT:
+            return None
+        return text
+    return None
+
+
+def _package_failure_diagnostic(
+    exc: OSError, roots: tuple[Path, ...]
+) -> dict[str, Any]:
+    """Keep only bounded, path-safe facts for the local install result."""
+    diagnostic: dict[str, Any] = {
+        "type": type(exc).__name__[:_DIAGNOSTIC_TYPE_LIMIT],
+    }
+    winerror = getattr(exc, "winerror", None)
+    if isinstance(winerror, int) and not isinstance(winerror, bool):
+        diagnostic["winerror"] = winerror
+    errno_value = getattr(exc, "errno", None)
+    if isinstance(errno_value, int) and not isinstance(errno_value, bool):
+        diagnostic["errno"] = errno_value
+    relative = _relative_diagnostic_path(exc, roots)
+    filename = getattr(exc, "filename", None)
+    if isinstance(filename, str) and filename:
+        diagnostic["path_length"] = len(filename)
+    if relative is not None:
+        diagnostic["relative_path"] = relative
+    return diagnostic
+
+
+def _classify_package_oserror(
+    exc: OSError, roots: tuple[Path, ...]
+) -> update_install.InstallPlanError:
+    winerror = getattr(exc, "winerror", None)
+    errno_value = getattr(exc, "errno", None)
+    if winerror == 206 or errno_value == 206:
+        code = "INSTALL_PACKAGE_PATH_TOO_LONG"
+        message = "更新包解压路径超过系统限制"
+    else:
+        code = "INSTALL_PACKAGE_IO_ERROR"
+        message = "更新包读取或解压失败"
+    error = update_install.InstallPlanError(code, message)
+    error.diagnostic = _package_failure_diagnostic(exc, roots)
+    return error
+
+
+def _package_failure_details(exc: BaseException) -> dict[str, Any]:
+    diagnostic = getattr(exc, "diagnostic", None)
+    if isinstance(diagnostic, dict) and diagnostic:
+        return {"diagnostic": diagnostic}
+    return {}
+
+
 def _verify_saved_package(plan: update_install.InstallPlan, manifest):
     """Re-verify the saved ZIP against the signed manifest and package list."""
     archive = Path(plan.package_zip)
-    if archive.stat().st_size != manifest.package_size:
-        raise update_install.InstallPlanError(
-            "INSTALL_PACKAGE_MISMATCH", "保存的完整包大小与签名元数据不一致"
-        )
-    import hashlib
-
-    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    if digest != manifest.package_sha256:
-        raise update_install.InstallPlanError(
-            "INSTALL_PACKAGE_MISMATCH", "保存的完整包 SHA-256 与签名元数据不一致"
-        )
     verify_dir = Path(plan.state_dir) / "verified"
-    if verify_dir.exists():
-        raise update_install.InstallPlanError(
-            "INSTALL_VERIFY_DIR_EXISTS", "校验目录已存在"
-        )
-    ensure_safe_path(verify_dir)
-    verified = verify_package_zip(archive, manifest, verify_dir)
-    ensure_safe_tree(verified.root)
-    return verified
+    try:
+        if archive.stat().st_size != manifest.package_size:
+            raise update_install.InstallPlanError(
+                "INSTALL_PACKAGE_MISMATCH", "保存的完整包大小与签名元数据不一致"
+            )
+        import hashlib
+
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        if digest != manifest.package_sha256:
+            raise update_install.InstallPlanError(
+                "INSTALL_PACKAGE_MISMATCH", "保存的完整包 SHA-256 与签名元数据不一致"
+            )
+        if verify_dir.exists():
+            raise update_install.InstallPlanError(
+                "INSTALL_VERIFY_DIR_EXISTS", "校验目录已存在"
+            )
+        ensure_safe_path(verify_dir)
+        verified = verify_package_zip(archive, manifest, verify_dir)
+        ensure_safe_tree(verified.root)
+        return verified
+    except (update_install.InstallPlanError, ManifestError):
+        # Business/manifest codes stay exactly as already defined.
+        raise
+    except OSError as exc:
+        # The extraction itself can hit a filesystem limit (notably WinError
+        # 206) after some entries were written.  Keep the existing result
+        # record path, but preserve a stable code and a bounded diagnostic
+        # instead of collapsing it into INSTALL_PACKAGE_INVALID.
+        raise _classify_package_oserror(
+            exc,
+            (verify_dir, archive.parent, Path(plan.state_dir)),
+        ) from exc
 
 
 def _wait_for_authorization(
@@ -549,6 +801,7 @@ def run(
                 plan,
                 "failed",
                 getattr(exc, "code", "INSTALL_PACKAGE_INVALID"),
+                **_package_failure_details(exc),
             )
         _record(plan, "package_reverified")
         if not _require_same_authorization(plan, authorized):
@@ -579,6 +832,7 @@ def run(
                 _rename_with_retry(backup, app)
             except OSError:
                 return _fail(plan, "unknown", "INSTALL_SWITCH_UNKNOWN", step="new")
+            _record(plan, "old_app_restored")
             return _fail(plan, "failed", "INSTALL_SWITCH_FAILED", step="new")
         _record(plan, "new_app_moved")
         if test_raise_after_launch:

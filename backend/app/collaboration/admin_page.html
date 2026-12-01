@@ -1,0 +1,2371 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>在线协作管理</title>
+  <style>
+    :root { color-scheme: light; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+    body { margin: 0; background: #f4f6f8; color: #1f2933; }
+    header { background: #1f4e5f; color: #fff; padding: 16px 24px; }
+    header h1 { margin: 0; font-size: 1.2rem; }
+    main { max-width: 880px; margin: 24px auto; padding: 0 16px 48px; }
+    section { background: #fff; border: 1px solid #d9e2e8; border-radius: 8px; padding: 20px; margin-bottom: 18px; }
+    h2 { margin: 0 0 14px; font-size: 1rem; }
+    label { display: block; margin: 10px 0 4px; font-size: .9rem; }
+    input, select, button { font: inherit; }
+    input, select, textarea { width: 100%; box-sizing: border-box; padding: 9px 10px; border: 1px solid #b8c5ce; border-radius: 5px; background: #fff; }
+    textarea { font: inherit; resize: vertical; }
+    button { margin-top: 12px; padding: 9px 16px; border: 0; border-radius: 5px; background: #1f6f7a; color: #fff; cursor: pointer; }
+    button.secondary { background: #5f6b73; }
+    button:disabled { opacity: .55; cursor: not-allowed; }
+    .row { display: flex; gap: 12px; align-items: end; flex-wrap: wrap; }
+    .row > div { flex: 1 1 220px; }
+    .hidden { display: none; }
+    .error { color: #a61b1b; white-space: pre-wrap; margin-top: 10px; }
+    .muted { color: #5f6b73; font-size: .88rem; }
+    pre.code { margin-top: 14px; padding: 14px; background: #eef4f6; border: 1px dashed #7ca6ad; border-radius: 5px; white-space: pre-wrap; word-break: break-all; font-size: 1rem; }
+    .toolbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .release-panel { background: #fff; border: 1px solid #d9e2e8; border-radius: 8px; padding: 16px 20px; margin-bottom: 18px; }
+    .release-panel > summary { cursor: pointer; font-weight: 700; }
+    .release-panel[open] > summary { margin-bottom: 14px; }
+    .create-panel { margin: 4px 0 0; }
+    .create-panel > summary { cursor: pointer; font-weight: 700; }
+    .create-panel[open] > summary { margin-bottom: 4px; }
+    .list-block { margin: 12px 0; }
+    .release-row { border-top: 1px solid #e3eaee; padding: 10px 0; }
+    .release-row:first-child { border-top: 0; }
+    .release-preview { margin-top: 14px; padding: 12px; background: #eef4f6; border: 1px solid #b8d0d5; border-radius: 6px; }
+  </style>
+</head>
+<body>
+  <header><h1>在线协作管理</h1></header>
+  <main>
+    <section id="login-panel">
+      <h2>管理员登录</h2>
+      <form id="login-form" method="post" action="/admin" autocomplete="on">
+        <label for="username">管理员账号</label>
+        <input id="username" name="username" autocomplete="username" required maxlength="80">
+        <label for="password">密码</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" required maxlength="4096">
+        <button type="submit" id="login-button">登录</button>
+      </form>
+      <p class="error" id="login-error" role="alert"></p>
+      <p class="muted">管理员登录独立于教师身份。密码只在本页提交给服务端，不进入网址。</p>
+    </section>
+
+    <div id="admin-area" class="hidden">
+      <section>
+        <div class="toolbar">
+          <p class="muted" id="admin-name"></p>
+          <button class="secondary" id="logout-button" type="button">退出登录</button>
+        </div>
+      </section>
+      <section>
+        <h2>签发一次性兑换码</h2>
+        <div class="row">
+          <div>
+            <label for="school">园所</label>
+            <select id="school"></select>
+          </div>
+          <div>
+            <label for="teacher">教师</label>
+            <select id="teacher"></select>
+          </div>
+          <div>
+            <label for="purpose">用途</label>
+            <select id="purpose">
+              <option value="join">首次加入（绑定教师和园所，不选班）</option>
+              <option value="recovery">换机恢复（读取仍有效的原班关系）</option>
+            </select>
+          </div>
+        </div>
+        <button id="issue-button" type="button">签发一次性码</button>
+        <p class="error" id="issue-error" role="alert"></p>
+        <p class="muted hidden" id="issue-hint"></p>
+        <div id="code-result" class="hidden">
+          <p class="muted">兑换码只显示一次，请通过安全渠道交给教师；本页不写入日志或网址。</p>
+          <pre class="code" id="issued-code"></pre>
+          <p class="muted" id="issued-meta"></p>
+        </div>
+      </section>
+
+      <section>
+        <h2>已有园所名称</h2>
+        <p class="muted">只修改园所显示名称；园所和班级稳定 ID、班级关系与教师绑定保持不变。删除园所：空园所彻底删除；有记录的园所需确认，确认后停用并隐藏（其教师不能再登录或使用在线协作）。</p>
+        <details class="create-panel">
+          <summary>新增园所</summary>
+          <div class="row">
+            <div>
+              <label for="new-school-name">新增园所名称</label>
+              <input id="new-school-name" maxlength="120" placeholder="例如：阳光实验幼儿园">
+            </div>
+            <div>
+              <button type="button" id="create-school-button">新增园所</button>
+            </div>
+          </div>
+          <p class="error" id="new-school-error" role="alert"></p>
+          <p class="muted" id="new-school-notice"></p>
+        </details>
+        <p class="error" id="school-error" role="alert"></p>
+        <p class="muted" id="school-notice"></p>
+        <div class="list-block" id="school-list"></div>
+      </section>
+
+      <section>
+        <h2>教师名称</h2>
+        <p class="muted">为所选园所新增具名教师并在下方维护名称；新教师立即出现在上方发码名单。教师 ID、园所绑定、兑换码资格与配对关系不受改名影响。删除教师：无任何记录的教师彻底删除；有记录的教师需确认，确认后停用并隐藏（不能再登录、发码或使用）。</p>
+        <div class="row">
+          <div>
+            <label for="teacher-school">园所</label>
+            <select id="teacher-school"></select>
+          </div>
+        </div>
+        <details class="create-panel">
+          <summary>新增教师</summary>
+          <div class="row">
+            <div>
+              <label for="new-teacher-name">新增教师名称</label>
+              <input id="new-teacher-name" maxlength="120" placeholder="例如：王老师">
+            </div>
+            <div>
+              <button type="button" id="create-teacher-button">新增教师</button>
+            </div>
+          </div>
+          <p class="error" id="new-teacher-error" role="alert"></p>
+          <p class="muted" id="new-teacher-notice"></p>
+        </details>
+        <p class="muted hidden" id="teacher-empty">该园所暂无教师。新增教师后即可在上方签发兑换码。</p>
+        <p class="error" id="teacher-error" role="alert"></p>
+        <p class="muted" id="teacher-notice"></p>
+        <div class="list-block" id="teacher-list"></div>
+      </section>
+
+            <section>
+        <h2>已有班级显示名称</h2>
+        <p class="muted">只修改班级显示名称；班级稳定 ID、教师绑定、班级号与年级升班记录保持不变。删除班级：空班级彻底删除；有记录的班级需确认，确认后停用并隐藏（不能再被选择或写入）。</p>
+        <div class="row">
+          <div>
+            <label for="class-school">园所</label>
+            <select id="class-school"></select>
+          </div>
+        </div>
+        <details class="create-panel">
+          <summary>新增班级</summary>
+          <div class="row">
+            <div>
+              <label for="new-class-grade">新增班级：年级</label>
+              <select id="new-class-grade">
+                <option value="small">小班</option>
+                <option value="middle">中班</option>
+                <option value="large">大班</option>
+              </select>
+            </div>
+            <div>
+              <label for="new-class-number">新增班级：班号（1–99）</label>
+              <input id="new-class-number" type="number" min="1" max="99" step="1">
+            </div>
+            <div>
+              <button type="button" id="create-class-button">新增班级</button>
+            </div>
+          </div>
+          <p class="muted" id="new-class-preview"></p>
+          <p class="error" id="new-class-error" role="alert"></p>
+          <p class="muted" id="new-class-notice"></p>
+        </details>
+        <p class="muted hidden" id="class-empty">该园所暂无班级。</p>
+        <p class="error" id="class-error" role="alert"></p>
+        <p class="muted" id="class-notice"></p>
+        <div class="list-block" id="class-list"></div>
+      </section>
+<section>
+        <h2>已有学期名称</h2>
+        <p class="muted">只修改名称，学期 ID、开始日期和结束日期保持不变。</p>
+        <div class="row">
+          <div>
+            <label for="term-school">园所</label>
+            <select id="term-school"></select>
+          </div>
+        </div>
+        <details class="create-panel">
+          <summary>新增学期</summary>
+          <div class="row">
+            <div>
+              <label for="new-term-name">新增学期名称</label>
+              <input id="new-term-name" maxlength="80" placeholder="例如：2026 秋季学期">
+            </div>
+            <div>
+              <label for="new-term-start">新增学期：开始日期</label>
+              <input id="new-term-start" type="date">
+            </div>
+            <div>
+              <label for="new-term-end">新增学期：结束日期</label>
+              <input id="new-term-end" type="date">
+            </div>
+            <div>
+              <button type="button" id="create-term-button">新增学期</button>
+            </div>
+          </div>
+          <p class="error" id="new-term-error" role="alert"></p>
+          <p class="muted" id="new-term-notice"></p>
+        </details>
+        <p class="muted hidden" id="term-empty">该园所暂无学期。</p>
+        <p class="error" id="term-error" role="alert"></p>
+        <p class="muted" id="term-notice"></p>
+        <div class="list-block" id="term-list"></div>
+      </section>
+
+      <details id="feedback-panel" class="release-panel">
+        <summary>应用内反馈</summary>
+        <div id="feedback-body">
+          <p class="muted">
+            打开后才读取教师从应用内提交的反馈。内容按纯文本显示，不会执行任何标记；处理状态只影响本页标注。
+          </p>
+          <div class="row">
+            <div>
+              <label for="feedback-status-filter">状态筛选</label>
+              <select id="feedback-status-filter">
+                <option value="">全部</option>
+                <option value="new">未处理</option>
+                <option value="processing">处理中</option>
+                <option value="resolved">已处理</option>
+              </select>
+            </div>
+            <div>
+              <button type="button" id="feedback-refresh">刷新列表</button>
+            </div>
+          </div>
+          <p class="error" id="feedback-error" role="alert"></p>
+          <p class="muted" id="feedback-notice"></p>
+          <p class="muted hidden" id="feedback-empty">当前筛选下暂无反馈。</p>
+          <div id="feedback-list" class="list-block"></div>
+          <div class="row" id="feedback-pager">
+            <button type="button" class="secondary" id="feedback-prev" disabled>上一页</button>
+            <span class="muted" id="feedback-page-info"></span>
+            <button type="button" class="secondary" id="feedback-next" disabled>下一页</button>
+          </div>
+        </div>
+      </details>
+
+      <details id="prompt-release-panel" class="release-panel">
+        <summary>提示词发布</summary>
+        <div id="prompt-release-body">
+          <p class="muted">
+            打开后才读取提示词发布状态。这里只编辑允许的任务和字段，不配置密码、地址、签名或私钥。
+          </p>
+          <p id="prompt-latest" class="muted"></p>
+          <p class="error" id="prompt-error" role="alert"></p>
+          <p class="muted" id="prompt-notice"></p>
+
+          <h3>编辑并加入草稿</h3>
+          <div class="row">
+            <div>
+              <label for="prompt-task">任务</label>
+              <select id="prompt-task"></select>
+            </div>
+            <div>
+              <label for="prompt-field">字段</label>
+              <select id="prompt-field"></select>
+            </div>
+          </div>
+          <label for="prompt-text">指导文字</label>
+          <textarea id="prompt-text" rows="6"></textarea>
+          <div class="toolbar">
+            <button type="button" id="prompt-stage">加入本次草稿修改</button>
+            <button type="button" class="secondary" id="prompt-clear">清除本次修改</button>
+          </div>
+          <div id="prompt-staged" class="list-block"></div>
+          <label for="prompt-notes">草稿说明</label>
+          <input id="prompt-notes" maxlength="500" placeholder="可选：说明本次调整">
+          <div class="toolbar">
+            <button type="button" id="prompt-save-draft">保存草稿</button>
+            <span class="muted" id="prompt-draft-hint"></span>
+          </div>
+
+          <h3>草稿</h3>
+          <div id="prompt-drafts" class="list-block"></div>
+
+          <div id="prompt-preview" class="release-preview hidden">
+            <h3>预览发布</h3>
+            <p id="prompt-preview-meta" class="muted"></p>
+            <pre id="prompt-preview-content" class="code"></pre>
+            <button type="button" id="prompt-publish">正式发布此预览内容</button>
+          </div>
+
+          <h3>正式历史与回滚</h3>
+          <div id="prompt-releases" class="list-block"></div>
+          <div id="prompt-rollback" class="release-preview hidden">
+            <p id="prompt-rollback-meta" class="muted"></p>
+            <button type="button" id="prompt-confirm-rollback">确认回滚到该正式版</button>
+            <button type="button" class="secondary" id="prompt-cancel-rollback">取消回滚</button>
+          </div>
+        </div>
+      </details>
+    </div>
+  </main>
+  <script>
+    (function () {
+      "use strict";
+      var state = {
+        csrf: "",
+        schools: [],
+        teachers: [],
+        terms: [],
+        classes: [],
+        teacherDirectory: [],
+        promptLoaded: false,
+        promptBusy: false,
+        prompt: null,
+        promptChanges: Object.create(null),
+        promptPreview: null,
+        promptPreviewDraft: null,
+        promptPendingRollback: null,
+        feedbackLoaded: false,
+        feedbackBusy: false,
+        feedbackOffset: 0,
+        feedbackLimit: 20,
+        feedbackTotal: 0,
+        // Monotonic sequence: only the newest filter/page/refresh request may
+        // render, so a slow older response can never overwrite newer state.
+        feedbackSeq: 0
+      };
+      var loginPanel = document.getElementById("login-panel");
+      var adminArea = document.getElementById("admin-area");
+      var loginForm = document.getElementById("login-form");
+      var loginError = document.getElementById("login-error");
+      var loginButton = document.getElementById("login-button");
+      var schoolSelect = document.getElementById("school");
+      var teacherSelect = document.getElementById("teacher");
+      var schoolList = document.getElementById("school-list");
+      var schoolError = document.getElementById("school-error");
+      var schoolNotice = document.getElementById("school-notice");
+      var termSchool = document.getElementById("term-school");
+      var termEmpty = document.getElementById("term-empty");
+      var termError = document.getElementById("term-error");
+      var termNotice = document.getElementById("term-notice");
+      var termList = document.getElementById("term-list");
+      var classSchool = document.getElementById("class-school");
+      var classEmpty = document.getElementById("class-empty");
+      var classError = document.getElementById("class-error");
+      var classNotice = document.getElementById("class-notice");
+      var classList = document.getElementById("class-list");
+      var purposeSelect = document.getElementById("purpose");
+      var issueButton = document.getElementById("issue-button");
+      var issueError = document.getElementById("issue-error");
+      var issueHint = document.getElementById("issue-hint");
+      var codeBox = document.getElementById("code-result");
+      var codeText = document.getElementById("issued-code");
+      var codeMeta = document.getElementById("issued-meta");
+      var adminName = document.getElementById("admin-name");
+      var newSchoolName = document.getElementById("new-school-name");
+      var createSchoolButton = document.getElementById("create-school-button");
+      var newSchoolError = document.getElementById("new-school-error");
+      var newSchoolNotice = document.getElementById("new-school-notice");
+      var teacherSchool = document.getElementById("teacher-school");
+      var teacherEmpty = document.getElementById("teacher-empty");
+      var teacherError = document.getElementById("teacher-error");
+      var teacherNotice = document.getElementById("teacher-notice");
+      var teacherList = document.getElementById("teacher-list");
+      var newTeacherName = document.getElementById("new-teacher-name");
+      var createTeacherButton = document.getElementById("create-teacher-button");
+      var newTeacherError = document.getElementById("new-teacher-error");
+      var newTeacherNotice = document.getElementById("new-teacher-notice");
+      var newClassGrade = document.getElementById("new-class-grade");
+      var newClassNumber = document.getElementById("new-class-number");
+      var createClassButton = document.getElementById("create-class-button");
+      var newClassPreview = document.getElementById("new-class-preview");
+      var newClassError = document.getElementById("new-class-error");
+      var newClassNotice = document.getElementById("new-class-notice");
+      var newTermName = document.getElementById("new-term-name");
+      var newTermStart = document.getElementById("new-term-start");
+      var newTermEnd = document.getElementById("new-term-end");
+      var createTermButton = document.getElementById("create-term-button");
+      var newTermError = document.getElementById("new-term-error");
+      var newTermNotice = document.getElementById("new-term-notice");
+      var promptPanel = document.getElementById("prompt-release-panel");
+      var promptLatest = document.getElementById("prompt-latest");
+      var promptError = document.getElementById("prompt-error");
+      var promptNotice = document.getElementById("prompt-notice");
+      var promptTask = document.getElementById("prompt-task");
+      var promptField = document.getElementById("prompt-field");
+      var promptText = document.getElementById("prompt-text");
+      var promptStage = document.getElementById("prompt-stage");
+      var promptClear = document.getElementById("prompt-clear");
+      var promptStaged = document.getElementById("prompt-staged");
+      var promptNotes = document.getElementById("prompt-notes");
+      var promptSaveDraft = document.getElementById("prompt-save-draft");
+      var promptDraftHint = document.getElementById("prompt-draft-hint");
+      var promptDrafts = document.getElementById("prompt-drafts");
+      var promptPreviewBox = document.getElementById("prompt-preview");
+      var promptPreviewMeta = document.getElementById("prompt-preview-meta");
+      var promptPreviewContent = document.getElementById("prompt-preview-content");
+      var promptPublish = document.getElementById("prompt-publish");
+      var promptReleases = document.getElementById("prompt-releases");
+      var promptRollbackBox = document.getElementById("prompt-rollback");
+      var promptRollbackMeta = document.getElementById("prompt-rollback-meta");
+      var promptConfirmRollback = document.getElementById("prompt-confirm-rollback");
+      var promptCancelRollback = document.getElementById("prompt-cancel-rollback");
+      var feedbackPanel = document.getElementById("feedback-panel");
+      var feedbackFilter = document.getElementById("feedback-status-filter");
+      var feedbackRefresh = document.getElementById("feedback-refresh");
+      var feedbackError = document.getElementById("feedback-error");
+      var feedbackNotice = document.getElementById("feedback-notice");
+      var feedbackEmpty = document.getElementById("feedback-empty");
+      var feedbackList = document.getElementById("feedback-list");
+      var feedbackPrev = document.getElementById("feedback-prev");
+      var feedbackNext = document.getElementById("feedback-next");
+      var feedbackPageInfo = document.getElementById("feedback-page-info");
+
+      function readCookie(name) {
+        var prefix = name + "=";
+        var parts = document.cookie ? document.cookie.split("; ") : [];
+        for (var i = 0; i < parts.length; i += 1) {
+          if (parts[i].indexOf(prefix) === 0) {
+            return decodeURIComponent(parts[i].slice(prefix.length));
+          }
+        }
+        return "";
+      }
+
+      async function request(path, options) {
+        var opts = options || {};
+        var headers = { "Accept": "application/json" };
+        if (opts.body !== undefined) headers["Content-Type"] = "application/json";
+        if (state.csrf) headers["X-CSRF-Token"] = state.csrf;
+        var response = await fetch(path, {
+          method: opts.method || "GET",
+          headers: headers,
+          credentials: "same-origin",
+          body: opts.body === undefined ? undefined : JSON.stringify(opts.body)
+        });
+        var text = await response.text();
+        var data = null;
+        if (text) {
+          try { data = JSON.parse(text); } catch (_err) { data = null; }
+        }
+        if (!response.ok) {
+          var error = new Error("请求失败");
+          error.status = response.status;
+          error.payload = data;
+          throw error;
+        }
+        return data;
+      }
+
+      function errorText(err) {
+        if (err && err.payload && err.payload.error && err.payload.error.message) {
+          return err.payload.error.message;
+        }
+        return "请求失败，请稍后重试";
+      }
+
+      // Delete flow shared by schools, teachers and classes.  The first
+      // request runs without confirmation; a 409 DELETE_BLOCKED answer names
+      // the history counts, the page asks for the explicit deactivation
+      // confirmation and only then re-sends with confirm_deactivate=true.
+      async function deleteEntity(path, historyIntro) {
+        try {
+          return await request(path, { method: "DELETE" });
+        } catch (err) {
+          var counts = err && err.payload && err.payload.error
+            && err.payload.error.details
+            ? err.payload.error.details.counts
+            : null;
+          if (err.status !== 409 || !counts) throw err;
+          var summary = Object.keys(counts).map(function (key) {
+            return key + " " + counts[key];
+          }).join("，");
+          var message = historyIntro + "：" + summary +
+            "。确认后该记录将停用并隐藏（历史保留，不能再登录或被使用）。";
+          if (!window.confirm(message)) {
+            var cancelled = new Error("已取消删除");
+            cancelled.cancelled = true;
+            throw cancelled;
+          }
+          var joiner = path.indexOf("?") >= 0 ? "&" : "?";
+          return await request(path + joiner + "confirm_deactivate=true", {
+            method: "DELETE"
+          });
+        }
+      }
+
+      function showLogin() {
+        state.csrf = "";
+        state.promptLoaded = false;
+        state.prompt = null;
+        state.promptChanges = Object.create(null);
+        state.promptPreview = null;
+        state.promptPreviewDraft = null;
+        state.promptPendingRollback = null;
+        state.feedbackLoaded = false;
+        // Invalidate any in-flight feedback load and reset pagination so a
+        // late response after logout can never render into a fresh session.
+        state.feedbackSeq += 1;
+        state.feedbackBusy = false;
+        state.feedbackOffset = 0;
+        state.feedbackTotal = 0;
+        if (promptPanel) promptPanel.open = false;
+        if (feedbackPanel) feedbackPanel.open = false;
+        adminArea.classList.add("hidden");
+        loginPanel.classList.remove("hidden");
+      }
+
+      function showAdmin(username) {
+        adminName.textContent = "当前管理员：" + username;
+        loginPanel.classList.add("hidden");
+        adminArea.classList.remove("hidden");
+      }
+
+      async function loadSession() {
+        state.csrf = readCookie("kgm_admin_csrf");
+        try {
+          var data = await request("/api/collaboration/admin/session");
+          showAdmin(data.username);
+          await loadSchools();
+        } catch (err) {
+          showLogin();
+        }
+      }
+
+      async function loadSchools() {
+        var data = await request("/api/collaboration/admin/schools");
+        state.schools = data || [];
+        [schoolSelect, termSchool, classSchool, teacherSchool].forEach(
+          function (select) {
+            select.textContent = "";
+            state.schools.forEach(function (school) {
+              var option = document.createElement("option");
+              option.value = school.school_id;
+              option.textContent = school.name;
+              select.appendChild(option);
+            });
+          }
+        );
+        updateIssueHint();
+        renderSchools();
+        await loadTeachers();
+        await loadTerms();
+        await loadClasses();
+        await loadTeacherDirectory();
+      }
+
+      function updateIssueHint() {
+        var text = "";
+        if (!state.schools.length) {
+          text =
+            "尚无园所。请先在下方“新增园所”录入园所，再在“教师名称”中新增教师，然后回来签发兑换码。";
+        } else if (!state.teachers.length) {
+          text =
+            "当前园所暂无教师。请在下方“教师名称”中选择该园所并新增教师，然后回来签发兑换码。";
+        }
+        issueHint.textContent = text;
+        issueHint.classList.toggle("hidden", !text);
+      }
+
+      function renderTerms() {
+        termList.textContent = "";
+        termEmpty.classList.toggle("hidden", state.terms.length > 0);
+        state.terms.forEach(function (term) {
+          var row = document.createElement("div");
+          row.className = "row";
+          row.setAttribute("data-d1", "term-" + term.term_id);
+          var info = document.createElement("div");
+          var title = document.createElement("strong");
+          title.textContent = term.name;
+          var dates = document.createElement("p");
+          dates.className = "muted";
+          dates.textContent = term.start_date + " 至 " + term.end_date;
+          info.appendChild(title);
+          info.appendChild(dates);
+          var editor = document.createElement("div");
+          var label = document.createElement("label");
+          label.textContent = "学期名称";
+          label.htmlFor = "term-name-" + term.term_id;
+          var input = document.createElement("input");
+          input.id = "term-name-" + term.term_id;
+          input.value = term.name;
+          input.maxLength = 80;
+          var button = document.createElement("button");
+          button.type = "button";
+          button.textContent = "保存名称";
+          button.addEventListener("click", function () {
+            void saveTerm(term, input, button);
+          });
+          editor.appendChild(label);
+          editor.appendChild(input);
+          editor.appendChild(button);
+          row.appendChild(info);
+          row.appendChild(editor);
+          termList.appendChild(row);
+        });
+      }
+
+      async function loadTerms() {
+        state.terms = [];
+        termError.textContent = "";
+        termNotice.textContent = "";
+        if (!termSchool.value) {
+          renderTerms();
+          return;
+        }
+        try {
+          var data = await request(
+            "/api/collaboration/admin/schools/" +
+              encodeURIComponent(termSchool.value) + "/terms"
+          );
+          state.terms = data || [];
+          renderTerms();
+        } catch (err) {
+          termError.textContent = errorText(err);
+          renderTerms();
+        }
+      }
+
+      async function saveTerm(term, input, button) {
+        termError.textContent = "";
+        termNotice.textContent = "";
+        var next = input.value.trim();
+        if (!next) {
+          termError.textContent = "学期名称不能为空";
+          return;
+        }
+        var expected = term.name;
+        button.disabled = true;
+        try {
+          var updated = await request(
+            "/api/collaboration/admin/schools/" +
+              encodeURIComponent(termSchool.value) +
+              "/terms/" + encodeURIComponent(term.term_id),
+            {
+              method: "PATCH",
+              body: { expected_name: expected, new_name: next }
+            }
+          );
+          term.name = updated.name;
+          term.start_date = updated.start_date;
+          term.end_date = updated.end_date;
+          renderTerms();
+          termNotice.textContent = "学期名称已保存；日期和 ID 未改变。";
+        } catch (err) {
+          if (err.status === 409) {
+            termError.textContent =
+              "学期名称已在其他窗口修改，请刷新后按最新名称重试";
+          } else {
+            termError.textContent = errorText(err);
+          }
+        } finally {
+          button.disabled = false;
+        }
+      }
+
+      function refreshSchoolOptions(select) {
+        var selected = select.value;
+        select.textContent = "";
+        state.schools.forEach(function (school) {
+          var option = document.createElement("option");
+          option.value = school.school_id;
+          option.textContent = school.name;
+          select.appendChild(option);
+        });
+        var exists = state.schools.some(function (school) {
+          return school.school_id === selected;
+        });
+        if (exists) select.value = selected;
+      }
+      function renderClasses() {
+        classList.textContent = "";
+        classEmpty.classList.toggle("hidden", state.classes.length > 0);
+        state.classes.forEach(function (item) {
+          var row = document.createElement("div");
+          row.className = "row";
+          row.setAttribute("data-d1", "class-" + item.class_id);
+          var info = document.createElement("div");
+          var title = document.createElement("strong");
+          title.textContent = item.name;
+          var idLine = document.createElement("p");
+          idLine.className = "muted";
+          idLine.textContent = "稳定班级 ID：" + item.class_id;
+          info.appendChild(title);
+          info.appendChild(idLine);
+          var editor = document.createElement("div");
+          var label = document.createElement("label");
+          label.textContent = "班级显示名称";
+          label.htmlFor = "class-name-" + item.class_id;
+          var input = document.createElement("input");
+          input.id = "class-name-" + item.class_id;
+          input.value = item.name;
+          input.maxLength = 120;
+          var button = document.createElement("button");
+          button.type = "button";
+          button.textContent = "保存班级名称";
+          button.addEventListener("click", function () {
+            void saveClass(item, input, button);
+          });
+          var deleteButton = document.createElement("button");
+          deleteButton.type = "button";
+          deleteButton.className = "secondary";
+          deleteButton.setAttribute("data-d1", "delete-class");
+          deleteButton.textContent = "删除班级";
+          deleteButton.addEventListener("click", function () {
+            void deleteClassRow(item, deleteButton);
+          });
+          editor.appendChild(deleteButton);
+          row.appendChild(info);
+          row.appendChild(editor);
+          classList.appendChild(row);
+        });
+      }
+
+      async function deleteClassRow(item, button) {
+        classError.textContent = "";
+        classNotice.textContent = "";
+        button.disabled = true;
+        try {
+          var result = await deleteEntity(
+            "/api/collaboration/admin/schools/" +
+              encodeURIComponent(classSchool.value) +
+              "/classes/" + encodeURIComponent(item.class_id),
+            "该班级存在以下记录"
+          );
+          await loadSchools();
+          classNotice.textContent = result.outcome === "deleted"
+            ? "班级已彻底删除。"
+            : "班级已停用并隐藏；历史保留，不能再被选择或写入。";
+        } catch (err) {
+          if (err && err.cancelled) {
+            classNotice.textContent = "已取消删除。";
+          } else {
+            classError.textContent = errorText(err);
+          }
+        } finally {
+          button.disabled = false;
+        }
+      }
+
+      async function loadClasses() {
+        state.classes = [];
+        classError.textContent = "";
+        classNotice.textContent = "";
+        if (!classSchool.value) {
+          renderClasses();
+          return;
+        }
+        try {
+          var data = await request(
+            "/api/collaboration/admin/schools/" +
+              encodeURIComponent(classSchool.value) + "/classes"
+          );
+          state.classes = data || [];
+          renderClasses();
+        } catch (err) {
+          classError.textContent = errorText(err);
+          renderClasses();
+        }
+      }
+      async function saveClass(item, input, button) {
+        classError.textContent = "";
+        classNotice.textContent = "";
+        var next = input.value.trim();
+        if (!next) {
+          classError.textContent = "班级显示名称不能为空";
+          return;
+        }
+        var expected = item.name;
+        button.disabled = true;
+        try {
+          var updated = await request(
+            "/api/collaboration/admin/schools/" +
+              encodeURIComponent(classSchool.value) +
+              "/classes/" + encodeURIComponent(item.class_id),
+            {
+              method: "PATCH",
+              body: { expected_name: expected, new_name: next }
+            }
+          );
+          item.name = updated.name;
+          renderClasses();
+          classNotice.textContent =
+            "班级显示名称已保存；稳定 ID、绑定和升班记录未改变。";
+        } catch (err) {
+          if (err.status === 409) {
+            classError.textContent =
+              "班级显示名称已在其他窗口修改，请刷新后按最新名称重试";
+          } else {
+            classError.textContent = errorText(err);
+          }
+        } finally {
+          button.disabled = false;
+        }
+      }
+      function renderSchools() {
+        schoolList.textContent = "";
+        if (!state.schools.length) {
+          var empty = document.createElement("p");
+          empty.className = "muted";
+          empty.textContent = "尚无园所记录。";
+          schoolList.appendChild(empty);
+          return;
+        }
+        state.schools.forEach(function (school) {
+          var row = document.createElement("div");
+          row.className = "row";
+          row.setAttribute("data-d1", "school-" + school.school_id);
+          var info = document.createElement("div");
+          var title = document.createElement("strong");
+          title.textContent = school.name;
+          var idLine = document.createElement("p");
+          idLine.className = "muted";
+          idLine.textContent = "稳定园所 ID：" + school.school_id;
+          info.appendChild(title);
+          info.appendChild(idLine);
+
+          var editor = document.createElement("div");
+          var label = document.createElement("label");
+          label.textContent = "园所显示名称";
+          label.htmlFor = "school-name-" + school.school_id;
+          var input = document.createElement("input");
+          input.id = "school-name-" + school.school_id;
+          input.value = school.name;
+          input.maxLength = 120;
+          var button = document.createElement("button");
+          button.type = "button";
+          button.textContent = "保存园所名称";
+          button.addEventListener("click", function () {
+            void saveSchool(school, input, button);
+          });
+          var deleteButton = document.createElement("button");
+          deleteButton.type = "button";
+          deleteButton.className = "secondary";
+          deleteButton.setAttribute("data-d1", "delete-school");
+          deleteButton.textContent = "删除园所";
+          deleteButton.addEventListener("click", function () {
+            void deleteSchoolRow(school, deleteButton);
+          });
+          editor.appendChild(deleteButton);
+          row.appendChild(info);
+          row.appendChild(editor);
+          schoolList.appendChild(row);
+        });
+      }
+
+      async function deleteSchoolRow(school, button) {
+        schoolError.textContent = "";
+        schoolNotice.textContent = "";
+        button.disabled = true;
+        try {
+          var result = await deleteEntity(
+            "/api/collaboration/admin/schools/" +
+              encodeURIComponent(school.school_id),
+            "该园所存在以下记录"
+          );
+          await loadSchools();
+          schoolNotice.textContent = result.outcome === "deleted"
+            ? "园所已彻底删除。"
+            : "园所已停用并隐藏；历史保留，其教师不能再登录或使用在线协作。";
+        } catch (err) {
+          if (err && err.cancelled) {
+            schoolNotice.textContent = "已取消删除。";
+          } else {
+            schoolError.textContent = errorText(err);
+          }
+        } finally {
+          button.disabled = false;
+        }
+      }
+
+      async function saveSchool(school, input, button) {
+        schoolError.textContent = "";
+        schoolNotice.textContent = "";
+        var next = input.value.trim();
+        if (!next) {
+          schoolError.textContent = "园所名称不能为空";
+          return;
+        }
+        var expected = school.name;
+        button.disabled = true;
+        try {
+          var updated = await request(
+            "/api/collaboration/admin/schools/" +
+              encodeURIComponent(school.school_id),
+            {
+              method: "PATCH",
+              body: { expected_name: expected, new_name: next }
+            }
+          );
+          school.name = updated.name;
+          refreshSchoolOptions(schoolSelect);
+          refreshSchoolOptions(termSchool);
+          renderSchools();
+          schoolNotice.textContent =
+            "园所名称已保存；园所和班级稳定 ID 未改变。";
+        } catch (err) {
+          if (err.status === 409) {
+            schoolError.textContent =
+              "园所名称已在其他窗口修改，请刷新后按最新名称重试";
+          } else {
+            schoolError.textContent = errorText(err);
+          }
+        } finally {
+          button.disabled = false;
+        }
+      }
+
+      // Same-name teachers stay visually distinguishable in the issue list:
+      // every option carries its stable-id tail next to the display name,
+      // so the admin never silently picks the wrong teacher.
+      function teacherIdTail(teacherId) {
+        var digits = String(teacherId).replace(/-/g, "");
+        return "（ID 尾号 " + digits.slice(-4) + "）";
+      }
+
+      async function loadTeachers() {
+        state.teachers = [];
+        teacherSelect.textContent = "";
+        if (!schoolSelect.value) {
+          updateIssueHint();
+          return;
+        }
+        var data = await request(
+          "/api/collaboration/admin/schools/" +
+            encodeURIComponent(schoolSelect.value) + "/teachers"
+        );
+        state.teachers = data || [];
+        state.teachers.forEach(function (teacher) {
+          var option = document.createElement("option");
+          option.value = teacher.teacher_id;
+          var label =
+            teacher.display_name + teacherIdTail(teacher.teacher_id);
+          option.textContent = teacher.active
+            ? label
+            : label + "（已停用，不可发码）";
+          option.disabled = !teacher.active;
+          teacherSelect.appendChild(option);
+        });
+        updateIssueHint();
+      }
+
+      function renderTeachers() {
+        teacherList.textContent = "";
+        teacherEmpty.classList.toggle(
+          "hidden", state.teacherDirectory.length > 0
+        );
+        state.teacherDirectory.forEach(function (teacher) {
+          var row = document.createElement("div");
+          row.className = "row";
+          row.setAttribute("data-d1", "teacher-" + teacher.teacher_id);
+          var info = document.createElement("div");
+          var title = document.createElement("strong");
+          title.textContent = teacher.display_name + (teacher.active
+            ? "" : "（已停用，不可发码）");
+          var idLine = document.createElement("p");
+          idLine.className = "muted";
+          idLine.textContent = "稳定教师 ID：" + teacher.teacher_id;
+          info.appendChild(title);
+          info.appendChild(idLine);
+          var editor = document.createElement("div");
+          var label = document.createElement("label");
+          label.textContent = "教师名称";
+          label.htmlFor = "teacher-name-" + teacher.teacher_id;
+          var input = document.createElement("input");
+          input.id = "teacher-name-" + teacher.teacher_id;
+          input.value = teacher.display_name;
+          input.maxLength = 120;
+          var button = document.createElement("button");
+          button.type = "button";
+          button.textContent = "保存教师名称";
+          button.addEventListener("click", function () {
+            void saveTeacher(teacher, input, button);
+          });
+          var deleteButton = document.createElement("button");
+          deleteButton.type = "button";
+          deleteButton.className = "secondary";
+          deleteButton.setAttribute("data-d1", "delete-teacher");
+          deleteButton.textContent = "删除教师";
+          deleteButton.addEventListener("click", function () {
+            void deleteTeacherRow(teacher, deleteButton);
+          });
+          editor.appendChild(deleteButton);
+          row.appendChild(info);
+          row.appendChild(editor);
+          teacherList.appendChild(row);
+        });
+      }
+
+      async function deleteTeacherRow(teacher, button) {
+        teacherError.textContent = "";
+        teacherNotice.textContent = "";
+        button.disabled = true;
+        try {
+          var result = await deleteEntity(
+            "/api/collaboration/admin/teachers/" +
+              encodeURIComponent(teacher.teacher_id) +
+              "?school_id=" + encodeURIComponent(teacherSchool.value),
+            "该教师存在以下记录"
+          );
+          await loadSchools();
+          teacherNotice.textContent = result.outcome === "deleted"
+            ? "教师已彻底删除。"
+            : "教师已停用并隐藏；历史保留，不能再登录、发码或使用在线协作。";
+        } catch (err) {
+          if (err && err.cancelled) {
+            teacherNotice.textContent = "已取消删除。";
+          } else {
+            teacherError.textContent = errorText(err);
+          }
+        } finally {
+          button.disabled = false;
+        }
+      }
+
+      async function loadTeacherDirectory() {
+        state.teacherDirectory = [];
+        teacherError.textContent = "";
+        teacherNotice.textContent = "";
+        if (!teacherSchool.value) {
+          renderTeachers();
+          return;
+        }
+        try {
+          var data = await request(
+            "/api/collaboration/admin/schools/" +
+              encodeURIComponent(teacherSchool.value) + "/teachers"
+          );
+          state.teacherDirectory = data || [];
+          renderTeachers();
+        } catch (err) {
+          teacherError.textContent = errorText(err);
+          renderTeachers();
+        }
+      }
+
+      async function saveTeacher(teacher, input, button) {
+        teacherError.textContent = "";
+        teacherNotice.textContent = "";
+        var next = input.value.trim();
+        if (!next) {
+          teacherError.textContent = "教师名称不能为空";
+          return;
+        }
+        var expected = teacher.display_name;
+        button.disabled = true;
+        try {
+          var updated = await request(
+            "/api/collaboration/admin/schools/" +
+              encodeURIComponent(teacherSchool.value) +
+              "/teachers/" + encodeURIComponent(teacher.teacher_id),
+            {
+              method: "PATCH",
+              body: { expected_name: expected, new_name: next }
+            }
+          );
+          teacher.display_name = updated.display_name;
+          await loadTeacherDirectory();
+          if (schoolSelect.value === teacherSchool.value) {
+            await loadTeachers();
+          }
+          teacherNotice.textContent =
+            "教师名称已保存；教师 ID、园所绑定与发码资格未改变。";
+        } catch (err) {
+          if (err.status === 409) {
+            teacherError.textContent =
+              "教师名称已在其他窗口修改，请刷新后按最新名称重试";
+          } else {
+            teacherError.textContent = errorText(err);
+          }
+        } finally {
+          button.disabled = false;
+        }
+      }
+
+      // A create request keeps its entity id until the outcome is known: an
+      // unknown failure (network drop, 5xx) replays the SAME id, so the
+      // server returns the already committed row instead of a duplicate;
+      // editing the input or a confirmed success starts a fresh request.
+      var pendingSchoolId = "";
+      var pendingClassId = "";
+      var pendingTeacherId = "";
+      var pendingTermId = "";
+
+      function newRequestId() {
+        if (
+          typeof crypto !== "undefined" &&
+          crypto &&
+          typeof crypto.randomUUID === "function"
+        ) {
+          return crypto.randomUUID();
+        }
+        var bytes = new Uint8Array(16);
+        crypto.getRandomValues(bytes);
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        var hex = [];
+        for (var i = 0; i < 16; i += 1) {
+          hex.push((bytes[i] + 0x100).toString(16).slice(1));
+        }
+        return hex.slice(0, 4).join("") + "-" + hex.slice(4, 6).join("") +
+          "-" + hex.slice(6, 8).join("") + "-" + hex.slice(8, 10).join("") +
+          "-" + hex.slice(10, 16).join("");
+      }
+
+      async function createSchool() {
+        newSchoolError.textContent = "";
+        newSchoolNotice.textContent = "";
+        var name = newSchoolName.value.trim();
+        if (!name) {
+          newSchoolError.textContent = "园所名称不能为空";
+          return;
+        }
+        if (!pendingSchoolId) pendingSchoolId = newRequestId();
+        var requestId = pendingSchoolId;
+        createSchoolButton.disabled = true;
+        try {
+          var data = await request("/api/collaboration/admin/schools", {
+            method: "POST",
+            body: { school_id: requestId, name: name }
+          });
+          newSchoolName.value = "";
+          pendingSchoolId = "";
+          await loadSchools();
+          [schoolSelect, termSchool, classSchool, teacherSchool].forEach(
+            function (select) {
+              select.value = data.school_id;
+            }
+          );
+          await loadTeachers().catch(function () { return undefined; });
+          await loadTerms().catch(function () { return undefined; });
+          await loadClasses().catch(function () { return undefined; });
+          await loadTeacherDirectory().catch(function () { return undefined; });
+          newSchoolNotice.textContent = data.created
+            ? "已新增园所：" + data.name +
+              "（稳定园所 ID：" + data.school_id + "）。"
+            : "园所已按同一创建请求返回：" + data.name +
+              "（稳定园所 ID：" + data.school_id + "）；未重复新增。";
+        } catch (err) {
+          newSchoolError.textContent = errorText(err);
+        } finally {
+          createSchoolButton.disabled = false;
+        }
+      }
+
+      function classGradeLabel(grade) {
+        if (grade === "small") return "小";
+        if (grade === "middle") return "中";
+        if (grade === "large") return "大";
+        return "";
+      }
+
+      function classNumberLabel(number) {
+        var digits = "零一二三四五六七八九";
+        if (number < 10) return digits.charAt(number);
+        if (number === 10) return "十";
+        if (number < 20) return "十" + digits.charAt(number - 10);
+        var tens = Math.floor(number / 10);
+        var ones = number % 10;
+        return digits.charAt(tens) + "十" +
+          (ones ? digits.charAt(ones) : "");
+      }
+
+      function previewNewClassName() {
+        var number = parseInt(newClassNumber.value, 10);
+        if (!newClassGrade.value || !(number >= 1 && number <= 99)) {
+          newClassPreview.textContent = "";
+          return;
+        }
+        newClassPreview.textContent =
+          "将创建班级：" + classGradeLabel(newClassGrade.value) +
+          classNumberLabel(number) + "班（同事务登记年级和班号）。";
+      }
+
+      async function createClass() {
+        newClassError.textContent = "";
+        newClassNotice.textContent = "";
+        if (!classSchool.value) {
+          newClassError.textContent =
+            "请先选择园所；尚无园所时请先在上方“新增园所”录入。";
+          return;
+        }
+        var grade = newClassGrade.value;
+        var number = parseInt(newClassNumber.value, 10);
+        if (!grade || !(number >= 1 && number <= 99)) {
+          newClassError.textContent = "请选择年级并填写 1–99 的班号。";
+          return;
+        }
+        if (!pendingClassId) pendingClassId = newRequestId();
+        var requestId = pendingClassId;
+        createClassButton.disabled = true;
+        try {
+          var data = await request(
+            "/api/collaboration/admin/schools/" +
+              encodeURIComponent(classSchool.value) + "/classes",
+            {
+              method: "POST",
+              body: { class_id: requestId, grade: grade, class_number: number }
+            }
+          );
+          newClassNumber.value = "";
+          previewNewClassName();
+          pendingClassId = "";
+          await loadClasses();
+          newClassNotice.textContent = data.created
+            ? "已新增班级：" + data.name +
+              "（年级：" + classGradeLabel(data.grade) +
+              "，班号：" + data.class_number +
+              "，稳定班级 ID：" + data.class_id +
+              "）；原班级的学期、游戏配置与旧配对未受影响。"
+            : "该班级已按同一创建请求返回：" + data.name +
+              "（稳定班级 ID：" + data.class_id + "）；未重复新增。";
+        } catch (err) {
+          newClassError.textContent = errorText(err);
+        } finally {
+          createClassButton.disabled = false;
+        }
+      }
+
+      async function createTeacher() {
+        newTeacherError.textContent = "";
+        newTeacherNotice.textContent = "";
+        if (!teacherSchool.value) {
+          newTeacherError.textContent =
+            "请先选择园所；尚无园所时请先在上方“新增园所”录入。";
+          return;
+        }
+        var name = newTeacherName.value.trim();
+        if (!name) {
+          newTeacherError.textContent = "教师名称不能为空";
+          return;
+        }
+        if (!pendingTeacherId) pendingTeacherId = newRequestId();
+        var requestId = pendingTeacherId;
+        createTeacherButton.disabled = true;
+        try {
+          var data = await request(
+            "/api/collaboration/admin/schools/" +
+              encodeURIComponent(teacherSchool.value) + "/teachers",
+            {
+              method: "POST",
+              body: { teacher_id: requestId, name: name }
+            }
+          );
+          newTeacherName.value = "";
+          pendingTeacherId = "";
+          await loadTeacherDirectory();
+          if (schoolSelect.value === teacherSchool.value) {
+            await loadTeachers();
+          }
+          newTeacherNotice.textContent = data.created
+            ? "已新增教师：" + data.display_name +
+              "（稳定教师 ID：" + data.teacher_id +
+              "）；可在上方为其签发兑换码。同名教师以稳定 ID 区分。"
+            : "教师已按同一创建请求返回：" + data.display_name +
+              "（稳定教师 ID：" + data.teacher_id + "）" +
+              (data.active ? "；未重复新增。" : "；该教师已停用，暂不可发码。");
+        } catch (err) {
+          newTeacherError.textContent = errorText(err);
+        } finally {
+          createTeacherButton.disabled = false;
+        }
+      }
+
+      async function createTerm() {
+        newTermError.textContent = "";
+        newTermNotice.textContent = "";
+        if (!termSchool.value) {
+          newTermError.textContent =
+            "请先选择园所；尚无园所时请先在上方“新增园所”录入。";
+          return;
+        }
+        var name = newTermName.value.trim();
+        var start = newTermStart.value;
+        var end = newTermEnd.value;
+        if (!name) {
+          newTermError.textContent = "学期名称不能为空";
+          return;
+        }
+        if (!start || !end) {
+          newTermError.textContent = "请显式填写开始和结束日期，系统不会代填日期。";
+          return;
+        }
+        if (start > end) {
+          newTermError.textContent = "开始日期不能晚于结束日期";
+          return;
+        }
+        if (!pendingTermId) pendingTermId = newRequestId();
+        var requestId = pendingTermId;
+        createTermButton.disabled = true;
+        try {
+          var data = await request(
+            "/api/collaboration/admin/schools/" +
+              encodeURIComponent(termSchool.value) + "/terms",
+            {
+              method: "POST",
+              body: {
+                term_id: requestId,
+                name: name,
+                start_date: start,
+                end_date: end
+              }
+            }
+          );
+          newTermName.value = "";
+          newTermStart.value = "";
+          newTermEnd.value = "";
+          pendingTermId = "";
+          await loadTerms();
+          newTermNotice.textContent = data.created
+            ? "已新增学期：" + data.name + "（" + data.start_date + " 至 " +
+              data.end_date + "，学期 ID：" + data.term_id + "）。"
+            : "学期已按同一创建请求返回：" + data.name +
+              "（学期 ID：" + data.term_id + "）；未重复新增。";
+        } catch (err) {
+          newTermError.textContent = errorText(err);
+        } finally {
+          createTermButton.disabled = false;
+        }
+      }
+
+      function hasOwn(object, key) {
+        return Object.prototype.hasOwnProperty.call(object, key);
+      }
+
+      function setPromptMessages(error, notice) {
+        promptError.textContent = error || "";
+        promptNotice.textContent = notice || "";
+      }
+
+      function promptTaskInfo(taskType) {
+        if (!state.prompt || !Array.isArray(state.prompt.editable)) return null;
+        for (var i = 0; i < state.prompt.editable.length; i += 1) {
+          if (state.prompt.editable[i].task_type === taskType) {
+            return state.prompt.editable[i];
+          }
+        }
+        return null;
+      }
+
+      // Presentation-only fallback copies of the server's authoritative label
+      // registry: a deployed backend that predates task_label/field_labels
+      // still renders recognizable Chinese names, and the server values stay
+      // authoritative whenever they are present.  Keys missing here (a future
+      // task/field) fall back to the raw identifier, which stays recognizable
+      // and never blocks publishing or rollback.
+      var TASK_LABEL_FALLBACK = {
+        daily_lesson_split: "日计划·教案拆分",
+        daily_process_adapt: "日计划·过程适龄调整",
+        daily_other_activities: "日计划·其他活动生成",
+        daily_reflection_generate: "日计划·活动反思生成",
+        game_observation_generate: "游戏观察·记录生成",
+        game_observation_rewrite: "游戏观察·定向改写",
+        weekly_games_select: "周计划·游戏选择",
+        weekly_key_week_focus: "周计划·本周重点",
+        weekly_environment_setup: "周计划·环境创设",
+        weekly_habit_culture: "周计划·习惯与文化",
+        weekly_home_cooperation: "周计划·家园合作",
+        weekly_materials_generate: "周计划·材料生成",
+        listening_note_draft: "一对一倾听·记录草稿",
+        listening_domain_evaluate: "一对一倾听·领域评价",
+        listening_group_notes: "一对一倾听·小组记录",
+        listening_goal_suggest: "一对一倾听·目标建议",
+        curriculum_split: "课程审议·原稿拆分",
+        curriculum_review: "课程审议·审议建议",
+        curriculum_edit: "课程审议·局部修改",
+        class_game_config_extract: "班级游戏配置·文本解析",
+        directional_revision: "定向修改"
+      };
+      var FIELD_LABEL_FALLBACK = {
+        theme: "活动主题",
+        objectives: "目标",
+        preparation: "准备",
+        key_points: "重点",
+        difficult_points: "难点",
+        process: "过程",
+        morning_games: "晨间游戏",
+        morning_talk: "晨间谈话",
+        post_group_games: "集体活动后游戏",
+        afternoon_outdoor: "下午户外活动",
+        observation_goal: "观察目标",
+        observation_process: "观察过程",
+        analysis_evaluation: "分析评价",
+        support_strategy: "支持策略",
+        target: "改写目标",
+        text: "文字内容",
+        instructions: "栏目指导",
+        uncertainties: "不确定事项",
+        overall_evaluation: "整体评价",
+        items: "逐条评价",
+        focus_guidance: "重点指导",
+        shared_objectives: "共同目标",
+        guidance_points: "指导要点",
+        guidance: "指导",
+        shared: "共用指导",
+        task: "任务指导",
+        reflection: "反思指导",
+        fidelity: "忠实原文",
+        listening_evidence: "倾听证据",
+        weekly_source: "周计划来源"
+      };
+
+      // Both the Chinese label and the real identifier are always shown for
+      // an editable task/field, and an identifier without metadata falls back
+      // to the raw key so a future unknown entry stays recognizable.
+      function optionText(label, key) {
+        return label === key ? key : label + "（" + key + "）";
+      }
+
+      function promptTaskLabel(taskType) {
+        var task = promptTaskInfo(taskType);
+        if (task && typeof task.task_label === "string" && task.task_label) {
+          return task.task_label;
+        }
+        if (typeof TASK_LABEL_FALLBACK[taskType] === "string") {
+          return TASK_LABEL_FALLBACK[taskType];
+        }
+        return taskType;
+      }
+
+      function promptFieldLabel(taskType, fieldName) {
+        var task = promptTaskInfo(taskType);
+        var labels = task && task.field_labels && typeof task.field_labels === "object"
+          ? task.field_labels
+          : null;
+        if (labels && typeof labels[fieldName] === "string" && labels[fieldName]) {
+          return labels[fieldName];
+        }
+        if (typeof FIELD_LABEL_FALLBACK[fieldName] === "string") {
+          return FIELD_LABEL_FALLBACK[fieldName];
+        }
+        return fieldName;
+      }
+
+      function promptTaskFieldText(taskType, fieldName) {
+        return optionText(promptTaskLabel(taskType), taskType) + " / " +
+          optionText(promptFieldLabel(taskType, fieldName), fieldName);
+      }
+      function promptFieldNames(taskType) {
+        var task = promptTaskInfo(taskType);
+        if (!task || !task.fields || typeof task.fields !== "object") return [];
+        return Object.keys(task.fields);
+      }
+
+      function promptCurrentText(taskType, fieldName) {
+        var task = promptTaskInfo(taskType);
+        if (!task || !task.fields || !hasOwn(task.fields, fieldName)) return "";
+        var value = task.fields[fieldName];
+        return typeof value === "string" ? value : "";
+      }
+
+      function promptStagedText(taskType, fieldName) {
+        if (!hasOwn(state.promptChanges, taskType)) return null;
+        var fields = state.promptChanges[taskType];
+        if (!fields || !hasOwn(fields, fieldName)) return null;
+        return fields[fieldName];
+      }
+
+      function promptCountChanges() {
+        var count = 0;
+        Object.keys(state.promptChanges).forEach(function (taskType) {
+          count += Object.keys(state.promptChanges[taskType] || {}).length;
+        });
+        return count;
+      }
+
+      function promptNumber(value) {
+        return typeof value === "number" && Number.isInteger(value) && value > 0
+          ? value
+          : null;
+      }
+
+      function promptBaseLabel(value) {
+        var sequence = promptNumber(value);
+        return sequence === null
+          ? "尚无正式版（内置默认）"
+          : "正式版 v" + String(sequence);
+      }
+
+      function fillPromptText() {
+        var taskType = promptTask.value;
+        var fieldName = promptField.value;
+        if (!taskType || !fieldName) {
+          promptText.value = "";
+          return;
+        }
+        var staged = promptStagedText(taskType, fieldName);
+        promptText.value = staged !== null ? staged : promptCurrentText(taskType, fieldName);
+      }
+
+      function populatePromptFields() {
+        var taskType = promptTask.value;
+        var names = promptFieldNames(taskType);
+        var previous = promptField.value;
+        promptField.textContent = "";
+        names.forEach(function (fieldName) {
+          var option = document.createElement("option");
+          option.value = fieldName;
+          option.textContent = optionText(
+            promptFieldLabel(taskType, fieldName), fieldName
+          );
+          option.title = fieldName;
+          promptField.appendChild(option);
+        });
+        if (names.indexOf(previous) >= 0) promptField.value = previous;
+        fillPromptText();
+      }
+
+      function populatePromptTasks() {
+        var previous = promptTask.value;
+        promptTask.textContent = "";
+        var editable = state.prompt && Array.isArray(state.prompt.editable)
+          ? state.prompt.editable
+          : [];
+        editable.forEach(function (task) {
+          var option = document.createElement("option");
+          option.value = task.task_type;
+          option.textContent = optionText(
+            promptTaskLabel(task.task_type), task.task_type
+          );
+          option.title = task.task_type;
+          promptTask.appendChild(option);
+        });
+        var values = editable.map(function (task) { return task.task_type; });
+        if (values.indexOf(previous) >= 0) promptTask.value = previous;
+        populatePromptFields();
+      }
+
+      function renderStagedChanges() {
+        promptStaged.textContent = "";
+        var count = promptCountChanges();
+        promptDraftHint.textContent = count
+          ? "本次草稿包含 " + count + " 项字段修改"
+          : "尚未加入字段修改";
+        if (!count) {
+          var empty = document.createElement("p");
+          empty.className = "muted";
+          empty.textContent = "尚未加入字段修改。";
+          promptStaged.appendChild(empty);
+          return;
+        }
+        Object.keys(state.promptChanges).forEach(function (taskType) {
+          var fields = state.promptChanges[taskType] || {};
+          Object.keys(fields).forEach(function (fieldName) {
+            var row = document.createElement("div");
+            row.className = "release-row";
+            var title = document.createElement("p");
+            title.textContent = promptTaskFieldText(taskType, fieldName);
+            var value = document.createElement("p");
+            value.className = "muted";
+            value.textContent = fields[fieldName];
+            var actions = document.createElement("div");
+            var edit = document.createElement("button");
+            edit.type = "button";
+            edit.className = "secondary";
+            edit.textContent = "编辑此修改";
+            edit.addEventListener("click", function () {
+              promptTask.value = taskType;
+              populatePromptFields();
+              promptField.value = fieldName;
+              fillPromptText();
+            });
+            var remove = document.createElement("button");
+            remove.type = "button";
+            remove.className = "secondary";
+            remove.textContent = "移除";
+            remove.addEventListener("click", function () {
+              if (hasOwn(state.promptChanges, taskType)) {
+                delete state.promptChanges[taskType][fieldName];
+                if (!Object.keys(state.promptChanges[taskType]).length) {
+                  delete state.promptChanges[taskType];
+                }
+              }
+              renderStagedChanges();
+              fillPromptText();
+            });
+            actions.appendChild(edit);
+            actions.appendChild(remove);
+            row.appendChild(title);
+            row.appendChild(value);
+            row.appendChild(actions);
+            promptStaged.appendChild(row);
+          });
+        });
+      }
+
+      function draftChangeSummary(draft) {
+        var changes = draft && draft.changes && typeof draft.changes === "object"
+          ? draft.changes
+          : {};
+        var count = 0;
+        Object.keys(changes).forEach(function (taskType) {
+          count += Object.keys(changes[taskType] || {}).length;
+        });
+        return count;
+      }
+
+      function renderDrafts() {
+        promptDrafts.textContent = "";
+        var drafts = state.prompt && Array.isArray(state.prompt.drafts)
+          ? state.prompt.drafts
+          : [];
+        if (!drafts.length) {
+          var empty = document.createElement("p");
+          empty.className = "muted";
+          empty.textContent = "尚无草稿。";
+          promptDrafts.appendChild(empty);
+          return;
+        }
+        drafts.forEach(function (draft) {
+          var row = document.createElement("div");
+          row.className = "release-row";
+          var title = document.createElement("p");
+          title.textContent =
+            "草稿 " + String(draft.draft_id) +
+            " · 正式基准：" + promptBaseLabel(draft.base_stable_sequence) +
+            " · " + draftChangeSummary(draft) + " 项修改";
+          var notes = document.createElement("p");
+          notes.className = "muted";
+          notes.textContent = draft.notes ? "说明：" + draft.notes : "无说明";
+          var stale = document.createElement("p");
+          stale.className = "muted";
+          var latestStable = state.prompt && state.prompt.latest
+            ? promptNumber(state.prompt.latest.stable)
+            : null;
+          if (promptNumber(draft.base_stable_sequence) === null) {
+            stale.textContent = latestStable === null
+              ? "尚无正式版；本次草稿基于内置默认。"
+              : "草稿基于内置默认，当前正式版为 v" + latestStable + "；预览或正式发布可能被服务端拒绝。";
+          } else {
+            stale.textContent = latestStable !== null
+              && draft.base_stable_sequence !== latestStable
+              ? "草稿基准与当前正式版不一致；预览或正式发布可能被服务端拒绝。"
+              : "草稿基准为当前正式版。";
+          }
+          var previewButton = document.createElement("button");
+          previewButton.type = "button";
+          previewButton.textContent = "预览此草稿";
+          previewButton.addEventListener("click", function () {
+            previewDraft(draft);
+          });
+          row.appendChild(title);
+          row.appendChild(notes);
+          row.appendChild(stale);
+          row.appendChild(previewButton);
+          promptDrafts.appendChild(row);
+        });
+      }
+
+      function effectivePromptText(draft) {
+        var lines = [];
+        var changes = draft && draft.changes && typeof draft.changes === "object"
+          ? draft.changes
+          : {};
+        var editable = state.prompt && Array.isArray(state.prompt.editable)
+          ? state.prompt.editable
+          : [];
+        editable.forEach(function (task) {
+          var fields = task.fields && typeof task.fields === "object" ? task.fields : {};
+          Object.keys(fields).forEach(function (fieldName) {
+            var changed = changes[task.task_type]
+              && hasOwn(changes[task.task_type], fieldName)
+              ? changes[task.task_type][fieldName]
+              : fields[fieldName];
+            lines.push(promptTaskFieldText(task.task_type, fieldName) + "：");
+            lines.push(typeof changed === "string" ? changed : "");
+            lines.push("");
+          });
+        });
+        Object.keys(changes).forEach(function (taskType) {
+          var fields = changes[taskType] || {};
+          Object.keys(fields).forEach(function (fieldName) {
+            var known = promptTaskInfo(taskType)
+              && hasOwn(promptTaskInfo(taskType).fields, fieldName);
+            if (known) return;
+            lines.push(promptTaskFieldText(taskType, fieldName) + "：");
+            lines.push(String(fields[fieldName]));
+            lines.push("");
+          });
+        });
+        return lines.join("\n");
+      }
+
+      function renderPreview() {
+        var preview = state.promptPreview;
+        if (!preview) {
+          promptPreviewBox.classList.add("hidden");
+          promptPreviewMeta.textContent = "";
+          promptPreviewContent.textContent = "";
+          promptPublish.disabled = true;
+          return;
+        }
+        promptPreviewBox.classList.remove("hidden");
+        var draft = state.promptPreviewDraft;
+        promptPreviewMeta.textContent =
+          "预览渠道 v" + String(preview.release_sequence) +
+          " · 草稿 " + String(preview.draft_id || (draft ? draft.draft_id : "")) +
+          " · 正式基准：" + promptBaseLabel(draft ? draft.base_stable_sequence : null) +
+          (draft && draft.notes ? " · 说明：" + draft.notes : "");
+        promptPreviewContent.textContent = effectivePromptText(draft);
+        promptPublish.disabled = false;
+      }
+
+      function renderRollback() {
+        var pending = state.promptPendingRollback;
+        if (!pending) {
+          promptRollbackBox.classList.add("hidden");
+          promptRollbackMeta.textContent = "";
+          return;
+        }
+        promptRollbackBox.classList.remove("hidden");
+        promptRollbackMeta.textContent =
+          "将回滚到正式版 v" + String(pending.target_sequence) +
+          "；预期当前正式版 v" + String(pending.expected_stable_sequence) +
+          "。服务端会创建新的更高正式发布序号。";
+      }
+
+      function renderReleases() {
+        promptReleases.textContent = "";
+        var releases = state.prompt && Array.isArray(state.prompt.releases)
+          ? state.prompt.releases
+          : [];
+        if (!releases.length) {
+          var empty = document.createElement("p");
+          empty.className = "muted";
+          empty.textContent = "尚无发布历史。";
+          promptReleases.appendChild(empty);
+          return;
+        }
+        var latestStable = state.prompt && state.prompt.latest
+          ? promptNumber(state.prompt.latest.stable)
+          : null;
+        releases.forEach(function (release) {
+          var row = document.createElement("div");
+          row.className = "release-row";
+          var title = document.createElement("p");
+          title.textContent =
+            (release.channel === "stable" ? "正式渠道" : "预览渠道") +
+            " · 发布序号 v" + String(release.release_sequence);
+          var detail = document.createElement("p");
+          detail.className = "muted";
+          var parts = [];
+          if (release.notes) parts.push("说明：" + release.notes);
+          if (release.draft_id) parts.push("草稿：" + String(release.draft_id));
+          if (release.rollback_of !== null && release.rollback_of !== undefined) {
+            parts.push("回滚自 v" + String(release.rollback_of));
+          }
+          detail.textContent = parts.length ? parts.join(" · ") : "无补充说明";
+          row.appendChild(title);
+          row.appendChild(detail);
+          if (
+            release.channel === "stable" &&
+            latestStable !== null &&
+            release.release_sequence !== latestStable
+          ) {
+            var button = document.createElement("button");
+            button.type = "button";
+            button.className = "secondary";
+            button.textContent = "选择回滚到此正式版";
+            button.addEventListener("click", function () {
+              state.promptPendingRollback = {
+                target_sequence: release.release_sequence,
+                expected_stable_sequence: latestStable
+              };
+              renderRollback();
+            });
+            row.appendChild(button);
+          }
+          promptReleases.appendChild(row);
+        });
+      }
+
+      function renderPrompt() {
+        var latest = state.prompt && state.prompt.latest ? state.prompt.latest : {};
+        var preview = promptNumber(latest.preview);
+        var stable = promptNumber(latest.stable);
+        promptLatest.textContent =
+          "预览渠道：" + (preview === null ? "无" : "v" + preview) +
+          " · 正式渠道：" + (stable === null ? "无" : "v" + stable);
+        populatePromptTasks();
+        renderStagedChanges();
+        renderDrafts();
+        renderReleases();
+        renderPreview();
+        renderRollback();
+      }
+
+      async function loadPromptReleases(keepPreview, force) {
+        if (state.promptBusy && !force) return;
+        state.promptBusy = true;
+        setPromptMessages("", "");
+        try {
+          var data = await request("/api/collaboration/admin/prompt-releases");
+          state.prompt = data;
+          state.promptLoaded = true;
+          if (!keepPreview) {
+            state.promptPreview = null;
+            state.promptPreviewDraft = null;
+            state.promptPendingRollback = null;
+          }
+          renderPrompt();
+        } catch (err) {
+          setPromptMessages(errorText(err), "");
+          if (err && err.status === 401) showLogin();
+        } finally {
+          state.promptBusy = false;
+        }
+      }
+
+      async function savePromptDraft() {
+        if (state.promptBusy) return;
+        if (!promptCountChanges()) {
+          setPromptMessages("请先加入至少一项字段修改。", "");
+          return;
+        }
+        state.promptBusy = true;
+        setPromptMessages("", "");
+        try {
+          await request("/api/collaboration/admin/prompt-releases/drafts", {
+            method: "POST",
+            body: {
+              changes: state.promptChanges,
+              notes: promptNotes.value.trim()
+            }
+          });
+          state.promptChanges = Object.create(null);
+          promptNotes.value = "";
+          state.promptPreview = null;
+          state.promptPreviewDraft = null;
+          await loadPromptReleases(false, true);
+          promptNotice.textContent = "草稿已保存。";
+        } catch (err) {
+          setPromptMessages(errorText(err), "");
+        } finally {
+          state.promptBusy = false;
+        }
+      }
+
+      async function previewDraft(draft) {
+        if (state.promptBusy) return;
+        state.promptBusy = true;
+        setPromptMessages("", "");
+        try {
+          var release = await request(
+            "/api/collaboration/admin/prompt-releases/preview",
+            { method: "POST", body: { draft_id: draft.draft_id } }
+          );
+          await loadPromptReleases(true, true);
+          state.promptPreview = release;
+          state.promptPreviewDraft = draft;
+          renderPreview();
+          promptNotice.textContent = "已生成预览渠道版本，请核对内容后再正式发布。";
+        } catch (err) {
+          setPromptMessages(errorText(err), "");
+        } finally {
+          state.promptBusy = false;
+        }
+      }
+
+      async function publishPreview() {
+        var preview = state.promptPreview;
+        if (!preview || state.promptBusy) return;
+        if (!window.confirm("确认将预览渠道 v" + String(preview.release_sequence) + " 的准确内容发布到正式渠道？")) return;
+        state.promptBusy = true;
+        setPromptMessages("", "");
+        try {
+          await request("/api/collaboration/admin/prompt-releases/stable", {
+            method: "POST",
+            body: { preview_sequence: preview.release_sequence }
+          });
+          state.promptPreview = null;
+          state.promptPreviewDraft = null;
+          await loadPromptReleases(false, true);
+          promptNotice.textContent = "已正式发布该预览内容。";
+        } catch (err) {
+          setPromptMessages(errorText(err), "");
+        } finally {
+          state.promptBusy = false;
+        }
+      }
+
+      async function confirmPromptRollback() {
+        var pending = state.promptPendingRollback;
+        if (!pending || state.promptBusy) return;
+        state.promptBusy = true;
+        setPromptMessages("", "");
+        try {
+          await request("/api/collaboration/admin/prompt-releases/rollback", {
+            method: "POST",
+            body: {
+              target_sequence: pending.target_sequence,
+              expected_stable_sequence: pending.expected_stable_sequence
+            }
+          });
+          state.promptPendingRollback = null;
+          await loadPromptReleases(false, true);
+          promptNotice.textContent = "已按原正式版内容创建新的正式发布。";
+        } catch (err) {
+          setPromptMessages(errorText(err), "");
+        } finally {
+          state.promptBusy = false;
+        }
+      }
+
+      promptPanel.addEventListener("toggle", function () {
+        if (promptPanel.open && !state.promptLoaded) {
+          void loadPromptReleases(false);
+        }
+      });
+      promptTask.addEventListener("change", populatePromptFields);
+      promptField.addEventListener("change", fillPromptText);
+      promptStage.addEventListener("click", function () {
+        var taskType = promptTask.value;
+        var fieldName = promptField.value;
+        if (!taskType || !fieldName) {
+          setPromptMessages("请选择任务和字段。", "");
+          return;
+        }
+        if (!state.promptChanges[taskType]) state.promptChanges[taskType] = Object.create(null);
+        state.promptChanges[taskType][fieldName] = promptText.value;
+        setPromptMessages("", "");
+        renderStagedChanges();
+      });
+      promptClear.addEventListener("click", function () {
+        state.promptChanges = Object.create(null);
+        setPromptMessages("", "");
+        renderStagedChanges();
+        fillPromptText();
+      });
+      promptSaveDraft.addEventListener("click", function () {
+        void savePromptDraft();
+      });
+      promptPublish.addEventListener("click", function () {
+        void publishPreview();
+      });
+      promptConfirmRollback.addEventListener("click", function () {
+        void confirmPromptRollback();
+      });
+      promptCancelRollback.addEventListener("click", function () {
+        state.promptPendingRollback = null;
+        renderRollback();
+      });
+
+      // User feedback renders as text only: every value goes through
+      // textContent, never markup, so any submitted content stays inert.
+      function feedbackStatusLabel(status) {
+        if (status === "new") return "未处理";
+        if (status === "processing") return "处理中";
+        if (status === "resolved") return "已处理";
+        return String(status || "");
+      }
+
+      // Attached diagnostics carry only fixed enum values; the labels below
+      // are the fixed renderings.  Unknown values (never produced by this
+      // service) fall back to their raw text, still through textContent.
+      function diagnosticsEventLabel(eventType) {
+        if (eventType === "export_word") return "导出 Word";
+        if (eventType === "local_backup") return "本机备份";
+        if (eventType === "local_restore") return "本机恢复";
+        if (eventType === "webdav_backup") return "WebDAV 备份";
+        if (eventType === "webdav_download") return "WebDAV 下载";
+        if (eventType === "webdav_restore") return "WebDAV 恢复";
+        if (eventType === "update_check") return "更新检查";
+        if (eventType === "update_download") return "更新下载";
+        if (eventType === "save_daily_plan") return "保存日计划";
+        if (eventType === "save_weekly_plan") return "保存周计划";
+        if (eventType === "save_observation") return "保存观察记录";
+        if (eventType === "save_listening") return "保存倾听记录";
+        if (eventType === "save_curriculum") return "保存课程审议";
+        return String(eventType || "");
+      }
+
+      function diagnosticsResultLabel(result) {
+        if (result === "ok") return "成功";
+        if (result === "canceled") return "已取消";
+        if (result === "failed") return "失败";
+        if (result === "unknown") return "结果未知";
+        return String(result || "");
+      }
+
+      function renderDiagnosticsEvents(events) {
+        var pre = document.createElement("pre");
+        pre.className = "code";
+        pre.setAttribute("data-d1", "feedback-diagnostics");
+        if (!Array.isArray(events) || !events.length) {
+          pre.textContent = "附带诊断事件：未附带";
+          return pre;
+        }
+        var lines = events.map(function (event) {
+          var code = event && event.error_code
+            ? " · " + String(event.error_code)
+            : "";
+          return (
+            String((event && event.time) || "") +
+            " · " + diagnosticsEventLabel(event && event.event_type) +
+            " · " + diagnosticsResultLabel(event && event.result) +
+            code
+          );
+        });
+        pre.textContent =
+          "附带诊断事件（仅固定事件类型、时间、结果和错误码）：\n" +
+          lines.join("\n");
+        return pre;
+      }
+
+      function setFeedbackMessages(error, notice) {
+        feedbackError.textContent = error || "";
+        feedbackNotice.textContent = notice || "";
+      }
+
+      /**
+       * The teacher-facing reply is edited independently from the processing
+       * status: a reply never marks the item resolved and marking resolved
+       * never writes a reply.  Existing replies render as text only.
+       */
+      function renderReplyBlock(item) {
+        var block = document.createElement("div");
+        block.setAttribute("data-d1", "feedback-reply-" + item.submission_id);
+        var label = document.createElement("label");
+        label.textContent = "给教师的答复（可选，最多 4000 字）";
+        label.htmlFor = "feedback-reply-text-" + item.submission_id;
+        var lastReply = document.createElement("p");
+        lastReply.className = "muted";
+        lastReply.textContent = item.admin_reply
+          ? "当前答复：已填写（" + (item.replied_at || "") + "）"
+          : "当前答复：未填写";
+        var textarea = document.createElement("textarea");
+        textarea.id = "feedback-reply-text-" + item.submission_id;
+        textarea.rows = 3;
+        textarea.maxLength = 4000;
+        textarea.placeholder = "写入教师可见的答复；留空并保存可清除答复";
+        textarea.value = item.admin_reply || "";
+        var save = document.createElement("button");
+        save.type = "button";
+        save.className = "secondary";
+        save.textContent = "保存答复";
+        save.addEventListener("click", function () {
+          void saveFeedbackReply(item, textarea, save);
+        });
+        block.appendChild(label);
+        block.appendChild(lastReply);
+        block.appendChild(textarea);
+        block.appendChild(save);
+        return block;
+      }
+
+      async function saveFeedbackReply(item, textarea, button) {
+        setFeedbackMessages("", "");
+        var reply = typeof textarea.value === "string" ? textarea.value.trim() : "";
+        if (reply.length > 4000) {
+          setFeedbackMessages("答复最多 4000 个字符，未保存。", "");
+          return;
+        }
+        button.disabled = true;
+        try {
+          await request(
+            "/api/collaboration/admin/feedback/" +
+              encodeURIComponent(item.submission_id) + "/reply",
+            { method: "PUT", body: { reply: reply } }
+          );
+          // The commit and the refresh are reported separately: the reply IS
+          // saved even if the list refresh afterwards fails.
+          var refreshed = await loadFeedback(true);
+          setFeedbackMessages(
+            "",
+            refreshed
+              ? "答复已保存（处理状态未改变），列表已刷新。"
+              : "答复已保存；列表刷新失败，请手动刷新查看。"
+          );
+        } catch (err) {
+          if (err && err.status === 401) showLogin();
+          setFeedbackMessages(errorText(err), "");
+        } finally {
+          button.disabled = false;
+        }
+      }
+
+      function renderFeedback(data) {
+        var items = Array.isArray(data.items) ? data.items : [];
+        state.feedbackTotal = typeof data.total === "number"
+          ? data.total
+          : items.length;
+        feedbackList.textContent = "";
+        feedbackEmpty.classList.toggle("hidden", items.length > 0);
+        items.forEach(function (item) {
+          var row = document.createElement("div");
+          row.className = "release-row";
+          row.setAttribute("data-d1", "feedback-" + item.submission_id);
+          var head = document.createElement("p");
+          var handled = item.handled_by_admin_username
+            ? " · 处理人：" + item.handled_by_admin_username
+            : "";
+          head.textContent =
+            feedbackStatusLabel(item.status) +
+            " · " + item.created_at +
+            " · 应用版本：" + (item.app_version || "（未提供）") +
+            " · 联系方式：" + (item.contact || "（未提供）") +
+            handled;
+          var content = document.createElement("pre");
+          content.className = "code";
+          content.textContent = item.content;
+          var diagnostics = renderDiagnosticsEvents(item.diagnostics_events);
+          var controls = document.createElement("div");
+          controls.className = "row";
+          var selectBox = document.createElement("div");
+          var label = document.createElement("label");
+          label.textContent = "处理状态";
+          label.htmlFor = "feedback-status-" + item.submission_id;
+          var select = document.createElement("select");
+          select.id = "feedback-status-" + item.submission_id;
+          ["new", "processing", "resolved"].forEach(function (value) {
+            var option = document.createElement("option");
+            option.value = value;
+            option.textContent = feedbackStatusLabel(value);
+            if (value === item.status) option.selected = true;
+            select.appendChild(option);
+          });
+          selectBox.appendChild(label);
+          selectBox.appendChild(select);
+          var save = document.createElement("button");
+          save.type = "button";
+          save.textContent = "保存状态";
+          save.addEventListener("click", function () {
+            void saveFeedbackStatus(item, select, save);
+          });
+          controls.appendChild(selectBox);
+          controls.appendChild(save);
+          row.appendChild(head);
+          row.appendChild(content);
+          row.appendChild(diagnostics);
+          row.appendChild(controls);
+          row.appendChild(renderReplyBlock(item));
+          feedbackList.appendChild(row);
+        });
+        var shownFrom = state.feedbackOffset + 1;
+        var shownTo = state.feedbackOffset + items.length;
+        feedbackPageInfo.textContent = items.length
+          ? "第 " + shownFrom + "–" + shownTo + " 条，共 " +
+            state.feedbackTotal + " 条"
+          : "共 " + state.feedbackTotal + " 条";
+        feedbackPrev.disabled = state.feedbackOffset <= 0;
+        feedbackNext.disabled = shownTo >= state.feedbackTotal;
+      }
+
+      /**
+       * Loads one bounded page.  Each call takes a fresh sequence number and
+       * only the newest response is rendered, so a slow response for an old
+       * filter or page can never overwrite newer state.  Returns true when
+       * this call's response was the newest one and rendered successfully.
+       */
+      async function loadFeedback(force, offset) {
+        if (state.feedbackBusy && !force) return false;
+        state.feedbackBusy = true;
+        setFeedbackMessages("", "");
+        var seq = ++state.feedbackSeq;
+        var effectiveOffset = typeof offset === "number"
+          ? Math.max(0, offset)
+          : state.feedbackOffset;
+        try {
+          var params = [];
+          if (feedbackFilter.value) {
+            params.push("status=" + encodeURIComponent(feedbackFilter.value));
+          }
+          params.push("offset=" + String(effectiveOffset));
+          params.push("limit=" + String(state.feedbackLimit));
+          var data = await request(
+            "/api/collaboration/admin/feedback?" + params.join("&")
+          );
+          if (seq !== state.feedbackSeq) return false;
+          state.feedbackLoaded = true;
+          state.feedbackOffset = effectiveOffset;
+          renderFeedback(data || {});
+          return true;
+        } catch (err) {
+          if (seq !== state.feedbackSeq) return false;
+          setFeedbackMessages(errorText(err), "");
+          if (err && err.status === 401) showLogin();
+          return false;
+        } finally {
+          if (seq === state.feedbackSeq) state.feedbackBusy = false;
+        }
+      }
+
+      async function saveFeedbackStatus(item, select, button) {
+        setFeedbackMessages("", "");
+        var next = select.value;
+        if (!next || next === item.status) {
+          setFeedbackMessages("", "状态未变化。");
+          return;
+        }
+        button.disabled = true;
+        try {
+          await request(
+            "/api/collaboration/admin/feedback/" +
+              encodeURIComponent(item.submission_id),
+            {
+              method: "PATCH",
+              body: { expected_status: item.status, new_status: next }
+            }
+          );
+          // The remote commit and the list refresh are reported separately:
+          // the state IS saved even when the refresh afterwards fails.
+          var refreshed = await loadFeedback(true);
+          setFeedbackMessages(
+            "",
+            refreshed
+              ? "处理状态已保存（服务端已更新），列表已刷新。"
+              : "处理状态已保存（服务端已更新）；列表刷新失败，请手动刷新查看。"
+          );
+        } catch (err) {
+          if (err && err.status === 409) {
+            setFeedbackMessages(
+              "处理状态已在其他窗口修改，未重复保存；请按刷新后的最新状态重试。",
+              ""
+            );
+            await loadFeedback(true);
+          } else {
+            setFeedbackMessages(errorText(err), "");
+          }
+        } finally {
+          button.disabled = false;
+        }
+      }
+
+      feedbackPanel.addEventListener("toggle", function () {
+        if (feedbackPanel.open && !state.feedbackLoaded) {
+          void loadFeedback(true, 0);
+        }
+      });
+      feedbackFilter.addEventListener("change", function () {
+        // A filter change starts page 1 of a new request; the sequence guard
+        // discards any still-running older query.
+        void loadFeedback(true, 0);
+      });
+      feedbackRefresh.addEventListener("click", function () {
+        void loadFeedback(true);
+      });
+      feedbackPrev.addEventListener("click", function () {
+        void loadFeedback(true, Math.max(0, state.feedbackOffset - state.feedbackLimit));
+      });
+      feedbackNext.addEventListener("click", function () {
+        void loadFeedback(true, state.feedbackOffset + state.feedbackLimit);
+      });
+
+      loginForm.addEventListener("submit", async function (event) {
+        event.preventDefault();
+        loginError.textContent = "";
+        loginButton.disabled = true;
+        try {
+          await request("/api/collaboration/admin/login", {
+            method: "POST",
+            body: {
+              username: document.getElementById("username").value,
+              password: document.getElementById("password").value
+            }
+          });
+          state.csrf = readCookie("kgm_admin_csrf");
+          await loadSession();
+        } catch (err) {
+          loginError.textContent = errorText(err);
+        } finally {
+          loginButton.disabled = false;
+        }
+      });
+
+      document.getElementById("logout-button").addEventListener("click", async function () {
+        try {
+          await request("/api/collaboration/admin/logout", { method: "POST" });
+        } catch (_err) {
+          // A failed logout still returns the page to the login state; the
+          // session cookie is HttpOnly and the server remains authoritative.
+        }
+        showLogin();
+      });
+
+      schoolSelect.addEventListener("change", function () {
+        loadTeachers().catch(function (err) {
+          issueError.textContent = errorText(err);
+        });
+      });
+
+      termSchool.addEventListener("change", function () {
+        void loadTerms();
+      });
+      classSchool.addEventListener("change", function () {
+        void loadClasses();
+      });
+      teacherSchool.addEventListener("change", function () {
+        void loadTeacherDirectory();
+      });
+
+      // Editing an input starts a fresh create request; the pending id is
+      // kept only while the outcome of the submitted request is unknown.
+      newSchoolName.addEventListener("input", function () {
+        pendingSchoolId = "";
+      });
+      newClassGrade.addEventListener("change", function () {
+        pendingClassId = "";
+        previewNewClassName();
+      });
+      newClassNumber.addEventListener("input", function () {
+        pendingClassId = "";
+        previewNewClassName();
+      });
+      newTeacherName.addEventListener("input", function () {
+        pendingTeacherId = "";
+      });
+      newTermName.addEventListener("input", function () {
+        pendingTermId = "";
+      });
+      newTermStart.addEventListener("input", function () {
+        pendingTermId = "";
+      });
+      newTermEnd.addEventListener("input", function () {
+        pendingTermId = "";
+      });
+
+      createSchoolButton.addEventListener("click", function () {
+        void createSchool();
+      });
+      createClassButton.addEventListener("click", function () {
+        void createClass();
+      });
+      createTeacherButton.addEventListener("click", function () {
+        void createTeacher();
+      });
+      createTermButton.addEventListener("click", function () {
+        void createTerm();
+      });
+
+      issueButton.addEventListener("click", async function () {
+        issueError.textContent = "";
+        codeBox.classList.add("hidden");
+        codeText.textContent = "";
+        codeMeta.textContent = "";
+        if (!schoolSelect.value || !teacherSelect.value) {
+          issueError.textContent = "请选择园所和教师";
+          return;
+        }
+        issueButton.disabled = true;
+        try {
+          var data = await request("/api/collaboration/admin/codes", {
+            method: "POST",
+            body: {
+              school_id: schoolSelect.value,
+              teacher_id: teacherSelect.value,
+              purpose: purposeSelect.value
+            }
+          });
+          codeText.textContent = data.code;
+          codeMeta.textContent =
+            "教师：" + data.teacher_name + teacherIdTail(data.teacher_id) +
+            "；类型：" + (data.purpose === "join" ? "首次加入" : "换机恢复") +
+            "；有效期至：" + data.expires_at;
+          codeBox.classList.remove("hidden");
+        } catch (err) {
+          issueError.textContent = errorText(err);
+        } finally {
+          issueButton.disabled = false;
+        }
+      });
+
+      loadSession();
+    }());
+  </script>
+</body>
+</html>

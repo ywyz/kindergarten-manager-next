@@ -247,6 +247,38 @@ export interface ConfigApplyResult {
   replayed?: boolean | null
 }
 
+/** Class game-config AI extraction task (settings-only task type). */
+export interface ConfigAITask {
+  task_id: string
+  source_kind: 'class_game_config'
+  status: string
+  reason: string | null
+  processing_certainty: string | null
+  candidate_id: string | null
+  allowed_actions: string[]
+  retry_requires_ack: boolean
+  config_version: number | null
+  created_at: string | null
+  updated_at: string | null
+}
+
+export interface ConfigAICandidate {
+  candidate_id: string
+  task_id: string
+  task_type: 'class_game_config_extract'
+  raw_candidate: {
+    locations: GameLocation[]
+    game_scope: string | null
+    guidance: string | null
+  }
+  source: {
+    source_kind: 'class_game_config'
+    class_id: string
+    config_version: number | null
+  }
+  created_at: string | null
+}
+
 /** Read-only current class game configuration (D2 W2 hand-off)。 */
 export interface ClassGames {
   class_id: string
@@ -269,6 +301,14 @@ export type TaskType =
   | 'daily_lesson_split'
   | 'daily_process_adapt'
   | 'daily_other_activities'
+  | 'daily_reflection_generate'
+
+/** One independently generated daily-plan activity column. */
+export type OtherSection =
+  | 'morning_games'
+  | 'morning_talk'
+  | 'post_group_games'
+  | 'afternoon_outdoor'
 
 /** GET/PATCH /api/local/ai/config (engineering spec §5.1 ``ConfigOut``). */
 export interface AiConfig {
@@ -290,7 +330,7 @@ export interface PromptField {
 
 /** One of the three daily personal prompts (engineering spec §5.1). */
 export interface Prompt {
-  task_type: TaskType
+  task_type: string
   personal_revision: number
   contract_version: number
   based_default_revision: number
@@ -308,12 +348,36 @@ export interface PromptList {
 }
 
 export interface PromptDefault {
-  task_type: TaskType
+  task_type: string
   contract_version: number
   default_revision: number
   guidance: Record<string, string>
   fields: PromptField[]
   bundle_hash: string
+}
+
+export interface PromptPackageTask {
+  task_type: string
+  contract_version: number
+  default_revision: number
+}
+
+/** GET /api/local/ai/prompt-package (teacher feedback #6). */
+export interface PromptPackageStatus {
+  configured: boolean
+  state: string
+  active_source: 'package' | 'builtin'
+  release_sequence: number | null
+  published_at: string | null
+  notes: string | null
+  last_checked_at: string | null
+  last_result: string | null
+  message: string
+  allowed_tasks: string[]
+  package_tasks: PromptPackageTask[]
+  pending_sequence: number | null
+  client_version: string
+  prompt_sync_error: string | null
 }
 
 // --- D2 tasks (engineering spec §5.1) --------------------------------------
@@ -332,6 +396,12 @@ export interface AiTaskInputSummary {
   content_version: number | null
   target_grade: Grade | null
   dependency_hash: string | null
+  /** Selected other-activities column for a targeted task. */
+  target_section?: OtherSection | null
+  /** Persisted split-candidate relationship for the pre-adoption adapt chain. */
+  source_split_candidate_id?: string | null
+  source_split_content_version?: number | null
+  source_split_target_grade?: Grade | null
   /** Real backend type: a small object, never a string (R01/附加). */
   calendar_coverage_warning?: {
     coverage?: string
@@ -433,6 +503,25 @@ export interface AdoptionResult {
   candidate_id: string
   selected_targets: string[]
   request_id: string
+}
+
+/** The candidate identity captured when the teacher submitted adoption. */
+export interface CandidateAdoptionOrigin {
+  planId: string
+  candidateId: string
+  taskType: TaskType
+  targetGrade: string | null
+}
+
+/** A split candidate that was just generated, before adoption. */
+export interface SplitAdaptContinuation {
+  planId: string
+  contentVersion: number
+  targetGrade: Grade
+  /** The unsaved split candidate whose generated process is adapted once. */
+  sourceCandidateId: string
+  /** Explicit 修改指定内容 requirement for a revised linked adapt task. */
+  revisionInstruction?: string
 }
 
 /** GET /api/local/ai/operations/{request_id} (receipt read-back). */

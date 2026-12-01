@@ -21,8 +21,14 @@ import {
   progressLabel,
   progressPercent,
   REOPEN_FAILED_MESSAGE,
+  resolveBackupScheduleHost,
+  resolveNextcloudHost,
+  resolveWebdavHost,
   statusMatchesRef,
+  type BackupMode,
   type BackupRestoreHost,
+  type BackupScheduleHost,
+  type BackupScheduleView,
   type BackupTargetSelection,
   type MaintenanceCompletion,
   type MaintenanceErrorView,
@@ -33,6 +39,8 @@ import {
   type MaintenanceStatus,
   type RestorePreviewView,
   type RestoreSelection,
+  type WebdavConfigView,
+  type WebdavVersionView,
 } from '../backupMaintenance'
 
 const props = defineProps<{
@@ -40,6 +48,13 @@ const props = defineProps<{
   mode: 'setup' | 'settings'
   host: BackupRestoreHost
   frozen?: boolean
+  /**
+   * When true the panel is rendered inside another page (e.g. Settings) and
+   * must not draw its own dialog chrome/backdrop; layout and page placement
+   * stay with the embedding view.  This is purely presentational — no behavior
+   * or host contract changes.
+   */
+  embedded?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -51,6 +66,12 @@ const emit = defineEmits<{
 }>()
 
 const POLL_MS = 350
+
+const webdav = resolveWebdavHost(props.host)
+const scheduleHost: BackupScheduleHost | null = resolveBackupScheduleHost(props.host)
+// The Nextcloud target is optional: absent keeps its section hidden and never
+// changes the generic WebDAV flow.
+const nextcloud = resolveNextcloudHost(props.host)
 
 let disposed = false
 let epoch = 0
@@ -76,14 +97,96 @@ const pendingRequestId = ref('')
 const startUnconfirmed = ref(false)
 const cancelRequested = ref(false)
 
+// WebDAV (remote backup / cross-machine restore).  The endpoint password is
+// only ever held in these local input refs until the host stores it with
+// machine-local DPAPI protection; it is never part of a DTO or log.
+const webdavAvailable = ref(true)
+const webdavConfig = ref<WebdavConfigView | null>(null)
+const webdavView = ref<'none' | 'config' | 'versions'>('none')
+const webdavLoading = ref(false)
+const webdavError = ref('')
+const webdavNotice = ref('')
+const webdavUrl = ref('')
+const webdavUsername = ref('')
+const webdavPassword = ref('')
+const webdavVersions = ref<WebdavVersionView[]>([])
+const webdavFingerprint = ref('')
+const webdavSelected = ref<WebdavVersionView | null>(null)
+const webdavSelectionId = ref('')
+/** Clear hint shown when the downloaded remote package is not encrypted. */
+const webdavPlaintextNotice = ref('')
+const backupTargetKind = ref<'local' | 'webdav' | 'nextcloud'>('local')
+const webdavBackupChoiceOpen = ref(false)
+const backupMode = ref<BackupMode>('full')
+/**
+ * Opt-in: carry the AI configuration and provider key inside this encrypted
+ * backup so another machine can use them.  Defaults off; only meaningful for a
+ * password-encrypted package (a plaintext package can never carry the key).
+ */
+const includeAiConfig = ref(false)
+
+// Automatic backup schedule (settings only).  The bridge/host owns the folder
+// id, DPAPI-protected password and native timer; the panel never sees a path.
+const schedule = ref<BackupScheduleView | null>(null)
+const scheduleAvailable = computed(() => scheduleHost !== null)
+const scheduleLoading = ref(false)
+const scheduleSaving = ref(false)
+const scheduleError = ref('')
+const scheduleNotice = ref('')
+const scheduleEnabled = ref(false)
+const scheduleDestination = ref<'local' | 'webdav' | 'nextcloud'>('local')
+const scheduleTime = ref('02:00')
+const scheduleIntervalHours = ref(24)
+const scheduleFolderId = ref('')
+const scheduleFolderDisplay = ref('')
+const scheduleEncrypted = ref(true)
+const schedulePassword = ref('')
+const schedulePlaintextAck = ref(false)
+const scheduleTouched = ref(false)
+
+// Nextcloud target (independent endpoint + credentials).  Passwords stay in
+// these local refs until the host stores them under machine protection; they
+// never enter a DTO, log or URL.
+const nextcloudAvailable = computed(() => nextcloud !== null)
+const nextcloudConfig = ref<WebdavConfigView | null>(null)
+const nextcloudUrl = ref('')
+const nextcloudUsername = ref('')
+const nextcloudPassword = ref('')
+const nextcloudLoading = ref(false)
+const nextcloudError = ref('')
+const nextcloudNotice = ref('')
+const nextcloudVersions = ref<WebdavVersionView[]>([])
+const nextcloudFingerprint = ref('')
+const nextcloudSelected = ref<WebdavVersionView | null>(null)
+
+const webdavConfigured = computed(
+  () =>
+    webdavAvailable.value &&
+    webdavConfig.value?.configured === true &&
+    webdavConfig.value?.passwordAvailable === true,
+)
+const webdavPasswordUnavailable = computed(
+  () =>
+    webdavConfig.value?.configured === true &&
+    webdavConfig.value?.passwordAvailable === false,
+)
+
 const busy = computed(
   () =>
     props.open &&
     (pendingRequestId.value !== '' || isActivePhase(phase.value)),
 )
-const blocking = computed(
-  () => props.open && (pendingRequestId.value !== '' || !isTerminalPhase(phase.value)),
-)
+const blocking = computed(() => {
+  if (!props.open) return false
+  // An embedded panel stays mounted while idle on the Settings page.  Idle is
+  // not an active maintenance operation and must not lock shell navigation
+  // (Settings → AI settings → prompts etc.).  The standalone dialog keeps the
+  // old behavior because merely having that modal open is already a shell
+  // interaction that must finish before leaving.
+  if (pendingRequestId.value !== '') return true
+  if (phase.value === 'idle') return !props.embedded
+  return !isTerminalPhase(phase.value)
+})
 const canStartBackup = computed(
   () => props.mode === 'settings' && phase.value === 'idle' && !props.frozen,
 )
@@ -109,25 +212,81 @@ const canConfirmPreview = computed(
     !props.frozen,
 )
 const canSubmitCredentials = computed(() => {
-  if (props.frozen || passwordChoice.value === null && kind.value === 'backup') {
-    return false
+  if (props.frozen) return false
+  if (kind.value === 'backup') {
+    if (passwordChoice.value === null) return false
+    if (passwordChoice.value === 'password') return password.value.length > 0
+    return plaintextAcknowledged.value
   }
   if (kind.value === 'restore') {
     return !selection.value?.encrypted || password.value.length > 0
   }
-  if (passwordChoice.value === 'password') return password.value.length > 0
-  return passwordChoice.value === 'plaintext' && plaintextAcknowledged.value
+  return false
 })
-const passwordRequired = computed(
+const passwordRequired = computed(() =>
+  kind.value === 'restore'
+    ? selection.value?.encrypted === true
+    : passwordChoice.value === 'password',
+)
+const canStartWebdavBackup = computed(
   () =>
-    kind.value === 'restore'
-      ? selection.value?.encrypted === true
-      : passwordChoice.value === 'password',
+    props.mode === 'settings' &&
+    phase.value === 'idle' &&
+    webdavConfigured.value &&
+    !props.frozen &&
+    webdavView.value === 'none',
+)
+const canOpenWebdavVersions = computed(
+  () =>
+    phase.value === 'idle' &&
+    webdavConfigured.value &&
+    !props.frozen,
 )
 const progressPercentValue = computed(() => progressPercent(progress.value))
 const progressText = computed(() => progressLabel(progress.value))
 const errorTextValue = computed(() => errorText(error.value ?? undefined))
-const title = computed(() => phaseText(phase.value, kind.value))
+
+/**
+ * The error detail line must never repeat a claim the host message already
+ * makes (most host failures already end with 「当前档案未更改」), and it must
+ * never assert a definite outcome while the real state is still pending the
+ * restart check (RESTORE_RESTART_REQUIRED / RECOVERY_REQUIRED / STATE_UNKNOWN
+ * mean the transport stopped mid-flight: the archive may or may not have been
+ * replaced).
+ */
+const ERROR_UNCHANGED_PHRASE = '当前档案未更改'
+const ERROR_COMMITTED_PHRASE = '当前档案已被替换'
+const ERROR_OUTCOME_UNKNOWN_CODES: ReadonlySet<string> = new Set([
+  'RESTORE_RESTART_REQUIRED',
+  'RESTORE_RECOVERY_REQUIRED',
+  'RESTORE_STATE_UNKNOWN',
+])
+const ERROR_OUTCOME_UNKNOWN_DESCRIPTION =
+  '本次结果需重启应用后核对：当前档案可能已替换也可能未更改，请按提示处理后再查看。'
+
+const errorDescriptionValue = computed(() => {
+  const current = error.value
+  if (!current) return ''
+  const message = current.message || ''
+  if (ERROR_OUTCOME_UNKNOWN_CODES.has(current.code)) {
+    return ERROR_OUTCOME_UNKNOWN_DESCRIPTION
+  }
+  if (current.committed) {
+    if (message.includes(ERROR_COMMITTED_PHRASE)) return ''
+    return '当前档案已被替换；请按提示重启或联系维护者。'
+  }
+  if (kind.value !== 'restore') return ''
+  if (message.includes(ERROR_UNCHANGED_PHRASE)) return ''
+  return '当前档案未更改。'
+})
+const title = computed(() => {
+  // The shared panel is also the first-setup entry; there it must not claim
+  // that only a local file can be used.
+  if (phase.value === 'idle' && props.mode === 'setup' && kind.value === 'restore') {
+    return '从备份恢复'
+  }
+  return phaseText(phase.value, kind.value)
+})
 const credentialLabel = computed(() => {
   switch (preview.value?.credentialAvailability) {
     case 'available':
@@ -163,6 +322,10 @@ onBeforeUnmount(() => {
   clearPoll()
   cancelInFlight = null
   password.value = ''
+  webdavPassword.value = ''
+  // A delivered WebDAV staging selection that was not consumed by a verify is
+  // released here; the host refuses while an operation still owns it.
+  releaseHeldWebdavSelection()
   emit('busy', false)
   emit('blocking', false)
 })
@@ -175,7 +338,28 @@ function clearPoll(): void {
   polling = false
 }
 
+function releaseHeldWebdavSelection(): void {
+  const selectionId = webdavSelectionId.value
+  webdavSelectionId.value = ''
+  if (!selectionId) return
+  void webdav.releaseWebdavSelection(selectionId).catch(() => undefined)
+}
+
+function resetWebdavView(): void {
+  webdavView.value = 'none'
+  webdavLoading.value = false
+  webdavError.value = ''
+  webdavNotice.value = ''
+  webdavSelected.value = null
+  webdavVersions.value = []
+  webdavFingerprint.value = ''
+  webdavPassword.value = ''
+  webdavBackupChoiceOpen.value = false
+  backupTargetKind.value = 'local'
+}
+
 function resetLocal(): void {
+  releaseHeldWebdavSelection()
   epoch += 1
   clearPoll()
   cancelInFlight = null
@@ -196,6 +380,8 @@ function resetLocal(): void {
   pendingRequestId.value = ''
   startUnconfirmed.value = false
   cancelRequested.value = false
+  webdavPlaintextNotice.value = ''
+  resetWebdavView()
 }
 
 async function initialize(): Promise<void> {
@@ -218,7 +404,415 @@ async function initialize(): Promise<void> {
       committed: false,
       nextAction: 'restart_app',
     }
+    return
   }
+  void loadWebdavConfig(myEpoch)
+  void loadNextcloudConfig(myEpoch)
+  if (props.mode === 'settings') void loadSchedule(myEpoch)
+}
+
+function applySchedule(value: BackupScheduleView): void {
+  schedule.value = value
+  scheduleEnabled.value = value.enabled
+  scheduleDestination.value = value.destination
+  scheduleTime.value = value.local_time
+  scheduleIntervalHours.value = value.interval_hours
+  scheduleFolderDisplay.value = value.folder_display ?? ''
+  scheduleEncrypted.value = value.encrypted
+  schedulePassword.value = ''
+  schedulePlaintextAck.value = value.encrypted ? false : true
+  scheduleTouched.value = false
+}
+
+async function loadSchedule(myEpoch: number): Promise<void> {
+  if (!scheduleHost) return
+  scheduleLoading.value = true
+  scheduleError.value = ''
+  try {
+    const value = await scheduleHost.getBackupSchedule()
+    if (!active(myEpoch)) return
+    applySchedule(value)
+  } catch (err) {
+    if (!active(myEpoch)) return
+    scheduleError.value = webdavErrorMessage(err)
+  } finally {
+    if (active(myEpoch)) scheduleLoading.value = false
+  }
+}
+
+async function chooseScheduleFolder(): Promise<void> {
+  if (!scheduleHost || scheduleLoading.value || props.frozen) return
+  scheduleError.value = ''
+  scheduleLoading.value = true
+  const myEpoch = epoch
+  try {
+    const folder = await scheduleHost.chooseBackupScheduleFolder()
+    if (!active(myEpoch)) return
+    scheduleFolderId.value = folder.folderId
+    scheduleFolderDisplay.value = folder.displayName
+    scheduleDestination.value = 'local'
+    scheduleTouched.value = true
+  } catch (err) {
+    if (!active(myEpoch)) return
+    scheduleError.value = webdavErrorMessage(err)
+  } finally {
+    if (active(myEpoch)) scheduleLoading.value = false
+  }
+}
+
+function onScheduleMode(value: 'password' | 'plaintext'): void {
+  scheduleEncrypted.value = value === 'password'
+  schedulePassword.value = ''
+  schedulePlaintextAck.value = false
+  scheduleTouched.value = true
+}
+
+async function saveSchedule(): Promise<void> {
+  if (!scheduleHost || scheduleSaving.value || props.frozen) return
+  scheduleError.value = ''
+  scheduleNotice.value = ''
+  if (!/^\d{2}:\d{2}$/.test(scheduleTime.value)) {
+    scheduleError.value = '请填写本地时间（HH:MM）'
+    return
+  }
+  if (
+    !Number.isInteger(scheduleIntervalHours.value) ||
+    scheduleIntervalHours.value < 1
+  ) {
+    scheduleError.value = '备份间隔必须是正整数小时'
+    return
+  }
+  if (scheduleEnabled.value && scheduleDestination.value === 'local'
+    && !scheduleFolderId.value && !scheduleFolderDisplay.value) {
+    scheduleError.value = '请选择本地备份文件夹'
+    return
+  }
+  if (scheduleEnabled.value && scheduleEncrypted.value
+    && !schedulePassword.value && !schedule.value?.encrypted) {
+    scheduleError.value = '首次启用加密计划需要输入密码；密码丢失后无法恢复'
+    return
+  }
+  if (scheduleEnabled.value && !scheduleEncrypted.value && !schedulePlaintextAck.value) {
+    scheduleError.value = '请确认明文备份包含可读业务和照片'
+    return
+  }
+  scheduleSaving.value = true
+  const myEpoch = epoch
+  try {
+    const value = await scheduleHost.setBackupSchedule({
+      enabled: scheduleEnabled.value,
+      destination: scheduleDestination.value,
+      local_time: scheduleTime.value,
+      interval_hours: scheduleIntervalHours.value,
+      folder_id: scheduleFolderId.value || undefined,
+      password: scheduleEncrypted.value && schedulePassword.value
+        ? schedulePassword.value
+        : undefined,
+      explicit_plaintext: !scheduleEncrypted.value,
+    })
+    if (!active(myEpoch)) return
+    applySchedule(value)
+    scheduleNotice.value = value.enabled ? '自动备份计划已保存' : '自动备份计划已暂停'
+  } catch (err) {
+    if (!active(myEpoch)) return
+    scheduleError.value = webdavErrorMessage(err)
+  } finally {
+    if (active(myEpoch)) scheduleSaving.value = false
+  }
+}
+
+async function loadWebdavConfig(myEpoch: number): Promise<void> {
+  try {
+    const result = await webdav.getWebdavConfig()
+    if (!active(myEpoch)) return
+    webdavAvailable.value = result.available
+    webdavConfig.value = result.config
+    if (result.config.url) webdavUrl.value = result.config.url
+    if (result.config.username) webdavUsername.value = result.config.username
+  } catch {
+    if (!active(myEpoch)) return
+    webdavAvailable.value = false
+    webdavConfig.value = null
+  }
+}
+
+function openWebdavConfig(): void {
+  if (phase.value !== 'idle' || props.frozen) return
+  webdavView.value = 'config'
+  webdavError.value = ''
+  webdavNotice.value = ''
+  webdavPassword.value = ''
+  if (webdavConfig.value?.url) webdavUrl.value = webdavConfig.value.url
+  if (webdavConfig.value?.username) webdavUsername.value = webdavConfig.value.username
+}
+
+function closeWebdavView(): void {
+  if (webdavLoading.value) return
+  resetWebdavView()
+}
+
+async function saveWebdavConfigAction(): Promise<void> {
+  if (webdavLoading.value || props.frozen) return
+  if (!webdavUrl.value.trim() || !webdavUsername.value.trim() || !webdavPassword.value) {
+    webdavError.value = '请填写 HTTPS 地址、用户名和密码'
+    return
+  }
+  webdavError.value = ''
+  webdavNotice.value = ''
+  webdavLoading.value = true
+  const myEpoch = epoch
+  try {
+    const result = await webdav.saveWebdavConfig({
+      url: webdavUrl.value.trim(),
+      username: webdavUsername.value.trim(),
+      password: webdavPassword.value,
+    })
+    if (!active(myEpoch)) return
+    webdavConfig.value = result.config
+    webdavPassword.value = ''
+    webdavNotice.value = 'WebDAV 已连接并保存到本机'
+    webdavView.value = 'none'
+  } catch (err) {
+    if (!active(myEpoch)) return
+    webdavError.value = webdavErrorMessage(err)
+  } finally {
+    if (active(myEpoch)) webdavLoading.value = false
+  }
+}
+
+async function openWebdavVersions(): Promise<void> {
+  if (!canOpenWebdavVersions.value || webdavLoading.value) return
+  webdavView.value = 'versions'
+  webdavError.value = ''
+  webdavNotice.value = ''
+  webdavSelected.value = null
+  webdavVersions.value = []
+  webdavLoading.value = true
+  const myEpoch = epoch
+  try {
+    const result = await webdav.listWebdavVersions()
+    if (!active(myEpoch)) return
+    webdavVersions.value = result.versions
+    webdavFingerprint.value = result.endpointFingerprint
+    if (result.versions.length === 0) {
+      webdavNotice.value = '远端还没有可恢复的备份版本'
+    }
+  } catch (err) {
+    if (!active(myEpoch)) return
+    webdavError.value = webdavErrorMessage(err)
+  } finally {
+    if (active(myEpoch)) webdavLoading.value = false
+  }
+}
+
+function selectWebdavVersion(version: WebdavVersionView): void {
+  if (webdavLoading.value || props.frozen) return
+  webdavSelected.value = version
+  webdavError.value = ''
+}
+
+async function downloadWebdavVersion(): Promise<void> {
+  const chosen = webdavSelected.value
+  if (!chosen || webdavLoading.value || props.frozen) return
+  if (!webdavFingerprint.value) {
+    webdavError.value = '请重新读取远端版本列表'
+    return
+  }
+  releaseHeldWebdavSelection()
+  webdavError.value = ''
+  webdavPlaintextNotice.value = ''
+  webdavView.value = 'none'
+  kind.value = 'restore'
+  await beginStart('downloading', (requestId) =>
+    webdav.startWebdavDownload({
+      requestId,
+      versionName: chosen.name,
+      endpointFingerprint: webdavFingerprint.value,
+    }),
+  )
+}
+
+function openWebdavBackupChoice(): void {
+  if (!canStartWebdavBackup.value) return
+  webdavError.value = ''
+  webdavNotice.value = ''
+  webdavPassword.value = ''
+  kind.value = 'backup'
+  backupTargetKind.value = 'webdav'
+  webdavBackupChoiceOpen.value = true
+  passwordChoice.value = null
+  password.value = ''
+  plaintextAcknowledged.value = false
+  phase.value = 'password'
+}
+
+async function startWebdavBackup(): Promise<void> {
+  const choice = passwordChoice.value
+  if (choice !== 'password' && choice !== 'plaintext') return
+  if (choice === 'password' && !password.value) return
+  if (choice === 'plaintext' && !plaintextAcknowledged.value) return
+  const secret = choice === 'password' ? password.value : null
+  password.value = ''
+  backupTargetKind.value = 'webdav'
+  await beginStart('creating', (requestId) =>
+    webdav.startWebdavBackup({
+      requestId,
+      password: secret,
+      explicitPlaintext: choice === 'plaintext',
+      backupMode: backupMode.value,
+      includeAiConfig: aiIncluded(),
+    }),
+  )
+}
+
+function webdavErrorMessage(err: unknown): string {
+  // Cross-realm safe: the host adapter and this panel may not share an Error
+  // constructor, but every host error carries a teacher-facing message.
+  if (
+    err &&
+    typeof err === 'object' &&
+    typeof (err as { message?: unknown }).message === 'string' &&
+    (err as { message: string }).message
+  ) {
+    return (err as { message: string }).message
+  }
+  return 'WebDAV 操作失败，请稍后重试'
+}
+
+// -- Nextcloud target handlers ------------------------------------------
+async function loadNextcloudConfig(myEpoch: number): Promise<void> {
+  if (!nextcloud) return
+  try {
+    const result = await nextcloud.getNextcloudConfig()
+    if (!active(myEpoch)) return
+    nextcloudConfig.value = result.config
+    if (result.config.url) nextcloudUrl.value = result.config.url
+    if (result.config.username) nextcloudUsername.value = result.config.username
+  } catch {
+    if (!active(myEpoch)) return
+    nextcloudConfig.value = null
+  }
+}
+
+async function saveNextcloudConfigAction(): Promise<void> {
+  if (!nextcloud || nextcloudLoading.value || props.frozen) return
+  if (
+    !nextcloudUrl.value.trim() ||
+    !nextcloudUsername.value.trim() ||
+    !nextcloudPassword.value
+  ) {
+    nextcloudError.value = '请填写 Nextcloud 的 HTTPS 地址、用户名和应用密码'
+    return
+  }
+  nextcloudError.value = ''
+  nextcloudNotice.value = ''
+  nextcloudLoading.value = true
+  const myEpoch = epoch
+  try {
+    const result = await nextcloud.saveNextcloudConfig({
+      url: nextcloudUrl.value.trim(),
+      username: nextcloudUsername.value.trim(),
+      password: nextcloudPassword.value,
+    })
+    if (!active(myEpoch)) return
+    nextcloudConfig.value = result.config
+    nextcloudPassword.value = ''
+    nextcloudNotice.value = 'Nextcloud 已连接并保存到本机（独立凭据）'
+  } catch (err) {
+    if (!active(myEpoch)) return
+    nextcloudError.value = webdavErrorMessage(err)
+  } finally {
+    if (active(myEpoch)) nextcloudLoading.value = false
+  }
+}
+
+async function startNextcloudBackup(): Promise<void> {
+  const choice = passwordChoice.value
+  if (choice !== 'password' && choice !== 'plaintext') return
+  if (choice === 'password' && !password.value) return
+  if (choice === 'plaintext' && !plaintextAcknowledged.value) return
+  const secret = choice === 'password' ? password.value : null
+  password.value = ''
+  backupTargetKind.value = 'nextcloud'
+  await beginStart('creating', (requestId) =>
+    nextcloud!.startNextcloudBackup({
+      requestId,
+      password: secret,
+      explicitPlaintext: choice === 'plaintext',
+      backupMode: backupMode.value,
+      includeAiConfig: aiIncluded(),
+    }),
+  )
+}
+
+async function openNextcloudBackupChoice(): Promise<void> {
+  if (!nextcloud || !nextcloudConfigured.value || nextcloudLoading.value) return
+  nextcloudError.value = ''
+  nextcloudNotice.value = ''
+  kind.value = 'backup'
+  backupTargetKind.value = 'nextcloud'
+  webdavBackupChoiceOpen.value = true
+  passwordChoice.value = null
+  password.value = ''
+  plaintextAcknowledged.value = false
+  phase.value = 'password'
+}
+
+async function openNextcloudVersions(): Promise<void> {
+  if (!nextcloud || !nextcloudConfigured.value) return
+  nextcloudError.value = ''
+  nextcloudNotice.value = ''
+  nextcloudLoading.value = true
+  const myEpoch = epoch
+  try {
+    const result = await nextcloud.listNextcloudVersions()
+    if (!active(myEpoch)) return
+    nextcloudVersions.value = result.versions
+    nextcloudFingerprint.value = result.endpointFingerprint
+  } catch (err) {
+    if (!active(myEpoch)) return
+    nextcloudError.value = webdavErrorMessage(err)
+  } finally {
+    if (active(myEpoch)) nextcloudLoading.value = false
+  }
+}
+
+async function downloadNextcloudVersion(version: WebdavVersionView): Promise<void> {
+  if (!nextcloud || nextcloudLoading.value || props.frozen) return
+  nextcloudSelected.value = version
+  nextcloudError.value = ''
+  nextcloudLoading.value = true
+  const myEpoch = epoch
+  try {
+    await nextcloud.startNextcloudDownload({
+      requestId: newRequestId(),
+      versionName: version.name,
+      endpointFingerprint: nextcloudFingerprint.value,
+    })
+    if (!active(myEpoch)) return
+    nextcloudNotice.value = '已开始下载所选 Nextcloud 版本，完成后可继续核对'
+  } catch (err) {
+    if (!active(myEpoch)) return
+    nextcloudError.value = webdavErrorMessage(err)
+  } finally {
+    if (active(myEpoch)) nextcloudLoading.value = false
+  }
+}
+
+const nextcloudConfigured = computed(
+  () =>
+    nextcloudAvailable.value &&
+    (nextcloudConfig.value?.configured === true
+      ? nextcloudConfig.value?.passwordAvailable === true
+      : false),
+)
+
+function formatSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '—'
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GiB`
+  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MiB`
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KiB`
+  return `${bytes} B`
 }
 
 function active(myEpoch: number): boolean {
@@ -326,6 +920,15 @@ function onPasswordMode(value: unknown): void {
   }
 }
 
+/**
+ * The AI inclusion flag is only ever honoured for a password-encrypted package.
+ * A plaintext package can never carry the provider key, so this returns false
+ * for a plaintext choice regardless of any stale checkbox state.
+ */
+function aiIncluded(): boolean {
+  return includeAiConfig.value && passwordChoice.value === 'password'
+}
+
 async function submitCredentials(): Promise<void> {
   if (phase.value !== 'password' || props.frozen) return
   if (kind.value === 'backup') {
@@ -359,6 +962,14 @@ async function submitCredentials(): Promise<void> {
       }
       return
     }
+    if (backupTargetKind.value === 'webdav') {
+      await startWebdavBackup()
+      return
+    }
+    if (backupTargetKind.value === 'nextcloud') {
+      await startNextcloudBackup()
+      return
+    }
     await startBackup()
     return
   }
@@ -383,12 +994,15 @@ async function startBackup(): Promise<void> {
   if (choice === 'password' && !secret) return
   if (choice === 'plaintext' && !plaintextAcknowledged.value) return
   kind.value = 'backup'
+  backupTargetKind.value = 'local'
   await beginStart('creating', (requestId) =>
     props.host.startBackup({
       requestId,
       targetId: target.targetId,
       password: secret,
       explicitPlaintext: choice === 'plaintext',
+      backupMode: backupMode.value,
+      includeAiConfig: aiIncluded(),
     }),
   )
 }
@@ -409,7 +1023,7 @@ async function startRestoreVerify(): Promise<void> {
 }
 
 async function beginStart(
-  startingPhase: 'creating' | 'verifying',
+  startingPhase: 'creating' | 'verifying' | 'downloading',
   call: (requestId: string) => Promise<MaintenanceOperationRef>,
 ): Promise<void> {
   const requestId = newRequestId()
@@ -424,7 +1038,9 @@ async function beginStart(
     stage:
       startingPhase === 'creating'
         ? '正在创建完整备份，请稍候…'
-        : '正在校验备份并准备预览…',
+        : startingPhase === 'downloading'
+          ? '正在下载远端备份…'
+          : '正在校验备份并准备预览…',
     indeterminate: true,
   }
   password.value = ''
@@ -521,6 +1137,7 @@ function shouldPoll(value: MaintenancePhase): boolean {
     pendingRequestId.value !== '' ||
     value === 'creating' ||
     value === 'verifying' ||
+    value === 'downloading' ||
     value === 'waiting' ||
     value === 'protection' ||
     value === 'switching' ||
@@ -563,6 +1180,44 @@ function adoptStatus(status: MaintenanceStatus): void {
     clearPoll()
     return
   }
+  if (status.phase === 'downloaded') {
+    // A WebDAV version finished downloading into private staging.  This is a
+    // hand-off, not a restore: continue with the same verify/preview/confirm
+    // chain the local flow uses, and keep the selection for a wrong-password
+    // retry (the host retains its staging).
+    clearPoll()
+    password.value = ''
+    operation.value = null
+    pendingRequestId.value = ''
+    const handed = status.selection
+    if (!handed) {
+      phase.value = 'error'
+      error.value = {
+        code: 'WEBDAV_DOWNLOAD_FAILED',
+        message: '远端备份未返回可恢复的选择，请重新下载',
+        committed: false,
+        nextAction: 'retry',
+      }
+      return
+    }
+    selection.value = handed
+    webdavSelectionId.value = handed.selectionId
+    kind.value = 'restore'
+    if (handed.encrypted) {
+      webdavPlaintextNotice.value = ''
+      phase.value = 'password'
+    } else {
+      // 2026-11-26 decision: a no-password remote package is a clear,
+      // explicitly shown state — never a silent downgrade of the encrypted
+      // flow.  TLS and integrity protections are unchanged; a verify failure
+      // still leaves the current archive untouched.
+      webdavPlaintextNotice.value =
+        '所选远端备份未加密（无密码备份）：传输仍受 TLS 保护，但文件内容可被读取。' +
+        '已按无密码备份继续校验；密码备份仍会要求输入正确密码。'
+      void startRestoreVerify()
+    }
+    return
+  }
   phase.value = status.phase
   if (status.phase === 'preview') {
     clearPoll()
@@ -586,6 +1241,33 @@ function adoptStatus(status: MaintenanceStatus): void {
   }
 }
 
+/**
+ * Teacher-facing text for the host's non-fatal restore/backup warnings.  Only
+ * fixed, known keys are mapped; the AI ones matter because an opted-in key that
+ * could not be re-sealed onto this machine must be re-entered by hand.
+ */
+function aiWarningText(warnings: string[], kind: 'backup' | 'restore'): string {
+  const labels: Record<string, string> = {
+    ai_key_password_mismatch:
+      '备份中的 AI 密钥无法用本次密码解开，未恢复 AI 密钥；请在设置中重新填写密钥',
+    ai_key_needs_password:
+      '该备份含 AI 密钥，但本次没有可用密码，未恢复 AI 密钥；请重新填写密钥',
+    ai_key_no_target_profile:
+      '恢复后的档案没有 AI 配置，未写入 AI 密钥；请在设置中重新填写',
+    ai_key_reseal_failed:
+      '恢复后的 AI 密钥无法在本机重新保存，请到设置中重新填写密钥',
+    credential_unavailable:
+      '本机保存的 AI 密钥不可用，请在设置中重新填写',
+  }
+  const known = warnings
+    .map((key) => labels[key])
+    .filter((text): text is string => typeof text === 'string')
+  if (known.length) return known.join('；')
+  return kind === 'restore'
+    ? '恢复已完成，但部分附加项目未恢复，请在设置中核对'
+    : '备份已完成，但部分附加项目未包含，请在设置中核对'
+}
+
 function complete(status: MaintenanceStatus): void {
   clearPoll()
   password.value = ''
@@ -607,6 +1289,20 @@ function complete(status: MaintenanceStatus): void {
     committed: true,
     reopened: kind.value === 'restore' ? status.reopened === true : false,
     protectionDisplay: protection.value?.displayText,
+  }
+  if (kind.value === 'backup') {
+    completion.target = backupTargetKind.value
+  }
+  // Non-fatal host notices (e.g. an opted-in AI key that could not be re-sealed
+  // onto this machine) are surfaced, never silently dropped.
+  const hostWarnings = (status as { warnings?: unknown }).warnings
+  if (Array.isArray(hostWarnings) && hostWarnings.length) {
+    completion.warnings = hostWarnings.filter(
+      (item): item is string => typeof item === 'string',
+    )
+  }
+  if (completion.warnings && completion.warnings.length) {
+    scheduleNotice.value = aiWarningText(completion.warnings, kind.value)
   }
   emit('completed', completion)
   if (completion.kind === 'restore' && completion.reopened) {
@@ -691,6 +1387,7 @@ async function cancel(): Promise<void> {
   }
   if (phase.value === 'password' && !operation.value && !pendingRequestId.value) {
     epoch += 1
+    if (kind.value === 'restore') releaseHeldWebdavSelection()
     phase.value = 'idle'
     preview.value = null
     selection.value = null
@@ -699,6 +1396,9 @@ async function cancel(): Promise<void> {
     passwordChoice.value = null
     plaintextAcknowledged.value = false
     error.value = null
+    webdavBackupChoiceOpen.value = false
+    webdavPlaintextNotice.value = ''
+    backupTargetKind.value = 'local'
     return
   }
   if (cancelInFlight) return cancelInFlight
@@ -810,7 +1510,25 @@ function close(): void {
   resetLocal()
 }
 
+/**
+ * Shell props for the wrapper element.  In embedded mode the wrapper is a plain
+ * ``div`` and none of the dialog-only props apply; in dialog mode the original
+ * ElDialog props are passed through unchanged.
+ */
+const shellProps = computed(() => {
+  if (props.embedded) return {}
+  return {
+    'model-value': props.open,
+    title: title.value,
+    width: '900px',
+    'close-on-click-modal': false,
+    'close-on-press-escape': false,
+    'show-close': canClose.value,
+  }
+})
+
 function onDialogValue(value: boolean): void {
+  if (props.embedded) return
   if (value) {
     emit('update:open', true)
     return
@@ -820,269 +1538,719 @@ function onDialogValue(value: boolean): void {
 </script>
 
 <template>
-  <el-dialog
-    :model-value="props.open"
-    :title="title"
-    width="560px"
-    :close-on-click-modal="false"
-    :close-on-press-escape="false"
-    :show-close="canClose"
+  <!--
+    Embedded mode renders the identical content in a plain container instead of
+    a dialog, so a host page (Settings) controls page placement and chrome.  The
+    component's behavior, host contract and emits are unchanged either way.
+  -->
+  <component
+    :is="props.embedded ? 'div' : 'el-dialog'"
+    v-bind="shellProps"
     data-d1="backup-restore-panel"
     @update:model-value="onDialogValue"
   >
     <div class="backup-panel">
-      <el-alert
-        v-if="phase === 'recovery_required'"
-        type="error"
-        :closable="false"
-        data-d1="backup-recovery-required"
-        title="上次恢复状态未确认，已停止写入"
-        :description="startupDetail || '请重启应用，并按提示处理上次恢复；不会自动猜测成功。'"
-      />
+      <div class="kgm-page-layout">
+        <div class="kgm-page-main">
+          <div class="kgm-sheet">
+            <div class="kgm-sheet-header">{{ kind === 'backup' ? (backupMode === 'incremental' ? '创建增量备份' : '创建完整备份') : (props.mode === 'setup' ? '从备份恢复' : '从本地备份恢复') }}</div>
+            <div class="kgm-preview-wrap">
+              <table class="kgm-preview-table" data-d1="backup-status-table">
+                <thead>
+                  <tr><th>操作</th><th>当前状态</th><th>进度</th></tr>
+                </thead>
+                <tbody>
+                  <tr data-d1="backup-operation-status">
+                    <td>{{ kind === 'backup' ? (backupMode === 'incremental' ? '增量备份' : '完整备份') : '从本地备份恢复' }}</td>
+                    <td>{{ title }}</td>
+                    <td>{{ progressText || '—' }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
 
-      <template v-else-if="phase === 'idle'">
-        <p class="muted">
-          {{
-            props.mode === 'setup'
-              ? '当前还没有教师档案。可从本地备份恢复；恢复前会先校验、预览并保留当前空档案的保护副本。'
-              : '备份包含全部受管业务、设置、历史与照片；恢复会替换当前档案并保留恢复前完整保护副本。'
-          }}
-        </p>
-        <div class="actions">
-          <el-button
-            v-if="props.mode === 'settings'"
-            type="primary"
-            :disabled="!canStartBackup"
-            data-d1="backup-create"
-            @click="chooseBackupTarget"
+          <el-alert
+            v-if="phase === 'recovery_required'"
+            type="error"
+            :closable="false"
+            data-d1="backup-recovery-required"
+            title="上次恢复状态未确认，已停止写入"
+            :description="startupDetail || '请重启应用，并按提示处理上次恢复；不会自动猜测成功。'"
+          />
+
+          <div v-if="phase === 'idle'" class="kgm-sheet">
+            <div class="kgm-sheet-header">{{ kind === 'backup' ? '备份设置' : '恢复说明' }}</div>
+            <p class="muted sheet-note">
+              {{
+                props.mode === 'setup'
+                  ? '当前还没有教师档案。可从本地备份文件或 WebDAV 备份恢复；恢复前会先校验、预览并保留当前空档案的保护副本。'
+                  : '备份包含全部受管业务、设置、历史与照片；恢复会替换当前档案并保留恢复前完整保护副本。'
+              }}
+            </p>
+            <div class="kgm-preview-wrap">
+              <table class="kgm-preview-table" data-d1="backup-operations-table">
+                <thead>
+                  <tr><th>操作</th><th>说明</th><th>当前阶段</th></tr>
+                </thead>
+                <tbody>
+                  <tr v-if="props.mode === 'settings'" data-d1="backup-operation-backup">
+                    <td>{{ backupMode === 'incremental' ? '增量备份' : '完整备份' }}</td>
+                    <td>首次创建完整点；增量只保存相对上一成功快照的变化。选择本地保存位置后，再明确选择密码加密或明文。</td>
+                    <td>可在右侧创建</td>
+                  </tr>
+                  <tr data-d1="backup-operation-restore">
+                    <td>从本地备份恢复</td>
+                    <td>校验后先显示预览，再确认替换并保留保护副本。</td>
+                    <td>可在右侧校验</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div class="kgm-sheet-header" data-d1="backup-webdav-header">WebDAV 远端备份</div>
+            <p class="muted sheet-note">
+              远端备份可选择密码加密或不加密；不加密的远端文件包含可读业务和照片。
+              WebDAV 密码只保存在本机受保护存储，不会写入备份包或日志。
+              两台电脑连接同一 WebDAV 地址即可跨机恢复。
+            </p>
+
+            <el-alert
+              v-if="webdavError"
+              type="error"
+              :closable="false"
+              role="alert"
+              data-d1="backup-webdav-error"
+              :title="webdavError"
+            />
+            <el-alert
+              v-if="webdavNotice"
+              type="success"
+              :closable="false"
+              data-d1="backup-webdav-notice"
+              :title="webdavNotice"
+            />
+
+            <div v-if="webdavView === 'config'" class="preview" data-d1="backup-webdav-config">
+              <p class="muted">请输入 WebDAV 的 HTTPS 地址、用户名和密码。保存前会先连接并校验目录。</p>
+              <div class="webdav-field">
+                <span class="muted">https 地址（集合目录）</span>
+                <el-input
+                  v-model="webdavUrl"
+                  :disabled="props.frozen || webdavLoading"
+                  data-d1="backup-webdav-url"
+                  placeholder="https://example.com/dav/kgm-backups/"
+                />
+              </div>
+              <div class="webdav-field">
+                <span class="muted">用户名</span>
+                <el-input
+                  v-model="webdavUsername"
+                  :disabled="props.frozen || webdavLoading"
+                  data-d1="backup-webdav-username"
+                  autocomplete="username"
+                />
+              </div>
+              <div class="webdav-field">
+                <span class="muted">密码</span>
+                <el-input
+                  v-model="webdavPassword"
+                  type="password"
+                  autocomplete="new-password"
+                  :disabled="props.frozen || webdavLoading"
+                  data-d1="backup-webdav-password"
+                />
+              </div>
+              <div class="actions">
+                <el-button
+                  type="primary"
+                  :loading="webdavLoading"
+                  :disabled="props.frozen"
+                  data-d1="backup-webdav-save"
+                  @click="saveWebdavConfigAction"
+                >
+                  连接并保存到本机
+                </el-button>
+                <el-button :disabled="webdavLoading" data-d1="backup-webdav-cancel" @click="closeWebdavView">
+                  取消
+                </el-button>
+              </div>
+            </div>
+
+            <div v-else-if="webdavView === 'versions'" class="preview" data-d1="backup-webdav-versions">
+              <p class="muted">选择一个远端版本，下载到独立暂存后再走本地校验、预览和确认替换。</p>
+              <el-alert
+                v-if="webdavLoading"
+                type="info"
+                :closable="false"
+                title="正在读取远端版本列表…"
+              />
+              <div v-if="webdavVersions.length" class="kgm-preview-wrap">
+                <table class="kgm-preview-table" data-d1="backup-webdav-version-table">
+                  <thead>
+                    <tr><th>版本文件</th><th>大小</th><th>选择</th></tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="version in webdavVersions" :key="version.name">
+                      <td>
+                        {{ version.name }}
+                        <span v-if="version.modifiedAt" class="muted"> · {{ version.modifiedAt }}</span>
+                      </td>
+                      <td>{{ formatSize(version.size) }}</td>
+                      <td>
+                        <el-radio
+                          :model-value="webdavSelected?.name ?? ''"
+                          :value="version.name"
+                          :disabled="props.frozen || webdavLoading"
+                          :data-d1="`backup-webdav-version-${version.name}`"
+                          @update:model-value="selectWebdavVersion(version)"
+                        >
+                          选择
+                        </el-radio>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <div class="actions">
+                <el-button
+                  type="primary"
+                  :disabled="!webdavSelected || props.frozen || webdavLoading"
+                  data-d1="backup-webdav-download"
+                  @click="downloadWebdavVersion"
+                >
+                  下载并校验
+                </el-button>
+                <el-button :disabled="webdavLoading" data-d1="backup-webdav-versions-close" @click="closeWebdavView">
+                  关闭
+                </el-button>
+              </div>
+            </div>
+
+            <div v-else class="preview" data-d1="backup-webdav-summary">
+              <p v-if="webdavConfigured">
+                已配置：{{ webdavConfig?.url }}（用户 {{ webdavConfig?.username }}）
+              </p>
+              <p v-else-if="webdavPasswordUnavailable" class="muted">
+                本机保存的 WebDAV 密码不可用（可能来自其他 Windows 用户或电脑），请重新填写。
+              </p>
+              <p v-else-if="!webdavAvailable" class="muted">
+                本机维护服务未提供 WebDAV；仍可使用上面的本地备份与恢复。
+              </p>
+              <p v-else class="muted">尚未配置 WebDAV。配置后可备份到远端或从远端恢复。</p>
+              <div class="actions">
+                <el-button
+                  :disabled="props.frozen || webdavLoading"
+                  data-d1="backup-webdav-configure"
+                  @click="openWebdavConfig"
+                >
+                  {{ webdavConfigured ? '修改 WebDAV 配置' : '配置 WebDAV' }}
+                </el-button>
+                <el-button
+                  :disabled="!canOpenWebdavVersions || webdavLoading"
+                  data-d1="backup-webdav-list"
+                  @click="openWebdavVersions"
+                >
+                  从 WebDAV 恢复
+                </el-button>
+              </div>
+            </div>
+
+            <div
+              v-if="nextcloudAvailable"
+              class="preview"
+              data-d1="backup-nextcloud-summary"
+            >
+              <p class="kgm-sheet-header" style="margin-top: 0">Nextcloud 备份</p>
+              <p class="muted">
+                使用独立的 Nextcloud 账号与地址，和上面的 WebDAV 目标互不影响。
+                服务器地址填 Nextcloud 的 WebDAV 目录，例如
+                https://你的域名/remote.php/dav/files/用户名/。
+              </p>
+              <div class="webdav-field">
+                <span class="muted">HTTPS 地址</span>
+                <el-input
+                  v-model="nextcloudUrl"
+                  :disabled="props.frozen || nextcloudLoading"
+                  data-d1="backup-nextcloud-url"
+                />
+              </div>
+              <div class="webdav-field">
+                <span class="muted">用户名</span>
+                <el-input
+                  v-model="nextcloudUsername"
+                  :disabled="props.frozen || nextcloudLoading"
+                  data-d1="backup-nextcloud-username"
+                />
+              </div>
+              <div class="webdav-field">
+                <span class="muted">应用密码</span>
+                <el-input
+                  v-model="nextcloudPassword"
+                  type="password"
+                  show-password
+                  :disabled="props.frozen || nextcloudLoading"
+                  data-d1="backup-nextcloud-password"
+                />
+              </div>
+              <p v-if="nextcloudConfigured" class="muted" data-d1="backup-nextcloud-configured">
+                已连接 Nextcloud：{{ nextcloudConfig?.url }}（用户 {{ nextcloudConfig?.username }}）
+              </p>
+              <p v-if="nextcloudError" class="error" data-d1="backup-nextcloud-error">
+                {{ nextcloudError }}
+              </p>
+              <p v-if="nextcloudNotice" class="muted" data-d1="backup-nextcloud-notice">
+                {{ nextcloudNotice }}
+              </p>
+              <div class="actions">
+                <el-button
+                  :disabled="props.frozen || nextcloudLoading"
+                  data-d1="backup-nextcloud-save"
+                  @click="saveNextcloudConfigAction"
+                >
+                  保存 Nextcloud 连接
+                </el-button>
+                <el-button
+                  :disabled="!nextcloudConfigured || nextcloudLoading || props.frozen"
+                  data-d1="backup-nextcloud-backup"
+                  @click="openNextcloudBackupChoice"
+                >
+                  备份到 Nextcloud
+                </el-button>
+                <el-button
+                  :disabled="!nextcloudConfigured || nextcloudLoading || props.frozen"
+                  data-d1="backup-nextcloud-list"
+                  @click="openNextcloudVersions"
+                >
+                  从 Nextcloud 恢复
+                </el-button>
+              </div>
+              <div v-if="nextcloudVersions.length" class="preview" data-d1="backup-nextcloud-versions">
+                <p class="muted">远端版本（先下载到独立暂存再校验）：</p>
+                <div
+                  v-for="version in nextcloudVersions"
+                  :key="version.name"
+                  class="actions"
+                >
+                  <span class="muted">{{ version.name }} · {{ formatSize(version.size) }}</span>
+                  <el-button
+                    size="small"
+                    :disabled="nextcloudLoading || props.frozen"
+                    data-d1="backup-nextcloud-download"
+                    @click="downloadNextcloudVersion(version)"
+                  >
+                    下载并校验
+                  </el-button>
+                </div>
+              </div>
+            </div>
+
+            <template v-if="props.mode === 'settings'">
+              <div class="kgm-sheet-header" data-d1="backup-schedule-header">自动备份计划</div>
+              <p class="muted sheet-note">
+                计划默认未启用。首次自动备份创建完整点，此后默认每天增量；后续完整备份由教师手动创建。
+                应用打开时按本地时间检查，错过多个时段下次只补一次。同一目的地手动完整成功后可作为下一次增量的基线；
+                若提示增量父链缺失或损坏，请先手动创建完整备份再继续。口令沿用本机受保护存储。
+              </p>
+              <p v-if="!scheduleAvailable" class="muted" data-d1="backup-schedule-unavailable">
+                本机维护服务尚未提供自动备份计划；手动完整/增量备份仍可使用。
+              </p>
+              <div v-else class="preview" data-d1="backup-schedule">
+                <el-alert v-if="scheduleError" type="error" :closable="false" :title="scheduleError" data-d1="backup-schedule-error" />
+                <el-alert v-if="scheduleNotice" type="success" :closable="false" :title="scheduleNotice" data-d1="backup-schedule-notice" />
+                <div class="webdav-field">
+                  <span class="muted">启用自动备份</span>
+                  <el-switch v-model="scheduleEnabled" :disabled="props.frozen || scheduleLoading" data-d1="backup-schedule-enabled" />
+                </div>
+                <div class="webdav-field">
+                  <span class="muted">目标</span>
+                  <el-radio-group v-model="scheduleDestination" :disabled="props.frozen || scheduleLoading" data-d1="backup-schedule-destination">
+                    <el-radio value="local">本地文件夹</el-radio>
+                    <el-radio value="webdav">WebDAV</el-radio>
+                    <el-radio v-if="nextcloudAvailable" value="nextcloud">Nextcloud</el-radio>
+                  </el-radio-group>
+                </div>
+                <div v-if="scheduleDestination === 'local'" class="webdav-field">
+                  <span class="muted">本地文件夹</span>
+                  <p class="muted" data-d1="backup-schedule-folder">{{ scheduleFolderDisplay || '尚未选择' }}</p>
+                  <el-button :disabled="props.frozen || scheduleLoading" data-d1="backup-schedule-choose-folder" @click="chooseScheduleFolder">
+                    选择文件夹
+                  </el-button>
+                </div>
+                <div class="webdav-field">
+                  <span class="muted">本地时间（HH:MM）</span>
+                  <el-input v-model="scheduleTime" maxlength="5" :disabled="props.frozen || scheduleLoading" data-d1="backup-schedule-time" />
+                </div>
+                <div class="webdav-field">
+                  <span class="muted">间隔（小时）</span>
+                  <el-input v-model.number="scheduleIntervalHours" type="number" :disabled="props.frozen || scheduleLoading" data-d1="backup-schedule-interval" />
+                </div>
+                <div class="webdav-field">
+                  <span class="muted">加密方式</span>
+                  <el-radio-group
+                    :model-value="scheduleEncrypted ? 'password' : 'plaintext'"
+                    :disabled="props.frozen || scheduleLoading"
+                    data-d1="backup-schedule-encryption"
+                    @update:model-value="onScheduleMode"
+                  >
+                    <el-radio value="password">密码加密</el-radio>
+                    <el-radio value="plaintext">明文（含可读业务与照片）</el-radio>
+                  </el-radio-group>
+                </div>
+                <el-input
+                  v-if="scheduleEncrypted"
+                  v-model="schedulePassword"
+                  type="password"
+                  autocomplete="new-password"
+                  :disabled="props.frozen || scheduleLoading"
+                  data-d1="backup-schedule-password"
+                  placeholder="留空表示沿用已保存口令"
+                />
+                <el-checkbox
+                  v-if="!scheduleEncrypted"
+                  v-model="schedulePlaintextAck"
+                  :disabled="props.frozen || scheduleLoading"
+                  data-d1="backup-schedule-plaintext-ack"
+                >
+                  我了解明文备份包含可读业务和照片
+                </el-checkbox>
+                <p v-if="schedule?.last_success" class="muted" data-d1="backup-schedule-last-success">
+                  最近成功：{{ schedule.last_success }}
+                </p>
+                <p v-if="schedule?.last_error" class="muted" data-d1="backup-schedule-last-error">
+                  最近失败：{{ schedule.last_error }}
+                </p>
+                <div class="actions">
+                  <el-button
+                    type="primary"
+                    :loading="scheduleSaving"
+                    :disabled="props.frozen || scheduleLoading"
+                    data-d1="backup-schedule-save"
+                    @click="saveSchedule"
+                  >
+                    保存自动备份计划
+                  </el-button>
+                </div>
+              </div>
+            </template>
+          </div>
+
+          <div v-else-if="phase === 'selecting'" class="kgm-sheet">
+            <div class="kgm-sheet-header">选择本地位置</div>
+            <p class="sheet-note">{{ progressText }}</p>
+          </div>
+
+          <div v-else-if="phase === 'password'" class="kgm-sheet">
+            <div class="kgm-sheet-header">
+              {{
+                kind === 'backup'
+                  ? backupTargetKind === 'webdav'
+                    ? 'WebDAV 备份密码与加密方式'
+                    : '备份密码'
+                  : '输入备份密码'
+              }}
+            </div>
+            <p v-if="kind === 'backup' && backupTargetKind === 'webdav'" class="muted sheet-note">
+              远端备份可选择密码加密或不加密；不加密的远端文件包含可读业务和照片。
+              密码丢失后无法从该加密备份恢复。
+            </p>
+            <p v-else-if="kind === 'backup'" class="muted sheet-note">
+              请选择本次备份是否使用密码。密码丢失后无法找回；不加密文件包含可读业务和照片。
+            </p>
+            <p v-else class="muted sheet-note">该备份使用密码加密，请输入密码。</p>
+            <p v-if="kind === 'backup' && passwordChoice === null" class="muted sheet-note" data-d1="backup-password-choose">
+              请选择是否使用密码加密。
+            </p>
+          </div>
+
+          <div
+            v-else-if="phase === 'creating' || phase === 'verifying' || phase === 'downloading' || phase === 'waiting' || phase === 'protection' || phase === 'switching' || phase === 'reopening'"
+            class="kgm-sheet"
           >
-            创建完整备份
-          </el-button>
-          <el-button
-            :type="props.mode === 'setup' ? 'primary' : 'default'"
-            :disabled="!canStartRestore"
-            data-d1="backup-restore"
-            @click="chooseRestoreSource"
-          >
-            从本地备份恢复
-          </el-button>
-        </div>
-      </template>
+            <div class="kgm-sheet-header">{{ title }}</div>
+            <p class="sheet-note">{{ progressText }}</p>
+            <el-progress
+              v-if="progressPercentValue !== null"
+              :percentage="progressPercentValue"
+              :stroke-width="10"
+            />
+            <p v-if="pendingRequestId" class="muted sheet-note" data-d1="backup-pending-start">
+              结果待核对；将按同一请求查询，不会重复发起操作。
+            </p>
+            <p v-if="startUnconfirmed" class="muted sheet-note">尚未确认开始结果，请继续查询。</p>
+            <el-alert
+              v-if="protection"
+              type="info"
+              :closable="false"
+              data-d1="backup-protection-location"
+              :title="kind === 'restore' ? '恢复前保护副本' : '备份文件'"
+              :description="protection.displayText"
+            />
+            <p v-if="cancelRequested" class="muted sheet-note" data-d1="backup-cancel-requested">
+              已请求取消；若已进入完成阶段，将等待真实终态，不报假取消。
+            </p>
+          </div>
 
-      <template v-else-if="phase === 'selecting'">
-        <p>{{ progressText }}</p>
-        <div class="actions">
-          <el-button :disabled="props.frozen" data-d1="backup-selecting-cancel" @click="cancel">
-            取消
-          </el-button>
-        </div>
-      </template>
+          <div v-else-if="phase === 'preview' && preview" class="kgm-sheet">
+            <div class="kgm-sheet-header">恢复预览（尚未替换）</div>
+            <div class="preview" data-d1="backup-preview">
+              <p><strong>{{ preview.displayName }}</strong></p>
+              <p class="muted">
+                创建时间 {{ preview.createdAt }} · 应用 {{ preview.appVersion }} ·
+                格式 {{ preview.formatVersion }} · 数据库 {{ preview.dbRevision }}
+              </p>
+              <p v-if="preview.profileLabel">档案：{{ preview.profileLabel }}</p>
+              <p v-if="preview.classLabel">班级：{{ preview.classLabel }}</p>
+              <p v-if="preview.termLabel">学期：{{ preview.termLabel }}</p>
+              <p>
+                日计划 {{ preview.counts.plans }} · 观察 {{ preview.counts.observations }} ·
+                照片 {{ preview.counts.photos }}<span v-if="preview.counts.others"> · 其他 {{ preview.counts.others }}</span>
+              </p>
+              <p class="muted">{{ credentialLabel }}</p>
+            </div>
+            <el-checkbox v-model="confirmChecked" :disabled="props.frozen" data-d1="backup-confirm-check">
+              我了解将替换当前档案；恢复前完整保护副本会保留，且不自动删除。
+            </el-checkbox>
+          </div>
 
-      <template v-else-if="phase === 'password'">
-        <p v-if="kind === 'backup'" class="muted">
-          请选择本次备份是否使用密码。密码丢失后无法找回；不加密文件包含可读业务和照片。
-        </p>
-        <p v-else class="muted">该备份使用密码加密，请输入密码。</p>
-        <p v-if="kind === 'backup' && passwordChoice === null" class="muted" data-d1="backup-password-choose">
-          请选择是否使用密码加密。
-        </p>
-        <el-radio-group
-          v-if="kind === 'backup'"
-          :model-value="passwordChoice"
-          :disabled="props.frozen"
-          data-d1="backup-password-mode"
-          @update:model-value="onPasswordMode"
-        >
-          <el-radio value="password">使用密码加密</el-radio>
-          <el-radio value="plaintext">不加密（文件含可读业务与照片）</el-radio>
-        </el-radio-group>
-        <el-input
-          v-if="passwordRequired"
-          v-model="password"
-          type="password"
-          autocomplete="new-password"
-          :disabled="props.frozen"
-          data-d1="backup-password"
-          placeholder="请输入密码"
-        />
-        <el-checkbox
-          v-if="kind === 'backup' && passwordChoice === 'plaintext'"
-          v-model="plaintextAcknowledged"
-          :disabled="props.frozen"
-          data-d1="backup-plaintext-ack"
-        >
-          我了解明文备份包含可读业务和照片
-        </el-checkbox>
-        <div class="actions">
-          <el-button
-            type="primary"
-            :disabled="props.frozen || !canSubmitCredentials"
-            data-d1="backup-password-submit"
-            @click="submitCredentials"
-          >
-            {{ kind === 'backup' ? '开始创建' : '校验备份' }}
-          </el-button>
-          <el-button :disabled="props.frozen" data-d1="backup-password-cancel" @click="cancel">
-            取消
-          </el-button>
-        </div>
-      </template>
+          <div v-else-if="phase === 'completed'" class="kgm-sheet">
+            <el-result
+              icon="success"
+              :title="kind === 'restore' ? '恢复完成' : '备份完成'"
+              :sub-title="kind === 'restore' ? '资料已恢复并重新打开。' : '备份已完成并校验。'"
+            />
+            <el-alert
+              v-if="protection"
+              type="info"
+              :closable="false"
+              data-d1="backup-protection-location-complete"
+              :title="kind === 'restore' ? '恢复前保护副本' : '备份文件'"
+              :description="protection.displayText"
+            />
+          </div>
 
-      <template v-else-if="phase === 'creating' || phase === 'verifying' || phase === 'waiting' || phase === 'protection' || phase === 'switching' || phase === 'reopening'">
-        <p>{{ progressText }}</p>
-        <el-progress
-          v-if="progressPercentValue !== null"
-          :percentage="progressPercentValue"
-          :stroke-width="10"
-        />
-        <p v-if="pendingRequestId" class="muted" data-d1="backup-pending-start">
-          结果待核对；将按同一请求查询，不会重复发起操作。
-        </p>
-        <p v-if="startUnconfirmed" class="muted">尚未确认开始结果，请继续查询。</p>
-        <el-alert
-          v-if="protection"
-          type="info"
-          :closable="false"
-          data-d1="backup-protection-location"
-          :title="kind === 'restore' ? '恢复前保护副本' : '备份文件'"
-          :description="protection.displayText"
-        />
-        <div class="actions">
-          <el-button
-            v-if="pendingRequestId || startUnconfirmed"
-            :disabled="props.frozen"
-            data-d1="backup-recheck"
-            @click="recheck"
-          >
-            查询结果
-          </el-button>
-          <el-button
-            :disabled="props.frozen || !canCancel"
-            data-d1="backup-cancel"
-            @click="cancel"
-          >
-            取消
-          </el-button>
-        </div>
-        <p v-if="cancelRequested" class="muted" data-d1="backup-cancel-requested">
-          已请求取消；若已进入完成阶段，将等待真实终态，不报假取消。
-        </p>
-      </template>
+          <div v-else-if="phase === 'cancelled'" class="kgm-sheet">
+            <el-alert
+              type="info"
+              :closable="false"
+              data-d1="backup-cancelled"
+              title="已取消，当前档案未更改"
+            />
+            <el-alert
+              v-if="protection"
+              type="info"
+              :closable="false"
+              data-d1="backup-protection-location-cancelled"
+              :title="kind === 'restore' ? '恢复前保护副本' : '备份文件'"
+              :description="protection.displayText"
+            />
+          </div>
 
-      <template v-else-if="phase === 'preview' && preview">
-        <div class="preview" data-d1="backup-preview">
-          <p><strong>{{ preview.displayName }}</strong></p>
-          <p class="muted">
-            创建时间 {{ preview.createdAt }} · 应用 {{ preview.appVersion }} ·
-            格式 {{ preview.formatVersion }} · 数据库 {{ preview.dbRevision }}
-          </p>
-          <p v-if="preview.profileLabel">档案：{{ preview.profileLabel }}</p>
-          <p v-if="preview.classLabel">班级：{{ preview.classLabel }}</p>
-          <p v-if="preview.termLabel">学期：{{ preview.termLabel }}</p>
-          <p>
-            日计划 {{ preview.counts.plans }} · 观察 {{ preview.counts.observations }} ·
-            照片 {{ preview.counts.photos }}<span v-if="preview.counts.others"> · 其他 {{ preview.counts.others }}</span>
-          </p>
-          <p class="muted">{{ credentialLabel }}</p>
-        </div>
-        <el-checkbox v-model="confirmChecked" :disabled="props.frozen" data-d1="backup-confirm-check">
-          我了解将替换当前档案；恢复前完整保护副本会保留，且不自动删除。
-        </el-checkbox>
-        <div class="actions">
-          <el-button
-            type="primary"
-            :disabled="!canConfirmPreview"
-            data-d1="backup-confirm-restore"
-            @click="confirmRestoreAction"
-          >
-            确认替换当前档案
-          </el-button>
-          <el-button :disabled="props.frozen" data-d1="backup-preview-cancel" @click="cancel">
-            取消
-          </el-button>
-        </div>
-      </template>
+          <div v-else-if="phase === 'error'" class="kgm-sheet">
+            <el-alert
+              type="error"
+              :closable="false"
+              data-d1="backup-error"
+              :title="errorTextValue"
+              :description="errorDescriptionValue"
+            />
+            <el-alert
+              v-if="protection"
+              type="info"
+              :closable="false"
+              data-d1="backup-protection-location-error"
+              :title="kind === 'restore' ? '恢复前保护副本' : '备份文件'"
+              :description="protection.displayText"
+            />
+          </div>
 
-      <template v-else-if="phase === 'completed'">
-        <el-result
-          icon="success"
-          :title="kind === 'restore' ? '恢复完成' : '备份完成'"
-          :sub-title="kind === 'restore' ? '资料已恢复并重新打开。' : '备份已完成并校验。'"
-        />
-        <el-alert
-          v-if="protection"
-          type="info"
-          :closable="false"
-          data-d1="backup-protection-location-complete"
-          :title="kind === 'restore' ? '恢复前保护副本' : '备份文件'"
-          :description="protection.displayText"
-        />
-        <div class="actions">
-          <el-button type="primary" data-d1="backup-close" @click="close">关闭</el-button>
+          <el-alert
+            v-if="webdavPlaintextNotice"
+            type="warning"
+            :closable="false"
+            data-d1="backup-webdav-plaintext-notice"
+            :title="webdavPlaintextNotice"
+          />
+          <el-alert
+            v-if="error && phase !== 'error' && phase !== 'password'"
+            type="error"
+            :closable="false"
+            data-d1="backup-inline-error"
+            :title="errorTextValue"
+          />
+          <el-alert
+            v-if="error && phase === 'password'"
+            type="error"
+            :closable="false"
+            data-d1="backup-password-error"
+            :title="errorTextValue"
+          />
         </div>
-      </template>
 
-      <template v-else-if="phase === 'cancelled'">
-        <el-alert
-          type="info"
-          :closable="false"
-          data-d1="backup-cancelled"
-          title="已取消，当前档案未更改"
-        />
-        <el-alert
-          v-if="protection"
-          type="info"
-          :closable="false"
-          data-d1="backup-protection-location-cancelled"
-          :title="kind === 'restore' ? '恢复前保护副本' : '备份文件'"
-          :description="protection.displayText"
-        />
-        <div class="actions">
-          <el-button data-d1="backup-cancelled-close" @click="close">关闭</el-button>
-        </div>
-      </template>
+        <aside class="kgm-page-rail" aria-label="备份与恢复操作">
+          <div class="kgm-rail-panel">
+            <h3 class="kgm-rail-title">操作</h3>
+            <template v-if="phase === 'idle'">
+              <div v-if="props.mode === 'settings'" class="rail-field">
+                <span class="muted">备份类型</span>
+                <el-radio-group v-model="backupMode" :disabled="props.frozen" data-d1="backup-mode">
+                  <el-radio value="full">完整备份</el-radio>
+                  <el-radio value="incremental">增量备份</el-radio>
+                </el-radio-group>
+              </div>
+              <el-button
+                v-if="props.mode === 'settings'"
+                type="primary"
+                class="kgm-primary-action"
+                :disabled="!canStartBackup"
+                data-d1="backup-create"
+                @click="chooseBackupTarget"
+              >
+                创建{{ backupMode === 'incremental' ? '增量' : '完整' }}备份
+              </el-button>
+              <el-button
+                :type="props.mode === 'setup' ? 'primary' : 'default'"
+                :class="{ 'kgm-primary-action': props.mode === 'setup' }"
+                :disabled="!canStartRestore"
+                data-d1="backup-restore"
+                @click="chooseRestoreSource"
+              >
+                从本地备份恢复
+              </el-button>
+              <el-button
+                v-if="props.mode === 'settings'"
+                type="success"
+                :disabled="!canStartWebdavBackup"
+                data-d1="backup-webdav-create"
+                @click="openWebdavBackupChoice"
+              >
+                备份到 WebDAV
+              </el-button>
+            </template>
 
-      <template v-else-if="phase === 'error'">
-        <el-alert
-          type="error"
-          :closable="false"
-          data-d1="backup-error"
-          :title="errorTextValue"
-          :description="error?.committed ? '当前档案已被替换；请按提示重启或联系维护者。' : '当前档案未更改。'"
-        />
-        <el-alert
-          v-if="protection"
-          type="info"
-          :closable="false"
-          data-d1="backup-protection-location-error"
-          :title="kind === 'restore' ? '恢复前保护副本' : '备份文件'"
-          :description="protection.displayText"
-        />
-        <div class="actions">
-          <el-button v-if="pendingRequestId || startUnconfirmed" :disabled="props.frozen" @click="recheck">
-            查询结果
-          </el-button>
-          <el-button data-d1="backup-error-close" @click="close">关闭</el-button>
-        </div>
-      </template>
+            <template v-else-if="phase === 'selecting'">
+              <el-button :disabled="props.frozen" data-d1="backup-selecting-cancel" @click="cancel">
+                取消
+              </el-button>
+            </template>
 
-      <el-alert
-        v-if="error && phase !== 'error' && phase !== 'password'"
-        type="error"
-        :closable="false"
-        data-d1="backup-inline-error"
-        :title="errorTextValue"
-      />
-      <el-alert
-        v-if="error && phase === 'password'"
-        type="error"
-        :closable="false"
-        data-d1="backup-password-error"
-        :title="errorTextValue"
-      />
+            <template v-else-if="phase === 'password'">
+              <div v-if="kind === 'backup'" class="rail-field">
+                <span class="muted">密码方式</span>
+                <el-radio-group
+                  :model-value="passwordChoice"
+                  :disabled="props.frozen"
+                  data-d1="backup-password-mode"
+                  @update:model-value="onPasswordMode"
+                >
+                  <el-radio value="password">使用密码加密</el-radio>
+                  <el-radio value="plaintext">不加密（文件含可读业务与照片）</el-radio>
+                </el-radio-group>
+              </div>
+              <p v-if="kind === 'backup' && backupTargetKind === 'webdav'" class="muted" data-d1="backup-webdav-target">
+                将上传到 WebDAV；远端已有的版本不会被覆盖。
+              </p>
+              <p v-if="kind === 'backup' && backupTargetKind === 'nextcloud'" class="muted" data-d1="backup-nextcloud-target">
+                将上传到独立的 Nextcloud 目标；远端已有的版本不会被覆盖。
+              </p>
+              <el-input
+                v-if="passwordRequired"
+                v-model="password"
+                type="password"
+                autocomplete="new-password"
+                :disabled="props.frozen"
+                data-d1="backup-password"
+                placeholder="请输入密码"
+              />
+              <el-checkbox
+                v-if="kind === 'backup' && passwordChoice === 'plaintext'"
+                v-model="plaintextAcknowledged"
+                :disabled="props.frozen"
+                data-d1="backup-plaintext-ack"
+              >
+                我了解明文备份包含可读业务和照片
+              </el-checkbox>
+              <el-checkbox
+                v-if="kind === 'backup' && passwordChoice === 'password'"
+                v-model="includeAiConfig"
+                :disabled="props.frozen"
+                data-d1="backup-include-ai"
+              >
+                同时备份 AI 配置和密钥（仅加密包，可用同一密码在新电脑恢复）
+              </el-checkbox>
+              <el-button
+                type="primary"
+                class="kgm-primary-action"
+                :disabled="props.frozen || !canSubmitCredentials"
+                data-d1="backup-password-submit"
+                @click="submitCredentials"
+              >
+                {{ kind === 'backup' ? (backupTargetKind === 'webdav' ? '上传到 WebDAV' : '开始创建') : '校验备份' }}
+              </el-button>
+              <el-button :disabled="props.frozen" data-d1="backup-password-cancel" @click="cancel">
+                取消
+              </el-button>
+            </template>
+
+            <template v-else-if="phase === 'creating' || phase === 'verifying' || phase === 'downloading' || phase === 'waiting' || phase === 'protection' || phase === 'switching' || phase === 'reopening'">
+              <el-button
+                v-if="pendingRequestId || startUnconfirmed"
+                :disabled="props.frozen"
+                data-d1="backup-recheck"
+                @click="recheck"
+              >
+                查询结果
+              </el-button>
+              <el-button
+                :disabled="props.frozen || !canCancel"
+                data-d1="backup-cancel"
+                @click="cancel"
+              >
+                取消
+              </el-button>
+            </template>
+
+            <template v-else-if="phase === 'preview' && preview">
+              <el-button
+                type="primary"
+                class="kgm-primary-action"
+                :disabled="!canConfirmPreview"
+                data-d1="backup-confirm-restore"
+                @click="confirmRestoreAction"
+              >
+                确认替换当前档案
+              </el-button>
+              <el-button :disabled="props.frozen" data-d1="backup-preview-cancel" @click="cancel">
+                取消
+              </el-button>
+            </template>
+
+            <template v-else-if="phase === 'completed'">
+              <el-button type="primary" class="kgm-primary-action" data-d1="backup-close" @click="close">
+                关闭
+              </el-button>
+            </template>
+
+            <template v-else-if="phase === 'cancelled'">
+              <el-button data-d1="backup-cancelled-close" @click="close">关闭</el-button>
+            </template>
+
+            <template v-else-if="phase === 'error'">
+              <el-button v-if="pendingRequestId || startUnconfirmed" :disabled="props.frozen" @click="recheck">
+                查询结果
+              </el-button>
+              <el-button data-d1="backup-error-close" @click="close">关闭</el-button>
+            </template>
+
+            <p class="muted">备份位置、密码、恢复预览和替换确认均按原流程；WebDAV 版本先下载到独立暂存再校验，本面板不会自动猜测未确认结果。</p>
+            <p class="muted" data-d1="backup-target-summary">可备份到本机或已配置的 WebDAV 远端；配置 Nextcloud 后还可使用独立的 Nextcloud 目标。从本机或 WebDAV 备份恢复时先校验再替换。</p>
+          </div>
+        </aside>
+      </div>
     </div>
-  </el-dialog>
+  </component>
 </template>
+
 
 <style scoped>
 .backup-panel {
@@ -1090,13 +2258,34 @@ function onDialogValue(value: boolean): void {
   flex-direction: column;
   gap: 12px;
 }
+.sheet-note {
+  margin: 0;
+  padding: 0 18px 16px;
+}
+.rail-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.rail-field :deep(.el-radio-group) {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+.webdav-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 10px;
+}
 .actions {
   display: flex;
   gap: 10px;
   flex-wrap: wrap;
 }
 .muted {
-  color: var(--kgm-text);
+  color: var(--kgm-muted);
   font-size: 0.9rem;
   white-space: pre-wrap;
 }

@@ -202,6 +202,7 @@ ADOPTION_KEYS = frozenset(
         "basis",
     }
 )
+SCOPED_GAMES_PROVENANCE_KEY = "game_scopes"
 MATERIALS_PROVENANCE_KEYS = frozenset(
     {
         "candidate_id",
@@ -1407,7 +1408,10 @@ def _normalize_basis(value: Any, field_path: str, *, expected_target: str, grade
         if theme is None or manual_text is None:
             _fail("home basis 必须保留 theme/manual_text", field_path)
     elif target == "materials":
-        if selected_value is None or theme is not None or manual_text is not None or calendar_value is not None or daily:
+        # The week's own activity days are a legitimate material basis: a changed
+        # weekly activity must make an earlier material candidate stale.  Only the
+        # fields that can never carry material meaning stay forbidden.
+        if selected_value is None or theme is not None or manual_text is not None or calendar_value is not None:
             _fail("materials basis 含未使用字段", field_path)
         if not config:
             # A material basis may consist of a manual/daily selection without
@@ -1426,9 +1430,62 @@ def _normalize_basis(value: Any, field_path: str, *, expected_target: str, grade
     }
 
 
-def _normalize_adoption(value: Any, field_path: str, *, target: str, current_value: Any, grade: str) -> dict:
+def _normalize_scoped_games_target(
+    value: Any, field_path: str, game_scope: str
+) -> dict:
+    """A scoped adopted value only records the slot/focus the teacher applied."""
+    data = _map(value, field_path)
+    _exact_keys(data, frozenset({"outdoor_game_slots", "focus_area"}), field_path)
+    slots_raw = _map(
+        data.get("outdoor_game_slots"), f"{field_path}.outdoor_game_slots"
+    )
+    if game_scope == "focus_area":
+        _exact_keys(slots_raw, frozenset(), f"{field_path}.outdoor_game_slots")
+        focus = _normalize_focus(
+            data.get("focus_area"), allow_ai=True,
+            field_path=f"{field_path}.focus_area",
+        )
+        return {"outdoor_game_slots": {}, "focus_area": focus}
+    _exact_keys(slots_raw, frozenset({game_scope}), f"{field_path}.outdoor_game_slots")
+    slot = _normalize_slot(
+        slots_raw.get(game_scope),
+        f"{field_path}.outdoor_game_slots.{game_scope}",
+        allow_ai=True,
+    )
+    return {
+        "outdoor_game_slots": {game_scope: slot},
+        "focus_area": None,
+    }
+
+
+def _scoped_games_manual_edited(
+    adopted_value: Mapping[str, Any],
+    current_value: Any,
+    game_scope: str,
+) -> bool:
+    current = _normalize_games_target(current_value, "content.games")
+    if game_scope == "focus_area":
+        return canonical_json(adopted_value.get("focus_area")) != canonical_json(
+            current.get("focus_area")
+        )
+    adopted_slot = adopted_value.get("outdoor_game_slots", {}).get(game_scope)
+    current_slot = current.get("outdoor_game_slots", {}).get(game_scope)
+    return canonical_json(adopted_slot) != canonical_json(current_slot)
+
+
+def _normalize_adoption(
+    value: Any,
+    field_path: str,
+    *,
+    target: str,
+    current_value: Any,
+    grade: str,
+    scoped_game_scope: str | None = None,
+) -> dict:
     data = _map(value, field_path)
     _exact_keys(data, ADOPTION_KEYS, field_path)
+    if scoped_game_scope is not None and target != "games":
+        _fail("scoped games 采用只能出现在 game_scopes", f"{field_path}.game_scope")
     for key in ("candidate_id", "input_id", "execution_id", "adopted_draft_id", "adopter_profile_id"):
         _id(data.get(key), f"{field_path}.{key}")
     _hash(data.get("candidate_hash"), f"{field_path}.candidate_hash")
@@ -1439,7 +1496,12 @@ def _normalize_adoption(value: Any, field_path: str, *, target: str, current_val
     basis = _normalize_basis(data.get("basis"), f"{field_path}.basis", expected_target=target, grade=grade)
     adopted_value = data.get("adopted_value")
     if target == "games":
-        adopted_value = _normalize_games_target(adopted_value, f"{field_path}.adopted_value")
+        if scoped_game_scope is not None:
+            adopted_value = _normalize_scoped_games_target(
+                adopted_value, f"{field_path}.adopted_value", scoped_game_scope
+            )
+        else:
+            adopted_value = _normalize_games_target(adopted_value, f"{field_path}.adopted_value")
     elif target in WEEKLY_COLUMN_KEYS:
         raw = _map(adopted_value, f"{field_path}.adopted_value")
         _exact_keys(raw, frozenset({"text"}), f"{field_path}.adopted_value")
@@ -1451,7 +1513,14 @@ def _normalize_adoption(value: Any, field_path: str, *, target: str, current_val
         _fail("adopted_value_hash 不一致", f"{field_path}.adopted_value_hash")
     manual_edited = _bool(data.get("manual_edited"), f"{field_path}.manual_edited")
     if target == "games":
-        expected_edited = canonical_json(adopted_value) != canonical_json(_normalize_games_target(current_value, "content.games"))
+        if scoped_game_scope is not None:
+            expected_edited = _scoped_games_manual_edited(
+                adopted_value, current_value, scoped_game_scope
+            )
+        else:
+            expected_edited = canonical_json(adopted_value) != canonical_json(
+                _normalize_games_target(current_value, "content.games")
+            )
     else:
         expected_edited = adopted_value["text"] != _text(current_value, "weekly_columns.value")
     if manual_edited != expected_edited:
@@ -1474,6 +1543,37 @@ def _normalize_adoption(value: Any, field_path: str, *, target: str, current_val
     }
 
 
+def _normalize_scoped_games_provenance(
+    value: Any,
+    field_path: str,
+    *,
+    slots: Mapping[str, Any],
+    focus: Any,
+    grade: str,
+) -> dict:
+    """Optional per-slot receipts; absent in historical full-batch content."""
+    data = _map(value, field_path)
+    if not data:
+        _fail("game_scopes 不能为空", field_path)
+    from app.local import weekly_ai_contracts as contracts
+
+    valid_scopes = frozenset(contracts.GAME_SCOPES)
+    extra = set(data) - valid_scopes
+    if extra:
+        _fail("game_scopes 含未知范围", field_path)
+    result: dict[str, Any] = {}
+    for scope, raw in data.items():
+        result[scope] = _normalize_adoption(
+            raw,
+            f"{field_path}.{scope}",
+            target="games",
+            current_value={"outdoor_game_slots": slots, "focus_area": focus},
+            grade=grade,
+            scoped_game_scope=scope,
+        )
+    return result
+
+
 def _normalize_ai_provenance(
     value: Any,
     field_path: str,
@@ -1484,7 +1584,14 @@ def _normalize_ai_provenance(
     grade: str,
 ) -> dict:
     data = _map(value, field_path)
-    _exact_keys(data, AI_PROVENANCE_KEYS, field_path)
+    allowed = AI_PROVENANCE_KEYS | {SCOPED_GAMES_PROVENANCE_KEY}
+    missing = AI_PROVENANCE_KEYS - set(data)
+    extra = set(data) - allowed
+    if missing or extra:
+        _fail(
+            f"键不匹配 missing_count={len(missing)} extra_count={len(extra)}",
+            field_path,
+        )
     result: dict[str, Any] = {}
     for key in AI_PROVENANCE_KEYS:
         raw = data.get(key)
@@ -1504,34 +1611,77 @@ def _normalize_ai_provenance(
             current_value=current,
             grade=grade,
         )
+    if SCOPED_GAMES_PROVENANCE_KEY in data:
+        result[SCOPED_GAMES_PROVENANCE_KEY] = _normalize_scoped_games_provenance(
+            data[SCOPED_GAMES_PROVENANCE_KEY],
+            f"{field_path}.{SCOPED_GAMES_PROVENANCE_KEY}",
+            slots=slots,
+            focus=focus,
+            grade=grade,
+        )
     return result
 
 
+def _ai_item_matches_provenance(item: Mapping[str, Any], adopted_item: Any, provenance: Mapping[str, Any]) -> bool:
+    if adopted_item is None or not isinstance(adopted_item, Mapping):
+        return False
+    if item.get("candidate_id") != provenance.get("candidate_id"):
+        return False
+    if item.get("input_id") != provenance.get("input_id"):
+        return False
+    if adopted_item.get("ai_item_id") != item.get("ai_item_id"):
+        return False
+    for field in ("candidate_id", "input_id", "basis_keys"):
+        if adopted_item.get(field) != item.get(field):
+            return False
+    return True
+
+
 def _validate_ai_items_against_games(slots: Mapping[str, Any], focus: Any, provenance: Mapping[str, Any]) -> None:
-    ai_items: list[tuple[str, dict]] = []
+    scoped = provenance.get(SCOPED_GAMES_PROVENANCE_KEY) or {}
+    full = provenance.get("games")
+
+    def check(item: Mapping[str, Any], scope: str) -> bool:
+        scoped_row = scoped.get(scope)
+        if scoped_row is not None:
+            adopted = scoped_row["adopted_value"]
+            adopted_item = (
+                adopted.get("focus_area")
+                if scope == "focus_area"
+                else (adopted.get("outdoor_game_slots") or {}).get(scope)
+            )
+            if not _ai_item_matches_provenance(item, adopted_item, scoped_row):
+                _fail(
+                    "AI 项与 scoped games 回执不一致",
+                    "content.focus_area" if scope == "focus_area" else f"content.outdoor_game_slots.{scope}",
+                )
+            return True
+        if full is not None:
+            adopted = full["adopted_value"]
+            adopted_item = (
+                adopted.get("focus_area")
+                if scope == "focus_area"
+                else (adopted.get("outdoor_game_slots") or {}).get(scope)
+            )
+            if not _ai_item_matches_provenance(item, adopted_item, full):
+                _fail(
+                    "AI 项未绑定当前或旧全量 games 回执",
+                    "content.focus_area" if scope == "focus_area" else f"content.outdoor_game_slots.{scope}",
+                )
+            return True
+        return False
+
     for key, slot in slots.items():
-        if slot is not None and slot.get("source_kind") == "ai_supplement":
-            ai_items.append((key, slot))
+        if slot is None or slot.get("source_kind") != "ai_supplement":
+            continue
+        if not check(slot, key):
+            _fail(
+                "AI 槽缺少可用 games 回执",
+                f"content.outdoor_game_slots.{key}",
+            )
     if focus is not None and focus.get("source_kind") == "ai_supplement":
-        ai_items.append(("focus_area", focus))
-    if not ai_items:
-        return
-    games = provenance.get("games")
-    if games is None:
-        _fail("AI 槽/重点区域缺少 games provenance", "content.ai_provenance.games")
-    adopted = games["adopted_value"]
-    for key, item in ai_items:
-        if item["candidate_id"] != games["candidate_id"] or item["input_id"] != games["input_id"]:
-            _fail("AI 项 candidate/input 与 games provenance 不一致", f"content.outdoor_game_slots.{key}")
-        if key == "focus_area":
-            adopted_item = adopted.get("focus_area")
-        else:
-            adopted_item = adopted["outdoor_game_slots"].get(key)
-        if adopted_item is None or adopted_item.get("ai_item_id") != item["ai_item_id"]:
-            _fail("AI 项未出现在 games adopted_value", f"content.outdoor_game_slots.{key}")
-        for field in ("candidate_id", "input_id", "basis_keys"):
-            if adopted_item.get(field) != item.get(field):
-                _fail("AI 项与 games adopted_value 不一致", f"content.outdoor_game_slots.{key}")
+        if not check(focus, "focus_area"):
+            _fail("AI 重点区域缺少可用 games 回执", "content.focus_area")
 
 
 def _normalize_materials_text(value: Any, field_path: str) -> str | None:
@@ -2364,6 +2514,20 @@ def _manual_slot(value: Mapping[str, Any], path: str, previous_ids: set[str], ma
     }
 
 
+def _is_teacher_override(raw: Mapping[str, Any], old: Mapping[str, Any] | None) -> bool:
+    """True when the body is an explicit teacher override of an existing item.
+
+    The wire contract for editing an existing slot/focus in place is a single
+    ``source_kind='teacher_override'`` object that carries only the editable text
+    fields.  Its whole point is that the teacher may retype the words of a
+    *daily-plan* or an *AI* item without changing which day/AI item it came from.
+    A plain ``source_kind='daily_plan'``/``'ai_supplement'`` object keeps the old
+    meaning (a fixed reference / an unchanged AI item), so the two are never
+    confused.
+    """
+    return raw.get("source_kind") == "teacher_override"
+
+
 def _apply_slots(
     previous: Mapping[str, Any],
     payload: Any,
@@ -2399,10 +2563,27 @@ def _apply_slots(
             result[key] = None
             continue
         raw = _map(value, f"outdoor_game_slots.{key}")
+        if _is_teacher_override(raw, previous_slots.get(key)):
+            result[key] = _teacher_override(
+                previous_slots.get(key),
+                raw,
+                f"outdoor_game_slots.{key}",
+                focus=False,
+                slot_key=key,
+            )
+            continue
         if allow_ai and raw.get("source_kind") == "ai_supplement":
             old = previous_slots.get(key)
-            if old is None or canonical_json(old) != canonical_json(raw):
-                _fail("普通 PATCH 只能原样回传既有 AI 项", f"outdoor_game_slots.{key}")
+            if old is None or old.get("source_kind") != "ai_supplement":
+                _fail(
+                    "不允许新建 AI 项；请用教师覆盖或来源选择",
+                    f"outdoor_game_slots.{key}",
+                )
+            if canonical_json(old) != canonical_json(raw):
+                _fail(
+                    "编辑既有 AI 项请使用 source_kind=teacher_override",
+                    f"outdoor_game_slots.{key}",
+                )
             result[key] = copy.deepcopy(old)
             continue
         if raw.get("source_kind") == "manual":
@@ -2441,13 +2622,160 @@ def _apply_focus(
     if payload is None:
         return None
     raw = _map(payload, "focus_area")
+    if _is_teacher_override(raw, previous["focus_area"]):
+        return _teacher_override(
+            previous["focus_area"],
+            raw,
+            "focus_area",
+            focus=True,
+        )
     if allow_ai and raw.get("source_kind") == "ai_supplement":
         old = previous["focus_area"]
-        if old is None or canonical_json(old) != canonical_json(raw):
-            _fail("普通 PATCH 只能原样回传既有 AI 重点区域", "focus_area")
+        if old is None or old.get("source_kind") != "ai_supplement":
+            _fail("不允许新建 AI 重点区域；请用教师覆盖或来源选择", "focus_area")
+        if canonical_json(old) != canonical_json(raw):
+            _fail(
+                "编辑既有 AI 重点区域请使用 source_kind=teacher_override",
+                "focus_area",
+            )
         return copy.deepcopy(old)
     selector = _selector(payload, "focus_area", section="post_group_games")
     return _resolve_focus(selector, snapshot)
+
+
+# Editable content fields a teacher may change on an existing item without
+# changing which day/AI item it came from.  The identity fields (daily_plan_id,
+# content_id, content_version, content_hash, group_id, game_id, section,
+# candidate_id, input_id, ai_item_id, basis_keys) are *not* editable here: the
+# source provenance is preserved exactly, and a different game is chosen by
+# submitting a fresh selector instead.
+_SLOT_OVERRIDE_KEYS = frozenset(
+    {
+        "source_kind",
+        "name",
+        "shared_objectives",
+        "guidance_points",
+        "focus_guidance",
+    }
+)
+_FOCUS_OVERRIDE_KEYS = frozenset(
+    {
+        "source_kind",
+        "context_kind",
+        "area",
+        "name",
+        "objectives",
+        "guidance",
+        "support_strategy",
+    }
+)
+
+
+def _teacher_override(
+    old: Mapping[str, Any] | None,
+    raw: Mapping[str, Any],
+    path: str,
+    *,
+    slot_key: str | None = None,
+    focus: bool = False,
+) -> dict:
+    """Keep an existing item's provenance and replace only its editable text.
+
+    Works uniformly for a ``daily_plan`` slot/focus and an ``ai_supplement`` one:
+    the stored identity/provenance fields are copied verbatim from ``old`` and
+    only the listed content keys are read from ``raw``.  A missing content key
+    keeps the current value, so a partial edit never clears text the teacher did
+    not touch.  Nothing here can create or re-target a source, so a confirmed
+    version and its source reference are unaffected; a save only appends a new
+    draft version.
+    """
+    if old is None:
+        _fail("只能覆盖已有条目", path)
+    if old.get("source_kind") not in ("daily_plan", "ai_supplement"):
+        _fail("只能覆盖日来源或 AI 来源条目", f"{path}.source_kind")
+    allowed = _FOCUS_OVERRIDE_KEYS if focus else _SLOT_OVERRIDE_KEYS
+    data = _map(raw, path)
+    unknown = set(data) - set(allowed)
+    if unknown:
+        _fail(f"教师覆盖只能修改可编辑字段 count={len(unknown)}", path)
+    if data.get("source_kind") != "teacher_override":
+        _fail("覆盖必须显式声明 source_kind=teacher_override", f"{path}.source_kind")
+    result = copy.deepcopy(dict(old))
+    if focus:
+        context = data.get("context_kind", result["context_kind"])
+        if context not in CONTEXT_KINDS:
+            _fail("context_kind 非法", f"{path}.context_kind")
+        result["context_kind"] = context
+        result["area"] = _text(
+            data.get("area", result["area"]), f"{path}.area", allow_none=True
+        )
+        result["objectives"] = _text(
+            data.get("objectives", result["objectives"]),
+            f"{path}.objectives",
+            allow_none=True,
+        )
+        result["guidance"] = _text(
+            data.get("guidance", result["guidance"]),
+            f"{path}.guidance",
+            allow_none=True,
+        )
+        result["support_strategy"] = _text(
+            data.get("support_strategy", result["support_strategy"]),
+            f"{path}.support_strategy",
+            allow_none=True,
+        )
+    else:
+        result["shared_objectives"] = _text(
+            data.get("shared_objectives", result["shared_objectives"]),
+            f"{path}.shared_objectives",
+            allow_none=True,
+        )
+        result["guidance_points"] = _text(
+            data.get("guidance_points", result["guidance_points"]),
+            f"{path}.guidance_points",
+            allow_none=True,
+        )
+        result["focus_guidance"] = _text(
+            data.get("focus_guidance", result["focus_guidance"]),
+            f"{path}.focus_guidance",
+            allow_none=True,
+        )
+    result["name"] = _text(
+        data.get("name", result["name"]),
+        f"{path}.name",
+        strip=True,
+        nonempty=True,
+        maximum=MAX_NAME_CHARS,
+    )
+    return result
+
+
+# Editable content fields a teacher may change on an existing daily-plan-sourced
+# slot/focus without breaking the reference to that day's saved plan.  The
+# identity fields (daily_plan_id, content_id, content_version, content_hash,
+# group_id, game_id, section) are *not* editable here: the source reference is
+# preserved exactly, and a different game is chosen by submitting a fresh
+# selector instead.
+_SLOT_OVERRIDE_KEYS = frozenset(
+    {
+        "source_kind",
+        "name",
+        "shared_objectives",
+        "guidance_points",
+        "focus_guidance",
+    }
+)
+_FOCUS_OVERRIDE_KEYS = frozenset(
+    {
+        "source_kind",
+        "context_kind",
+        "area",
+        "name",
+        "objectives",
+        "guidance",
+        "support_strategy",
+    }
+)
 
 
 def _apply_columns(previous: Mapping[str, Any], payload: Any) -> dict:
@@ -2484,44 +2812,102 @@ def apply_weekly_ai_adoption(
     candidate_value: Mapping[str, Any],
     adoption: Mapping[str, Any],
     basis: Mapping[str, Any],
+    edited_value: Mapping[str, Any] | None = None,
     server_manifest: Mapping[str, Any] | None = None,
     ai_item_ids: Mapping[str, str] | None = None,
+    game_scope: str | None = None,
 ) -> dict:
-    """Pure adoption merge: one target, one new in-memory draft value."""
+    """Pure adoption merge; the original source value stays the provenance.
+
+    ``edited_value`` is the legal teacher-edited projection.  It changes the
+    adopted draft value only; provenance continues to point at the original
+    candidate and source value, and the existing manual_edited/edited flags
+    are derived from the difference.
+    """
     prev = validate_content(previous)
     if target not in BASIS_TARGETS:
         _fail("采用目标非法", "target")
     meta = _map(adoption, "adoption")
     _exact_keys(meta, ADOPTION_METADATA_KEYS, "adoption")
     value = _map(candidate_value, "candidate_value")
+    edited = _map(edited_value, "edited_value") if edited_value is not None else value
     base = promote_to_schema2(prev) if prev["schema_version"] == SCHEMA1_VERSION else copy.deepcopy(prev)
     if target == "games":
         from app.local import weekly_ai_contracts as contracts
 
-        finalized = contracts.finalize_games_value(
+        original_finalized = contracts.finalize_games_value(
             value,
             candidate_id=meta["candidate_id"],
             input_id=meta["input_id"],
             ai_item_ids=ai_item_ids or {},
         )
-        base["outdoor_game_slots"] = copy.deepcopy(finalized["outdoor_game_slots"])
-        base["focus_area"] = copy.deepcopy(finalized["focus_area"])
-        adopted_value = {
-            "outdoor_game_slots": copy.deepcopy(finalized["outdoor_game_slots"]),
-            "focus_area": copy.deepcopy(finalized["focus_area"]),
-        }
-        base["ai_provenance"]["games"] = {
+        edited_finalized = contracts.finalize_games_value(
+            edited,
+            candidate_id=meta["candidate_id"],
+            input_id=meta["input_id"],
+            ai_item_ids=ai_item_ids or {},
+        )
+        if game_scope is not None and game_scope in (
+            "collective_1",
+            "collective_2",
+            "free_choice_1",
+        ):
+            # Scoped adoption replaces only this slot; every other slot and
+            # the focus area keep the teacher's existing content.  The old
+            # full games receipt stays intact for items it still covers.
+            base["outdoor_game_slots"][game_scope] = copy.deepcopy(
+                edited_finalized["outdoor_game_slots"][game_scope]
+            )
+            adopted_value = {
+                "outdoor_game_slots": {
+                    game_scope: copy.deepcopy(
+                        original_finalized["outdoor_game_slots"][game_scope]
+                    )
+                },
+                "focus_area": None,
+            }
+        elif game_scope == "focus_area":
+            base["focus_area"] = copy.deepcopy(edited_finalized["focus_area"])
+            adopted_value = {
+                "outdoor_game_slots": {},
+                "focus_area": copy.deepcopy(original_finalized["focus_area"]),
+            }
+        else:
+            base["outdoor_game_slots"] = copy.deepcopy(
+                edited_finalized["outdoor_game_slots"]
+            )
+            base["focus_area"] = copy.deepcopy(edited_finalized["focus_area"])
+            adopted_value = {
+                "outdoor_game_slots": copy.deepcopy(
+                    original_finalized["outdoor_game_slots"]
+                ),
+                "focus_area": copy.deepcopy(original_finalized["focus_area"]),
+            }
+        adoption_record = {
             **copy.deepcopy(meta),
             "adopted_value": adopted_value,
             "adopted_value_hash": content_hash(adopted_value),
             "manual_edited": False,
             "basis": copy.deepcopy(dict(basis)),
         }
+        if game_scope is None:
+            base["ai_provenance"].pop(SCOPED_GAMES_PROVENANCE_KEY, None)
+            base["ai_provenance"]["games"] = adoption_record
+        else:
+            scopes = copy.deepcopy(base["ai_provenance"].get(SCOPED_GAMES_PROVENANCE_KEY) or {})
+            scopes[game_scope] = adoption_record
+            base["ai_provenance"][SCOPED_GAMES_PROVENANCE_KEY] = scopes
     elif target in WEEKLY_COLUMN_KEYS:
         _exact_keys(value, frozenset({"text"}), "candidate_value")
-        text = _text(value.get("text"), "candidate_value.text", nonempty=True)
-        base["weekly_columns"][target] = text
-        adopted_value = {"text": text}
+        _exact_keys(edited, frozenset({"text"}), "edited_value")
+        original_text = _text(value.get("text"), "candidate_value.text", nonempty=True)
+        edited_text = _text(edited.get("text"), "edited_value.text", nonempty=True)
+        # Stored verbatim: neither the model's original nor the teacher's edited
+        # column text is re-numbered or reformatted here.  The fixed 3/3/3/1
+        # item count is a constraint on *new* model generation, not a rewrite
+        # rule for adopted, edited, historical or restored content.
+        base["weekly_columns"][target] = edited_text
+        adopted_value = {"text": original_text}
         base["ai_provenance"][target] = {
             **copy.deepcopy(meta),
             "adopted_value": adopted_value,
@@ -2535,11 +2921,16 @@ def apply_weekly_ai_adoption(
         from app.local import weekly_materials
 
         _exact_keys(value, frozenset({"items"}), "candidate_value")
-        items = weekly_materials.materialize_materials_items(
+        _exact_keys(edited, frozenset({"items"}), "edited_value")
+        original_items = weekly_materials.materialize_materials_items(
             value.get("items"), server_manifest=server_manifest
         )
-        original_text = weekly_materials.synthesize_materials_text(items)
-        base["materials"] = original_text
+        edited_items = weekly_materials.materialize_materials_items(
+            edited.get("items"), server_manifest=server_manifest
+        )
+        original_text = weekly_materials.synthesize_materials_text(original_items)
+        edited_text = weekly_materials.synthesize_materials_text(edited_items)
+        base["materials"] = edited_text
         base["materials_provenance"] = weekly_materials.build_materials_provenance(
             candidate_id=meta["candidate_id"],
             candidate_hash=meta["candidate_hash"],
@@ -2548,7 +2939,7 @@ def apply_weekly_ai_adoption(
             contract_version=meta["contract_version"],
             dependency_hash=meta["dependency_hash"],
             basis=basis,
-            items=items,
+            items=original_items,
             original_text=original_text,
             adopter_profile_id=meta["adopter_profile_id"],
             adopted_draft_id=meta["adopted_draft_id"],
@@ -2590,6 +2981,27 @@ def _update_provenance_flags(result: dict) -> None:
             "focus_area": result["focus_area"],
         }
         games["manual_edited"] = canonical_json(current) != canonical_json(games["adopted_value"])
+    scoped = result["ai_provenance"].get(SCOPED_GAMES_PROVENANCE_KEY) or {}
+    for scope, adoption in scoped.items():
+        if scope == "focus_area":
+            current_part = {"focus_area": result["focus_area"]}
+            adopted_part = {"focus_area": adoption["adopted_value"].get("focus_area")}
+        else:
+            current_part = {
+                "outdoor_game_slots": {
+                    scope: result["outdoor_game_slots"].get(scope)
+                }
+            }
+            adopted_part = {
+                "outdoor_game_slots": {
+                    scope: adoption["adopted_value"]
+                    .get("outdoor_game_slots", {})
+                    .get(scope)
+                }
+            }
+        adoption["manual_edited"] = (
+            canonical_json(current_part) != canonical_json(adopted_part)
+        )
     for field in WEEKLY_COLUMN_KEYS:
         adoption = result["ai_provenance"].get(field)
         if adoption is not None:

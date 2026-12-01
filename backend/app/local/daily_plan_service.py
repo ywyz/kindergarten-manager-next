@@ -40,6 +40,7 @@ from app.local.models import (
     LocalCalendarRevision,
     LocalDailyPlan,
     LocalDailyPlanAIProvenance,
+    LocalDailyPlanActivitySource,
     LocalDailyPlanContent,
     LocalOperationRecord,
     LocalTerm,
@@ -68,6 +69,18 @@ CREATE_ACTION = "create_daily_plan"
 UPDATE_ACTION = "update_daily_plan"
 PLAN_TARGET_TYPE = "daily_plan"
 
+# Garden activity library section codes accepted by the local save contract.
+# The same stable codes are used by the share/browse API and the local
+# provenance table; unknown codes are refused instead of stored generically.
+ACTIVITY_SECTIONS = (
+    "morning_games",
+    "morning_talk",
+    "group_activity",
+    "post_group_games",
+    "afternoon_outdoor",
+)
+_ACTIVITY_SECTION_SET = frozenset(ACTIVITY_SECTIONS)
+
 # Columns of the partial unique index used for same-day duplicates.
 _EFFECTIVE_UNIQUE_COLUMNS = ("class_id", "plan_date")
 
@@ -78,6 +91,167 @@ class _Unset:
 
 
 UNSET = _Unset()
+
+
+def section_has_content(content: object, section_code: str) -> bool:
+    """Whether one adopted-content section carries teacher-visible content.
+
+    Mirrors the frontend's empty-section test: a non-empty list of groups is
+    content even before every group field is filled; an object only counts
+    when at least one text field is non-blank (or, for afternoon outdoor, a
+    game row exists).  Used only to decide whether a recorded library source
+    can still describe the saved section; it never changes content.
+    """
+    if not isinstance(content, dict):
+        return False
+    value = content.get(section_code)
+    if section_code in ("morning_games", "post_group_games"):
+        return isinstance(value, list) and len(value) > 0
+    if not isinstance(value, dict):
+        return False
+    if section_code == "morning_talk":
+        keys = ("topic", "questions")
+    elif section_code == "group_activity":
+        keys = (
+            "theme",
+            "objectives",
+            "preparation",
+            "key_points",
+            "difficult_points",
+            "process",
+        )
+    elif section_code == "afternoon_outdoor":
+        games = value.get("games")
+        if isinstance(games, list) and games:
+            return True
+        keys = (
+            "area",
+            "observation_focus",
+            "objectives",
+            "guidance",
+            "support_strategy",
+        )
+    else:
+        return False
+    return any(
+        isinstance(value.get(key), str) and bool(value.get(key).strip())
+        for key in keys
+    )
+
+
+def _parse_activity_sources(value: object) -> dict[str, object] | _Unset:
+    """Validate the client's section-code -> source overlay.
+
+    ``UNSET`` (field omitted) or ``None`` means "inherit the current
+    version's sources".  A provided object overlays the inherited map; a null
+    value removes one section, which lets a client clear a source without
+    re-sending every section it never touched in this edit.
+    """
+    if value is UNSET or value is None:
+        return UNSET
+    if not isinstance(value, dict):
+        raise LocalValidationError("activity_sources 必须是对象")
+    parsed: dict[str, object] = {}
+    for code, raw in value.items():
+        if not isinstance(code, str) or code not in _ACTIVITY_SECTION_SET:
+            raise LocalValidationError("activity_sources 含未知栏目")
+        if raw is None:
+            parsed[code] = None
+            continue
+        if not isinstance(raw, dict):
+            raise LocalValidationError("activity_sources 的来源必须是对象或 null")
+        extra = set(raw) - {"activity_id", "version_no"}
+        if extra:
+            raise LocalValidationError("activity_sources 含未知来源字段")
+        activity_id = raw.get("activity_id")
+        version_no = raw.get("version_no")
+        if (
+            not isinstance(activity_id, str)
+            or not activity_id.strip()
+            or len(activity_id) > 64
+            or any(ord(char) < 32 for char in activity_id)
+        ):
+            raise LocalValidationError("activity_id 必须是非空字符串")
+        if (
+            not isinstance(version_no, int)
+            or isinstance(version_no, bool)
+            or version_no < 1
+        ):
+            raise LocalValidationError("version_no 必须是 >= 1 的整数")
+        parsed[code] = (activity_id.strip(), version_no)
+    return parsed
+
+
+def _load_activity_sources(
+    session: Session, content_id: str
+) -> dict[str, dict[str, object]]:
+    rows = session.scalars(
+        select(LocalDailyPlanActivitySource)
+        .where(LocalDailyPlanActivitySource.content_id == content_id)
+        .order_by(LocalDailyPlanActivitySource.section_code)
+    ).all()
+    return {
+        row.section_code: {
+            "activity_id": row.activity_id,
+            "version_no": row.version_no,
+        }
+        for row in rows
+    }
+
+
+def _resolve_activity_sources(
+    session: Session,
+    *,
+    current: LocalDailyPlanContent | None,
+    adopted_content: object,
+    updates: dict[str, object] | _Unset,
+) -> dict[str, dict[str, object]]:
+    """Inherit + overlay sources, then drop sources for absent sections."""
+    sources: dict[str, dict[str, object]] = {}
+    if current is not None:
+        sources.update(_load_activity_sources(session, current.id))
+    if updates is not UNSET:
+        for code, raw in updates.items():
+            if raw is None:
+                sources.pop(code, None)
+            else:
+                activity_id, version_no = raw  # type: ignore[misc]
+                sources[code] = {
+                    "activity_id": activity_id,
+                    "version_no": version_no,
+                }
+    return {
+        code: sources[code]
+        for code in ACTIVITY_SECTIONS
+        if code in sources and section_has_content(adopted_content, code)
+    }
+
+
+def _insert_activity_sources(
+    session: Session,
+    *,
+    daily_plan_id: str,
+    content_id: str,
+    content_version: int,
+    sources: dict[str, dict[str, object]],
+    created_at,
+) -> None:
+    for code in ACTIVITY_SECTIONS:
+        source = sources.get(code)
+        if source is None:
+            continue
+        session.add(
+            LocalDailyPlanActivitySource(
+                content_id=content_id,
+                section_code=code,
+                daily_plan_id=daily_plan_id,
+                content_version=content_version,
+                activity_id=str(source["activity_id"]),
+                version_no=int(source["version_no"]),
+                created_at=created_at,
+            )
+        )
+    session.flush()
 
 
 def plan_payload(plan: LocalDailyPlan, content: LocalDailyPlanContent) -> dict:
@@ -405,6 +579,7 @@ def create_or_open(
     plan_date: date,
     raw_lesson_plan: object = UNSET,
     adopted_content: object = UNSET,
+    activity_sources: object = UNSET,
     expected_config_version: object = None,
 ) -> tuple[dict, bool]:
     """Create version 1 or open the existing effective same-day plan.
@@ -438,6 +613,13 @@ def create_or_open(
         )
     except ContentValidationError as exc:
         raise LocalValidationError(exc.message) from None
+    source_updates = _parse_activity_sources(activity_sources)
+    initial_sources = _resolve_activity_sources(
+        session,
+        current=None,
+        adopted_content=prepared,
+        updates=source_updates,
+    )
 
     begin_immediate(session)
     class_id: str | None = None
@@ -505,6 +687,14 @@ def create_or_open(
         )
         session.add(content)
         session.flush()
+        _insert_activity_sources(
+            session,
+            daily_plan_id=plan_id,
+            content_id=content_id,
+            content_version=1,
+            sources=initial_sources,
+            created_at=now,
+        )
 
         # D2 §2.2: every D2-created version carries a provenance row. A new
         # manual version has no baseline and no adopted candidate.
@@ -554,6 +744,7 @@ def save(
     expected_content_version: object,
     raw_lesson_plan: object = UNSET,
     adopted_content: object = UNSET,
+    activity_sources: object = UNSET,
 ) -> dict:
     """Append the next content version; stale expected versions are 409."""
     if (
@@ -578,6 +769,7 @@ def save(
             parsed_adopted = parse_adopted_content(adopted_content)
         except ContentValidationError as exc:
             raise LocalValidationError(exc.message) from None
+    source_updates = _parse_activity_sources(activity_sources)
 
     begin_immediate(session)
     try:
@@ -609,6 +801,13 @@ def save(
             except ContentValidationError as exc:
                 raise LocalValidationError(exc.message) from None
 
+        new_sources = _resolve_activity_sources(
+            session,
+            current=current,
+            adopted_content=new_adopted,
+            updates=source_updates,
+        )
+
         now = utc_now()
         new_version = current.version + 1
         new_content_id = new_opaque_id()
@@ -632,6 +831,14 @@ def save(
         )
         session.add(new_content)
         session.flush()
+        _insert_activity_sources(
+            session,
+            daily_plan_id=plan.id,
+            content_id=new_content_id,
+            content_version=new_version,
+            sources=new_sources,
+            created_at=now,
+        )
 
         session.add(
             LocalDailyPlanAIProvenance(

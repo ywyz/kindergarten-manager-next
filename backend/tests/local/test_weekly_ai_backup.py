@@ -7,7 +7,7 @@ from pathlib import Path
 from alembic import command
 from app.local import (backup_format, backup_snapshot, backup_validate,
                        weekly_plan_content, weekly_plan_snapshot)
-from app.local.migrate import alembic_config
+from app.local.migrate import alembic_config, head_revision
 from app.local.restore_service import RestoreCore
 from app.local.restore_types import MaintenanceHooks
 from app.local.runtime import LocalRuntime
@@ -17,6 +17,30 @@ from tests.local.backup_fixture_support import (
 )
 PROMPT_TABLES = {"local_prompt_bundles", "local_personal_prompt_heads",
                   "local_personal_prompt_versions"}
+# The two observation tasks and daily_other_activities are the only frozen 0007
+# heads allowed to advance in one ordinary runtime sync.  Current published
+# defaults are r3; an old r1/r2 pointer may jump directly to r3, but no other
+# task or revision is permitted here.
+DEFAULT_HEAD_TARGET_REVISIONS = {
+    "daily_other_activities": 3,
+    "game_observation_generate": 3,
+    "game_observation_rewrite": 3,
+}
+DEFAULT_HEAD_BUMP_TASKS = set(DEFAULT_HEAD_TARGET_REVISIONS)
+# The six original weekly generation tasks plus the later activity-domain
+# judgement task.  Keep this explicit so a new/removed task cannot silently
+# change what an old archive is expected to register.
+WEEKLY_TASK_TYPES = {
+    "weekly_games_select", "weekly_key_week_focus",
+    "weekly_environment_setup", "weekly_habit_culture",
+    "weekly_home_cooperation", "weekly_materials_generate",
+    "weekly_activity_domain",
+}
+HEAD_KEY_COLUMNS = ("profile_id", "task_type")
+# Original 0007 archive/fidelity and plaintext/password restore tests use
+# create_old_0007_fixture() with its default frozen rows.  Current-build weekly
+# AI business tests explicitly pass align_default_prompts=True; that synthetic
+# alignment is not evidence about the untouched original package.
 class _Hooks(MaintenanceHooks):
     def wait_host_idle(self, cancel) -> bool:
         return not cancel.is_set()
@@ -31,11 +55,84 @@ def _copy_old_tree(source: Path, target: Path) -> None:
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(item, destination)
 
-def _old_rows_preserved(before: dict, after: dict) -> None:
+def _sql_value(value: object) -> object:
+    if not isinstance(value, list) or not value:
+        return value
+    if value[0] == "null":
+        return None
+    if value[0] in ("text", "int", "float"):
+        return value[1]
+    return value
+
+
+def _row_value(row: str) -> dict:
+    return {key: _sql_value(value) for key, value in json.loads(row)}
+
+
+def _head_key(row: dict) -> tuple:
+    return tuple(
+        json.dumps(row[column], ensure_ascii=False, sort_keys=True)
+        for column in HEAD_KEY_COLUMNS
+    )
+
+
+def _old_head_rows_preserved(old_rows: list[str], new_rows: list[str]) -> None:
+    new_by_key = {
+        _head_key(_row_value(row)): _row_value(row)
+        for row in new_rows
+    }
+    for row in old_rows:
+        before_row = _row_value(row)
+        key = _head_key(before_row)
+        after_row = new_by_key.get(key)
+        assert after_row is not None, key
+        task_type = before_row["task_type"]
+        if task_type in DEFAULT_HEAD_BUMP_TASKS:
+            # Only the published default pointer and update stamp may advance.
+            # Old r1/r2 heads may jump directly to the current catalog default
+            # (currently r3); the chosen personal revision (customised or not)
+            # stays put.  The existing personal version row is checked by the
+            # additive table assertion below.  Migration-only paths
+            # legitimately leave the head unchanged.
+            assert after_row["current_revision"] == before_row["current_revision"], key
+            assert (
+                after_row["required_contract_version"]
+                == before_row["required_contract_version"]
+            ), key
+            assert after_row["created_at"] == before_row["created_at"], key
+            assert (
+                after_row["latest_default_revision"]
+                == DEFAULT_HEAD_TARGET_REVISIONS[task_type]
+            ), key
+            changed_columns = {
+                column
+                for column in after_row
+                if after_row[column] != before_row[column]
+            }
+            assert changed_columns <= {
+                "latest_default_revision",
+                "updated_at",
+            }, (key, changed_columns)
+        else:
+            assert after_row == before_row, key
+
+
+def _old_rows_preserved(before: dict, after: dict, *,
+                        allow_default_head_bump: bool = False) -> None:
+    # The three default head bumps are only legal where the current build runs
+    # its ordinary package sync against an old archive: the 0007 runtime
+    # prepare and the reopen after restoring an old package.  Migration-only
+    # mirrors and restores of an already-current package stay row-for-row
+    # strict, so the default is False and only those two callers opt in.
     for table, item in before["tables"].items():
         old = item["rows"]
         new = after["tables"][table]["rows"]
-        if table in PROMPT_TABLES:
+        if table == "local_personal_prompt_heads":
+            if allow_default_head_bump:
+                _old_head_rows_preserved(old, new)
+            else:
+                assert old == new, table
+        elif table in PROMPT_TABLES:
             assert all(new.count(row) >= old.count(row) for row in old), table
         else:
             assert old == new, table
@@ -106,7 +203,7 @@ def test_0007_archive_migration_preserves_raw_old_rows_and_photos(tmp_path):
         require_current=False, scratch_dir=scratch,
     )
     assert facts["source_revision"] == "20261101_0007_local_weekly"
-    assert facts["revision"] == "20261102_0008_local_weekly_ai"
+    assert facts["revision"] == head_revision()
     after = migration_rows(migrated / "kindergarten.db")
     _old_rows_preserved(before, after)
     assert resource_fingerprint(migrated) == before_resources
@@ -129,10 +226,99 @@ def test_0007_archive_migration_preserves_raw_old_rows_and_photos(tmp_path):
     finally:
         con.close()
 
-def test_0007_runtime_sync_adds_only_weekly_prompt_rows(tmp_path):
+def test_0007_original_archive_accepts_known_historical_other_activities(
+    tmp_path,
+):
+    """The frozen 0007 one-character wording is a known historical default.
+
+    It is accepted by exact local re-computation, without rewriting the old row,
+    and the rest of the normal package sync still runs.
+    """
     old = tmp_path / "old-data"
     db = old / "kindergarten.db"
     create_old_0007_fixture(db, old)
+    connection = sqlite3.connect(str(db))
+    try:
+        original = connection.execute(
+            "SELECT bundle_hash, guidance_defaults_json "
+            "FROM local_prompt_bundles WHERE task_type = "
+            "'daily_other_activities' AND contract_version = 1 "
+            "AND default_revision = 2"
+        ).fetchone()
+    finally:
+        connection.close()
+    assert original is not None
+    from app.local.prompt_bundles import PROMPT_BUNDLE_MANIFEST
+    current = next(
+        item for item in PROMPT_BUNDLE_MANIFEST
+        if item["task_type"] == "daily_other_activities"
+        and item["contract_version"] == 1
+        and item["default_revision"] == 2
+    )
+    assert original[0] != current["bundle_hash"]
+    current_hashes = {
+        (item["task_type"], item["contract_version"], item["default_revision"]):
+        item["bundle_hash"]
+        for item in PROMPT_BUNDLE_MANIFEST
+    }
+    connection = sqlite3.connect(str(db))
+    try:
+        old_hashes = {
+            (row[0], row[1], row[2]): row[3]
+            for row in connection.execute(
+                "SELECT task_type, contract_version, default_revision, "
+                "bundle_hash FROM local_prompt_bundles"
+            )
+        }
+    finally:
+        connection.close()
+    assert {
+        key for key in old_hashes.keys() & current_hashes.keys()
+        if old_hashes[key] != current_hashes[key]
+    } == {("daily_other_activities", 1, 2)}
+    runtime_data = tmp_path / "runtime-data"
+    _copy_old_tree(old, runtime_data)
+    runtime = LocalRuntime(runtime_data, credential_root=tmp_path / "credentials")
+    try:
+        runtime.prepare()
+        assert runtime.prompt_sync_error is None
+        connection = sqlite3.connect(str(runtime_data / "kindergarten.db"))
+        try:
+            assert connection.execute(
+                "SELECT bundle_hash, guidance_defaults_json "
+                "FROM local_prompt_bundles WHERE task_type = "
+                "'daily_other_activities' AND contract_version = 1 "
+                "AND default_revision = 2"
+            ).fetchone() == original
+            assert connection.execute(
+                "SELECT COUNT(*) FROM local_prompt_bundles "
+                "WHERE task_type LIKE 'weekly_%'"
+            ).fetchone()[0] == len(WEEKLY_TASK_TYPES)
+            assert {
+                row[0] for row in connection.execute(
+                    "SELECT task_type FROM local_prompt_bundles "
+                    "WHERE task_type LIKE 'weekly_%'"
+                )
+            } == WEEKLY_TASK_TYPES
+            assert {
+                row[0] for row in connection.execute(
+                    "SELECT task_type FROM local_personal_prompt_heads "
+                    "WHERE task_type LIKE 'weekly_%'"
+                )
+            } >= WEEKLY_TASK_TYPES
+        finally:
+            connection.close()
+    finally:
+        runtime.dispose()
+
+
+def test_0007_aligned_runtime_sync_registers_weekly_prompts_and_default_heads(tmp_path):
+    """Deliberately aligned synthetic 0007: current-build weekly registration
+    and published default-head sync are normal.  This is not an original-package
+    fidelity test."""
+    old = tmp_path / "old-data"
+    db = old / "kindergarten.db"
+    create_old_0007_fixture(db, old, align_default_prompts=True)
     before = migration_rows(db)
     runtime_data = tmp_path / "runtime-data"
     _copy_old_tree(old, runtime_data)
@@ -142,19 +328,33 @@ def test_0007_runtime_sync_adds_only_weekly_prompt_rows(tmp_path):
     finally:
         runtime.dispose()
     after = migration_rows(runtime_data / "kindergarten.db")
-    _old_rows_preserved(before, after)
-    assert len(after["tables"]["local_prompt_bundles"]["rows"]) > len(
+    _old_rows_preserved(before, after, allow_default_head_bump=True)
+    before_heads = {
+        _head_key(row): row
+        for row in map(_row_value, before["tables"]["local_personal_prompt_heads"]["rows"])
+    }
+    after_heads = {
+        _head_key(row): row
+        for row in map(_row_value, after["tables"]["local_personal_prompt_heads"]["rows"])
+    }
+    changed_head_keys = {
+        key for key, row in before_heads.items() if after_heads.get(key) != row
+    }
+    assert {
+        before_heads[key]["task_type"] for key in changed_head_keys
+    } == DEFAULT_HEAD_BUMP_TASKS
+    assert len(changed_head_keys) == 3
+    # The frozen archive may already carry this build's current defaults; the
+    # meaningful invariant is that no old bundle is removed and the full
+    # weekly set is registered below.
+    assert len(after["tables"]["local_prompt_bundles"]["rows"]) >= len(
         before["tables"]["local_prompt_bundles"]["rows"]
     )
     assert len(after["tables"]["local_personal_prompt_heads"]["rows"]) >= len(
         before["tables"]["local_personal_prompt_heads"]["rows"]
     )
 
-    weekly_types = {
-        "weekly_games_select", "weekly_key_week_focus",
-        "weekly_environment_setup", "weekly_habit_culture",
-        "weekly_home_cooperation", "weekly_materials_generate",
-    }
+    weekly_types = set(WEEKLY_TASK_TYPES)
     con = sqlite3.connect(str(runtime_data / "kindergarten.db"))
     try:
         bundles = {
@@ -200,7 +400,7 @@ def test_0007_plain_and_encrypted_packages_verify_and_restore(tmp_path):
             verified = service.verify(package, password=password,
                                       cancel=threading.Event())
             assert verified.source_revision == "20261101_0007_local_weekly"
-            assert verified.target_revision == "20261102_0008_local_weekly_ai"
+            assert verified.target_revision == head_revision()
             core = RestoreCore(target, app_version="g1-test",
                                weekly_export_manager=None)
             preview = core.preview(package, password,
@@ -212,15 +412,18 @@ def test_0007_plain_and_encrypted_packages_verify_and_restore(tmp_path):
             assert result.state == "installed_retired", result
             assert core.reopen().state == "reopened"
             after = migration_rows(target_data / "kindergarten.db")
-            _old_rows_preserved(before, after)
+            _old_rows_preserved(before, after, allow_default_head_bump=True)
             assert target.launch_id is None
         finally:
             target.dispose()
 
-def test_0008_restore_protection_package_round_trip(tmp_path):
+def test_0008_aligned_restore_protection_package_round_trip(tmp_path):
+    """Current weekly-AI restore protection after deliberate synthetic
+    alignment; untouched 0007 restore is covered by the default plaintext and
+    encrypted package test above."""
     old = tmp_path / "old-data"
     db = old / "kindergarten.db"
-    create_old_0007_fixture(db, old)
+    create_old_0007_fixture(db, old, align_default_prompts=True)
     source_data = tmp_path / "source-data"
     _copy_old_tree(old, source_data)
     source = LocalRuntime(source_data, credential_root=tmp_path / "source-cred")
@@ -253,7 +456,7 @@ def test_0008_restore_protection_package_round_trip(tmp_path):
         verify = backup_snapshot.SnapshotService(
             target, app_version="g1-test", source_identity={}
         ).verify(protection, password=None, cancel=threading.Event())
-        assert verify.source_revision == "20261102_0008_local_weekly_ai"
+        assert verify.source_revision == head_revision()
         target.dispose()
         restored_data = tmp_path / "protection-restored"
         restored = LocalRuntime(restored_data, credential_root=tmp_path / "restored-cred")
@@ -340,13 +543,228 @@ def test_schema2_mixed_confirmation_validates_on_real_sqlite(tmp_path):
         migrated / "kindergarten.db", migrate_old=False,
         require_current=True, scratch_dir=scratch,
     )
-    assert facts["revision"] == "20261102_0008_local_weekly_ai"
+    assert facts["revision"] == head_revision()
     assert weekly_plan_snapshot.validate_confirmation_snapshot(snapshot2)
 
 from app.local import (weekly_ai_adoption, weekly_ai_contracts, weekly_ai_service,
                        weekly_plan_service)
 from app.local.models import (LocalAICandidate, LocalAIExecution, LocalAIInput,
                               LocalAITask, LocalWeeklyPlan)
+def _seed_scoped_games_adoption(case) -> dict:
+    """Create two real scoped game candidates; edit and adopt the second."""
+    from sqlalchemy import select
+    from app.local import ai_task_service
+
+    session = case.session
+    runtime = case.runtime
+    version = case.version
+    adopted = None
+    for scope in ("collective_1", "collective_2"):
+        result, created = weekly_ai_service.create_weekly_tasks(
+            session, runtime=runtime, profile_id=case.profile.id,
+            plan_id=case.plan_id, request_id=uuid.uuid4().hex,
+            expected_draft_version=version,
+            operation_kind=weekly_ai_service.GAMES,
+            task_specs=[weekly_ai_service.WeeklyTaskSpec(
+                "weekly_games_select", "games")],
+            game_scope=scope,
+        )
+        assert created
+        claim = ai_task_service.claim_next(
+            runtime, now=ai_task_service._now(), started_ticks=1
+        )
+        assert claim is not None
+        assert claim.payload.get("game_scope") == scope
+        assert ai_task_service.commit_dispatch_mark(
+            session, claim, ai_task_service._now()
+        )
+        slots = {
+            "collective_1": None,
+            "collective_2": None,
+            "free_choice_1": None,
+        }
+        slots[scope] = {
+            "kind": "ai_supplement",
+            "name": f"合成补充{scope}",
+            "shared_objectives": "目标",
+            "guidance_points": "指导",
+            "focus_guidance": "关注",
+            "basis_handles": [],
+        }
+        assert ai_task_service.finalize_success(
+            session, claim,
+            {"kind": "success", "candidate_text": json.dumps(
+                {"outdoor_game_slots": slots, "focus_area": None},
+                ensure_ascii=False,
+            )},
+            ai_task_service._now(),
+        )
+        candidate = session.scalars(
+            select(LocalAICandidate).where(
+                LocalAICandidate.task_id == claim.task_id
+            )
+        ).one()
+        selection = {"candidate_id": candidate.id, "target": "games"}
+        if scope == "collective_2":
+            selection["edit"] = {
+                "outdoor_game_slots": {
+                    scope: {
+                        "name": "编辑补充名称",
+                        "guidance_points": "编辑补充指导",
+                    }
+                }
+            }
+        preview = weekly_ai_adoption.preview_adoption(
+            session, runtime=runtime, profile_id=case.profile.id,
+            plan_id=case.plan_id, expected_draft_version=version,
+            selections=[selection],
+            launch_id=runtime.launch_id, session_scope_hash="scope",
+        )
+        adopted = weekly_ai_adoption.adopt(
+            session, runtime=runtime, profile_id=case.profile.id,
+            plan_id=case.plan_id, request_id=uuid.uuid4().hex,
+            expected_draft_version=version,
+            preview_token=preview["preview_token"],
+            launch_id=runtime.launch_id, session_scope_hash="scope",
+        )
+        version = adopted["draft"]["version"]
+    return {"plan_id": case.plan_id, "adopted": adopted}
+
+
+def test_scoped_edited_value_requires_both_sides_absent():
+    original = {
+        "adopted_value": {
+            "outdoor_game_slots": {"collective_1": None},
+            "focus_area": None,
+        }
+    }
+    absent = {"outdoor_game_slots": {"collective_1": None}, "focus_area": None}
+    assert backup_validate._weekly_scoped_edited_value(
+        {}, original, absent, "collective_1"
+    ) is None
+    with pytest.raises(backup_validate.BackupValidationError):
+        backup_validate._weekly_scoped_edited_value(
+            {}, original,
+            {"outdoor_game_slots": {"collective_1": {"name": "x"}},
+             "focus_area": None},
+            "collective_1",
+        )
+    with pytest.raises(backup_validate.BackupValidationError):
+        backup_validate._weekly_scoped_edited_value(
+            {}, {
+                "adopted_value": {
+                    "outdoor_game_slots": {"collective_1": {"name": "x"}},
+                    "focus_area": None,
+                }
+            },
+            absent,
+            "collective_1",
+        )
+
+
+def test_scoped_games_backup_round_trip_and_forged_receipt_rejected(tmp_path):
+    from tests.local.test_weekly_ai_service import WeeklyAIServiceTests
+    case = WeeklyAIServiceTests(
+        methodName="test_games_atomic_receipt_replay_and_task_projection"
+    )
+    case.setUp()
+    package = tmp_path / "scoped-games.kgmbackup"
+
+    def assert_scoped_content(db_path):
+        con = sqlite3.connect(str(db_path))
+        try:
+            row = con.execute(
+                "SELECT content_json FROM local_weekly_plan_contents "
+                "ORDER BY version DESC LIMIT 1"
+            ).fetchone()
+        finally:
+            con.close()
+        content = json.loads(row[0])
+        scopes = content["ai_provenance"]["game_scopes"]
+        assert set(scopes) == {"collective_1", "collective_2"}
+        assert scopes["collective_1"]["manual_edited"] is False
+        assert scopes["collective_2"]["manual_edited"] is True
+        original = scopes["collective_2"]["adopted_value"]["outdoor_game_slots"][
+            "collective_2"
+        ]
+        assert original["name"] == "合成补充collective_2"
+        assert original["guidance_points"] == "指导"
+        current = content["outdoor_game_slots"]["collective_2"]
+        assert current["name"] == "编辑补充名称"
+        assert current["guidance_points"] == "编辑补充指导"
+
+    try:
+        _seed_scoped_games_adoption(case)
+        case.session.close()
+        source = case.runtime
+        source_db = source.db_path
+        assert_scoped_content(source_db)
+        backup_snapshot.SnapshotService(
+            source, app_version="g1-test", source_identity={"fixture": "scoped"}
+        ).create(package, password=None, cancel=threading.Event())
+        from tests.local.backup_fixture_support import database_fingerprint
+        expected = database_fingerprint(source_db, include_runtime_fields=True)
+        source.dispose()
+        (tmp_path / "scratch").mkdir(exist_ok=True)
+        backup_validate.validate_database(
+            source_db, migrate_old=False, require_current=True,
+            scratch_dir=tmp_path / "scratch",
+        )
+
+        target_data = tmp_path / "target-data"
+        target = LocalRuntime(
+            target_data, credential_root=tmp_path / "target-cred"
+        )
+        target.prepare()
+        try:
+            core = RestoreCore(target, app_version="g1-test")
+            preview = core.preview(package, None, operation_id=uuid.uuid4().hex,
+                                   cancel=threading.Event())
+            prepared = core.prepare(preview, cancel=threading.Event())
+            installed = core.install(prepared, hooks=_Hooks(),
+                                     cancel=threading.Event())
+            assert installed.state == "installed_retired", installed
+            assert core.reopen().state == "reopened"
+            restored_db = target_data / "kindergarten.db"
+            assert database_fingerprint(
+                restored_db, include_runtime_fields=True
+            ) == expected
+            assert_scoped_content(restored_db)
+            (tmp_path / "restored-scratch").mkdir(exist_ok=True)
+            target.dispose()
+            backup_validate.validate_database(
+                restored_db, migrate_old=False, require_current=True,
+                scratch_dir=tmp_path / "restored-scratch",
+            )
+        finally:
+            target.dispose()
+
+        forged = tmp_path / "forged-scoped.db"
+        shutil.copy2(source_db, forged)
+        con = sqlite3.connect(str(forged))
+        try:
+            row = con.execute(
+                "SELECT id FROM local_weekly_plan_ai_adoption "
+                "WHERE target_key='games' ORDER BY created_at DESC, id DESC LIMIT 1"
+            ).fetchone()
+            assert row is not None
+            con.execute(
+                "UPDATE local_weekly_plan_ai_adoption SET after_hash=? WHERE id=?",
+                ("f" * 64, row[0]),
+            )
+            con.commit()
+        finally:
+            con.close()
+        (tmp_path / "forged-scratch").mkdir(exist_ok=True)
+        with pytest.raises(backup_validate.BackupValidationError):
+            backup_validate.validate_database(
+                forged, migrate_old=False, require_current=True,
+                scratch_dir=tmp_path / "forged-scratch",
+            )
+    finally:
+        case.doCleanups()
+
+
 def _seed_real_adoption(runtime: LocalRuntime) -> dict:
     session = runtime.session()
     try:
@@ -433,7 +851,7 @@ def _seed_real_adoption(runtime: LocalRuntime) -> dict:
 def test_real_adoption_manual_save_backup_and_restore(tmp_path):
     old = tmp_path / "old-data"
     db = old / "kindergarten.db"
-    create_old_0007_fixture(db, old)
+    create_old_0007_fixture(db, old, align_default_prompts=True)
     source_data = tmp_path / "source-data"
     _copy_old_tree(old, source_data)
     source = LocalRuntime(source_data, credential_root=tmp_path / "source-cred")
@@ -503,7 +921,7 @@ def test_real_adoption_manual_save_backup_and_restore(tmp_path):
 def test_forged_weekly_ai_chain_is_rejected(tmp_path):
     old = tmp_path / "old-data"
     db = old / "kindergarten.db"
-    create_old_0007_fixture(db, old)
+    create_old_0007_fixture(db, old, align_default_prompts=True)
     source_data = tmp_path / "source-data"
     _copy_old_tree(old, source_data)
     source = LocalRuntime(source_data, credential_root=tmp_path / "source-cred")
@@ -587,7 +1005,7 @@ def test_0008_encrypted_snapshot_restores_complete_archive(tmp_path):
 def test_forged_successor_provenance_is_rejected(tmp_path):
     old = tmp_path / "old-data"
     db = old / "kindergarten.db"
-    create_old_0007_fixture(db, old)
+    create_old_0007_fixture(db, old, align_default_prompts=True)
     source_data = tmp_path / "source-data"
     _copy_old_tree(old, source_data)
     source = LocalRuntime(source_data, credential_root=tmp_path / "source-cred")
@@ -721,7 +1139,7 @@ def _seed_materials_adoption(runtime: LocalRuntime, *, contract_version: int = 2
 def test_real_materials_adoption_clear_confirmation_backup_restore(tmp_path):
     old = tmp_path / "old-data"
     db = old / "kindergarten.db"
-    create_old_0007_fixture(db, old)
+    create_old_0007_fixture(db, old, align_default_prompts=True)
     source_data = tmp_path / "source-data"
     _copy_old_tree(old, source_data)
     source = LocalRuntime(source_data, credential_root=tmp_path / "source-cred")
@@ -853,7 +1271,7 @@ def _seed_games_adoption(runtime: LocalRuntime, *, contract_version: int = 2) ->
 def test_real_games_adoption_hand_save_backup_restore(tmp_path):
     old = tmp_path / "old-data"
     db = old / "kindergarten.db"
-    create_old_0007_fixture(db, old)
+    create_old_0007_fixture(db, old, align_default_prompts=True)
     source_data = tmp_path / "source-data"
     _copy_old_tree(old, source_data)
     source = LocalRuntime(source_data, credential_root=tmp_path / "source-cred")
@@ -890,7 +1308,7 @@ def test_real_games_adoption_hand_save_backup_restore(tmp_path):
 def test_forged_materials_provenance_origin_is_rejected(tmp_path):
     old = tmp_path / "old-data"
     db = old / "kindergarten.db"
-    create_old_0007_fixture(db, old)
+    create_old_0007_fixture(db, old, align_default_prompts=True)
     source_data = tmp_path / "source-data"
     _copy_old_tree(old, source_data)
     source = LocalRuntime(source_data, credential_root=tmp_path / "source-cred")
@@ -928,7 +1346,7 @@ def test_forged_materials_provenance_origin_is_rejected(tmp_path):
 def test_forged_origin_metadata_swap_is_rejected(tmp_path):
     old = tmp_path / "old-data"
     db = old / "kindergarten.db"
-    create_old_0007_fixture(db, old)
+    create_old_0007_fixture(db, old, align_default_prompts=True)
     source_data = tmp_path / "source-data"
     _copy_old_tree(old, source_data)
     source = LocalRuntime(source_data, credential_root=tmp_path / "source-cred")
@@ -966,7 +1384,7 @@ def test_forged_origin_metadata_swap_is_rejected(tmp_path):
 def test_forged_origin_adopted_value_is_rejected(tmp_path):
     old = tmp_path / "old-data"
     db = old / "kindergarten.db"
-    create_old_0007_fixture(db, old)
+    create_old_0007_fixture(db, old, align_default_prompts=True)
     source_data = tmp_path / "source-data"
     _copy_old_tree(old, source_data)
     source = LocalRuntime(source_data, credential_root=tmp_path / "source-cred")
@@ -1058,7 +1476,7 @@ def test_restore_rejects_old_weekly_claim_and_does_not_dispatch(tmp_path):
         label = "sent" if dispatched else "unsent"
         old = tmp_path / f"old-{label}"
         db = old / "kindergarten.db"
-        create_old_0007_fixture(db, old)
+        create_old_0007_fixture(db, old, align_default_prompts=True)
         source_data = tmp_path / f"source-{label}"
         _copy_old_tree(old, source_data)
         source = LocalRuntime(source_data, credential_root=tmp_path / f"cred-{label}")
@@ -1121,7 +1539,7 @@ def test_contract_predicate_versions_and_synthetic_rejections(tmp_path):
     assert contracts.supports_prompt_contract("unknown", 1) is False
     old = tmp_path / "old-data"
     db = old / "kindergarten.db"
-    create_old_0007_fixture(db, old)
+    create_old_0007_fixture(db, old, align_default_prompts=True)
     source_data = tmp_path / "source-data"
     _copy_old_tree(old, source_data)
     source = LocalRuntime(source_data, credential_root=tmp_path / "source-cred")

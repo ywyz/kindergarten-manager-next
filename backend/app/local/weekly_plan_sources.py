@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from datetime import date, timedelta
 from typing import Any
 
@@ -143,6 +144,49 @@ def _game_context(session: Session, class_id: str) -> dict | None:
     }
 
 
+DOMAIN_PREFIXES = ("健康", "语言", "社会", "科学", "艺术")
+# An age-class prefix is only a prefix when a subject/domain label -- one
+# actually closed by a colon -- follows it: "中班语言：牵牛花" -> "语言：
+# 牵牛花".  A natural title such as "中班的小花园", "大班的一天",
+# "中班游戏的一天" or "大班体育节" keeps its full original name, because
+# those words are part of the title rather than a label.
+_AGE_CLASS_PREFIX = re.compile(
+    r"^(?:小班|中班|大班|托班)[\s\u3000]*"
+    r"(?=(?:健康|语言|社会|科学|艺术|美术|音乐|体育|数学|综合|主题|活动|游戏)"
+    r"[\s\u3000]*[：:])"
+)
+
+
+def activity_title_for_week(title: str | None) -> str | None:
+    """Weekly-plan display title: drop an age-class prefix, keep the domain.
+
+    The daily plan keeps the teacher's original title verbatim; only the weekly
+    projection is normalized so ``中班语言：牵牛花`` becomes ``语言：牵牛花``.
+    A title without a domain prefix is returned unchanged — deciding that
+    domain needs a model judgement, never a keyword guess.
+    """
+    if title is None:
+        return None
+    text = title.strip()
+    if not text:
+        return title
+    stripped = _AGE_CLASS_PREFIX.sub("", text)
+    if stripped and stripped != text:
+        return stripped
+    return title
+
+
+def activity_title_domain(title: str | None) -> str | None:
+    """The explicit domain already written in the title, if any."""
+    text = activity_title_for_week(title) or ""
+    head, separator, rest = text.partition("：")
+    if not separator:
+        head, separator, rest = text.partition(":")
+    if separator and head.strip() in DOMAIN_PREFIXES and rest.strip():
+        return head.strip()
+    return None
+
+
 def _source_for_plan(
     session: Session, plan: LocalDailyPlan
 ) -> dict | None:
@@ -168,7 +212,7 @@ def _source_for_plan(
         "content_version": content.version,
         "content_hash": hash_json(adopted),
         "morning_talk_topic": talk.get("topic"),
-        "group_activity_theme": activity.get("theme"),
+        "group_activity_theme": activity_title_for_week(activity.get("theme")),
     }
 
 

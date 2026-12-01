@@ -238,6 +238,30 @@ const DomTagStub = {
   },
 }
 
+const DomRadioGroupStub = {
+  props: { modelValue: String, disabled: Boolean },
+  setup(props, { slots, attrs }) {
+    return () =>
+      vue.h(
+        'div',
+        { ...attrs, 'data-disabled': props.disabled ? 'true' : 'false' },
+        slots.default?.() ?? [],
+      )
+  },
+}
+
+const DomRadioButtonStub = {
+  props: { value: String, disabled: Boolean },
+  setup(props, { slots, attrs }) {
+    return () =>
+      vue.h(
+        'button',
+        { ...attrs, disabled: !!props.disabled },
+        slots.default?.() ?? [],
+      )
+  },
+}
+
 const DomProgressStub = {
   props: { percentage: Number, status: String },
   setup(props) {
@@ -331,6 +355,11 @@ function status(overrides = {}) {  return {
     error_message: null,
     install_available: false,
     download_id: null,
+    installed_channel: 'stable',
+    check_channel: 'stable',
+    available_channels: ['stable', 'preview'],
+    channel_switch_available: true,
+    channel_switch_error: null,
     ...overrides,
   }
 }
@@ -347,6 +376,17 @@ const target = {
   database_revision: 'rev2',
   release_notes: '第一行\n第二行',
   published_at: '2026-10-24T00:00:00Z',
+}
+
+function lastInstallFailure(overrides = {}) {
+  return {
+    plan_id: 'plan-failed-1',
+    target_version: '0.2.0',
+    status: 'failed',
+    code: 'INSTALL_PACKAGE_PATH_TOO_LONG',
+    updated_at: '2026-11-16T12:00:00Z',
+    ...overrides,
+  }
 }
 
 async function mountPanel(props = {}) {
@@ -367,6 +407,8 @@ async function mountPanel(props = {}) {
         onCancel: () => emitted.push(['cancel']),
         onRetry: () => emitted.push(['retry']),
         onInstall: () => emitted.push(['install']),
+        onSwitchChannel: (channel) => emitted.push(['switch-channel', channel]),
+        onRefresh: () => emitted.push(['refresh']),
         ...props,
       }),
   })
@@ -375,6 +417,8 @@ async function mountPanel(props = {}) {
   app.component('el-alert', DomAlertStub)
   app.component('el-tag', DomTagStub)
   app.component('el-progress', DomProgressStub)
+  app.component('el-radio-group', DomRadioGroupStub)
+  app.component('el-radio-button', DomRadioButtonStub)
   const mountEl = { type: 'element', tag: 'div', text: '', props: {}, children: [], parent: null }
   app.mount(mountEl)
   await settle()
@@ -435,6 +479,270 @@ async function testAppStartupCheckPromptsAvailable() {
   }
 }
 
+async function testAppPromptsInstallFailureOncePerPlan() {
+  let planId = 'plan-failed-1'
+  let installCalls = 0
+  let downloadCalls = 0
+  const api = {
+    get_bootstrap: async () => ({ bridge_protocol: 1, launch_token: 'T' }),
+    page_ready: async () => ({ accepted: true }),
+    get_app_identity: async () => status().current,
+    check_for_update: async () =>
+      status({
+        state: 'idle',
+        last_install_failure: lastInstallFailure({ plan_id: planId }),
+      }),
+    get_update_state: async () =>
+      status({
+        state: 'idle',
+        last_install_failure: lastInstallFailure({ plan_id: planId }),
+      }),
+    start_update_download: async () => {
+      downloadCalls += 1
+      return status({ state: 'downloading', target })
+    },
+    install_update: async () => {
+      installCalls += 1
+      return { accepted: false, reason: 'UPDATE_INSTALL_UNAVAILABLE' }
+    },
+  }
+  const { harness } = await mountApp({ api })
+  const app = harness.window.__d1App
+  try {
+    await waitUntil(() => app.updateOpen() === true, 'failed install prompt')
+    assert.equal(app.updateState().state, 'idle')
+    assert.equal(app.updateState().last_install_failure.plan_id, 'plan-failed-1')
+    assert.equal(installCalls, 0)
+    assert.equal(downloadCalls, 0)
+
+    app.closeUpdate()
+    await settle()
+    await app.refreshUpdate()
+    await settle()
+    assert.equal(app.updateOpen(), false, 'same plan must not reopen on refresh')
+
+    planId = 'plan-failed-2'
+    await app.refreshUpdate()
+    await waitUntil(() => app.updateOpen() === true, 'new failed plan prompt')
+    assert.equal(app.updateState().last_install_failure.plan_id, 'plan-failed-2')
+    assert.equal(installCalls, 0)
+    assert.equal(downloadCalls, 0)
+    ok('update: failed-install digest prompts once per plan and never installs automatically')
+  } finally {
+    harness.unmount()
+  }
+}
+
+async function testAppNetworkFailureKeepsLocalInstallFailure() {
+  const api = {
+    get_bootstrap: async () => ({ bridge_protocol: 1, launch_token: 'T' }),
+    page_ready: async () => ({ accepted: true }),
+    get_app_identity: async () => status().current,
+    check_for_update: async () => {
+      throw new Error('synthetic network failure')
+    },
+    get_update_state: async () =>
+      status({
+        state: 'idle',
+        last_install_failure: lastInstallFailure({ plan_id: 'plan-local-failure' }),
+      }),
+  }
+  const { harness } = await mountApp({ api })
+  const app = harness.window.__d1App
+  try {
+    await waitUntil(() => app.updateOpen() === true, 'local failure after network error')
+    assert.equal(app.updateState().state, 'failed')
+    assert.equal(
+      app.updateState().last_install_failure.plan_id,
+      'plan-local-failure',
+    )
+    ok('update: a network check failure cannot hide the local install-failure digest')
+  } finally {
+    harness.unmount()
+  }
+}
+
+async function testAppOrdinaryFailedCheckKeepsLocalDigest() {
+  const api = {
+    get_bootstrap: async () => ({ bridge_protocol: 1, launch_token: 'T' }),
+    page_ready: async () => ({ accepted: true }),
+    get_app_identity: async () => status().current,
+    check_for_update: async () =>
+      status({
+        state: 'failed',
+        reason: 'UPDATE_CHECK_FAILED',
+        error_code: 'UPDATE_CHECK_FAILED',
+        error_message: '检查更新失败',
+      }),
+    get_update_state: async () =>
+      status({
+        state: 'idle',
+        last_install_failure: lastInstallFailure({ plan_id: 'plan-ordinary-failed' }),
+      }),
+  }
+  const { harness } = await mountApp({ api })
+  const app = harness.window.__d1App
+  try {
+    await waitUntil(() => app.updateState()?.state === 'failed', 'ordinary failed check')
+    assert.equal(
+      app.updateState().last_install_failure.plan_id,
+      'plan-ordinary-failed',
+    )
+    assert.equal(app.updateOpen(), true)
+    ok('update: an ordinary failed check without a digest cannot erase the local failure')
+  } finally {
+    harness.unmount()
+  }
+}
+
+async function testAppDelayedCheckShowsLocalFailureFirst() {
+  const checkGate = deferred()
+  let checkCalls = 0
+  const api = {
+    get_bootstrap: async () => ({ bridge_protocol: 1, launch_token: 'T' }),
+    page_ready: async () => ({ accepted: true }),
+    get_app_identity: async () => status().current,
+    check_for_update: () => {
+      checkCalls += 1
+      return checkGate.promise
+    },
+    get_update_state: async () =>
+      status({
+        state: 'idle',
+        last_install_failure: lastInstallFailure({ plan_id: 'plan-deferred' }),
+      }),
+  }
+  const { harness } = await mountApp({ api })
+  const app = harness.window.__d1App
+  try {
+    await waitUntil(
+      () => checkCalls === 1 && app.updateOpen() === true,
+      'local failure before delayed discovery',
+    )
+    assert.equal(
+      app.updateState().last_install_failure.plan_id,
+      'plan-deferred',
+    )
+    app.closeUpdate()
+    await settle()
+    assert.equal(app.updateOpen(), false)
+    checkGate.resolve(
+      status({
+        state: 'failed',
+        reason: 'UPDATE_CHECK_FAILED',
+        error_code: 'UPDATE_CHECK_FAILED',
+        error_message: '检查更新失败',
+      }),
+    )
+    await waitUntil(() => app.updateState()?.state === 'failed', 'delayed check')
+    await settle()
+    assert.equal(app.updateOpen(), false, 'same plan must not reopen after delayed check')
+    assert.equal(app.updateState().last_install_failure.plan_id, 'plan-deferred')
+    ok('update: local failure is visible before delayed discovery and is not re-prompted')
+  } finally {
+    harness.unmount()
+  }
+}
+
+async function testAppExplicitNullClearsLocalFailure() {
+  const api = {
+    get_bootstrap: async () => ({ bridge_protocol: 1, launch_token: 'T' }),
+    page_ready: async () => ({ accepted: true }),
+    get_app_identity: async () => status().current,
+    check_for_update: async () =>
+      status({ state: 'up_to_date', last_install_failure: null }),
+    get_update_state: async () =>
+      status({
+        state: 'idle',
+        last_install_failure: lastInstallFailure({ plan_id: 'plan-cleared' }),
+      }),
+  }
+  const { harness } = await mountApp({ api })
+  const app = harness.window.__d1App
+  try {
+    await waitUntil(() => app.updateState()?.state === 'up_to_date', 'explicit null clear')
+    assert.equal(app.updateState().last_install_failure, null)
+    ok('update: an explicit null digest from the host clears the local failure')
+  } finally {
+    harness.unmount()
+  }
+}
+
+async function testAppDoesNotPromptReachedFailureTarget() {
+  const local = status({
+    state: 'up_to_date',
+    current: { ...status().current, version: '0.2.0' },
+    last_install_failure: lastInstallFailure(),
+  })
+  const api = {
+    get_bootstrap: async () => ({ bridge_protocol: 1, launch_token: 'T' }),
+    page_ready: async () => ({ accepted: true }),
+    get_app_identity: async () => local.current,
+    check_for_update: async () => local,
+    get_update_state: async () => local,
+  }
+  const { harness } = await mountApp({ api })
+  const app = harness.window.__d1App
+  try {
+    await waitUntil(() => app.updateState()?.state === 'up_to_date', 'up to date')
+    await settle()
+    assert.equal(app.updateOpen(), false)
+    ok('update: a failure target already reached does not prompt as a current failure')
+  } finally {
+    harness.unmount()
+  }
+}
+
+async function testAppStartupKeepsPollingThroughMetadataChecking() {
+  const polls = []
+  let checkCalls = 0
+  let downloadCalls = 0
+  const api = {
+    get_bootstrap: async () => ({ bridge_protocol: 1, launch_token: 'T' }),
+    page_ready: async () => ({ accepted: true }),
+    get_app_identity: async () => status().current,
+    check_for_update: async () => {
+      checkCalls += 1
+      return status({ state: 'checking' })
+    },
+    get_update_state: () => {
+      if (!polls.length && checkCalls === 0) {
+        // The new startup path reads the authoritative local snapshot before
+        // starting discovery; this is not a poll response.
+        return status({ state: 'idle' })
+      }
+      const pending = deferred()
+      polls.push(pending)
+      return pending.promise
+    },
+    start_update_download: async () => {
+      downloadCalls += 1
+      return status({ state: 'downloading', target })
+    },
+  }
+  const { harness } = await mountApp({ api })
+  const app = harness.window.__d1App
+  try {
+    await waitUntil(() => checkCalls === 1 && polls.length >= 1, 'initial checking poll')
+    assert.equal(app.updateState().state, 'checking')
+    assert.equal(app.updateOpen(), false)
+    polls[0].resolve(status({ state: 'checking', target, download_available: false }))
+    await waitUntil(() => polls.length >= 2, 'poll after metadata-only checking')
+    assert.equal(app.updateState().state, 'checking')
+    assert.equal(app.updateOpen(), false)
+    polls[1].resolve(status({ state: 'available', target, download_available: true }))
+    await waitUntil(() => app.updateState()?.state === 'available', 'verified available')
+    assert.equal(app.updateOpen(), true)
+    assert.equal(app.updateState().download_available, true)
+    await app.downloadUpdate()
+    assert.equal(downloadCalls, 1)
+    assert.equal(app.updateState().state, 'downloading')
+    ok('update U1 App: startup metadata-only checking keeps polling and opens verified download')
+  } finally {
+    harness.unmount()
+  }
+}
+
 async function testAppPanelCloseKeepsPollingInFlight() {
   const calls = { state: 0 }
   const api = {
@@ -450,7 +758,11 @@ async function testAppPanelCloseKeepsPollingInFlight() {
       }),
     get_update_state: async () => {
       calls.state += 1
-      if (calls.state < 2) {
+      if (calls.state === 1) {
+        // Authoritative local read before discovery.
+        return status({ state: 'idle' })
+      }
+      if (calls.state === 2) {
         return status({
           state: 'downloading',
           target,
@@ -501,6 +813,90 @@ async function testAppUnmountIgnoresLateCheck() {
   await new Promise((resolve) => setTimeout(resolve, 20))
   assert.notEqual(app.updateState()?.state, 'available')
   ok('update U1 App: late response after unmount is not applied')
+}
+
+async function testAppUnmountDuringLocalReadStartsNoDiscovery() {
+  const gate = deferred()
+  let stateCalls = 0
+  let checkCalls = 0
+  let downloadCalls = 0
+  let installCalls = 0
+  const api = {
+    get_bootstrap: async () => ({ bridge_protocol: 1, launch_token: 'T' }),
+    page_ready: async () => ({ accepted: true }),
+    get_app_identity: async () => status().current,
+    check_for_update: async () => {
+      checkCalls += 1
+      return status({ state: 'available', target })
+    },
+    get_update_state: () => {
+      stateCalls += 1
+      return gate.promise
+    },
+    start_update_download: async () => {
+      downloadCalls += 1
+      return status({ state: 'downloading', target })
+    },
+    install_update: async () => {
+      installCalls += 1
+      return { accepted: false }
+    },
+  }
+  const { harness } = await mountApp({ api })
+  const app = harness.window.__d1App
+  await waitUntil(() => stateCalls === 1, 'initial local read')
+  harness.unmount()
+  gate.resolve(
+    status({
+      state: 'idle',
+      last_install_failure: lastInstallFailure({ plan_id: 'plan-unmounted' }),
+    }),
+  )
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.equal(checkCalls, 0)
+  assert.equal(downloadCalls, 0)
+  assert.equal(installCalls, 0)
+  assert.equal(app.updateOpen(), false)
+  assert.equal(app.updatePollActive(), false)
+  ok('update: unmount during the startup local read starts no stale discovery or actions')
+}
+
+async function testAppManualActionSupersedesStartupDiscovery() {
+  const localGate = deferred()
+  let stateCalls = 0
+  let checkCalls = 0
+  const api = {
+    get_bootstrap: async () => ({ bridge_protocol: 1, launch_token: 'T' }),
+    page_ready: async () => ({ accepted: true }),
+    get_app_identity: async () => status().current,
+    check_for_update: async () => {
+      checkCalls += 1
+      return status({ state: 'available', target })
+    },
+    get_update_state: () => {
+      stateCalls += 1
+      return localGate.promise
+    },
+  }
+  const { harness } = await mountApp({ api })
+  const app = harness.window.__d1App
+  try {
+    await waitUntil(() => stateCalls === 1, 'pending startup local read')
+    await app.checkUpdate()
+    assert.equal(checkCalls, 1)
+    localGate.resolve(
+      status({
+        state: 'idle',
+        last_install_failure: lastInstallFailure({ plan_id: 'plan-superseded' }),
+      }),
+    )
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    assert.equal(checkCalls, 1, 'superseded startup read must not launch another check')
+    assert.equal(app.updateOpen(), true)
+    ok('update: a newer manual action supersedes the pending startup discovery')
+  } finally {
+    harness.unmount()
+  }
 }
 
 async function testAppEchoesUpdatePlanInPageReady() {
@@ -619,7 +1015,8 @@ async function testAppLateRefreshResponseIgnored() {
     check_for_update: async () => status({ state: 'available', target }),
     get_update_state: () => {
       stateCalls += 1
-      if (stateCalls === 1) return first.promise
+      if (stateCalls === 1) return Promise.resolve(status({ state: 'idle' }))
+      if (stateCalls === 2) return first.promise
       return Promise.resolve(status({ state: 'up_to_date' }))
     },
   }
@@ -648,7 +1045,23 @@ async function testReadyInstallConfirmation() {
   assert.equal(byButton(withoutInstall.mountEl, 'update-install'), null)
   const text = nodeText(withoutInstall.mountEl)
   assert.match(text, /当前程序和数据尚未改动/)
+  assert.match(text, /仅下载不会安装/)
   ok('update U1: ready without host authorization still has no install action')
+
+  const blocked = await mountPanel({
+    status: status({
+      state: 'ready',
+      target,
+      install_available: false,
+      install_state: 'needs_review',
+      install_reason: 'INSTALL_RESULT_UNKNOWN',
+      progress: { downloaded: 2048, total: 2048, percent: 100 },
+    }),
+  })
+  assert.ok(byD1(blocked.mountEl, 'update-install-blocked'))
+  assert.match(nodeText(blocked.mountEl), /安装状态待核对/)
+  assert.equal(byButton(blocked.mountEl, 'update-install'), null)
+  ok('update U2: a blocked install handoff is explained instead of silently omitted')
 
   const ready = status({
     state: 'ready',
@@ -697,6 +1110,92 @@ async function testDownloadingProgressAndCancel() {
   ok('update U1: downloading shows bounded progress and explicit cancel')
 }
 
+async function testPanelShowsLastInstallFailureIndependentOfState() {
+  for (const state of ['idle', 'checking', 'available', 'up_to_date']) {
+    const panel = await mountPanel({
+      status: status({
+        state,
+        target: state === 'available' ? target : null,
+        last_install_failure: lastInstallFailure(),
+      }),
+    })
+    const alert = byD1(panel.mountEl, 'update-last-install-failure')
+    assert.ok(alert, `${state} must show the last install failure`)
+    const text = nodeText(alert)
+    assert.match(text, /上次更新未完成/)
+    assert.match(text, /v0\.2\.0/)
+    assert.match(text, /v0\.1\.0/)
+    assert.match(text, /路径过长/)
+    assert.match(text, /等待修复版/)
+    assert.match(text, /不需要修改注册表/)
+    assert.match(text, /INSTALL_PACKAGE_PATH_TOO_LONG/)
+  }
+
+  const hidden = await mountPanel({
+    status: status({
+      state: 'up_to_date',
+      current: { ...status().current, version: '0.2.0' },
+      last_install_failure: lastInstallFailure(),
+    }),
+  })
+  assert.equal(byD1(hidden.mountEl, 'update-last-install-failure'), null)
+
+  const legacy = await mountPanel({
+    status: status({
+      state: 'idle',
+      last_install_failure: lastInstallFailure({ code: 'INSTALL_PACKAGE_INVALID' }),
+    }),
+  })
+  assert.match(nodeText(byD1(legacy.mountEl, 'update-last-install-failure')), /校验不通过/)
+
+  const io = await mountPanel({
+    status: status({
+      state: 'idle',
+      last_install_failure: lastInstallFailure({ code: 'INSTALL_PACKAGE_IO_ERROR' }),
+    }),
+  })
+  assert.match(nodeText(byD1(io.mountEl, 'update-last-install-failure')), /读取或解压失败/)
+
+  const unknown = await mountPanel({
+    status: status({
+      state: 'idle',
+      last_install_failure: lastInstallFailure({ code: 'INSTALL_PACKAGE_OTHER' }),
+    }),
+  })
+  const unknownText = nodeText(byD1(unknown.mountEl, 'update-last-install-failure'))
+  assert.match(unknownText, /上次安装未完成/)
+  assert.match(unknownText, /不要盲目重复安装/)
+  assert.doesNotMatch(unknownText, /已保留旧版/)
+  assert.doesNotMatch(unknownText, /路径过长/)
+
+  const cancelled = await mountPanel({
+    status: status({ state: 'cancelled', last_install_failure: null }),
+  })
+  assert.equal(byD1(cancelled.mountEl, 'update-last-install-failure'), null)
+  assert.ok(byD1(cancelled.mountEl, 'update-cancelled'))
+
+  const available = await mountPanel({
+    status: status({
+      state: 'available',
+      target,
+      download_available: true,
+      last_install_failure: lastInstallFailure(),
+    }),
+  })
+  assert.ok(byButton(available.mountEl, 'update-download'))
+  assert.ok(byButton(available.mountEl, 'update-check'))
+  const ready = await mountPanel({
+    status: status({
+      state: 'ready',
+      target,
+      install_available: true,
+      last_install_failure: lastInstallFailure(),
+    }),
+  })
+  assert.ok(byButton(ready.mountEl, 'update-install'))
+  ok('update: last-install failure is independent of state, mapped and does not block a legal update')
+}
+
 async function testFailedAndUnconfiguredStates() {
   const failed = await mountPanel({
     status: status({
@@ -739,23 +1238,432 @@ async function testNoReleaseAndUnavailableDownload() {
   assert.ok(byD1(unavailable.mountEl, 'update-unavailable'))
   assert.equal(byButton(unavailable.mountEl, 'update-download'), null)
   assert.match(nodeText(unavailable.mountEl), /缺少固定更新清单|源码运行/)
+
+  const helperMissing = await mountPanel({
+    status: status({
+      state: 'available',
+      target,
+      download_available: false,
+      allow_install: false,
+      install_block_reason: 'UPDATE_INSTALL_HELPER_MISSING',
+    }),
+  })
+  assert.ok(byD1(helperMissing.mountEl, 'update-unavailable'))
+  assert.equal(byButton(helperMissing.mountEl, 'update-download'), null)
+  assert.match(nodeText(helperMissing.mountEl), /未包含独立更新器/)
+  assert.match(nodeText(helperMissing.mountEl), /手工安装/)
   ok('update GitHub: no formal Release and discovered-but-unavailable are distinct')
+}
+
+async function testPanelShowsInstalledAndCheckChannelsSeparately() {
+  const preview = status({
+    current: {
+      ...status().current,
+      channel: 'preview',
+      version: '0.1.0-listening-test.20261107',
+    },
+    installed_channel: 'preview',
+    check_channel: 'stable',
+    available_channels: ['stable', 'preview'],
+    channel_switch_available: true,
+  })
+  const { mountEl, emitted } = await mountPanel({ status: preview })
+  const text = nodeText(mountEl)
+  assert.match(text, /已安装版本：v0\.1\.0-listening-test\.20261107/)
+  assert.match(text, /当前渠道：预览版/)
+  assert.match(text, /检查渠道/)
+  const group = byD1(mountEl, 'update-channel-group')
+  assert.ok(group)
+  assert.equal(group.props['data-disabled'], 'false')
+  group.props.onChange('preview')
+  assert.deepEqual(emitted.at(-1), ['switch-channel', 'preview'])
+  ok('update #4: installed version/channel and check preference are separate and switch explicitly')
+}
+
+async function testPanelChannelSwitchDisabledWhileBusyOrHandoff() {
+  for (const value of [
+    status({ state: 'checking', channel_switch_available: false }),
+    status({ state: 'ready', install_state: 'pending', install_available: true }),
+  ]) {
+    const { mountEl, emitted } = await mountPanel({ status: value })
+    const group = byD1(mountEl, 'update-channel-group')
+    assert.equal(group.props['data-disabled'], 'true')
+    group.props.onChange('preview')
+    assert.equal(emitted.filter((item) => item[0] === 'switch-channel').length, 0)
+  }
+  ok('update #4: channel switching is blocked during checking or install handoff')
+}
+
+async function testPanelPreviewAndIncompleteStates() {
+  const previewTarget = {
+    ...target,
+    channel: 'preview',
+    version: '0.2.0-listening-test.3',
+  }
+  const preview = await mountPanel({
+    status: status({
+      state: 'available',
+      target: previewTarget,
+      check_channel: 'preview',
+      installed_channel: 'preview',
+      error_code: 'UPDATE_PREVIEW_TRUST_PENDING',
+      reason: 'UPDATE_PREVIEW_TRUST_PENDING',
+      download_available: false,
+    }),
+  })
+  assert.match(nodeText(byD1(preview.mountEl, 'update-target')), /预览版/)
+  assert.ok(byD1(preview.mountEl, 'update-unavailable'))
+  assert.equal(byButton(preview.mountEl, 'update-download'), null)
+  assert.match(nodeText(preview.mountEl), /签名清单和关闭交接审核后开放/)
+
+  const incomplete = await mountPanel({
+    status: status({
+      state: 'incomplete',
+      check_channel: 'preview',
+      reason: 'UPDATE_CHECK_INCOMPLETE',
+      channel_switch_available: true,
+    }),
+  })
+  assert.ok(byD1(incomplete.mountEl, 'update-incomplete'))
+  assert.ok(byButton(incomplete.mountEl, 'update-retry'))
+  ok('update #4: preview target is discoverable without download; incomplete pagination is explicit')
+}
+
+async function testPanelLocksAllEntriesWhileSwitchCommits() {
+  const { mountEl, emitted } = await mountPanel({
+    status: status({ state: 'available', target }),
+    operationBusy: true,
+    switching: true,
+  })
+  assert.ok(byD1(mountEl, 'update-switching'))
+  assert.equal(await evaluateDisabled(mountEl, 'update-check'), true)
+  assert.equal(byButton(mountEl, 'update-download'), null)
+  assert.equal(byButton(mountEl, 'update-install'), null)
+  const group = byD1(mountEl, 'update-channel-group')
+  assert.equal(group.props['data-disabled'], 'true')
+  group.props.onChange('preview')
+  assert.equal(emitted.filter((item) => item[0] === 'switch-channel').length, 0)
+  ok('update #4: a channel switch commit locks check, download, install and a second switch')
+}
+
+function evaluateDisabled(root, value) {
+  const node = byButton(root, value)
+  return node?.props?.disabled === true
+}
+
+async function testPanelStableBelowInstalledNotice() {
+  const { mountEl } = await mountPanel({
+    status: status({
+      state: 'up_to_date',
+      reason: 'UPDATE_STABLE_BELOW_INSTALLED',
+      check_channel: 'stable',
+      installed_channel: 'preview',
+      current: {
+        ...status().current,
+        channel: 'preview',
+        version: '0.2.0-listening-test.5',
+      },
+    }),
+  })
+  const notice = byD1(mountEl, 'update-channel-notice')
+  assert.ok(notice)
+  assert.match(nodeText(notice), /等待匹配或更高的正式版/)
+  ok('update #4: a lower stable release is explained without pretending the channel is current')
+}
+
+async function testAppChannelSwitchDropsTargetAndIgnoresOldRefresh() {
+  const gate = deferred()
+  let stateCalls = 0
+  let switchCalls = 0
+  const api = {
+    get_bootstrap: async () => ({ bridge_protocol: 1, launch_token: 'T' }),
+    page_ready: async () => ({ accepted: true }),
+    get_app_identity: async () => status().current,
+    check_for_update: async () => status({ state: 'available', target }),
+    get_update_state: async () => {
+      stateCalls += 1
+      if (stateCalls === 1) return status({ state: 'idle' })
+      if (stateCalls === 2) return gate.promise
+      return status({ state: 'idle', target: null, check_channel: 'preview' })
+    },
+    set_update_channel: async (channel) => {
+      switchCalls += 1
+      assert.equal(channel, 'preview')
+      return status({ state: 'idle', target: null, check_channel: 'preview' })
+    },
+  }
+  const { harness } = await mountApp({ api })
+  const app = harness.window.__d1App
+  try {
+    await waitUntil(() => app.updateState()?.state === 'available', 'available')
+    const older = app.refreshUpdate()
+    await app.switchUpdateChannel('preview')
+    assert.equal(switchCalls, 1)
+    assert.equal(app.updateState().state, 'idle')
+    assert.equal(app.updateState().target, null)
+    assert.equal(app.updateState().check_channel, 'preview')
+    gate.resolve(status({ state: 'available', target }))
+    await older
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    assert.equal(app.updateState().state, 'idle')
+    assert.equal(app.updateState().target, null)
+    ok('update #4: channel switch clears the old target and a late refresh cannot restore it')
+  } finally {
+    harness.unmount()
+  }
+}
+
+async function testAppSwitchCommitLocksCheckDownloadAndInstall() {
+  const switchGate = deferred()
+  let checkCalls = 0
+  let switchCalls = 0
+  let downloadCalls = 0
+  let installCalls = 0
+  const api = {
+    get_bootstrap: async () => ({ bridge_protocol: 1, launch_token: 'T' }),
+    page_ready: async () => ({ accepted: true }),
+    get_app_identity: async () => status().current,
+    check_for_update: async () => {
+      checkCalls += 1
+      return status({ state: 'available', target })
+    },
+    set_update_channel: async (channel) => {
+      switchCalls += 1
+      await switchGate.promise
+      return status({ state: 'idle', target: null, check_channel: channel })
+    },
+    get_update_state: async () => status({ state: 'idle', target: null, check_channel: 'preview' }),
+    start_update_download: async () => {
+      downloadCalls += 1
+      return status({ state: 'downloading', target })
+    },
+    install_update: async () => {
+      installCalls += 1
+      return { accepted: false, reason: 'UPDATE_INSTALL_UNAVAILABLE' }
+    },
+  }
+  const { harness } = await mountApp({ api })
+  const app = harness.window.__d1App
+  try {
+    await waitUntil(() => app.updateState()?.state === 'available', 'available')
+    const switching = app.switchUpdateChannel('preview')
+    await settle()
+    assert.equal(app.updateSwitching(), true)
+    await app.checkUpdate()
+    await app.downloadUpdate()
+    await app.installUpdate()
+    await app.switchUpdateChannel('stable')
+    assert.equal(checkCalls, 1)
+    assert.equal(downloadCalls, 0)
+    assert.equal(installCalls, 0)
+    assert.equal(switchCalls, 1)
+    switchGate.resolve()
+    await switching
+    assert.equal(app.updateSwitching(), false)
+    assert.equal(app.updateState().state, 'idle')
+    assert.equal(app.updateState().target, null)
+    assert.equal(app.updateState().check_channel, 'preview')
+    ok('update #4: switch commit synchronously locks check/download/install/second switch')
+  } finally {
+    harness.unmount()
+  }
+}
+
+async function testAppSwitchBridgeFailureReconcilesActualHostChannel() {
+  const api = {
+    get_bootstrap: async () => ({ bridge_protocol: 1, launch_token: 'T' }),
+    page_ready: async () => ({ accepted: true }),
+    get_app_identity: async () => status().current,
+    check_for_update: async () => status({ state: 'available', target }),
+    set_update_channel: async () => {
+      throw new Error('synthetic lost switch reply')
+    },
+    get_update_state: async () =>
+      status({ state: 'idle', target: null, check_channel: 'preview' }),
+  }
+  const { harness } = await mountApp({ api })
+  const app = harness.window.__d1App
+  try {
+    await waitUntil(() => app.updateState()?.state === 'available', 'available')
+    await app.switchUpdateChannel('preview')
+    assert.equal(app.updateSwitching(), false)
+    assert.equal(app.updateState().state, 'idle')
+    assert.equal(app.updateState().target, null)
+    assert.equal(app.updateState().check_channel, 'preview')
+    assert.equal(app.updateState().channel_switch_error, null)
+    ok('update #4: a lost switch reply re-reads and applies the actual host channel')
+  } finally {
+    harness.unmount()
+  }
+}
+
+async function testPanelSwitchUnknownHidesOldTargetAndOffersRecovery() {
+  const { mountEl, emitted } = await mountPanel({
+    status: status({
+      state: 'switch_unknown',
+      reason: 'UPDATE_CHANNEL_SWITCH_UNKNOWN',
+      target: null,
+      download_available: false,
+      channel_switch_available: false,
+      channel_switch_error: 'UPDATE_CHANNEL_SWITCH_UNKNOWN',
+    }),
+  })
+  assert.ok(byD1(mountEl, 'update-switch-unknown'))
+  assert.equal(byButton(mountEl, 'update-download'), null)
+  assert.equal(byButton(mountEl, 'update-install'), null)
+  assert.equal(byD1(mountEl, 'update-target'), null)
+  const group = byD1(mountEl, 'update-channel-group')
+  assert.equal(group.props['data-disabled'], 'true')
+  const refresh = byButton(mountEl, 'update-refresh')
+  const recheck = byButton(mountEl, 'update-recheck')
+  assert.ok(refresh)
+  assert.ok(recheck)
+  refresh.props.onClick({})
+  assert.deepEqual(emitted.at(-1), ['refresh'])
+  recheck.props.onClick({})
+  assert.deepEqual(emitted.at(-1), ['check'])
+  ok('update #4: unknown host channel hides the old target and offers refresh/recheck')
+}
+
+async function testAppSwitchAndReadLossClearsTargetUntilRecovery() {
+  let stateCalls = 0
+  let checkPreview = false
+  const previewTarget = {
+    ...target,
+    channel: 'preview',
+    version: '0.2.0-listening-test.10',
+  }
+  const api = {
+    get_bootstrap: async () => ({ bridge_protocol: 1, launch_token: 'T' }),
+    page_ready: async () => ({ accepted: true }),
+    get_app_identity: async () => status().current,
+    check_for_update: async () =>
+      checkPreview
+        ? status({
+            state: 'available',
+            target: previewTarget,
+            check_channel: 'preview',
+            download_available: false,
+            reason: 'UPDATE_PREVIEW_TRUST_PENDING',
+            error_code: 'UPDATE_PREVIEW_TRUST_PENDING',
+          })
+        : status({ state: 'available', target }),
+    set_update_channel: async () => {
+      throw new Error('synthetic lost switch reply')
+    },
+    get_update_state: async () => {
+      stateCalls += 1
+      if (stateCalls === 1) {
+        return status({ state: 'idle', target: null })
+      }
+      if (stateCalls <= 3) throw new Error('synthetic lost state reply')
+      return status({
+        state: 'idle',
+        target: null,
+        check_channel: 'preview',
+        channel_switch_available: true,
+      })
+    },
+  }
+  const { harness } = await mountApp({ api })
+  const app = harness.window.__d1App
+  try {
+    await waitUntil(() => app.updateState()?.state === 'available', 'available')
+    await app.switchUpdateChannel('preview')
+    const unknown = app.updateState()
+    assert.equal(unknown.state, 'switch_unknown')
+    assert.equal(unknown.target, null)
+    assert.equal(unknown.download_available, false)
+    assert.equal(unknown.channel_switch_available, false)
+    assert.equal(unknown.channel_switch_error, 'UPDATE_CHANNEL_SWITCH_UNKNOWN')
+    assert.equal(app.updateSwitching(), false)
+
+    await app.refreshUpdate()
+    assert.equal(app.updateState().state, 'switch_unknown')
+    assert.equal(app.updateState().target, null)
+
+    await app.refreshUpdate()
+    assert.equal(app.updateState().state, 'idle')
+    assert.equal(app.updateState().target, null)
+    assert.equal(app.updateState().check_channel, 'preview')
+    assert.equal(app.updateState().channel_switch_available, true)
+    assert.equal(app.updateState().channel_switch_error, null)
+
+    checkPreview = true
+    await app.checkUpdate()
+    assert.equal(app.updateState().state, 'available')
+    assert.equal(app.updateState().target.version, '0.2.0-listening-test.10')
+    assert.equal(app.updateState().target.channel, 'preview')
+    assert.equal(app.updateState().download_available, false)
+    ok('update #4: lost switch and read replies clear the target, then recover on preview only')
+  } finally {
+    harness.unmount()
+  }
+}
+
+async function testAppSwitchFailureReadsExactOldStateNormally() {
+  const api = {
+    get_bootstrap: async () => ({ bridge_protocol: 1, launch_token: 'T' }),
+    page_ready: async () => ({ accepted: true }),
+    get_app_identity: async () => status().current,
+    check_for_update: async () => status({ state: 'available', target }),
+    set_update_channel: async () => {
+      throw new Error('synthetic lost switch reply')
+    },
+    get_update_state: async () =>
+      status({ state: 'available', target, check_channel: 'stable' }),
+  }
+  const { harness } = await mountApp({ api })
+  const app = harness.window.__d1App
+  try {
+    await waitUntil(() => app.updateState()?.state === 'available', 'available')
+    await app.switchUpdateChannel('preview')
+    assert.equal(app.updateState().state, 'available')
+    assert.equal(app.updateState().target.version, '0.2.0')
+    assert.equal(app.updateState().check_channel, 'stable')
+    assert.equal(app.updateState().channel_switch_available, true)
+    assert.equal(app.updateState().channel_switch_error, 'UPDATE_CHANNEL_SWITCH_FAILED')
+    ok('update #4: an exact old host state is shown normally after a lost switch reply')
+  } finally {
+    harness.unmount()
+  }
 }
 
 const tests = [
   testReadyInstallConfirmation,
   testAvailableShowsTargetAndDownload,
   testDownloadingProgressAndCancel,
+  testPanelShowsLastInstallFailureIndependentOfState,
   testFailedAndUnconfiguredStates,
   testNoReleaseAndUnavailableDownload,
   testAppStartupCheckPromptsAvailable,
+  testAppPromptsInstallFailureOncePerPlan,
+  testAppNetworkFailureKeepsLocalInstallFailure,
+  testAppOrdinaryFailedCheckKeepsLocalDigest,
+  testAppDelayedCheckShowsLocalFailureFirst,
+  testAppExplicitNullClearsLocalFailure,
+  testAppDoesNotPromptReachedFailureTarget,
+  testAppStartupKeepsPollingThroughMetadataChecking,
   testAppPanelCloseKeepsPollingInFlight,
   testAppUnmountIgnoresLateCheck,
+  testAppUnmountDuringLocalReadStartsNoDiscovery,
+  testAppManualActionSupersedesStartupDiscovery,
   testAppLateRefreshResponseIgnored,
   testAppCanceledCloseRevokesInstallIntent,
   testAppEchoesUpdatePlanInPageReady,
   testAppInstallIntentOnlyAfterHostAccepts,
   testAppInstallRejectedClearsIntent,
+  testPanelShowsInstalledAndCheckChannelsSeparately,
+  testPanelChannelSwitchDisabledWhileBusyOrHandoff,
+  testPanelPreviewAndIncompleteStates,
+  testPanelStableBelowInstalledNotice,
+  testAppChannelSwitchDropsTargetAndIgnoresOldRefresh,
+  testPanelLocksAllEntriesWhileSwitchCommits,
+  testAppSwitchCommitLocksCheckDownloadAndInstall,
+  testAppSwitchBridgeFailureReconcilesActualHostChannel,
+  testPanelSwitchUnknownHidesOldTargetAndOffersRecovery,
+  testAppSwitchAndReadLossClearsTargetUntilRecovery,
+  testAppSwitchFailureReadsExactOldStateNormally,
 ]
 
 for (const test of tests) {

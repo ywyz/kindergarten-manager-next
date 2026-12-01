@@ -51,6 +51,12 @@ class LocalInitializationConflict(LocalError):
     message = "同一初始化请求 ID 使用了不同输入"
 
 
+class LocalModuleUnavailable(LocalError):
+    code = "MODULE_UNAVAILABLE"
+    status_code = 404
+    message = "该模块未在当前版本开放"
+
+
 class LocalPlanNotFound(LocalError):
     code = "DAILY_PLAN_NOT_FOUND"
     status_code = 404

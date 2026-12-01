@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import unicodedata
+import urllib.parse
 from datetime import date, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterator
@@ -54,8 +55,27 @@ class BackupValidationError(LocalError):
 
 
 def _connect_readonly(path: Path) -> sqlite3.Connection:
+    """Open one backup database strictly read-only (never creates a file).
+
+    Windows: a plain path fails past MAX_PATH inside the SQLite win32 VFS,
+    and ``PRAGMA query_only`` alone would silently create an empty database
+    when the file is missing.  The verified form is a URI-built
+    ``file:`` URL over the Win32 extended-length path with ``mode=ro``
+    (percent-encoding keeps ``#``/``%``/spaces and non-ASCII intact).
+    Other platforms keep the historical ``Path.as_uri()`` form.
+    """
     try:
-        return sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+        if os.name == "nt":
+            extended_uri = "file:" + urllib.parse.quote(
+                str(backup_fs.extended(path)), safe=""
+            )
+            connection = sqlite3.connect(
+                f"{extended_uri}?mode=ro", uri=True
+            )
+        else:
+            connection = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+        connection.execute("PRAGMA query_only=ON")
+        return connection
     except (OSError, sqlite3.Error) as exc:
         raise BackupValidationError(
             "BACKUP_DB_UNREADABLE", "备份数据库无法读取"
@@ -137,14 +157,160 @@ def _normalize_sql(value: str | None) -> str:
     return result
 
 
+def _skip_sql_quoted(value: str, index: int) -> int | None:
+    """Return the index after one quoted SQL token, or None if unclosed."""
+    opener = value[index]
+    closer = "]" if opener == "[" else opener
+    index += 1
+    while index < len(value):
+        if value[index] == closer:
+            if index + 1 < len(value) and value[index + 1] == closer:
+                index += 2
+                continue
+            return index + 1
+        index += 1
+    return None
+
+
+def _sql_code_indices(value: str) -> Iterator[int]:
+    """Yield character indices outside quoted SQL tokens, in order.
+
+    The scanner is shared by the outer-parenthesis and top-level-comma
+    passes so both apply exactly the same quote/escape rules.  Any SQL comment
+    makes this optional ordering normalization refuse the text; the caller
+    then leaves the original SQL unchanged (fail closed).  This avoids
+    assigning a comment to the wrong constraint during reordering.
+    """
+    index = 0
+    while index < len(value):
+        char = value[index]
+        if char in ("'", '"', "`", "["):
+            end = _skip_sql_quoted(value, index)
+            if end is None:
+                raise ValueError("unclosed SQL quote")
+            index = end
+            continue
+        if value.startswith("--", index) or value.startswith("/*", index):
+            raise ValueError("SQL comments are not normalized")
+        yield index
+        index += 1
+
+
+def _table_body_bounds(value: str) -> tuple[int, int] | None:
+    """Find the outer CREATE TABLE parentheses outside quotes/comments."""
+    depth = 0
+    body_start: int | None = None
+    try:
+        for index in _sql_code_indices(value):
+            char = value[index]
+            if char == "(":
+                if depth == 0:
+                    body_start = index + 1
+                depth += 1
+            elif char == ")":
+                depth -= 1
+                if depth < 0:
+                    return None
+                if depth == 0 and body_start is not None:
+                    return body_start, index
+    except ValueError:
+        return None
+    return None
+
+
+def _split_table_items(body: str) -> list[str] | None:
+    """Split a CREATE TABLE body on top-level commas, quote/comment aware."""
+    items: list[str] = []
+    start = 0
+    depth = 0
+    try:
+        for index in _sql_code_indices(body):
+            char = body[index]
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                if depth == 0:
+                    return None
+                depth -= 1
+            elif char == "," and depth == 0:
+                item = body[start:index].strip()
+                if not item:
+                    return None
+                items.append(item)
+                start = index + 1
+    except ValueError:
+        return None
+    if depth != 0:
+        return None
+    item = body[start:].strip()
+    if not item:
+        return None
+    items.append(item)
+    return items
+
+
+def _normalize_table_sql(table_name: str, value: str) -> str:
+    """Order only the confirmed independent named table constraints.
+
+    Migration 0012 uses ``batch_alter_table`` to rebuild
+    ``local_listening_assets``.  SQLAlchemy can emit the same named table-level
+    constraints in different orders on two standard migrations to the same
+    revision.  The table-level named constraints are independent; their
+    contents still must match exactly, and duplicate counts are preserved.
+    Every other table and every column/PRAGMA/index/quote/comment stays
+    byte-for-byte on the strict comparison path.  Any parse uncertainty leaves
+    the original text unchanged (fail closed).
+    """
+    if table_name != "local_listening_assets" or not value:
+        return value
+    bounds = _table_body_bounds(value)
+    if bounds is None:
+        return value
+    body_start, body_end = bounds
+    items = _split_table_items(value[body_start:body_end])
+    if items is None:
+        return value
+    columns: list[str] = []
+    constraints: list[str] = []
+    seen_constraint = False
+    for item in items:
+        token = item.split(None, 1)[0].casefold() if item else ""
+        if token == "constraint":
+            seen_constraint = True
+            constraints.append(item)
+            continue
+        if token in ("primary", "unique", "check", "foreign"):
+            # An unnamed table-level constraint cannot be safely reordered.
+            return value
+        if seen_constraint:
+            # The verified table puts all columns before the named
+            # constraints.  Do not silently move a column across them.
+            return value
+        columns.append(item)
+    if len(constraints) < 2:
+        return value
+    ordered = columns + sorted(constraints)
+    return (
+        value[:body_start]
+        + ", ".join(ordered)
+        + value[body_end:]
+    )
+
+
 def _schema_snapshot(connection: sqlite3.Connection) -> dict[str, Any]:
     """Capture every user object plus its PRAGMA structure.
 
-    SQLite stores the exact ``CREATE`` text it executed, so canonical and
-    backup schemas produced by the same migration revision have identical
-    normalized text.  The PRAGMA view catches a forged table whose text was
-    copied but whose actual constraints differ, and makes missing PK/FK/
-    CHECK/unique or a substituted column type visible.
+    SQLite stores the exact ``CREATE`` text it executed.  Normally the
+    canonical and backup schemas at the same revision therefore have identical
+    normalized text.  The one confirmed exception is the table rebuilt by
+    migration 0012's batch alter: SQLAlchemy may emit its independent named
+    table-level constraints in a different order.  ``_normalize_table_sql``
+    orders only those named constraints on ``local_listening_assets``; column
+    order/content, statement boundaries, comments, quotes, duplicate counts,
+    every other table, and every PRAGMA/index remain strictly compared.  The
+    PRAGMA view also catches a forged table whose text was copied but whose
+    actual constraints differ, and makes missing PK/FK/CHECK/unique or a
+    substituted column type visible.
     """
 
     rows = connection.execute(
@@ -171,7 +337,9 @@ def _schema_snapshot(connection: sqlite3.Connection) -> dict[str, Any]:
                 "BACKUP_DB_SCHEMA_UNTRUSTED", "备份数据库含未知内部对象"
             )
         if kind == "table":
-            tables[name] = _normalize_sql(sql)
+            tables[name] = _normalize_table_sql(
+                name, _normalize_sql(sql)
+            )
         elif kind == "index":
             indexes[name] = _normalize_sql(sql)
         else:
@@ -463,6 +631,18 @@ def _logical_checks(connection: sqlite3.Connection) -> None:
             LEFT JOIN local_observation_export_snapshots s ON s.id = a.snapshot_id
             WHERE s.id IS NULL
         """,
+        "listening_version_record": """
+            SELECT COUNT(*) FROM local_listening_record_versions v
+            LEFT JOIN local_listening_records r
+              ON r.id = v.record_id AND r.profile_id = v.profile_id
+            WHERE r.id IS NULL
+        """,
+        "curriculum_version_record": """
+            SELECT COUNT(*) FROM local_curriculum_deliberation_versions v
+            LEFT JOIN local_curriculum_deliberations d
+              ON d.id = v.record_id AND d.profile_id = v.profile_id
+            WHERE d.id IS NULL
+        """,
     }
     for name, sql in checks.items():
         if _count(connection, sql):
@@ -514,6 +694,100 @@ def _weekly_canonical(value: Any) -> str:
 
 def _weekly_hash(value: Any) -> str:
     return hashlib.sha256(_weekly_canonical(value).encode("utf-8")).hexdigest()
+
+
+def _weekly_input_game_scope(
+    connection: sqlite3.Connection, input_id: Any, *, label: str
+) -> str | None:
+    """Read the candidate input's frozen game scope; never infer it from text."""
+    row = connection.execute(
+        "SELECT dependencies_json FROM local_ai_inputs WHERE id=?", (input_id,)
+    ).fetchone()
+    _weekly_require(row is not None, f"{label} input")
+    dependencies = _weekly_json(row[0], f"{label} dependencies")
+    _weekly_require(isinstance(dependencies, dict), f"{label} dependencies")
+    scope = dependencies.get("_game_scope")
+    if scope is None:
+        return None
+    from app.local import weekly_ai_contracts
+
+    _weekly_require(isinstance(scope, str), f"{label} game_scope")
+    _weekly_require(scope in weekly_ai_contracts.GAME_SCOPES,
+                    f"{label} game_scope")
+    return scope
+
+
+def _weekly_target_digest(
+    content: Mapping[str, Any], target: str, game_scope: str | None
+) -> str:
+    from app.local import weekly_ai_inputs
+
+    if target == "games" and game_scope is not None:
+        return weekly_ai_inputs.game_scope_target_hash(content, game_scope)
+    return weekly_ai_inputs.target_hash(content, target)
+
+
+def _weekly_scoped_edited_value(
+    candidate_value: Mapping[str, Any],
+    provenance: dict,
+    origin_content: Mapping[str, Any],
+    game_scope: str,
+) -> dict | None:
+    """Rebuild only the legal teacher-edited scoped fields from the origin draft.
+
+    ``provenance.adopted_value`` remains the original candidate.  The resulting
+    draft may differ only in the documented editable fields; source identity,
+    basis handles, AI item ids and every sibling scope stay byte-identical.
+    """
+    from app.local import weekly_ai_adoption
+
+    adopted = provenance.get("adopted_value")
+    _weekly_require(isinstance(adopted, dict), "weekly scoped adopted value")
+    if game_scope == "focus_area":
+        original = adopted.get("focus_area")
+        current = origin_content.get("focus_area")
+        fields = weekly_ai_adoption._FOCUS_EDIT_FIELDS
+    else:
+        original = (adopted.get("outdoor_game_slots") or {}).get(game_scope)
+        current = (origin_content.get("outdoor_game_slots") or {}).get(game_scope)
+        fields = weekly_ai_adoption._GAME_SLOT_EDIT_FIELDS
+    # A scoped candidate may legally keep this item absent and the teacher may
+    # explicitly adopt that empty slot.  Both sides absent is exact, not an edit.
+    if original is None and current is None:
+        return None
+    _weekly_require(
+        isinstance(original, dict) and isinstance(current, dict),
+        "weekly scoped adopted value",
+    )
+    _weekly_require(set(original) == set(current),
+                    "weekly scoped adopted value keys")
+    editable = set(fields)
+    for key in set(original) - editable:
+        _weekly_require(
+            original[key] == current[key],
+            f"weekly scoped immutable {game_scope}.{key}",
+        )
+    changed = {
+        key: current[key]
+        for key in editable
+        if current.get(key) != original.get(key)
+    }
+    if not changed:
+        return None
+    edit = (
+        {"focus_area": changed}
+        if game_scope == "focus_area"
+        else {"outdoor_game_slots": {game_scope: changed}}
+    )
+    try:
+        return weekly_ai_adoption._apply_candidate_edit(
+            "games", candidate_value, edit
+        )
+    except Exception as exc:  # noqa: BLE001 - pure field/text refusal
+        raise BackupValidationError(
+            "BACKUP_DB_LOGICAL_INVALID",
+            "备份数据库周计划采用编辑无法重建",
+        ) from exc
 
 
 def _weekly_json(value: Any, label: str) -> Any:
@@ -622,12 +896,20 @@ def _weekly_source_row(
     )
     adopted = row["adopted"]
     if check_text:
+        from app.local import weekly_plan_sources
+
         talk = adopted.get("morning_talk") or {}
         activity = adopted.get("group_activity") or {}
+        actual_theme = activity.get("theme") or ""
+        projected_theme = (
+            weekly_plan_sources.activity_title_for_week(actual_theme) or ""
+        )
+        # The stored weekly source may be the original daily title (old drafts)
+        # or its legitimate age-class-stripped projection (current drafts).
         _weekly_require(
             (source.get("morning_talk_topic") or "") == (talk.get("topic") or "")
             and (source.get("group_activity_theme") or "")
-            == (activity.get("theme") or ""),
+            in {actual_theme, projected_theme},
             f"{label} deterministic text",
         )
     return adopted
@@ -788,6 +1070,9 @@ def _weekly_validate_export_manifest(
             key: item[key]
             for key in weekly_plan_snapshot.SNAPSHOT_KEYS
         }
+        for key in weekly_plan_snapshot.SNAPSHOT_OPTIONAL_KEYS:
+            if key in item:
+                projection[key] = item[key]
         if projection != snapshot:
             raise BackupValidationError(
                 "BACKUP_DB_LOGICAL_INVALID", "备份数据库导出 item 快照投影不匹配"
@@ -804,7 +1089,8 @@ def _weekly_reconstruct_adoption(connection: sqlite3.Connection, plans: dict[str
                                  contents: dict[tuple[str, str], dict],
                                  candidates: dict[str, tuple], provenance: dict,
                                  origin_id: str, origin_version: int,
-                                 target: str) -> None:
+                                 target: str,
+                                 *, game_scope: str | None = None) -> None:
     from app.local import weekly_ai_contracts, weekly_ai_inputs
     from app.local import weekly_plan_content
     candidate = candidates.get(provenance.get("candidate_id"))
@@ -813,6 +1099,11 @@ def _weekly_reconstruct_adoption(connection: sqlite3.Connection, plans: dict[str
                     "weekly origin candidate input")
     _weekly_require(candidate[6] == provenance.get("execution_id"),
                     "weekly origin candidate execution")
+    candidate_scope = _weekly_input_game_scope(
+        connection, candidate[7], label="weekly origin candidate"
+    )
+    _weekly_require(candidate_scope == game_scope,
+                    "weekly origin candidate scope")
     task = connection.execute(
         "SELECT id, profile_id, source_kind, source_id, weekly_plan_id, "
         "input_id, task_type FROM local_ai_tasks WHERE id=?", (candidate[5],)
@@ -880,6 +1171,7 @@ def _weekly_reconstruct_adoption(connection: sqlite3.Connection, plans: dict[str
          if plan_key == plans[candidate[4]]["id"]
          and item["version"] == origin_version - 1), None)
     _weekly_require(before is not None, "weekly origin before draft")
+    origin_content = contents[(plans[candidate[4]]["id"], origin_id)]["content"]
     ai_ids = None
     if target == "games":
         ai_ids = {}
@@ -891,27 +1183,70 @@ def _weekly_reconstruct_adoption(connection: sqlite3.Connection, plans: dict[str
         focus = value.get("focus_area")
         if isinstance(focus, dict) and focus.get("source_kind") == "ai_supplement":
             ai_ids["focus_area"] = focus["ai_item_id"]
+    edited_value = (
+        _weekly_scoped_edited_value(
+            candidate_value, provenance, origin_content, game_scope
+        )
+        if target == "games" and game_scope is not None
+        else None
+    )
     try:
         expected = weekly_plan_content.apply_weekly_ai_adoption(
             before["content"], target=target, candidate_value=candidate_value,
             adoption=meta, basis=basis,
+            edited_value=edited_value,
             server_manifest=manifest if target == "materials" else None,
             ai_item_ids=ai_ids if target == "games" else None,
+            game_scope=game_scope,
         )
     except Exception as exc:  # noqa: BLE001 - pure reconstruction refusal
         raise BackupValidationError(
             "BACKUP_DB_LOGICAL_INVALID", "备份数据库周计划采用目标无法重建"
         ) from exc
-    origin_content = contents[(plans[candidate[4]]["id"], origin_id)]["content"]
     if target == "games":
-        _weekly_require(
-            expected["outdoor_game_slots"] == origin_content["outdoor_game_slots"]
-            and expected["focus_area"] == origin_content["focus_area"]
-            and expected["ai_provenance"]["games"]
-            == origin_content["ai_provenance"]["games"]
-            and expected["ai_provenance"]["games"].get("manual_edited") is False,
-            "weekly origin games value",
-        )
+        if game_scope is None:
+            _weekly_require(
+                expected["outdoor_game_slots"] == origin_content["outdoor_game_slots"]
+                and expected["focus_area"] == origin_content["focus_area"]
+                and expected["ai_provenance"]["games"]
+                == origin_content["ai_provenance"]["games"]
+                and expected["ai_provenance"]["games"].get("manual_edited") is False,
+                "weekly origin games value",
+            )
+        else:
+            scoped_key = weekly_plan_content.SCOPED_GAMES_PROVENANCE_KEY
+            expected_scoped = (expected.get("ai_provenance") or {}).get(scoped_key) or {}
+            origin_scoped = (origin_content.get("ai_provenance") or {}).get(scoped_key) or {}
+            expected_siblings = {
+                key: value
+                for key, value in expected["outdoor_game_slots"].items()
+                if key != game_scope
+            }
+            origin_siblings = {
+                key: value
+                for key, value in origin_content["outdoor_game_slots"].items()
+                if key != game_scope
+            }
+            _weekly_require(
+                expected_siblings == origin_siblings
+                and expected["focus_area"] == origin_content["focus_area"],
+                "weekly origin scoped games siblings",
+            )
+            if game_scope == "focus_area":
+                _weekly_require(
+                    expected["focus_area"] == origin_content["focus_area"],
+                    "weekly origin scoped focus value",
+                )
+            else:
+                _weekly_require(
+                    expected["outdoor_game_slots"].get(game_scope)
+                    == origin_content["outdoor_game_slots"].get(game_scope),
+                    "weekly origin scoped games value",
+                )
+            _weekly_require(
+                expected_scoped == origin_scoped,
+                "weekly origin scoped games provenance",
+            )
     elif target == "materials":
         _weekly_require(
             expected["materials"] == origin_content["materials"]
@@ -929,9 +1264,9 @@ def _weekly_reconstruct_adoption(connection: sqlite3.Connection, plans: dict[str
             and expected["ai_provenance"][target].get("manual_edited") is False,
             "weekly origin column value",
         )
-    expected_hash = weekly_ai_inputs.target_hash(expected, target)
+    expected_hash = _weekly_target_digest(expected, target, game_scope)
     _weekly_require(
-        weekly_ai_inputs.target_hash(origin_content, target) == expected_hash,
+        _weekly_target_digest(origin_content, target, game_scope) == expected_hash,
         "weekly origin target hash",
     )
 
@@ -981,9 +1316,70 @@ def _weekly_ai_origin_chain(connection: sqlite3.Connection, plan: dict,
         "weekly origin draft/owner",
     )
 
+def _weekly_validate_adoption_provenance(
+    connection: sqlite3.Connection,
+    plans: dict[str, dict],
+    contents: dict[tuple[str, str], dict],
+    candidates: dict[str, tuple],
+    plan_id: str,
+    target: str,
+    provenance: dict,
+    *,
+    game_scope: str | None = None,
+) -> None:
+    from app.local import weekly_plan_content
+
+    label = f"weekly provenance {target}"
+    if game_scope is not None:
+        label = f"{label}.{game_scope}"
+    _weekly_require(isinstance(provenance, dict), label)
+    origin_id = provenance.get("adopted_draft_id")
+    origin = contents.get((plan_id, origin_id)) if isinstance(origin_id, str) else None
+    _weekly_require(
+        origin is not None
+        and origin["version"] == provenance.get("adopted_draft_version"),
+        f"{label} draft",
+    )
+    origin_provenance = origin["content"].get("ai_provenance") or {}
+    if game_scope is None:
+        origin_value = origin_provenance.get(target)
+    else:
+        scopes = origin_provenance.get(
+            weekly_plan_content.SCOPED_GAMES_PROVENANCE_KEY
+        ) or {}
+        origin_value = scopes.get(game_scope) if isinstance(scopes, dict) else None
+    _weekly_require(origin_value is not None, f"{label} origin")
+    for immutable_key in _ADOPTION_IMMUTABLE:
+        _weekly_require(
+            provenance.get(immutable_key) == origin_value.get(immutable_key),
+            f"{label} immutable {immutable_key}",
+        )
+    _weekly_ai_origin_chain(
+        connection, plans[plan_id], candidates, origin_value, origin_id,
+        provenance.get("adopted_draft_version"),
+    )
+    _weekly_reconstruct_adoption(
+        connection, plans, contents, candidates, origin_value,
+        origin_id, provenance.get("adopted_draft_version"), target,
+        game_scope=game_scope,
+    )
+    candidate = candidates.get(provenance.get("candidate_id"))
+    _weekly_require(
+        candidate is not None and candidate[1] == plans[plan_id]["profile_id"]
+        and candidate[4] == plan_id, f"{label} candidate",
+    )
+    adoption = connection.execute(
+        "SELECT 1 FROM local_weekly_plan_ai_adoption "
+        "WHERE draft_id=? AND target_key=? AND candidate_id=?",
+        (origin_id, target, provenance.get("candidate_id")),
+    ).fetchone()
+    _weekly_require(adoption is not None, f"{label} adoption")
+
+
 def _weekly_ai_provenance(connection: sqlite3.Connection, plans: dict[str, dict],
                           contents: dict[tuple[str, str], dict],
                           candidates: dict[str, tuple]) -> None:
+    from app.local import weekly_plan_content
     for (plan_id, content_id), item in contents.items():
         body = item["content"]
         if body.get("schema_version") != 2:
@@ -997,37 +1393,25 @@ def _weekly_ai_provenance(connection: sqlite3.Connection, plans: dict[str, dict]
             provenance = (body.get("ai_provenance") or {}).get(target)
             if provenance is None:
                 continue
-            origin_id = provenance.get("adopted_draft_id")
-            origin = contents.get((plan_id, origin_id)) if isinstance(origin_id, str) else None
-            _weekly_require(
-                origin is not None
-                and origin["version"] == provenance.get("adopted_draft_version"),
-                f"weekly provenance draft {target}",
+            _weekly_validate_adoption_provenance(
+                connection, plans, contents, candidates, plan_id, target,
+                provenance,
             )
-            origin_value = (origin["content"].get("ai_provenance") or {}).get(target)
-            _weekly_require(origin_value is not None,
-                            f"weekly provenance origin {target}")
-            for immutable_key in _ADOPTION_IMMUTABLE:
-                _weekly_require(provenance.get(immutable_key) == origin_value.get(immutable_key),
-                                f"weekly provenance immutable {target}.{immutable_key}")
-            _weekly_ai_origin_chain(connection, plans[plan_id], candidates,
-                                    origin_value, origin_id,
-                                    provenance.get("adopted_draft_version"))
-            _weekly_reconstruct_adoption(
-                connection, plans, contents, candidates, origin_value,
-                origin_id, provenance.get("adopted_draft_version"), target
-            )
-            candidate = candidates.get(provenance.get("candidate_id"))
-            _weekly_require(
-                candidate is not None and candidate[1] == plans[plan_id]["profile_id"]
-                and candidate[4] == plan_id, f"weekly provenance candidate {target}",
-            )
-            adoption = connection.execute(
-                "SELECT 1 FROM local_weekly_plan_ai_adoption "
-                "WHERE draft_id=? AND target_key=? AND candidate_id=?",
-                (origin_id, target, provenance.get("candidate_id")),
-            ).fetchone()
-            _weekly_require(adoption is not None, f"weekly provenance adoption {target}")
+        scoped = (body.get("ai_provenance") or {}).get(
+            weekly_plan_content.SCOPED_GAMES_PROVENANCE_KEY
+        )
+        if scoped is not None:
+            from app.local import weekly_ai_contracts
+            _weekly_require(isinstance(scoped, dict), "weekly provenance game_scopes")
+            for scope, provenance in scoped.items():
+                _weekly_require(
+                    scope in weekly_ai_contracts.GAME_SCOPES,
+                    "weekly provenance game_scope",
+                )
+                _weekly_validate_adoption_provenance(
+                    connection, plans, contents, candidates, plan_id, "games",
+                    provenance, game_scope=scope,
+                )
         materials = body.get("materials_provenance")
         if materials is not None:
             origin_id = materials.get("adopted_draft_id")
@@ -1116,6 +1500,19 @@ def _weekly_ai_adoptions(connection: sqlite3.Connection, plans: dict[str, dict],
             candidate is not None and candidate[1] == profile_id
             and candidate[4] == plan_id, "weekly adoption candidate",
         )
+        from app.local import weekly_ai_contracts
+        _weekly_require(
+            weekly_ai_contracts.target_for_task(candidate[8]) == target_key,
+            "weekly adoption candidate target",
+        )
+        scope = _weekly_input_game_scope(
+            connection, candidate[7], label="weekly adoption candidate"
+        )
+        _weekly_require(
+            scope is None
+            or (target_key == "games" and candidate[8] == "weekly_games_select"),
+            "weekly adoption candidate scope",
+        )
         operation = connection.execute(
             "SELECT operation_kind, result_json, request_id FROM local_ai_operations "
             "WHERE id=? AND profile_id=?", (operation_id, profile_id)
@@ -1129,18 +1526,19 @@ def _weekly_ai_adoptions(connection: sqlite3.Connection, plans: dict[str, dict],
             "weekly adoption hash",
         )
         try:
-            from app.local import weekly_ai_inputs
-            expected_after = weekly_ai_inputs.target_hash(
-                content["content"], target_key
+            expected_after = _weekly_target_digest(
+                content["content"], target_key, scope
             )
             previous = [
                 item for (plan_key, _content_key), item in contents.items()
                 if plan_key == plan_id and item["version"] < draft_version
             ]
             expected_before = (
-                weekly_ai_inputs.target_hash(max(
-                    previous, key=lambda item: item["version"]
-                )["content"], target_key)
+                _weekly_target_digest(
+                    max(previous, key=lambda item: item["version"])["content"],
+                    target_key,
+                    scope,
+                )
                 if previous else None
             )
             result = _weekly_json(operation[1], "weekly adoption operation result")
@@ -1328,7 +1726,6 @@ def _weekly_ai_inputs(connection: sqlite3.Connection, plans: dict[str, dict],
                 dependencies
             )
             target = weekly_ai_contracts.target_for_task(task_type)
-            expected_target = weekly_ai_inputs.target_hash(content["content"], target)
             plan_identity = {
                 "weekly_plan_id": plan_id,
                 "draft_id": draft_id,
@@ -1344,6 +1741,7 @@ def _weekly_ai_inputs(connection: sqlite3.Connection, plans: dict[str, dict],
                 task_type, payload, dependencies, content["content"],
                 plan_identity=plan_identity,
             )
+            expected_target = projected.target_hashes.get(target)
         except Exception as exc:  # noqa: BLE001 - pure contract refusal
             raise BackupValidationError(
                 "BACKUP_DB_LOGICAL_INVALID", "备份数据库周计划输入无法规范化"
@@ -1373,6 +1771,546 @@ def _weekly_ai_inputs(connection: sqlite3.Connection, plans: dict[str, dict],
                 and task[6] == task_type, "weekly task identity",
             )
     return tasks
+
+
+def _listening_ai_chain(connection: sqlite3.Connection) -> None:
+    """Validate typed listening AI source, frozen evidence, candidates and ledger."""
+    tables = {
+        str(row[0])
+        for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()
+    }
+    if "local_listening_ai_adoption" not in tables:
+        return
+    from app.local import listening_ai_contracts, listening_templates
+    from app.local.prompt_bundles import canonical_json
+
+    def digest(value: Any) -> str:
+        return hashlib.sha256(canonical_json(value).encode("utf-8")).hexdigest()
+
+    def require(condition: Any, label: str) -> None:
+        if not condition:
+            raise BackupValidationError(
+                "BACKUP_DB_LOGICAL_INVALID", f"备份数据库{label}校验失败"
+            )
+
+    input_rows = connection.execute(
+        "SELECT id, profile_id, source_id, listening_record_id, listening_domain, "
+        "listening_group_id, task_type, input_schema_version, payload_json, "
+        "dependencies_json, dependency_hash, target_hashes_json, create_operation_id "
+        "FROM local_ai_inputs WHERE source_kind='one_to_one_listening'"
+    ).fetchall()
+    inputs = {row[0]: row for row in input_rows}
+    for row in input_rows:
+        require(
+            row[2] == row[3]
+            and (
+                (row[6] == "listening_note_draft" and row[5] is not None)
+                or (
+                    row[6] in (
+                        "listening_domain_evaluate",
+                        "listening_group_notes",
+                        "listening_goal_suggest",
+                    )
+                    and row[5] is None
+                )
+            ),
+            "倾听输入归属",
+        )
+        try:
+            payload = json.loads(row[8])
+            deps = json.loads(row[9])
+            targets = json.loads(row[11])
+        except (TypeError, ValueError):
+            require(False, "倾听输入 JSON")
+        try:
+            listening_ai_contracts.validate_input(row[6], payload)
+        except Exception:
+            require(False, "倾听输入合同")
+        require(
+            isinstance(deps, dict)
+            and deps.get("wire_schema_version") == 1
+            and deps.get("record_id") == row[3]
+            and deps.get("domain") == row[4]
+            and deps.get("group_id") == row[5]
+            and isinstance(targets, dict)
+            and isinstance(row[10], str)
+            and len(row[10]) == 64,
+            "倾听输入依赖",
+        )
+        photos = deps.get("photos")
+        require(isinstance(photos, list), "倾听输入图片")
+        require(
+            len(photos) <= (1 if row[6] == "listening_note_draft" else 3),
+            "倾听输入图片数",
+        )
+        is_group_material = row[6] in (
+            "listening_group_notes",
+            "listening_goal_suggest",
+        )
+        payload_groups = (
+            list(payload.get("groups") or []) if is_group_material else []
+        )
+        photo_by_position: dict[int, Any] = {}
+        if is_group_material:
+            positions = []
+            for group in payload_groups:
+                require(
+                    isinstance(group, dict)
+                    and isinstance(group.get("position"), int)
+                    and not isinstance(group.get("position"), bool),
+                    "倾听输入冻结图位",
+                )
+                positions.append(int(group["position"]))
+            require(
+                positions == sorted(set(positions))
+                and 1 <= len(positions) <= 3,
+                "倾听输入冻结图位",
+            )
+            require(
+                deps.get("group_positions") == positions,
+                "倾听输入冻结图位",
+            )
+            photo_by_position = {
+                int(item.get("position")): item
+                for item in photos
+                if isinstance(item, dict)
+                and isinstance(item.get("position"), int)
+                and not isinstance(item.get("position"), bool)
+            }
+            if row[6] == "listening_group_notes":
+                require(len(photos) == len(positions), "倾听输入图片数")
+                require(
+                    set(photo_by_position) == set(positions),
+                    "倾听输入冻结图位",
+                )
+            else:
+                require(len(photos) <= len(positions), "倾听输入图片数")
+                require(
+                    set(photo_by_position).issubset(set(positions)),
+                    "倾听输入冻结图位",
+                )
+        expected_dep = digest(
+            {
+                "payload": payload,
+                "photos": [
+                    {
+                        "group_id": item.get("group_id"),
+                        "position": item.get("position"),
+                        "work_hash": item.get("work_hash"),
+                    }
+                    for item in photos
+                ],
+            }
+        )
+        require(expected_dep == row[10], "倾听依赖散列")
+        if row[5] is not None:
+            group = connection.execute(
+                "SELECT record_id, domain, position FROM local_listening_photo_groups "
+                "WHERE id=?",
+                (row[5],),
+            ).fetchone()
+            require(
+                group is not None
+                and group[0] == row[3]
+                and group[1] == row[4]
+                and group[2] == payload.get("group_position"),
+                "倾听输入小组归属",
+            )
+        for item in photos:
+            require(
+                isinstance(item, dict)
+                and isinstance(item.get("asset_id"), str)
+                and isinstance(item.get("source_hash"), str)
+                and (row[5] is None or item.get("group_id") == row[5]),
+                "倾听输入图片归属",
+            )
+            if row[6] in (
+                "listening_group_notes",
+                "listening_goal_suggest",
+            ):
+                group_id = item.get("group_id")
+                require(
+                    isinstance(group_id, str) and bool(group_id),
+                    "倾听历史小组身份",
+                )
+                group = connection.execute(
+                    "SELECT record_id, domain FROM local_listening_photo_groups "
+                    "WHERE id=?",
+                    (group_id,),
+                ).fetchone()
+                require(
+                    group is not None
+                    and group[0] == row[3]
+                    and group[1] == row[4],
+                    "倾听历史小组身份",
+                )
+            asset = connection.execute(
+                "SELECT record_id, content_hash FROM local_listening_assets WHERE id=?",
+                (item.get("asset_id"),),
+            ).fetchone()
+            require(
+                asset is not None
+                and asset[0] == row[3]
+                and asset[1] == item.get("source_hash"),
+                "倾听历史图片散列",
+            )
+        try:
+            template = listening_templates.get_template(
+                str(payload.get("grade")), row[4], str(payload.get("template_version"))
+            )
+        except Exception:
+            require(False, "倾听模板")
+        require(template.sha256 == payload.get("template_sha256"), "倾听模板散列")
+        item_ids = [item.item_id for item in template.items]
+        if row[6] == "listening_note_draft":
+            expected_targets = {"listening_text"}
+        elif row[6] == "listening_domain_evaluate":
+            expected_targets = {
+                "overall_evaluation",
+                "support_strategy",
+                *item_ids,
+            }
+        elif row[6] == "listening_group_notes":
+            expected_targets = {
+                listening_ai_contracts.group_note_target_key(
+                    row[4], int(group["position"])
+                )
+                for group in payload_groups
+            }
+        else:
+            expected_targets = {"goal"}
+        require(
+            set(targets) == expected_targets
+            and all(isinstance(value, str) and len(value) == 64 for value in targets.values()),
+            "倾听目标散列",
+        )
+        if row[6] == "listening_group_notes":
+            for group in payload_groups:
+                target = listening_ai_contracts.group_note_target_key(
+                    row[4], int(group["position"])
+                )
+                expected = listening_ai_contracts.value_hash(
+                    (group.get("listening_text") or "").strip()
+                )
+                require(
+                    targets.get(target) == expected,
+                    "倾听目标散列来源",
+                )
+        if row[6] == "listening_goal_suggest":
+            require(
+                targets.get("goal")
+                == listening_ai_contracts.value_hash(
+                    (payload.get("goal") or "").strip()
+                ),
+                "倾听目标散列来源",
+            )
+        if row[6] == "listening_domain_evaluate":
+            require(
+                [item.get("item_id") for item in payload.get("items") or []]
+                == item_ids,
+                "倾听领域项目集",
+            )
+        if row[6] == "listening_note_draft":
+            wire_photos = [payload.get("photo")]
+        elif row[6] == "listening_domain_evaluate":
+            wire_photos = [
+                group.get("photo") for group in payload.get("groups") or []
+            ]
+        else:
+            wire_photos = [group.get("photo") for group in payload_groups]
+        require(
+            sorted(item.get("work_hash") for item in wire_photos if item is not None)
+            == sorted(item.get("work_hash") for item in photos),
+            "倾听输入图片散列",
+        )
+        if row[6] == "listening_group_notes":
+            for group in payload_groups:
+                photo = group.get("photo")
+                dependency = photo_by_position.get(int(group["position"]))
+                require(
+                    isinstance(photo, dict)
+                    and dependency is not None
+                    and photo.get("work_hash") == dependency.get("work_hash"),
+                    "倾听输入图片散列",
+                )
+        if row[6] == "listening_goal_suggest":
+            for group in payload_groups:
+                photo = group.get("photo")
+                if photo is None:
+                    continue
+                dependency = photo_by_position.get(int(group["position"]))
+                require(
+                    isinstance(photo, dict)
+                    and dependency is not None
+                    and photo.get("work_hash") == dependency.get("work_hash"),
+                    "倾听输入图片散列",
+                )
+    tasks = {
+        row[0]: row
+        for row in connection.execute(
+            "SELECT id, profile_id, source_id, listening_record_id, listening_domain, "
+            "listening_group_id, input_id, task_type, status, current_execution_id "
+            "FROM local_ai_tasks WHERE source_kind='one_to_one_listening'"
+        ).fetchall()
+    }
+    for row in tasks.values():
+        inp = inputs.get(row[6])
+        require(
+            inp is not None
+            and inp[1] == row[1]
+            and inp[2] == row[2] == row[3]
+            and inp[4] == row[4]
+            and inp[5] == row[5]
+            and inp[6] == row[7],
+            "倾听任务输入",
+        )
+    executions = {
+        row[0]: row
+        for row in connection.execute(
+            "SELECT id, task_id, profile_id, source_id, listening_record_id, "
+            "listening_domain, listening_group_id, input_id, task_type, generation, "
+            "state, contract_version, default_revision, personal_revision "
+            "FROM local_ai_executions WHERE source_kind='one_to_one_listening'"
+        ).fetchall()
+    }
+    for row in executions.values():
+        task = tasks.get(row[1])
+        require(
+            task is not None
+            and task[1] == row[2]
+            and task[2] == row[3] == row[4]
+            and task[4] == row[5]
+            and task[5] == row[6]
+            and task[6] == row[7]
+            and task[7] == row[8],
+            "倾听执行归属",
+        )
+    candidates = {
+        row[0]: row
+        for row in connection.execute(
+            "SELECT id, profile_id, execution_id, task_id, source_id, "
+            "listening_record_id, listening_domain, listening_group_id, input_id, "
+            "task_type, contract_version, raw_candidate_json, candidate_hash "
+            "FROM local_ai_candidates WHERE source_kind='one_to_one_listening'"
+        ).fetchall()
+    }
+    for row in candidates.values():
+        task = tasks.get(row[3])
+        execution = executions.get(row[2])
+        require(
+            task is not None
+            and execution is not None
+            and task[1] == row[1]
+            and task[2] == row[4] == row[5]
+            and task[4] == row[6]
+            and task[5] == row[7]
+            and task[6] == row[8]
+            and task[7] == row[9],
+            "倾听候选归属",
+        )
+        inp = inputs.get(row[8])
+        require(inp is not None, "倾听候选输入")
+        expected_positions = None
+        if row[9] == "listening_group_notes":
+            try:
+                payload = json.loads(inp[8])
+                expected_positions = tuple(
+                    int(group["position"])
+                    for group in payload.get("groups") or []
+                )
+            except (TypeError, ValueError, KeyError):
+                require(False, "倾听候选冻结图位")
+        try:
+            raw = json.loads(row[11])
+            validated = listening_ai_contracts.validate_candidate(
+                row[9],
+                raw,
+                expected_positions=expected_positions,
+            )
+        except Exception:
+            require(False, "倾听候选合同")
+        require(digest(raw) == row[12], "倾听候选散列")
+        if row[9] == "listening_domain_evaluate":
+            payload = json.loads(inp[8])
+            expected_ids = [item.get("item_id") for item in payload.get("items") or []]
+            actual_ids = [item.get("item_id") for item in validated.get("items") or []]
+            require(
+                len(actual_ids) == len(set(actual_ids))
+                and set(actual_ids) == set(expected_ids)
+                and len(actual_ids) == len(expected_ids),
+                "倾听候选项目集",
+            )
+    adoption_rows = connection.execute(
+        "SELECT id, profile_id, record_id, domain, group_id, scope_key, target_key, "
+        "candidate_id, input_id, before_hash, after_hash, revision_before, "
+        "revision_after, operation_id FROM local_listening_ai_adoption "
+        "ORDER BY record_id, domain, scope_key, target_key, revision_after"
+    ).fetchall()
+    by_target: dict[tuple[str, str, str, str], list[Any]] = {}
+    for row in adoption_rows:
+        candidate = candidates.get(row[7])
+        require(candidate is not None, "倾听采用归属")
+        expected_scope = (
+            "__group_notes__"
+            if candidate[9] == "listening_group_notes"
+            else row[4] if row[4] is not None else "__domain__"
+        )
+        require(
+            candidate[1] == row[1]
+            and candidate[4] == row[2]
+            and candidate[5] == row[2]
+            and candidate[6] == row[3]
+            and candidate[7] == row[4]
+            and candidate[8] == row[8]
+            and len(row[9]) == 64
+            and len(row[10]) == 64
+            and type(row[11]) is int
+            and type(row[12]) is int
+            and row[11] >= 1
+            and row[12] >= row[11]
+            and row[5] == expected_scope,
+            "倾听采用归属",
+        )
+        operation = connection.execute(
+            "SELECT operation_kind, result_json FROM local_ai_operations "
+            "WHERE profile_id=? AND id=?",
+            (row[1], row[13]),
+        ).fetchone()
+        require(operation is not None, "倾听采用操作")
+        require(operation[0] == "listening_ai_adopt", "倾听采用操作类型")
+        try:
+            result = json.loads(operation[1])
+        except (TypeError, ValueError):
+            require(False, "倾听采用回执 JSON")
+        require(
+            result.get("listening_record_id") == row[2]
+            and result.get("domain") == row[3]
+            and result.get("group_id") == row[4]
+            and result.get("revision_after") == row[12],
+            "倾听采用回执绑定",
+        )
+        adopted_values = {
+            str(item.get("target")): item for item in result.get("adopted") or []
+        }
+        require(row[6] in adopted_values, "倾听采用目标回执")
+        value = adopted_values[row[6]]
+        expected_hash = listening_ai_contracts.value_hash(
+            value.get("value") if "value" in value else value.get("stars")
+        )
+        require(expected_hash == row[10], "倾听采用值散列")
+        if candidate[9] == "listening_group_notes":
+            position = value.get("position")
+            group_id = value.get("group_id")
+            text = value.get("value")
+            require(
+                isinstance(position, int)
+                and not isinstance(position, bool)
+                and 0 <= position <= 2
+                and isinstance(group_id, str)
+                and bool(group_id)
+                and isinstance(text, str)
+                and row[6]
+                == listening_ai_contracts.group_note_target_key(
+                    row[3], position
+                ),
+                "倾听采用图位回执",
+            )
+            frozen_input = inputs.get(row[8])
+            require(frozen_input is not None, "倾听采用图位回执")
+            try:
+                frozen_payload = json.loads(frozen_input[8])
+                frozen_deps = json.loads(frozen_input[9])
+                frozen_targets = json.loads(frozen_input[11])
+            except (TypeError, ValueError):
+                require(False, "倾听采用图位回执")
+            frozen_groups = [
+                item
+                for item in frozen_deps.get("photos") or []
+                if isinstance(item, dict)
+                and item.get("position") == position
+                and item.get("group_id") == group_id
+            ]
+            require(
+                len(frozen_groups) == 1,
+                "倾听采用图位小组",
+            )
+            frozen_payload_groups = [
+                item
+                for item in frozen_payload.get("groups") or []
+                if isinstance(item, dict)
+                and item.get("position") == position
+            ]
+            require(
+                len(frozen_payload_groups) == 1,
+                "倾听采用冻结图位",
+            )
+            frozen_text = (
+                frozen_payload_groups[0].get("listening_text") or ""
+            ).strip()
+            require(
+                row[9] == frozen_targets.get(row[6])
+                == listening_ai_contracts.value_hash(frozen_text),
+                "倾听采用历史目标散列",
+            )
+            group = connection.execute(
+                "SELECT record_id, domain FROM local_listening_photo_groups "
+                "WHERE id=?",
+                (group_id,),
+            ).fetchone()
+            require(
+                group is not None
+                and group[0] == row[2]
+                and group[1] == row[3],
+                "倾听采用小组归属",
+            )
+            updates = result.get("group_updates")
+            require(
+                isinstance(updates, list)
+                and any(
+                    isinstance(update, dict)
+                    and update.get("target") == row[6]
+                    and update.get("position") == position
+                    and update.get("group_id") == group_id
+                    and update.get("value") == text
+                    for update in updates
+                ),
+                "倾听采用图位回执",
+            )
+        elif candidate[9] == "listening_goal_suggest":
+            text = value.get("value")
+            require(
+                row[6] == "goal" and isinstance(text, str),
+                "倾听目标回执",
+            )
+            frozen_input = inputs.get(row[8])
+            require(frozen_input is not None, "倾听目标回执")
+            try:
+                frozen_payload = json.loads(frozen_input[8])
+                frozen_targets = json.loads(frozen_input[11])
+            except (TypeError, ValueError):
+                require(False, "倾听目标回执")
+            frozen_goal = (frozen_payload.get("goal") or "").strip()
+            require(
+                row[9] == frozen_targets.get("goal")
+                == listening_ai_contracts.value_hash(frozen_goal),
+                "倾听目标历史散列",
+            )
+        else:
+            by_target.setdefault(
+                (row[2], row[3], row[5], row[6]), []
+            ).append(row)
+    for rows in by_target.values():
+        rows.sort(key=lambda item: item[12])
+        input_row = inputs.get(rows[0][8])
+        target_hashes = json.loads(input_row[11])
+        require(
+            rows[0][9] == target_hashes.get(rows[0][6]),
+            "倾听采用前向链",
+        )
+        for previous, current in zip(rows, rows[1:]):
+            require(current[9] == previous[10], "倾听采用后向链")
 
 def _weekly_ai_chain(connection: sqlite3.Connection, plans: dict[str, dict],
                      contents: dict[tuple[str, str], dict]) -> None:
@@ -1415,9 +2353,983 @@ _WEEKLY_AI_TARGETS = (
     "habit_culture", "home_cooperation", "materials",
 )
 
+def _history_content_hash(value: Any) -> str:
+    return hashlib.sha256(
+        json.dumps(
+            value,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def _record_history_checks(connection: sqlite3.Connection) -> None:
+    """Validate retained listening/curriculum history rows.
+
+    A retained snapshot must parse as an object, hash to its stored content
+    hash and carry its own record/version identity, and a retained curriculum
+    linkage document must be null or a valid document mapping; a backup that
+    fails any of these is refused rather than restored with unreadable
+    history.  Rows are streamed through the SQLite cursor: a multi-year
+    snapshot set is never materialized in memory during validation.
+    """
+    tables = {
+        row[0]
+        for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()
+    }
+    if "local_listening_record_versions" in tables:
+        rows = connection.execute(
+            "SELECT record_id, version, content_json, content_hash "
+            "FROM local_listening_record_versions"
+        )
+        for record_id, version, content_json, content_hash in rows:
+            try:
+                content = json.loads(content_json)
+                parsed_hash = _history_content_hash(content)
+            except (TypeError, ValueError):
+                raise BackupValidationError(
+                    "BACKUP_DB_LOGICAL_INVALID",
+                    "备份数据库倾听历史内容不可解析",
+                ) from None
+            if (
+                not isinstance(content, dict)
+                or not isinstance(version, int)
+                or version < 1
+                or content.get("record_id") != record_id
+                or content.get("revision") != version
+                or not isinstance(content_hash, str)
+                or not _HEX64.match(content_hash)
+                or parsed_hash != content_hash
+            ):
+                raise BackupValidationError(
+                    "BACKUP_DB_LOGICAL_INVALID",
+                    "备份数据库倾听历史版本内容不合法",
+                )
+    if "local_curriculum_deliberation_versions" in tables:
+        from app.local import curriculum_content
+
+        rows = connection.execute(
+            "SELECT record_id, version, content_json, content_hash, "
+            "document_json FROM local_curriculum_deliberation_versions"
+        )
+        for (
+            record_id,
+            version,
+            content_json,
+            content_hash,
+            document_json,
+        ) in rows:
+            try:
+                content = json.loads(content_json)
+                parsed_hash = _history_content_hash(content)
+            except (TypeError, ValueError):
+                raise BackupValidationError(
+                    "BACKUP_DB_LOGICAL_INVALID",
+                    "备份数据库课程审议历史内容不可解析",
+                ) from None
+            if (
+                not isinstance(content, dict)
+                or not isinstance(version, int)
+                or version < 1
+                or not isinstance(content_hash, str)
+                or not _HEX64.match(content_hash)
+                or parsed_hash != content_hash
+            ):
+                raise BackupValidationError(
+                    "BACKUP_DB_LOGICAL_INVALID",
+                    "备份数据库课程审议历史版本内容不合法",
+                )
+            if document_json is not None:
+                # The linkage document is part of the full read-only
+                # snapshot: an unparsable or non-object retained document is
+                # not a readable full version and refuses the backup.
+                try:
+                    document = json.loads(document_json)
+                    curriculum_content.normalize_document(document)
+                except (LocalError, TypeError, ValueError):
+                    raise BackupValidationError(
+                        "BACKUP_DB_LOGICAL_INVALID",
+                        "备份数据库课程审议历史文档不合法",
+                    ) from None
+
+
+def _listening_checks(connection: sqlite3.Connection) -> None:
+    """Validate listening ownership, templates, groups, stars and paths.
+
+    This is deliberately more than resource enumeration: a backup whose
+    listening tables have a missing domain/group, an unknown template item or
+    a path that does not match its record/asset identity must be refused.
+    """
+    try:
+        tables = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        if "local_listening_records" not in tables:
+            return
+        from app.local import listening_templates
+
+        records = connection.execute(
+            "SELECT id, profile_id, class_id, term_id, grade, child_name, "
+            "revision FROM local_listening_records"
+        ).fetchall()
+        record_meta: dict[str, dict[str, Any]] = {}
+        domain_meta: dict[tuple[str, str], dict[str, Any]] = {}
+        group_meta: dict[tuple[str, str], dict[str, int]] = {}
+        asset_meta: dict[str, dict[str, dict[str, Any]]] = {}
+        for (
+            record_id,
+            profile_id,
+            class_id,
+            term_id,
+            grade,
+            child_name,
+            revision,
+        ) in records:
+            if (
+                grade not in listening_templates.GRADES
+                or not isinstance(child_name, str)
+                or not 1 <= len(child_name) <= 80
+                or type(revision) is not int
+                or revision < 1
+            ):
+                raise BackupValidationError(
+                    "BACKUP_DB_LOGICAL_INVALID",
+                    "备份数据库倾听记录字段不合法",
+                )
+            record_meta[record_id] = {
+                "profile_id": profile_id,
+                "class_id": class_id,
+                "term_id": term_id,
+                "grade": grade,
+                "child_name": child_name,
+                "revision": revision,
+            }
+            domain_rows = connection.execute(
+                "SELECT domain, template_version, template_sha256 "
+                "FROM local_listening_domains WHERE record_id = ?",
+                (record_id,),
+            ).fetchall()
+            if len(domain_rows) != 5 or {
+                row[0] for row in domain_rows
+            } != set(listening_templates.DOMAINS):
+                raise BackupValidationError(
+                    "BACKUP_DB_LOGICAL_INVALID",
+                    "备份数据库倾听领域不完整",
+                )
+            for domain, template_version, template_sha in domain_rows:
+                try:
+                    template = listening_templates.get_template(
+                        grade, domain, template_version
+                    )
+                except LocalError as exc:
+                    raise BackupValidationError(
+                        "BACKUP_DB_LOGICAL_INVALID",
+                        "备份数据库倾听模板不可用",
+                    ) from exc
+                if template.sha256 != template_sha:
+                    raise BackupValidationError(
+                        "BACKUP_DB_LOGICAL_INVALID",
+                        "备份数据库倾听模板散列不一致",
+                    )
+                domain_meta[(record_id, domain)] = {
+                    "version": template_version,
+                    "sha256": template_sha,
+                }
+                groups = connection.execute(
+                    "SELECT id, position, work_date_text, listening_text, "
+                    "asset_id FROM local_listening_photo_groups "
+                    "WHERE record_id = ? AND domain = ?",
+                    (record_id, domain),
+                ).fetchall()
+                if len(groups) != 3:
+                    raise BackupValidationError(
+                        "BACKUP_DB_LOGICAL_INVALID",
+                        "备份数据库倾听图文组数量不合法",
+                    )
+                group_ids: set[str] = set()
+                positions: list[int] = []
+                for (
+                    group_id,
+                    position,
+                    work_date_text,
+                    listening_text,
+                    asset_id,
+                ) in groups:
+                    if group_id in group_ids:
+                        raise BackupValidationError(
+                            "BACKUP_DB_LOGICAL_INVALID",
+                            "备份数据库倾听图文组重复",
+                        )
+                    group_ids.add(group_id)
+                    if (
+                        type(position) is not int
+                        or position not in (0, 1, 2)
+                    ):
+                        raise BackupValidationError(
+                            "BACKUP_DB_LOGICAL_INVALID",
+                            "备份数据库倾听图文组位置不合法",
+                        )
+                    positions.append(position)
+                    if work_date_text is not None and len(work_date_text) > 120:
+                        raise BackupValidationError(
+                            "BACKUP_DB_LOGICAL_INVALID",
+                            "备份数据库倾听作品日期过长",
+                        )
+                    if listening_text is not None and len(listening_text) > 20000:
+                        raise BackupValidationError(
+                            "BACKUP_DB_LOGICAL_INVALID",
+                            "备份数据库倾听正文过长",
+                        )
+                    if asset_id is not None:
+                        asset = connection.execute(
+                            "SELECT id FROM local_listening_assets "
+                            "WHERE record_id = ? AND id = ?",
+                            (record_id, asset_id),
+                        ).fetchone()
+                        if asset is None:
+                            raise BackupValidationError(
+                                "BACKUP_DB_LOGICAL_INVALID",
+                                "备份数据库倾听照片归属不合法",
+                            )
+                if sorted(positions) != [0, 1, 2]:
+                    raise BackupValidationError(
+                        "BACKUP_DB_LOGICAL_INVALID",
+                        "备份数据库倾听图文组顺序不合法",
+                    )
+                group_meta[(record_id, domain)] = {
+                    row[0]: row[1] for row in groups
+                }
+                choices = connection.execute(
+                    "SELECT item_id, stars FROM local_listening_evaluation_choices "
+                    "WHERE record_id = ? AND domain = ?",
+                    (record_id, domain),
+                ).fetchall()
+                expected_items = {item.item_id for item in template.items}
+                if (
+                    len(choices) != len(expected_items)
+                    or {row[0] for row in choices} != expected_items
+                ):
+                    raise BackupValidationError(
+                        "BACKUP_DB_LOGICAL_INVALID",
+                        "备份数据库倾听评价项不完整",
+                    )
+                for item_id, stars in choices:
+                    if stars is not None and (
+                        type(stars) is not int or stars not in (1, 2, 3)
+                    ):
+                        raise BackupValidationError(
+                            "BACKUP_DB_LOGICAL_INVALID",
+                            "备份数据库倾听星级不合法",
+                        )
+            assets = connection.execute(
+                "SELECT id, relative_path, content_hash, byte_size, width, "
+                "height, orientation, mime_type, rotation_quarters "
+                "FROM local_listening_assets "
+                "WHERE record_id = ?",
+                (record_id,),
+            ).fetchall()
+            for (
+                asset_id,
+                relative_path,
+                content_hash,
+                byte_size,
+                width,
+                height,
+                orientation,
+                mime_type,
+                rotation_quarters,
+            ) in assets:
+                prefix = (
+                    f"observations/assets/listening/{record_id}/{asset_id}/"
+                    "original."
+                )
+                if not isinstance(relative_path, str) or not relative_path.startswith(
+                    prefix
+                ):
+                    raise BackupValidationError(
+                        "BACKUP_DB_LOGICAL_INVALID",
+                        "备份数据库倾听照片路径不合法",
+                    )
+                extension = relative_path[len(prefix):]
+                if extension not in ("jpg", "png", "webp", "gif", "bmp"):
+                    raise BackupValidationError(
+                        "BACKUP_DB_LOGICAL_INVALID",
+                        "备份数据库倾听照片扩展名不合法",
+                    )
+                if (
+                    not isinstance(content_hash, str)
+                    or _HEX64.fullmatch(content_hash) is None
+                ):
+                    raise BackupValidationError(
+                        "BACKUP_DB_LOGICAL_INVALID",
+                        "备份数据库倾听照片散列不合法",
+                    )
+                if (
+                    type(byte_size) is not int
+                    or byte_size < 0
+                    or type(width) is not int
+                    or width < 1
+                    or type(height) is not int
+                    or height < 1
+                ):
+                    raise BackupValidationError(
+                        "BACKUP_DB_LOGICAL_INVALID",
+                        "备份数据库倾听照片尺寸不合法",
+                    )
+                if orientation is not None and (
+                    type(orientation) is not int or orientation not in range(1, 9)
+                ):
+                    raise BackupValidationError(
+                        "BACKUP_DB_LOGICAL_INVALID",
+                        "备份数据库倾听照片方向不合法",
+                    )
+                if (
+                    type(rotation_quarters) is not int
+                    or rotation_quarters not in (0, 1, 2, 3)
+                ):
+                    raise BackupValidationError(
+                        "BACKUP_DB_LOGICAL_INVALID",
+                        "备份数据库倾听照片旋转不合法",
+                    )
+                if mime_type not in (
+                    "image/jpeg",
+                    "image/png",
+                    "image/webp",
+                    "image/gif",
+                    "image/bmp",
+                ):
+                    raise BackupValidationError(
+                        "BACKUP_DB_LOGICAL_INVALID",
+                        "备份数据库倾听照片格式不合法",
+                    )
+                asset_meta.setdefault(record_id, {})[asset_id] = {
+                    "content_hash": content_hash,
+                    "byte_size": byte_size,
+                    "width": width,
+                    "height": height,
+                    "orientation": orientation,
+                    "mime_type": mime_type,
+                    "rotation_quarters": rotation_quarters,
+                }
+
+        # Operation receipts are the retry identity.  A forged result that
+        # names another same-name record (or a domain/group/asset that does
+        # not belong to the receipt's record) must not survive restore, or a
+        # same request id could replay the wrong child's data.
+        known_kinds = {
+            "listening_create",
+            "listening_record_patch",
+            "listening_domain_save",
+            "listening_asset_import",
+            "listening_asset_remove",
+            # Teacher feedback #39 batch publish: several targets in one
+            # operation, each with its own domain/group/asset identity.
+            "listening_asset_batch_import",
+            # Manual display rotation: changes only rotation_quarters on one
+            # existing asset, never the stored original bytes.
+            "listening_asset_rotate",
+            "listening_photo_reorder",
+        }
+        operations = connection.execute(
+            "SELECT id, profile_id, request_id, operation_kind, record_id, "
+            "request_fingerprint, status, result_json FROM "
+            "local_listening_operations"
+        ).fetchall()
+        for (
+            operation_id,
+            profile_id,
+            request_id,
+            operation_kind,
+            record_id,
+            request_fingerprint,
+            status,
+            result_json,
+        ) in operations:
+            if (
+                not isinstance(request_id, str)
+                or not 1 <= len(request_id) <= 36
+                or not isinstance(request_fingerprint, str)
+                or _HEX64.fullmatch(request_fingerprint) is None
+                or status != "committed"
+                or operation_kind not in known_kinds
+                or not isinstance(record_id, str)
+                or record_id not in record_meta
+            ):
+                raise BackupValidationError(
+                    "BACKUP_DB_LOGICAL_INVALID",
+                    "备份数据库倾听回执字段不合法",
+                )
+            meta = record_meta[record_id]
+            if meta["profile_id"] != profile_id:
+                raise BackupValidationError(
+                    "BACKUP_DB_LOGICAL_INVALID",
+                    "备份数据库倾听回执档案归属不合法",
+                )
+            try:
+                result = (
+                    json.loads(result_json)
+                    if isinstance(result_json, (str, bytes, bytearray))
+                    else result_json
+                )
+            except (ValueError, UnicodeDecodeError) as exc:
+                raise BackupValidationError(
+                    "BACKUP_DB_LOGICAL_INVALID",
+                    "备份数据库倾听回执 JSON 不合法",
+                ) from exc
+            if not isinstance(result, dict):
+                raise BackupValidationError(
+                    "BACKUP_DB_LOGICAL_INVALID",
+                    "备份数据库倾听回执结果不合法",
+                )
+            if result.get("record_id") != record_id:
+                raise BackupValidationError(
+                    "BACKUP_DB_LOGICAL_INVALID",
+                    "备份数据库倾听回执记录身份不匹配",
+                )
+            result_revision = result.get("revision")
+            if (
+                type(result_revision) is not int
+                or result_revision < 1
+                or result_revision > meta["revision"]
+            ):
+                raise BackupValidationError(
+                    "BACKUP_DB_LOGICAL_INVALID",
+                    "备份数据库倾听回执修订不合法",
+                )
+            if "changed" in result and not isinstance(result["changed"], bool):
+                raise BackupValidationError(
+                    "BACKUP_DB_LOGICAL_INVALID",
+                    "备份数据库倾听回执 changed 不合法",
+                )
+            if operation_kind == "listening_create":
+                if (
+                    result_revision != 1
+                    or result.get("class_id") != meta["class_id"]
+                    or result.get("term_id") != meta["term_id"]
+                    or result.get("grade") != meta["grade"]
+                    or not isinstance(result.get("child_name"), str)
+                    or not 1 <= len(result["child_name"]) <= 80
+                ):
+                    raise BackupValidationError(
+                        "BACKUP_DB_LOGICAL_INVALID",
+                        "备份数据库倾听新建回执身份不匹配",
+                    )
+                templates = result.get("templates")
+                if not isinstance(templates, dict) or set(templates) != set(
+                    listening_templates.DOMAINS
+                ):
+                    raise BackupValidationError(
+                        "BACKUP_DB_LOGICAL_INVALID",
+                        "备份数据库倾听新建回执模板不完整",
+                    )
+                for domain, template_entry in templates.items():
+                    expected = domain_meta.get((record_id, domain))
+                    if (
+                        not isinstance(template_entry, dict)
+                        or template_entry.get("version")
+                        != (expected or {}).get("version")
+                        or template_entry.get("sha256")
+                        != (expected or {}).get("sha256")
+                    ):
+                        raise BackupValidationError(
+                            "BACKUP_DB_LOGICAL_INVALID",
+                            "备份数据库倾听新建回执模板不匹配",
+                        )
+            elif operation_kind == "listening_record_patch":
+                if (
+                    not isinstance(result.get("child_name"), str)
+                    or not 1 <= len(result["child_name"]) <= 80
+                ):
+                    raise BackupValidationError(
+                        "BACKUP_DB_LOGICAL_INVALID",
+                        "备份数据库倾听改名回执不合法",
+                    )
+            elif operation_kind == "listening_domain_save":
+                if result.get("domain") not in listening_templates.DOMAINS:
+                    raise BackupValidationError(
+                        "BACKUP_DB_LOGICAL_INVALID",
+                        "备份数据库倾听领域保存回执领域不合法",
+                    )
+                if (
+                    record_id,
+                    result["domain"],
+                ) not in domain_meta:
+                    raise BackupValidationError(
+                        "BACKUP_DB_LOGICAL_INVALID",
+                        "备份数据库倾听领域保存回执归属不合法",
+                    )
+            elif operation_kind == "listening_asset_import":
+                domain = result.get("domain")
+                group_id = result.get("group_id")
+                asset_id = result.get("asset_id")
+                if (
+                    domain not in listening_templates.DOMAINS
+                    or not isinstance(group_id, str)
+                    or group_id not in group_meta.get((record_id, domain), {})
+                    or not isinstance(asset_id, str)
+                    or asset_id not in asset_meta.get(record_id, {})
+                    or result.get("content_hash")
+                    != asset_meta[record_id][asset_id]["content_hash"]
+                    or (
+                        result.get("old_asset_id") is not None
+                        and result.get("old_asset_id")
+                        not in asset_meta.get(record_id, {})
+                    )
+                ):
+                    raise BackupValidationError(
+                        "BACKUP_DB_LOGICAL_INVALID",
+                        "备份数据库倾听照片导入回执归属不合法",
+                    )
+            elif operation_kind == "listening_asset_remove":
+                domain = result.get("domain")
+                group_id = result.get("group_id")
+                if (
+                    domain not in listening_templates.DOMAINS
+                    or not isinstance(group_id, str)
+                    or group_id not in group_meta.get((record_id, domain), {})
+                    or result.get("asset_id") is not None
+                    or (
+                        result.get("old_asset_id") is not None
+                        and result.get("old_asset_id")
+                        not in asset_meta.get(record_id, {})
+                    )
+                ):
+                    raise BackupValidationError(
+                        "BACKUP_DB_LOGICAL_INVALID",
+                        "备份数据库倾听照片移除回执归属不合法",
+                    )
+            elif operation_kind == "listening_asset_batch_import":
+                # One batch publishes 1-15 photos in one transaction.  Every
+                # item must name a group of its own domain on this record, must
+                # point at an asset that belongs to this record, and must agree
+                # with that asset's stored hash and dimensions.  A forged item
+                # that borrows another record's asset or group is refused, and
+                # so is a batch that silently replaces an occupied slot
+                # (``old_asset_id`` is always None in the write path).
+                items = result.get("items")
+                visited_groups: set[str] = set()
+                visited_assets: set[str] = set()
+                if (
+                    not isinstance(items, list)
+                    or not 1 <= len(items) <= 15
+                ):
+                    raise BackupValidationError(
+                        "BACKUP_DB_LOGICAL_INVALID",
+                        "备份数据库倾听批量回执项不合法",
+                    )
+                for entry in items:
+                    if not isinstance(entry, dict):
+                        raise BackupValidationError(
+                            "BACKUP_DB_LOGICAL_INVALID",
+                            "备份数据库倾听批量回执项不合法",
+                        )
+                    domain = entry.get("domain")
+                    group_id = entry.get("group_id")
+                    asset_id = entry.get("asset_id")
+                    if (
+                        domain not in listening_templates.DOMAINS
+                        or not isinstance(group_id, str)
+                        or not isinstance(asset_id, str)
+                        or asset_id not in asset_meta.get(record_id, {})
+                        or group_id not in group_meta.get((record_id, domain), {})
+                        or group_id in visited_groups
+                        or asset_id in visited_assets
+                        or entry.get("old_asset_id") is not None
+                    ):
+                        raise BackupValidationError(
+                            "BACKUP_DB_LOGICAL_INVALID",
+                            "备份数据库倾听批量回执归属不合法",
+                        )
+                    asset = asset_meta[record_id][asset_id]
+                    if (
+                        entry.get("content_hash") != asset["content_hash"]
+                        or entry.get("byte_size") != asset["byte_size"]
+                        or entry.get("width") != asset["width"]
+                        or entry.get("height") != asset["height"]
+                        or entry.get("orientation") != asset["orientation"]
+                    ):
+                        raise BackupValidationError(
+                            "BACKUP_DB_LOGICAL_INVALID",
+                            "备份数据库倾听批量回执归属不合法",
+                        )
+                    visited_groups.add(group_id)
+                    visited_assets.add(asset_id)
+                    if entry.get("format") not in (
+                        "jpeg",
+                        "png",
+                        "webp",
+                        "gif",
+                        "bmp",
+                    ):
+                        raise BackupValidationError(
+                            "BACKUP_DB_LOGICAL_INVALID",
+                            "备份数据库倾听批量回执格式不合法",
+                        )
+                checksum = result.get("batch_checksum")
+                if (
+                    not isinstance(checksum, str)
+                    or _HEX64.fullmatch(checksum) is None
+                ):
+                    raise BackupValidationError(
+                        "BACKUP_DB_LOGICAL_INVALID",
+                        "备份数据库倾听批量回执摘要不合法",
+                    )
+            elif operation_kind == "listening_asset_rotate":
+                # A rotation receipt changes only the display quarter-turns of
+                # one existing asset of this record.  The receipt records the
+                # value at that moment, so a later rotation legitimately makes
+                # it differ from the asset's current value: only the stable
+                # facts (ownership, EXIF orientation, legal 0-3 quarter
+                # turns) are bound here.
+                domain = result.get("domain")
+                group_id = result.get("group_id")
+                asset_id = result.get("asset_id")
+                asset = asset_meta.get(record_id, {}).get(asset_id)
+                old_rotation = result.get("old_rotation_quarters")
+                new_rotation = result.get("rotation_quarters")
+                if (
+                    domain not in listening_templates.DOMAINS
+                    or not isinstance(group_id, str)
+                    or group_id not in group_meta.get((record_id, domain), {})
+                    or asset is None
+                ):
+                    raise BackupValidationError(
+                        "BACKUP_DB_LOGICAL_INVALID",
+                        "备份数据库倾听旋转回执归属不合法",
+                    )
+                if (
+                    result.get("orientation") != asset["orientation"]
+                    or type(old_rotation) is not int
+                    or old_rotation not in (0, 1, 2, 3)
+                    or type(new_rotation) is not int
+                    or new_rotation not in (0, 1, 2, 3)
+                ):
+                    raise BackupValidationError(
+                        "BACKUP_DB_LOGICAL_INVALID",
+                        "备份数据库倾听旋转回执取值不合法",
+                    )
+            elif operation_kind == "listening_photo_reorder":
+                domain = result.get("domain")
+                group_ids = result.get("group_ids")
+                expected_groups = group_meta.get((record_id, domain))
+                if (
+                    domain not in listening_templates.DOMAINS
+                    or expected_groups is None
+                    or not isinstance(group_ids, list)
+                    or len(group_ids) != 3
+                    or any(not isinstance(item, str) for item in group_ids)
+                    or len(set(group_ids)) != 3
+                    or set(group_ids) != set(expected_groups)
+                ):
+                    raise BackupValidationError(
+                        "BACKUP_DB_LOGICAL_INVALID",
+                        "备份数据库倾听排序回执归属不合法",
+                    )
+    except BackupValidationError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - controlled backup refusal
+        raise BackupValidationError(
+            "BACKUP_DB_LOGICAL_INVALID", "备份数据库倾听校验失败"
+        ) from exc
+
+
+def _activity_domain_checks(
+    connection: sqlite3.Connection,
+    daily_contents: dict[tuple[str, str], dict],
+) -> dict[tuple[str, str, str, int, str], str]:
+    """Bind every cached domain label to its successful frozen judgement.
+
+    The cache is a derived convenience row, never independent business truth:
+    its title must be the exact saved daily title, and its domain must equal
+    the immutable candidate produced by the succeeded task/input/execution for
+    that very daily content version.
+    """
+    from app.local import weekly_activity_domain_contracts as contracts
+
+    try:
+        rows = connection.execute(
+            "SELECT id, profile_id, daily_plan_id, content_id, content_version, "
+            "title, domain, candidate_id, source_revision "
+            "FROM local_activity_domain_judgement"
+        ).fetchall()
+    except sqlite3.Error as exc:
+        raise BackupValidationError(
+            "BACKUP_DB_LOGICAL_INVALID", "备份数据库活动领域缓存无法读取"
+        ) from exc
+
+    cache: dict[tuple[str, str, str, int, str], str] = {}
+    for cache_id, profile_id, daily_plan_id, content_id, content_version, \
+            title, domain, candidate_id, source_revision in rows:
+        label = f"activity domain cache {cache_id}"
+        _weekly_require(isinstance(title, str), f"{label} title")
+        _weekly_require(
+            isinstance(domain, str) and domain in contracts.DOMAINS,
+            f"{label} domain",
+        )
+        _weekly_require(
+            isinstance(candidate_id, str) and bool(candidate_id),
+            f"{label} candidate",
+        )
+        _weekly_require(
+            type(content_version) is int and content_version >= 1
+            and type(source_revision) is int
+            and source_revision == content_version,
+            f"{label} version",
+        )
+        daily = daily_contents.get((daily_plan_id, content_id))
+        _weekly_require(
+            daily is not None and daily["version"] == content_version,
+            f"{label} daily content",
+        )
+        _weekly_require(
+            daily["profile_id"] == profile_id,
+            f"{label} daily owner",
+        )
+        activity = daily["adopted"].get("group_activity") or {}
+        from app.local import weekly_plan_sources
+
+        raw_title = contracts.domain_cache_title(activity.get("theme"))
+        projected_title = contracts.domain_cache_title(
+            weekly_plan_sources.activity_title_for_week(activity.get("theme"))
+        )
+        _weekly_require(
+            bool(raw_title)
+            and title in {raw_title, projected_title},
+            f"{label} daily title",
+        )
+        # A cached judgement only exists for a title that lacked its domain.
+        _weekly_require(
+            contracts.explicit_domain(title) is None,
+            f"{label} explicit domain",
+        )
+        candidate = connection.execute(
+            "SELECT profile_id, source_kind, source_id, daily_plan_id, input_id, "
+            "task_id, execution_id, task_type, raw_candidate_json, "
+            "candidate_hash, schema_version, contract_version "
+            "FROM local_ai_candidates WHERE id=?",
+            (candidate_id,),
+        ).fetchone()
+        _weekly_require(candidate is not None, f"{label} candidate row")
+        (
+            candidate_profile, candidate_source_kind, candidate_source_id,
+            candidate_daily_plan_id, input_id, task_id, execution_id,
+            candidate_task_type, raw_candidate_json, candidate_hash,
+            candidate_schema_version, candidate_contract_version,
+        ) = candidate
+        _weekly_require(
+            candidate_profile == profile_id
+            and candidate_source_kind == "daily_plan"
+            and candidate_source_id == daily_plan_id
+            and candidate_daily_plan_id == daily_plan_id
+            and candidate_task_type == contracts.TASK_TYPE,
+            f"{label} candidate binding",
+        )
+        _weekly_require(
+            candidate_schema_version == contracts.INPUT_SCHEMA_VERSION,
+            f"{label} candidate schema",
+        )
+        task = connection.execute(
+            "SELECT profile_id, source_kind, source_id, daily_plan_id, "
+            "task_type, input_id, status, current_execution_id, generation "
+            "FROM local_ai_tasks WHERE id=?",
+            (task_id,),
+        ).fetchone()
+        _weekly_require(task is not None, f"{label} task row")
+        (
+            task_profile, task_source_kind, task_source_id, task_daily_plan_id,
+            task_type, task_input_id, task_status, current_execution_id,
+            task_generation,
+        ) = task
+        _weekly_require(
+            task_profile == profile_id and task_source_kind == "daily_plan"
+            and task_source_id == daily_plan_id
+            and task_daily_plan_id == daily_plan_id
+            and task_type == contracts.TASK_TYPE
+            and task_input_id == input_id
+            and task_status == "succeeded"
+            and current_execution_id == execution_id,
+            f"{label} succeeded task",
+        )
+        execution = connection.execute(
+            "SELECT task_id, profile_id, source_kind, source_id, daily_plan_id, "
+            "input_id, task_type, state, contract_version, generation "
+            "FROM local_ai_executions WHERE id=?",
+            (execution_id,),
+        ).fetchone()
+        _weekly_require(execution is not None, f"{label} execution row")
+        (
+            execution_task_id, execution_profile, execution_source_kind,
+            execution_source_id, execution_daily_plan_id, execution_input_id,
+            execution_task_type, execution_state, execution_contract_version,
+            execution_generation,
+        ) = execution
+        _weekly_require(
+            execution_task_id == task_id and execution_profile == profile_id
+            and execution_source_kind == "daily_plan"
+            and execution_source_id == daily_plan_id
+            and execution_daily_plan_id == daily_plan_id
+            and execution_input_id == input_id
+            and execution_task_type == contracts.TASK_TYPE
+            and execution_state == "succeeded"
+            and execution_contract_version == candidate_contract_version
+            and type(execution_generation) is int
+            and execution_generation >= 1
+            and task_generation == execution_generation,
+            f"{label} succeeded execution",
+        )
+        input_row = connection.execute(
+            "SELECT profile_id, source_kind, source_id, daily_plan_id, "
+            "content_id, content_version, task_type, target_grade, "
+            "input_schema_version, payload_json, dependencies_json, "
+            "dependency_hash, target_hashes_json, create_operation_id, "
+            "source_revision FROM local_ai_inputs WHERE id=?",
+            (input_id,),
+        ).fetchone()
+        _weekly_require(input_row is not None, f"{label} input row")
+        (
+            input_profile, input_source_kind, input_source_id,
+            input_daily_plan_id, input_content_id, input_content_version,
+            input_task_type, input_grade, input_schema_version, payload_json,
+            dependencies_json, dependency_hash, target_hashes_json,
+            create_operation_id, input_source_revision,
+        ) = input_row
+        _weekly_require(
+            input_profile == profile_id and input_source_kind == "daily_plan"
+            and input_source_id == daily_plan_id
+            and input_daily_plan_id == daily_plan_id
+            and input_content_id == content_id
+            and input_content_version == content_version
+            and input_task_type == contracts.TASK_TYPE
+            and input_schema_version == contracts.INPUT_SCHEMA_VERSION
+            and create_operation_id is None
+            and input_source_revision is None,
+            f"{label} input binding",
+        )
+        try:
+            payload = contracts.validate_input(
+                _weekly_json(payload_json, f"{label} payload")
+            )
+            dependencies = _weekly_json(
+                dependencies_json, f"{label} dependencies"
+            )
+            target_hashes = _weekly_json(
+                target_hashes_json, f"{label} target hashes"
+            )
+            raw_candidate = _weekly_json(
+                raw_candidate_json, f"{label} candidate"
+            )
+            validated = contracts.validate_candidate(raw_candidate)
+            expected_context = contracts.validate_input(
+                {
+                    "title": title,
+                    "objectives": activity.get("objectives"),
+                    "process": activity.get("process"),
+                    "grade": input_grade,
+                }
+            )
+        except Exception as exc:  # noqa: BLE001 - pure contract refusal
+            raise BackupValidationError(
+                "BACKUP_DB_LOGICAL_INVALID",
+                "备份数据库活动领域缓存无法规范化",
+            ) from exc
+        _weekly_require(
+            isinstance(dependencies, dict)
+            and _weekly_canonical(dependencies) == _weekly_canonical(payload)
+            and dependency_hash == _weekly_hash(dependencies),
+            f"{label} dependencies",
+        )
+        _weekly_require(
+            isinstance(target_hashes, dict) and target_hashes == {},
+            f"{label} target hashes",
+        )
+        _weekly_require(
+            _weekly_canonical(payload) == _weekly_canonical(expected_context),
+            f"{label} input context",
+        )
+        _weekly_require(
+            _weekly_canonical(validated) == _weekly_canonical(raw_candidate)
+            and validated["domain"] == domain
+            and candidate_hash == _weekly_hash(validated),
+            f"{label} candidate domain",
+        )
+        cache[
+            (profile_id, daily_plan_id, content_id, content_version, title)
+        ] = domain
+    return cache
+
+
+def _weekly_frozen_domains(
+    snapshot: dict,
+    plan: dict,
+    domain_cache: dict[tuple[str, str, str, int, str], str],
+) -> None:
+    """A frozen confirmation domain must be backed by its current source cache."""
+    from app.local import weekly_activity_domain_contracts as contracts
+
+    by_date = {
+        row.get("date"): row
+        for row in snapshot["content"].get("deterministic") or []
+        if isinstance(row, dict)
+    }
+    for column in snapshot.get("columns") or []:
+        if not isinstance(column, dict):
+            continue
+        frozen = column.get("group_activity_domain")
+        if frozen is None:
+            continue
+        date_text = column.get("date")
+        _weekly_require(
+            column.get("day_state") == "teaching",
+            "confirmation frozen domain day",
+        )
+        row = by_date.get(date_text)
+        _weekly_require(
+            row is not None and row.get("day_state") == "teaching",
+            "confirmation frozen domain content",
+        )
+        override = row.get("override") or {}
+        _weekly_require(
+            override.get("group_activity_theme") is None,
+            "confirmation frozen domain override",
+        )
+        source = row.get("source")
+        _weekly_require(
+            isinstance(source, dict),
+            "confirmation frozen domain source",
+        )
+        title = source.get("group_activity_theme")
+        _weekly_require(
+            isinstance(title, str) and bool(title.strip()),
+            "confirmation frozen domain title",
+        )
+        _weekly_require(
+            contracts.explicit_domain(title) is None,
+            "confirmation frozen domain explicit title",
+        )
+        key = (
+            plan["profile_id"],
+            source.get("daily_plan_id"),
+            source.get("content_id"),
+            source.get("content_version"),
+            contracts.domain_cache_title(title),
+        )
+        _weekly_require(
+            key in domain_cache and domain_cache[key] == frozen,
+            "confirmation frozen domain cache",
+        )
+
+
 def _weekly_checks(connection: sqlite3.Connection) -> None:
     """Strict historical weekly validation, including real daily history."""
     daily_contents = _daily_contents(connection)
+    domain_cache = _activity_domain_checks(connection, daily_contents)
     try:
         rows = connection.execute(
             "SELECT id, week_anchor_date, term_start_date, term_end_date, "
@@ -1479,6 +3391,7 @@ def _weekly_checks(connection: sqlite3.Connection) -> None:
             "content": content,
         }
     _weekly_ai_chain(connection, plans, contents)
+    _listening_ai_chain(connection)
     for plan_id, plan in plans.items():
         _weekly_require(
             (plan_id, plan["draft_id"]) in contents, "current draft pointer"
@@ -1538,6 +3451,7 @@ def _weekly_checks(connection: sqlite3.Connection) -> None:
         _weekly_require(snapshot.get("facts") == facts, "confirmation facts copy")
         _weekly_require(_weekly_hash(snapshot) == row[7], "snapshot hash")
         _weekly_require(_weekly_hash(facts) == row[9], "facts hash")
+        _weekly_frozen_domains(snapshot, plans[plan_id], domain_cache)
         confirmations[(plan_id, confirmation_id)] = row[2]
         confirmation_hashes[(plan_id, confirmation_id)] = row[7]
         confirmation_rows[(plan_id, confirmation_id)] = {
@@ -1545,7 +3459,39 @@ def _weekly_checks(connection: sqlite3.Connection) -> None:
             "hash": row[7],
             "snapshot": snapshot,
         }
+    for (plan_id, confirmation_id), record in confirmation_rows.items():
+        snapshot = record["snapshot"]
+        source_id = snapshot.get("reissued_from_confirmation_id")
+        if source_id is None:
+            continue
+        source = confirmation_rows.get((plan_id, source_id))
+        _weekly_require(
+            source is not None
+            and source["version"] < record["version"],
+            f"confirmation reissue source {confirmation_id}",
+        )
+        base = {
+            key: value
+            for key, value in snapshot.items()
+            if key not in ("term_name", "reissued_from_confirmation_id")
+        }
+        source_base = {
+            key: value
+            for key, value in source["snapshot"].items()
+            if key not in ("term_name", "reissued_from_confirmation_id")
+        }
+        _weekly_require(
+            base == source_base,
+            f"confirmation reissue snapshot {confirmation_id}",
+        )
+        if "term_name" in source["snapshot"]:
+            _weekly_require(
+                snapshot.get("term_name")
+                != source["snapshot"].get("term_name"),
+                f"confirmation reissue name {confirmation_id}",
+            )
     _weekly_ai_chain(connection, plans, contents)
+    _listening_ai_chain(connection)
     for plan_id, plan in plans.items():
         if plan["confirmed_id"] is not None:
             _weekly_require(
@@ -1736,7 +3682,9 @@ def validate_database(
             )
         _validate_schema(connection, head, scratch_dir)
         _logical_checks(connection)
+        _listening_checks(connection)
         _weekly_checks(connection)
+        _record_history_checks(connection)
     finally:
         connection.close()
     target_size, target_digest = _file_hash(
@@ -1792,30 +3740,72 @@ def iter_registered_resources(db_path: Path) -> Iterator[dict[str, Any]]:
                 "SELECT name FROM sqlite_master WHERE type='table'"
             ).fetchall()
         }
-        if "local_observation_assets" not in tables:
-            return
-        has_derivatives = "local_observation_asset_derivatives" in tables
-        sql = """
-            SELECT relative_path, 'original' AS kind, observation_id,
-                   id AS asset_id, NULL AS derivative_id, content_hash,
-                   mime_type, width, height, orientation, byte_size
-              FROM local_observation_assets
-        """
-        if has_derivatives:
-            sql += """
-            UNION ALL
-            SELECT relative_path, purpose AS kind, observation_id,
-                   asset_id, id AS derivative_id, content_hash,
-                   mime_type, width, height, NULL AS orientation, NULL AS byte_size
-              FROM local_observation_asset_derivatives
+        items: list[dict[str, Any]] = []
+        if "local_observation_assets" in tables:
+            has_derivatives = "local_observation_asset_derivatives" in tables
+            sql = """
+                SELECT relative_path, 'original' AS kind, observation_id,
+                       id AS asset_id, NULL AS derivative_id, content_hash,
+                       mime_type, width, height, orientation, byte_size
+                  FROM local_observation_assets
             """
-        sql += " ORDER BY relative_path"
-        rows = connection.execute(sql)
+            if has_derivatives:
+                sql += """
+                UNION ALL
+                SELECT relative_path, purpose AS kind, observation_id,
+                       asset_id, id AS derivative_id, content_hash,
+                       mime_type, width, height, NULL AS orientation,
+                       NULL AS byte_size
+                  FROM local_observation_asset_derivatives
+                """
+            for row in connection.execute(sql):
+                items.append(
+                    {
+                        "path": row[0],
+                        "kind": row[1],
+                        "observation_id": row[2],
+                        "asset_id": row[3],
+                        "derivative_id": row[4],
+                        "sha256": row[5],
+                        "mime_type": row[6],
+                        "width": row[7],
+                        "height": row[8],
+                        "orientation": row[9],
+                        "byte_size": row[10],
+                    }
+                )
+        if "local_listening_assets" in tables:
+            for row in connection.execute(
+                """
+                SELECT relative_path, 'original' AS kind, record_id,
+                       id AS asset_id, NULL AS derivative_id, content_hash,
+                       mime_type, width, height, orientation, byte_size
+                  FROM local_listening_assets
+                """
+            ):
+                items.append(
+                    {
+                        "owner_kind": "listening",
+                        "path": row[0],
+                        "kind": row[1],
+                        "listening_record_id": row[2],
+                        "asset_id": row[3],
+                        "derivative_id": row[4],
+                        "sha256": row[5],
+                        "mime_type": row[6],
+                        "width": row[7],
+                        "height": row[8],
+                        "orientation": row[9],
+                        "byte_size": row[10],
+                    }
+                )
+        items.sort(key=lambda item: item["path"])
         seen: set[str] = set()
         folded: set[str] = set()
         prefixes: set[str] = set()
-        for row in rows:
-            path = safe_relative_path(row[0])
+        for item in items:
+            path = safe_relative_path(item["path"])
+            item["path"] = path
             folded_path = unicodedata.normalize("NFC", path).casefold()
             if path in seen or folded_path in folded:
                 raise BackupValidationError(
@@ -1835,19 +3825,7 @@ def iter_registered_resources(db_path: Path) -> Iterator[dict[str, Any]]:
                 )
             seen.add(path)
             folded.add(folded_path)
-            yield {
-                "path": path,
-                "kind": row[1],
-                "observation_id": row[2],
-                "asset_id": row[3],
-                "derivative_id": row[4],
-                "sha256": row[5],
-                "mime_type": row[6],
-                "width": row[7],
-                "height": row[8],
-                "orientation": row[9],
-                "byte_size": row[10],
-            }
+            yield item
     finally:
         connection.close()
 
@@ -1934,22 +3912,39 @@ def _hex64(value: Any, label: str) -> str:
 
 
 def _validate_manifest_schema(manifest: Any) -> dict[str, Any]:
-    manifest = _exact_keys(
-        manifest,
-        {
-            "format_version",
-            "snapshot_id",
-            "created_at",
-            "app_version",
-            "database_revision",
-            "ai_contracts",
-            "database",
-            "resources",
-            "counts",
-            "source_identity",
-        },
-        "root",
-    )
+    # ``ai_portable`` is an optional additive section (2026-11-29): a package
+    # carrying the teacher-opted-in, password-sealed AI configuration + key.
+    # Old packages simply lack it; when present it is validated strictly by the
+    # portable module and the rest of the root schema stays exactly as before.
+    required = {
+        "format_version",
+        "snapshot_id",
+        "created_at",
+        "app_version",
+        "database_revision",
+        "ai_contracts",
+        "database",
+        "resources",
+        "counts",
+        "source_identity",
+    }
+    if not isinstance(manifest, dict):
+        raise BackupValidationError(
+            "BACKUP_MANIFEST_INVALID", "备份清单字段不合法：root"
+        )
+    extra = set(manifest) - required
+    if extra - {"ai_portable"}:
+        raise BackupValidationError(
+            "BACKUP_MANIFEST_INVALID", "备份清单字段不合法：root"
+        )
+    if not required.issubset(manifest):
+        raise BackupValidationError(
+            "BACKUP_MANIFEST_INVALID", "备份清单字段不合法：root"
+        )
+    if "ai_portable" in manifest:
+        from app.local import ai_portable_backup
+
+        ai_portable_backup.validate_section_shape(manifest["ai_portable"])
     if _int(
         manifest["format_version"], minimum=1, maximum=1, label="format_version"
     ) != backup_format.FORMAT_VERSION:
@@ -2028,35 +4023,73 @@ def _validate_manifest_schema(manifest: Any) -> dict[str, Any]:
     paths: list[str] = []
     folded_paths: set[str] = set()
     for index, entry in enumerate(resources):
-        entry = _exact_keys(
-            entry,
-            {
-                "asset_id",
-                "bytes",
-                "derivative_id",
-                "kind",
-                "observation_id",
-                "path",
-                "sha256",
-            },
-            f"resources[{index}]",
-        )
-        if not _OPAQUE_ID.fullmatch(
-            _str(entry["asset_id"], minimum=1, maximum=32, label="asset_id")
-        ):
+        if not isinstance(entry, dict):
             raise BackupValidationError(
-                "BACKUP_MANIFEST_INVALID", "备份清单资源 asset_id 不合法"
+                "BACKUP_MANIFEST_INVALID", "备份清单资源项不合法"
             )
-        if not _OPAQUE_ID.fullmatch(
-            _str(
-                entry["observation_id"],
+        listening = "owner_kind" in entry
+        if listening:
+            entry = _exact_keys(
+                entry,
+                {
+                    "asset_id",
+                    "bytes",
+                    "derivative_id",
+                    "kind",
+                    "listening_record_id",
+                    "owner_kind",
+                    "path",
+                    "sha256",
+                },
+                f"resources[{index}]",
+            )
+            if entry["owner_kind"] != "listening":
+                raise BackupValidationError(
+                    "BACKUP_MANIFEST_INVALID", "备份清单资源 owner_kind 不合法"
+                )
+            listening_record_id = _str(
+                entry["listening_record_id"],
                 minimum=1,
                 maximum=32,
-                label="observation_id",
+                label="listening_record_id",
             )
-        ):
+            if not _OPAQUE_ID.fullmatch(listening_record_id):
+                raise BackupValidationError(
+                    "BACKUP_MANIFEST_INVALID",
+                    "备份清单资源 listening_record_id 不合法",
+                )
+        else:
+            entry = _exact_keys(
+                entry,
+                {
+                    "asset_id",
+                    "bytes",
+                    "derivative_id",
+                    "kind",
+                    "observation_id",
+                    "path",
+                    "sha256",
+                },
+                f"resources[{index}]",
+            )
+            if not _OPAQUE_ID.fullmatch(
+                _str(
+                    entry["observation_id"],
+                    minimum=1,
+                    maximum=32,
+                    label="observation_id",
+                )
+            ):
+                raise BackupValidationError(
+                    "BACKUP_MANIFEST_INVALID",
+                    "备份清单资源 observation_id 不合法",
+                )
+        asset_id = _str(
+            entry["asset_id"], minimum=1, maximum=32, label="asset_id"
+        )
+        if not _OPAQUE_ID.fullmatch(asset_id):
             raise BackupValidationError(
-                "BACKUP_MANIFEST_INVALID", "备份清单资源 observation_id 不合法"
+                "BACKUP_MANIFEST_INVALID", "备份清单资源 asset_id 不合法"
             )
         derivative = entry["derivative_id"]
         if derivative is not None and not _OPAQUE_ID.fullmatch(
@@ -2071,6 +4104,44 @@ def _validate_manifest_schema(manifest: Any) -> dict[str, Any]:
                 "BACKUP_MANIFEST_INVALID", "备份清单资源 kind 不合法"
             )
         path = safe_relative_path(entry["path"])
+        if listening:
+            if not path.startswith("observations/assets/listening/"):
+                raise BackupValidationError(
+                    "BACKUP_MANIFEST_INVALID", "备份清单倾听资源路径不合法"
+                )
+            parts = path.split("/")
+            if (
+                len(parts) < 6
+                or parts[3] != listening_record_id
+                or parts[4] != asset_id
+            ):
+                raise BackupValidationError(
+                    "BACKUP_MANIFEST_INVALID", "备份清单倾听资源归属不合法"
+                )
+            if kind == "original":
+                if (
+                    derivative is not None
+                    or len(parts) != 6
+                    or not parts[5].startswith("original.")
+                    or "." not in parts[5]
+                    or parts[5].split(".", 1)[1]
+                    not in ("jpg", "png", "webp", "gif", "bmp")
+                ):
+                    raise BackupValidationError(
+                        "BACKUP_MANIFEST_INVALID",
+                        "备份清单倾听原图路径不合法",
+                    )
+            else:
+                if (
+                    derivative is None
+                    or len(parts) != 7
+                    or parts[5] != "derivatives"
+                    or parts[6] != f"{derivative}.jpg"
+                ):
+                    raise BackupValidationError(
+                        "BACKUP_MANIFEST_INVALID",
+                        "备份清单倾听派生图路径不合法",
+                    )
         folded_path = unicodedata.normalize("NFC", path).casefold()
         if folded_path in folded_paths:
             raise BackupValidationError(
@@ -2223,16 +4294,36 @@ def validate_manifest(
             raise BackupValidationError(
                 "BACKUP_MANIFEST_INVALID", "备份清单含未登记资源"
             )
-        for key in (
-            "kind",
-            "observation_id",
-            "asset_id",
-            "derivative_id",
-        ):
-            if entry.get(key) != db_entry.get(key):
+        if entry.get("owner_kind") == "listening":
+            if db_entry.get("owner_kind") != "listening":
                 raise BackupValidationError(
                     "BACKUP_MANIFEST_INVALID", "备份清单资源身份不匹配"
                 )
+            for key in (
+                "kind",
+                "listening_record_id",
+                "asset_id",
+                "derivative_id",
+            ):
+                if entry.get(key) != db_entry.get(key):
+                    raise BackupValidationError(
+                        "BACKUP_MANIFEST_INVALID", "备份清单资源身份不匹配"
+                    )
+        else:
+            if db_entry.get("owner_kind") == "listening":
+                raise BackupValidationError(
+                    "BACKUP_MANIFEST_INVALID", "备份清单资源身份不匹配"
+                )
+            for key in (
+                "kind",
+                "observation_id",
+                "asset_id",
+                "derivative_id",
+            ):
+                if entry.get(key) != db_entry.get(key):
+                    raise BackupValidationError(
+                        "BACKUP_MANIFEST_INVALID", "备份清单资源身份不匹配"
+                    )
         target = resources_root.joinpath(*PurePosixPath(path).parts)
         try:
             target.relative_to(resources_root)

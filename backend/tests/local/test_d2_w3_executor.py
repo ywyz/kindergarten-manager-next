@@ -90,7 +90,10 @@ class ExecutorCase(LocalTestCase):
         payload, _ = daily_plan_service.create_or_open(
             self.session,
             plan_date=plan_date,
-            raw_lesson_plan="原始教案正文",
+            raw_lesson_plan=(
+                "活动主题：主题\n活动目标：目标\n活动准备：准备\n"
+                "活动重点：重点\n活动难点：难点\n活动过程：过程"
+            ),
             adopted_content={"group_activity": {"process": "一、导入"}, "reflection": "反思"},
         )
         return payload
@@ -201,8 +204,18 @@ class ClassificationExecutorTests(ExecutorCase):
         executor = self.start_executor()
         task = self.submit(plan["id"], executor=executor)
         self.wait_status(task["id"], {"failed"})
-        self.assertEqual(self.task_row(task["id"])["reason"], "output_invalid")
+        self.assertEqual(self.task_row(task["id"])["reason"], "candidate_contract_invalid")
         self.assertEqual(self.candidate_count(task["id"]), 0)
+        self.assertEqual(
+            query_scalar(
+                self.db,
+                "SELECT count(*) FROM local_ai_attempts WHERE execution_id = "
+                "(SELECT current_execution_id FROM local_ai_tasks WHERE id = ?)",
+                (task["id"],),
+            ),
+            2,
+            "a definite invalid candidate response is retried exactly once",
+        )
 
     def test_success_persists_candidate(self):
         self.configure_ai(model="w3fake|ready_then_result:0")
@@ -714,7 +727,7 @@ class RealTlsExecutorTests(ExecutorCase):
         self.assertIn("guidance", system)
         instructions = "\n".join(system["instructions"])
         self.assertIn("真实换行", instructions)
-        self.assertIn("只整理这些已有条目", instructions)
+        self.assertIn("只整理已有条目的编号和换行", instructions)
         # Metadata persisted from the provider are whitelisted values.
         usage = query_scalar(
             self.db,

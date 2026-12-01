@@ -1,9 +1,10 @@
 """Build the E14 complete desktop package (independent root; old packages kept).
 
 The package is a PyInstaller onedir/windowed distribution of the real D1/E14
-entry, current frontend build, controlled observation templates, local
-migrations (including 0008) and Pillow imaging plugins. It reuses the existing
-venv/node_modules and never installs or upgrades dependencies.
+entry, current frontend build, controlled observation and one-to-one listening
+templates, the complete local migration chain and Pillow imaging plugins. It
+reuses the existing venv/node_modules and never installs or upgrades
+dependencies.
 
 Path safety (E14-R01): every write target is resolved and checked *before* any
 frontend/package write. The build root must be a fresh direct child of
@@ -15,9 +16,10 @@ Source freeze (E14-R02): product/build sources are hashed both before and after
 the build (cache files excluded); the build fails if the two lists differ.
 
 Build identity/licence (E14-R03): the candidate receives a real UUID
-``_internal/build_identity.json`` (version 0.1.0, database revision 0008); a
-missing Pillow licence or imaging plugin aborts the build instead of producing
-a package that claims to be complete.
+``_internal/build_identity.json`` carrying the resolved release version,
+channel and current source migration head; a missing Pillow licence, imaging
+plugin or controlled listening-template file aborts the build instead of
+producing a package that claims to be complete.
 """
 
 from __future__ import annotations
@@ -39,6 +41,11 @@ from pathlib import Path
 import d0_paths
 import update_identity
 from build_d0 import resolve_node_tool
+from verify_e14_package import (
+    discover_migration_chain,
+    resolve_release_identity,
+    source_migration_files,
+)
 
 BUILD_ROOT = d0_paths.REPO_ROOT / "build" / "desktop-e14-win11-r01"
 PRODUCT_NAME = "KGNext-E14"
@@ -49,14 +56,38 @@ README_NAME = "README-KGNext-E14-win11-r01.txt"
 MANIFEST_NAME = "package-files.json"
 SUMS_NAME = "SHA256SUMS.txt"
 MANIFEST_SCHEMA_VERSION = 1
-DATABASE_REVISION = "20261102_0008_local_weekly_ai"
-MIGRATION_FILENAME = "20261102_0008_local_weekly_ai.py"
 PILLOW_VERSION = "13.0.0"
+ONLINE_INTEGRATION_TEST_HOOK = (
+    d0_paths.REPO_ROOT / "desktop" / "e14_online_integration_test_hook.py"
+)
+COLLABORATION_RELEASE_FILENAME = "collaboration_release.json"
+# Ordinary signed release packages carry the *fixed* prompt-trust configuration
+# as a declarative file beside the executable.  The runtime reads it fail-closed
+# (see app.local.prompt_package._packaged_trust_file); only a real release build
+# passes --prompt-trust, and the file never contains a private key.
+PROMPT_TRUST_FILENAME = "prompt_trust.json"
 
 TEMPLATE_DIR = d0_paths.BACKEND_ROOT / "app" / "assets" / "word_templates"
+# The application icon (2026-11-26 original artwork): embedded into the E14
+# exe by PyInstaller, which also gives the frozen window/taskbar its icon.
+APP_ICON = d0_paths.APP_DIR / "assets" / "app_icon.ico"
+LISTENING_TEMPLATE_DIR = (
+    d0_paths.BACKEND_ROOT / "app" / "assets" / "listening_templates"
+)
+LISTENING_TEMPLATE_GRADES = ("small", "middle", "large")
+LISTENING_TEMPLATE_DOMAINS = ("health", "language", "social", "science", "art")
+LISTENING_TEMPLATE_DOCX = tuple(
+    f"v1/{grade}_{domain}.docx"
+    for grade in LISTENING_TEMPLATE_GRADES
+    for domain in LISTENING_TEMPLATE_DOMAINS
+)
+LISTENING_TEMPLATE_REQUIRED_FILES = (
+    "README.md",
+    "manifest.json",
+    *LISTENING_TEMPLATE_DOCX,
+)
 ALEMBIC_INI = d0_paths.BACKEND_ROOT / "alembic-local.ini"
 MIGRATIONS_DIR = d0_paths.BACKEND_ROOT / "migrations_local"
-MIGRATION_FILE = MIGRATIONS_DIR / "versions" / MIGRATION_FILENAME
 PILLOW_LICENSE = (
     d0_paths.REPO_ROOT
     / "desktop"
@@ -88,6 +119,11 @@ SQLALCHEMY_CYEXTENSION_MODULES = (
     "sqlalchemy.cyextension.util",
 )
 SQLALCHEMY_COMPILED_SUFFIXES = (".pyd", ".dll")
+
+# lxml is required for OOXML point edits, but its optional Schematron validator
+# is unused by product code and ships no needed runtime data. Excluding only
+# this module avoids collecting its long nested resource paths.
+LXML_EXCLUDED_MODULES = ("lxml.isoschematron",)
 
 # Never write into these roots. ``desktop-e14`` and ``desktop-e14-r02`` are
 # preserved candidates; ``desktop-e14-r03`` and later suffixed roots are the
@@ -150,8 +186,11 @@ SOURCE_GROUPS: dict[str, tuple[str, ...]] = {
     ),
     "build": (
         "desktop/build_e14.py",
+        ".github/scripts/windows11-signed-preview-installer.iss",
+        "desktop/e14_online_integration_test_hook.py",
         "desktop/build_d0.py",
         "desktop/verify_e14_package.py",
+        "desktop/release_license_layout.py",
         "desktop/requirements-d1.in",
         "desktop/requirements-d1.lock.txt",
         "desktop/requirements-d1-build-constraints.txt",
@@ -167,7 +206,11 @@ SOURCE_GROUPS: dict[str, tuple[str, ...]] = {
         "desktop/tests/test_windows11_portable_static.py",
         "desktop/check_windows11_target.ps1",
     ),
-    "resources": ("backend/app/assets/word_templates",),
+    "resources": (
+        "backend/app/assets/word_templates",
+        "backend/app/assets/listening_templates",
+        "desktop/assets",
+    ),
 }
 CACHE_PARTS = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
 CACHE_SUFFIXES = {".pyc", ".pyo"}
@@ -705,7 +748,12 @@ def require_no_sqlalchemy_cyextension(package_root: Path) -> None:
 
 
 def build_package(
-    dist_root: Path, frontend_dir: Path, work_dir: Path, spec_dir: Path
+    dist_root: Path,
+    frontend_dir: Path,
+    work_dir: Path,
+    spec_dir: Path,
+    *,
+    runtime_hook: Path | None = None,
 ) -> Path:
     print("== E14 PyInstaller onedir windowed package ==")
     separator = os_sep()
@@ -717,6 +765,8 @@ def build_package(
         "--clean",
         "--onedir",
         "--windowed",
+        "--icon",
+        str(APP_ICON),
         "--name",
         APP_NAME,
         "--distpath",
@@ -734,6 +784,8 @@ def build_package(
         "--add-data",
         f"{TEMPLATE_DIR}{separator}app/assets/word_templates",
         "--add-data",
+        f"{LISTENING_TEMPLATE_DIR}{separator}app/assets/listening_templates",
+        "--add-data",
         f"{ALEMBIC_INI}{separator}.",
         "--add-data",
         f"{MIGRATIONS_DIR}{separator}migrations_local",
@@ -748,6 +800,15 @@ def build_package(
     ]
     for module in SQLALCHEMY_CYEXTENSION_MODULES:
         command.extend(["--exclude-module", module])
+    for module in LXML_EXCLUDED_MODULES:
+        command.extend(["--exclude-module", module])
+    if runtime_hook is not None:
+        hook_path = Path(runtime_hook)
+        if not hook_path.is_file():
+            raise SystemExit(f"拒绝构建：runtime hook 不存在 {hook_path}")
+        if _has_reparse_component(hook_path):
+            raise SystemExit(f"拒绝构建：runtime hook 含 reparse 别名 {hook_path}")
+        command.extend(["--runtime-hook", str(hook_path.resolve())])
     command += [
         "--hidden-import",
         "chinese_calendar",
@@ -769,6 +830,10 @@ def build_package(
         "maintenance_host",
         "--hidden-import",
         "maintenance_lifecycle",
+        "--hidden-import",
+        "webdav_backup",
+        "--hidden-import",
+        "webdav_credentials",
         "--hidden-import",
         "app.local.runtime",
         "--hidden-import",
@@ -815,6 +880,52 @@ def build_package(
         "app.local.weekly_ai_sources",
         "--hidden-import",
         "app.local.weekly_materials",
+        "--hidden-import",
+        "app.local.listening_service",
+        "--hidden-import",
+        "app.local.listening_templates",
+        "--hidden-import",
+        "app.local.listening_assets",
+        "--hidden-import",
+        "app.local.listening_api",
+        "--hidden-import",
+        "app.local.listening_export_service",
+        "--hidden-import",
+        "app.local.listening_export_api",
+        "--hidden-import",
+        "app.local.listening_ai_contracts",
+        "--hidden-import",
+        "app.local.listening_ai_inputs",
+        "--hidden-import",
+        "app.local.listening_ai_service",
+        "--hidden-import",
+        "app.local.listening_ai_adoption",
+        "--hidden-import",
+        "app.local.listening_ai_api",
+        "--hidden-import",
+        "app.services.word_export_listening",
+        "--hidden-import",
+        "app.local.todo_sync_api",
+        "--hidden-import",
+        "app.local.todo_sync_models",
+        "--hidden-import",
+        "app.local.todo_sync_service",
+        "--hidden-import",
+        "app.local.todo_sync_caldav",
+        "--hidden-import",
+        "app.local.todo_sync_credentials",
+        "--hidden-import",
+        "app.local.todo_sync_merge",
+        "--hidden-import",
+        "app.local.ai_executor",
+        "--hidden-import",
+        "app.local.ai_worker",
+        "--hidden-import",
+        "app.local.ai_transport",
+        "--hidden-import",
+        "app.local.ai_spawn",
+        "--hidden-import",
+        "app.local.ai_task_service",
         "--hidden-import",
         "app.local.observation_export_service",
         "--hidden-import",
@@ -913,6 +1024,152 @@ def require_pillow_license() -> None:
         raise SystemExit(f"拒绝构建：Pillow 插件目录缺失 {PILLOW_PLUGIN_DIR}")
 
 
+def require_listening_templates() -> None:
+    """Require the complete controlled listening-template tree before build."""
+    if not LISTENING_TEMPLATE_DIR.is_dir():
+        raise SystemExit(f"拒绝构建：缺少倾听模板目录 {LISTENING_TEMPLATE_DIR}")
+    if _has_reparse_component(LISTENING_TEMPLATE_DIR):
+        raise SystemExit(f"拒绝构建：倾听模板目录含 reparse 别名 {LISTENING_TEMPLATE_DIR}")
+    for relative in LISTENING_TEMPLATE_REQUIRED_FILES:
+        path = LISTENING_TEMPLATE_DIR / relative
+        if not path.is_file() or _has_reparse_component(path):
+            raise SystemExit(f"拒绝构建：倾听模板文件缺失或不可读 {path}")
+
+
+def require_online_integration_hook() -> None:
+    """Require the fixed runtime hook only for the explicit test build."""
+    path = ONLINE_INTEGRATION_TEST_HOOK
+    if not path.is_file():
+        raise SystemExit(f"拒绝构建：缺少在线联调测试 runtime hook {path}")
+    if _has_reparse_component(path):
+        raise SystemExit(f"拒绝构建：runtime hook 含 reparse 别名 {path}")
+
+
+def normalize_collaboration_origin(value: str | None) -> str | None:
+    """Validate one optional ordinary-release collaboration origin.
+
+    The desktop proxy owns the single URL judgment; the builder must not
+    accept a broader value (path, query, credentials, non-HTTPS, redirect).
+    """
+
+    if value is None:
+        return None
+    backend = str(d0_paths.BACKEND_ROOT)
+    if backend not in sys.path:
+        sys.path.insert(0, backend)
+    try:
+        from app.local.collaboration_proxy import _normalize_origin
+    except (ImportError, OSError) as exc:  # pragma: no cover - build env fault
+        raise SystemExit(f"拒绝：无法加载协作地址校验器 {exc}") from exc
+    origin, code, message = _normalize_origin(value)
+    if origin is None:
+        raise SystemExit(
+            f"拒绝 --collaboration-origin：{message or code or '地址不合法'}"
+        )
+    return origin
+
+
+def normalize_prompt_trust(value: str | None) -> dict | None:
+    """Parse/validate ``--prompt-trust`` and return the declarative record.
+
+    Shape: ``<https source>,<key_id>,<base64 32-byte Ed25519 public key>,
+    <channel>[,<client_version>]``.  Every field is validated by the runtime's
+    own trust model so a release build cannot freeze a trust file the app would
+    reject: a bad value fails the build here instead of shipping a package that
+    silently has no trusted source.
+    """
+    if value is None:
+        return None
+    parts = [part.strip() for part in value.split(",")]
+    if len(parts) not in (4, 5):
+        raise SystemExit(
+            "拒绝 --prompt-trust：格式必须是 "
+            "源地址,key_id,base64公钥,渠道[,客户端版本]"
+        )
+    source_url, key_id, public_key_b64, channel = parts[:4]
+    client_version = parts[4] if len(parts) == 5 else "0.1.0"
+    backend = str(d0_paths.BACKEND_ROOT)
+    if backend not in sys.path:
+        sys.path.insert(0, backend)
+    try:
+        import app.local.prompt_package as pp
+    except (ImportError, OSError) as exc:  # pragma: no cover - build env fault
+        raise SystemExit(f"拒绝：无法加载提示词信任校验器 {exc}") from exc
+    if channel not in pp.PACKAGE_CHANNELS:
+        raise SystemExit(
+            f"拒绝 --prompt-trust：渠道必须是 {', '.join(pp.PACKAGE_CHANNELS)}"
+        )
+    try:
+        key = pp._decode_key(public_key_b64)
+    except pp.PromptPackageError as exc:
+        raise SystemExit(f"拒绝 --prompt-trust：{exc.message}") from exc
+    if len(key) != 32:
+        raise SystemExit("拒绝 --prompt-trust：公钥必须是 32 字节")
+    # The frozen declaration may only restate the tuple compiled into
+    # prompt_package.RELEASE_*; a build that tried to freeze anything else would
+    # ship a package the runtime rejects, so fail here instead.
+    anchor = (
+        pp.RELEASE_SOURCE_URL,
+        pp.RELEASE_KEY_ID,
+        pp.RELEASE_PUBLIC_KEY_B64,
+        pp.RELEASE_CHANNEL,
+    )
+    if not all(anchor):
+        raise SystemExit("拒绝 --prompt-trust：代码内没有可锚定的正式信任元组")
+    if (source_url, key_id, public_key_b64, channel) != anchor:
+        raise SystemExit(
+            "拒绝 --prompt-trust：必须与代码内正式信任元组完全一致"
+            "（来源/key_id/公钥/渠道逐字节相同）"
+        )
+    if not source_url.startswith("https://") or len(source_url) > 2048:
+        raise SystemExit("拒绝 --prompt-trust：来源必须是 HTTPS 固定地址")
+    # Match the runtime's fixed-source rule exactly: a bare HTTPS origin only.
+    parsed = __import__("urllib.parse", fromlist=["urlsplit"]).urlsplit(source_url)
+    if (
+        parsed.scheme.lower() != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or parsed.path not in ("", "/")
+    ):
+        raise SystemExit(
+            "拒绝 --prompt-trust：来源只能是不带路径/账号/参数/片段的 HTTPS 站点"
+        )
+    return {
+        "source_url": source_url,
+        "key_id": key_id,
+        "public_key_b64": public_key_b64,
+        "channel": channel,
+        "client_version": client_version,
+    }
+
+
+def write_prompt_trust(package_root: Path, value: str | None) -> None:
+    """Freeze the prompt-trust file into an ordinary release package.
+
+    The file is written into the executable's ``_internal`` directory (where
+    ``sys._MEIPASS`` resolves at runtime) and read back to confirm it.  It
+    carries only a public key and the fixed HTTPS origin — never a private key,
+    a password or a test endpoint.
+    """
+    record = normalize_prompt_trust(value)
+    if record is None:
+        return
+    internal = package_root / "_internal"
+    if not internal.is_dir():
+        raise SystemExit(f"拒绝：包内缺少 _internal 目录 {package_root}")
+    target = internal / PROMPT_TRUST_FILENAME
+    target.write_text(
+        json.dumps(record, ensure_ascii=False, sort_keys=True) + chr(10),
+        encoding="utf-8",
+        newline=chr(10),
+    )
+    if json.loads(target.read_text(encoding="utf-8")) != record:
+        raise SystemExit("拒绝：写入后的 prompt_trust.json 不一致")
+
+
 def install_package_metadata(
     package_root: Path,
     build_id: str,
@@ -922,10 +1179,50 @@ def install_package_metadata(
     frontend_digest: str = "",
     frontend_file_count: int = 0,
     source_commit: str = "",
+    release_version: str | None = None,
+    release_channel: str | None = None,
+    migration_files: list[str] | None = None,
+    migration_head: str | None = None,
+    collaboration_origin: str | None = None,
+    prompt_trust: str | None = None,
 ) -> dict:
     internal = package_root / "_internal"
     if not internal.is_dir():
         raise SystemExit(f"拒绝：包内缺少 _internal 目录 {package_root}")
+    normalized_origin = normalize_collaboration_origin(collaboration_origin)
+    if normalized_origin is not None:
+        release_config = internal / COLLABORATION_RELEASE_FILENAME
+        release_config.write_text(
+            json.dumps({"origin": normalized_origin}, ensure_ascii=False)
+            + chr(10),
+            encoding="utf-8",
+            newline=chr(10),
+        )
+        if json.loads(release_config.read_text(encoding="utf-8")) != {
+            "origin": normalized_origin
+        }:
+            raise SystemExit("拒绝：写入后的 collaboration_release.json 不一致")
+    write_prompt_trust(package_root, prompt_trust)
+    try:
+        version, channel = resolve_release_identity(
+            release_version, release_channel
+        )
+    except ValueError as exc:
+        raise SystemExit(f"拒绝：发布身份不合法 {exc}") from exc
+    try:
+        chain = discover_migration_chain(MIGRATIONS_DIR)
+        expected_files = source_migration_files(MIGRATIONS_DIR)
+        expected_head = str(chain["head_revision"])
+    except ValueError as exc:
+        raise SystemExit(f"拒绝：迁移链不合法 {exc}") from exc
+    if migration_files is None:
+        migration_files = expected_files
+    elif migration_files != expected_files:
+        raise SystemExit("拒绝：迁移文件清单与源码不一致")
+    if migration_head is None:
+        migration_head = expected_head
+    elif migration_head != expected_head:
+        raise SystemExit("拒绝：迁移头与源码不一致")
 
     # R03: a missing licence must fail the build, never become a false
     # ``pillow_license_included=false`` in a package advertised as complete.
@@ -950,14 +1247,14 @@ def install_package_metadata(
     identity = update_identity.AppIdentity(
         app_id=update_identity.APP_ID,
         app_name=update_identity.APP_NAME,
-        channel=update_identity.CHANNEL,
-        version=update_identity.APP_VERSION,
+        channel=channel,
+        version=version,
         build_id=build_id,
         package_format=update_identity.PACKAGE_FORMAT,
         platform=update_identity.PLATFORM,
         arch=update_identity.ARCH,
         python=update_identity.PYTHON_VERSION,
-        database_revision=DATABASE_REVISION,
+        database_revision=migration_head,
     )
     identity_path = internal / "build_identity.json"
     identity_path.write_text(
@@ -965,7 +1262,7 @@ def install_package_metadata(
         encoding="utf-8",
     )
     loaded = update_identity.load_app_identity(
-        database_revision=DATABASE_REVISION,
+        database_revision=migration_head,
         path=identity_path,
         require_packaged=True,
     )
@@ -977,6 +1274,7 @@ def install_package_metadata(
         "built_at": datetime.now(timezone.utc).isoformat(),
         "package": APP_NAME,
         "version": identity.version,
+        "channel": identity.channel,
         "build_id": identity.build_id,
         "database_revision": identity.database_revision,
         "build_identity": str(identity_path.relative_to(package_root)),
@@ -990,12 +1288,13 @@ def install_package_metadata(
         "pillow_license_sha256": license_hash,
         "pillow_plugins": sorted(bundled_plugins),
         "cache_files_pruned": pruned_cache_files,
-        "migrations": sorted(
-            str(path.relative_to(MIGRATIONS_DIR))
-            for path in MIGRATIONS_DIR.rglob("*.py")
-            if path.is_file() and "__pycache__" not in path.parts
-        ),
+        "migrations": migration_files,
         "templates": sorted(path.name for path in TEMPLATE_DIR.glob("*.docx")),
+        "listening_templates": sorted(
+            path.relative_to(LISTENING_TEMPLATE_DIR).as_posix()
+            for path in LISTENING_TEMPLATE_DIR.rglob("*")
+            if path.is_file()
+        ),
     }
     (package_root / "package-info.json").write_text(
         json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -1065,11 +1364,17 @@ def _basename_only(label: str, value: str) -> str:
     return value
 
 
-def write_portable_readme(path: Path, package_info: dict) -> None:
+def write_portable_readme(
+    path: Path,
+    package_info: dict,
+    *,
+    online_integration_test: bool = False,
+) -> None:
     text = f"""KGNext-E14 Windows 11 内部测试候选
 
 身份
 - 版本：{package_info.get("version", "0.1.0")}
+- 渠道：{package_info.get("channel", "stable")}
 - build_id：{package_info.get("build_id", "")}
 - 数据库 revision：{package_info.get("database_revision", "")}
 - 构建基线：{package_info.get("source_commit", "")}
@@ -1089,6 +1394,14 @@ def write_portable_readme(path: Path, package_info: dict) -> None:
 
 未验
 - 目标机实际运行、Word 逐页人工检查、真实 AI、WebDAV、签名和发行未验。
+"""
+    if online_integration_test:
+        text += """
+在线联调测试包
+- 仅用于合成园所、教师、班级、周计划和提示词，不得用于真实教师资料。
+- 双击本目录中的 KGNext-E14.exe 后，数据固定使用 %LOCALAPPDATA%\\KGNextOnlineIntegrationTest\\data，凭据固定使用 %LOCALAPPDATA%\\KGNextOnlineIntegrationTest\\credentials。
+- 已固定测试协作地址、stable 提示词渠道及测试公钥；教师无需填写地址、公钥或切换渠道。
+- 请完整解压本目录后再启动，不要只复制主 EXE；需要显式合成目录时仍可使用 --data 与 --credential-root。
 """
     _write_text_exclusive(path, text)
 
@@ -1119,6 +1432,7 @@ def write_portable_archive(
     readme_name: str = README_NAME,
     manifest_name: str = MANIFEST_NAME,
     sums_name: str = SUMS_NAME,
+    online_integration_test: bool = False,
 ) -> dict:
     """Write the deterministic outer README/manifest/sums/ZIP layout.
 
@@ -1167,7 +1481,11 @@ def write_portable_archive(
     if portable_dir.exists() and any(portable_dir.iterdir()):
         raise SystemExit(f"拒绝复用非空 portable-dir：{portable_dir}")
     portable_dir.mkdir(parents=True, exist_ok=True)
-    write_portable_readme(readme_path, package_info)
+    write_portable_readme(
+        readme_path,
+        package_info,
+        online_integration_test=online_integration_test,
+    )
     manifest = build_manifest_payload(package_root, package_info)
     _write_text_exclusive(
         manifest_path,
@@ -1234,11 +1552,89 @@ def main() -> int:
     parser.add_argument("--hash-out", help="package file SHA256 JSON")
     parser.add_argument("--source-freeze-out", help="source freeze JSON")
     parser.add_argument(
+        "--version",
+        help="explicit full release version (stable X.Y.Z or preview X.Y.Z-listening-test.N)",
+    )
+    parser.add_argument(
+        "--channel",
+        choices=("stable", "preview"),
+        help="explicit release channel; must be supplied together with --version",
+    )
+    parser.add_argument(
         "--check-paths",
         action="store_true",
         help="validate all write targets and exit without building or writing",
     )
+    parser.add_argument(
+        "--online-integration-test",
+        action="store_true",
+        help=(
+            "build the isolated online-integration test package; requires an "
+            "explicit preview --version and --channel preview"
+        ),
+    )
+    parser.add_argument(
+        "--prompt-trust",
+        help=(
+            "ordinary signed release only: fixed prompt-trust configuration as "
+            "'SOURCE,KEY_ID,PUBLIC_KEY_B64,CHANNEL[,CLIENT_VERSION]' written to "
+            "_internal/prompt_trust.json (public key only, no test endpoint)"
+        ),
+    )
+    parser.add_argument(
+        "--collaboration-origin",
+        help=(
+            "ordinary release only: optional pure HTTPS collaboration origin "
+            "written to _internal/collaboration_release.json"
+        ),
+    )
     args = parser.parse_args()
+
+    try:
+        collaboration_origin = normalize_collaboration_origin(
+            args.collaboration_origin
+        )
+    except SystemExit as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    if args.online_integration_test and collaboration_origin is not None:
+        print(
+            "拒绝：--online-integration-test 与 --collaboration-origin 冲突；"
+            "联调测试包必须保持固定隔离地址",
+            file=sys.stderr,
+        )
+        return 2
+    if args.online_integration_test and args.prompt_trust is not None:
+        print(
+            "拒绝：联调测试包使用内置固定测试信任，不接受 --prompt-trust",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        prompt_trust = normalize_prompt_trust(args.prompt_trust)
+    except SystemExit as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+    if args.online_integration_test:
+        if not args.version or args.channel != "preview":
+            print(
+                "拒绝：--online-integration-test 必须显式提供 "
+                "--version（preview 形状）和 --channel preview",
+                file=sys.stderr,
+            )
+            return 2
+
+    try:
+        release_version, release_channel = resolve_release_identity(
+            args.version, args.channel
+        )
+        migration_chain = discover_migration_chain(MIGRATIONS_DIR)
+        migration_files = source_migration_files(MIGRATIONS_DIR)
+    except ValueError as exc:
+        print(f"拒绝：发布身份或迁移链不合法 {exc}", file=sys.stderr)
+        return 2
+    migration_head = str(migration_chain["head_revision"])
 
     raw_build_root = Path(args.build_root) if args.build_root else BUILD_ROOT
     raw_frontend = (
@@ -1290,12 +1686,13 @@ def main() -> int:
     )
 
     require_pillow_license()
-    if not MIGRATION_FILE.is_file():
-        raise SystemExit(f"拒绝构建：缺少 0008 迁移 {MIGRATION_FILE}")
     if not ALEMBIC_INI.is_file():
         raise SystemExit(f"拒绝构建：缺少本地 Alembic 配置 {ALEMBIC_INI}")
     if not TEMPLATE_DIR.is_dir():
         raise SystemExit(f"拒绝构建：缺少 Word 模板目录 {TEMPLATE_DIR}")
+    require_listening_templates()
+    if args.online_integration_test:
+        require_online_integration_hook()
 
     # The first freeze must cover the *entire* write chain, including Vite and
     # PyInstaller. It therefore runs before any frontend output is touched.
@@ -1313,7 +1710,15 @@ def main() -> int:
         build_frontend(frontend)
 
     package_root = build_package(
-        dist_root.resolve(), frontend.resolve(), work_dir.resolve(), spec_dir.resolve()
+        dist_root.resolve(),
+        frontend.resolve(),
+        work_dir.resolve(),
+        spec_dir.resolve(),
+        runtime_hook=(
+            ONLINE_INTEGRATION_TEST_HOOK
+            if args.online_integration_test
+            else None
+        ),
     )
     pruned = prune_package_caches(package_root)
     build_id = str(uuid.uuid4())
@@ -1333,14 +1738,34 @@ def main() -> int:
             frontend_digest=frontend_digest,
             frontend_file_count=frontend_file_count,
             source_commit=before["commit"],
+            release_version=release_version,
+            release_channel=release_channel,
+            migration_files=migration_files,
+            migration_head=migration_head,
+            collaboration_origin=collaboration_origin,
+            prompt_trust=args.prompt_trust,
         )
-        portable = write_portable_archive(package_root, portable_dir, info)
+        portable = write_portable_archive(
+            package_root,
+            portable_dir,
+            info,
+            online_integration_test=args.online_integration_test,
+        )
     else:
         # Keep the historical 4-argument call/CLI behavior when no portable
         # output is requested.  The authorized portable build always passes
         # --portable-dir explicitly.
         info = install_package_metadata(
-            package_root, build_id, before["digest"], len(pruned)
+            package_root,
+            build_id,
+            before["digest"],
+            len(pruned),
+            release_version=release_version,
+            release_channel=release_channel,
+            migration_files=migration_files,
+            migration_head=migration_head,
+            collaboration_origin=collaboration_origin,
+            prompt_trust=args.prompt_trust,
         )
 
     # The second freeze covers the entire write chain, including the portable
@@ -1357,6 +1782,7 @@ def main() -> int:
         "stable": changes["stable"],
         "build_id": info["build_id"],
         "version": info["version"],
+        "channel": info.get("channel", release_channel),
         "database_revision": info["database_revision"],
         "private_only": True,
         "package_included": False,
@@ -1397,6 +1823,9 @@ def main() -> int:
         hash_payload = {
             "package": APP_NAME,
             "build_id": info["build_id"],
+            "version": info["version"],
+            "channel": info.get("channel", release_channel),
+            "database_revision": info["database_revision"],
             "source_freeze_digest": before["digest"],
             "files": hash_tree(package_root),
         }
@@ -1420,6 +1849,7 @@ def main() -> int:
         "package": str(package_root),
         "build_id": info["build_id"],
         "version": info["version"],
+        "channel": info.get("channel", release_channel),
         "database_revision": info["database_revision"],
         "source_freeze_digest": before["digest"],
         "source_freeze_stable": True,
@@ -1434,6 +1864,8 @@ def main() -> int:
                 "frontend_file_count": frontend_file_count,
             }
         )
+    if args.online_integration_test:
+        output["online_integration_test"] = True
     print(json.dumps(output, ensure_ascii=False, indent=2))
     return 0
 

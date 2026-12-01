@@ -40,9 +40,16 @@ SPLIT_CANDIDATE = {
         "preparation": "准备",
         "key_points": "重点",
         "difficult_points": "难点",
-        "process": "一、导入\n二、观察",
+        "process": "1. 导入\n2. 观察",
     }
 }
+# The #23 split cleanup gate requires every factual field to have a textual
+# basis in the raw lesson; this fixture is the smallest lesson that supports
+# the candidate above.
+SPLIT_RAW = (
+    "活动主题：主题\n活动目标：目标\n活动准备：准备\n"
+    "活动重点：重点\n活动难点：难点\n活动过程：1. 导入\n2. 观察"
+)
 
 
 class TaskCase(LocalTestCase):
@@ -79,14 +86,14 @@ class TaskCase(LocalTestCase):
             self.db, "SELECT input_id FROM local_ai_tasks WHERE id = ?", (task_id,)
         )
 
-    def make_plan(self, plan_date=date(2026, 9, 2), raw="原始教案正文", adopted=None):
+    def make_plan(self, plan_date=date(2026, 9, 2), raw=SPLIT_RAW, adopted=None):
         payload, _created = daily_plan_service.create_or_open(
             self.session,
             plan_date=plan_date,
             raw_lesson_plan=raw,
             adopted_content=adopted
             or {
-                "group_activity": {"process": "一、导入\n二、观察"},
+                "group_activity": {"process": "1. 导入\n2. 观察"},
                 "reflection": "反思",
             },
         )
@@ -159,7 +166,7 @@ class SubmissionTests(TaskCase):
             self.create(plan["id"], request_id=str(uuid.uuid4()))
         # A different type is allowed and both are queued FIFO.
         other, created = self.create(
-            plan["id"], task_type="daily_process_adapt", request_id=str(uuid.uuid4())
+            plan["id"], task_type="daily_other_activities", request_id=str(uuid.uuid4())
         )
         self.assertTrue(created)
 
@@ -247,9 +254,9 @@ class ProjectionTests(TaskCase):
             self.session,
             plan_id=plan["id"],
             expected_content_version=1,
-            raw_lesson_plan="原始教案正文",
+            raw_lesson_plan=SPLIT_RAW,
             adopted_content={
-                "group_activity": {"process": "一、导入\n二、观察"},
+                "group_activity": {"process": "1. 导入\n2. 观察"},
                 "reflection": "改写后的反思",
             },
         )
@@ -266,12 +273,12 @@ class ProjectionTests(TaskCase):
     def test_process_change_breaks_source(self):
         self.configure_ai()
         plan = self.make_plan()
-        result, _ = self.create(plan["id"], task_type="daily_process_adapt")
+        result, _ = self.create(plan["id"], task_type="daily_other_activities")
         daily_plan_service.save(
             self.session,
             plan_id=plan["id"],
             expected_content_version=1,
-            raw_lesson_plan="原始教案正文",
+            raw_lesson_plan=SPLIT_RAW,
             adopted_content={
                 "group_activity": {"process": "完全不同的过程"},
                 "reflection": "反思",
@@ -571,7 +578,7 @@ class ClaimAndFinalizeTests(TaskCase):
             ({"kind": "auth", "sent": True}, "paused", "auth_rejected", "unknown"),
             ({"kind": "config_rejected", "sent": True}, "paused", "provider_error", "unknown"),
             ({"kind": "provider_error", "sent": True}, "outcome_unknown", "provider_error", "unknown"),
-            ({"kind": "output_invalid", "sent": True}, "failed", "output_invalid", "response_received"),
+            ({"kind": "output_invalid", "sent": True}, "retry_wait", "output_invalid", "response_received"),
             ({"kind": "policy", "sent": False}, "failed", "endpoint_blocked", "not_sent"),
             ({"kind": "policy", "sent": True}, "paused", "endpoint_blocked", "unknown"),
             ({"kind": "unknown", "sent": True}, "outcome_unknown", "timeout_after_dispatch", "unknown"),
@@ -597,7 +604,44 @@ class ClaimAndFinalizeTests(TaskCase):
                     (row.runtime_meta_json or {}).get("processing_certainty"), certainty
                 )
 
-    def test_transient_not_sent_exhausts_to_failed(self):
+    def test_confirmed_candidate_contract_failure_retries_once_with_response_certainty(self):
+        self.configure_ai()
+        plan = self.make_plan()
+        result, _ = self.create(plan["id"])
+        outcome = {
+            "kind": "success",
+            "candidate_text": "{}",
+            "sent": True,
+        }
+        for attempt in (1, 2):
+            claim = self._claim(result["id"])
+            self.assertIsNotNone(claim, attempt)
+            self.assertEqual(claim.attempt_no, attempt)
+            ai_task_service.commit_dispatch_mark(self.session, claim, utc_now())
+            ai_task_service.finalize_success(
+                self.session, claim, outcome, utc_now()
+            )
+            row = self.task_row(result["id"])
+            if attempt == 1:
+                self.assertEqual(row.status, "retry_wait")
+                self.assertEqual(row.reason, "candidate_contract_invalid")
+                self.assertEqual(
+                    (row.runtime_meta_json or {}).get("processing_certainty"),
+                    "response_received",
+                )
+                row.runtime_meta_json = dict(row.runtime_meta_json or {})
+                row.runtime_meta_json["next_attempt_at"] = utc_now().isoformat()
+                self.session.commit()
+            else:
+                self.assertEqual(row.status, "failed")
+                self.assertEqual(row.reason, "candidate_contract_invalid")
+                self.assertEqual(
+                    (row.runtime_meta_json or {}).get("processing_certainty"),
+                    "response_received",
+                )
+        self.assertIsNone(self._claim(result["id"]))
+
+    def test_transient_not_sent_retries_once_then_fails(self):
         self.configure_ai()
         plan = self.make_plan()
         result, _ = self.create(plan["id"])
@@ -607,7 +651,7 @@ class ClaimAndFinalizeTests(TaskCase):
             "transient_not_sent": True,
             "sent": False,
         }
-        for attempt in (1, 2, 3):
+        for attempt in (1, 2):
             claim = self._claim(result["id"])
             self.assertIsNotNone(claim, attempt)
             self.assertEqual(claim.attempt_no, attempt)
@@ -615,7 +659,7 @@ class ClaimAndFinalizeTests(TaskCase):
                 self.session, claim, outcome, utc_now(), wait_seconds=(0, 0)
             )
             row = self.task_row(result["id"])
-            if attempt < 3:
+            if attempt == 1:
                 self.assertEqual(row.status, "retry_wait")
                 # Make the wait due now.
                 row.runtime_meta_json = dict(row.runtime_meta_json or {})
@@ -627,6 +671,8 @@ class ClaimAndFinalizeTests(TaskCase):
                 self.assertEqual(
                     (row.runtime_meta_json or {}).get("processing_certainty"), "not_sent"
                 )
+        # No automatic third attempt is claimable after the second failure.
+        self.assertIsNone(self._claim(result["id"]))
 
 
 class CancelTests(TaskCase):

@@ -14,8 +14,29 @@ import type {
   AiTask,
   CandidateDetail,
   CandidateSource,
+  OtherSection,
   TaskType,
 } from './types'
+
+export const OTHER_SECTIONS: OtherSection[] = [
+  'morning_games',
+  'morning_talk',
+  'post_group_games',
+  'afternoon_outdoor',
+]
+
+export const OTHER_SECTION_LABELS: Record<OtherSection, string> = {
+  morning_games: '晨间活动',
+  morning_talk: '晨间谈话',
+  post_group_games: '活动后游戏',
+  afternoon_outdoor: '下午户外',
+}
+
+export function otherSectionLabel(section: string | null | undefined): string {
+  return section && section in OTHER_SECTION_LABELS
+    ? OTHER_SECTION_LABELS[section as OtherSection]
+    : '所选栏目'
+}
 
 export const TASK_TYPES: TaskType[] = [
   'daily_lesson_split',
@@ -23,19 +44,39 @@ export const TASK_TYPES: TaskType[] = [
   'daily_other_activities',
 ]
 
-export const TASK_TYPE_LABELS: Record<TaskType, string> = {
+export const TASK_TYPE_LABELS: Record<string, string> = {
   daily_lesson_split: '教案拆分',
   daily_process_adapt: '过程适龄调整',
   daily_other_activities: '其他活动生成',
+  daily_reflection_generate: '活动反思生成',
+  game_observation_generate: '游戏观察生成',
+  game_observation_rewrite: '游戏观察改写',
+  weekly_games_select: '周计划·游戏选择',
+  weekly_key_week_focus: '周计划·本周重点',
+  weekly_environment_setup: '周计划·环境创设',
+  weekly_habit_culture: '周计划·生活习惯培养',
+  weekly_home_cooperation: '周计划·家园共育',
+  weekly_materials_generate: '周计划·材料生成',
+  listening_note_draft: '倾听·记录草稿',
+  listening_domain_evaluate: '倾听·领域评价',
+  listening_group_notes: '倾听·小组记录',
+  listening_goal_suggest: '倾听·目标建议',
+  curriculum_split: '课程审议·原稿拆分',
+  curriculum_review: '课程审议·审议建议',
+  curriculum_edit: '课程审议·局部修改',
+  class_game_config_extract: '游戏配置·文本解析',
+  directional_revision: '定向修改',
 }
 
 export const TASK_TYPE_HINTS: Record<TaskType, string> = {
   daily_lesson_split:
-    '按已保存原文拆出集体活动六字段；采用后同时建立未编辑的原始拆分基准。',
+    '只按原文拆出集体活动六字段；采用并保存后，自动按本次拆分的目标年级接续一次过程适龄调整。',
   daily_process_adapt:
-    '仅按所选年级调整集体活动过程，不改其他字段与原始基准。',
+    '拆分采用后会自动接续，也可按需手动发起；仅调整过程中的一个环节。结果需比较并采用，保存后 Word 对照拆分基准标红实际修改。',
   daily_other_activities:
-    '生成晨间游戏、晨间谈话、集体活动后游戏与下午户外活动候选，按板块勾选采用。',
+    '使用本班已保存的场地配置；晨间重点填写一个游戏名，室内和下午户外各列两个区域、选一个重点区域。目标、指导和支持策略照常生成，填入草稿后核对保存。',
+  daily_reflection_generate:
+    '结合已保存的日计划与教师提供的实施材料生成反思正文，采用后保存。',
 }
 
 /** Statuses whose task is still live server-side (one live task per type). */
@@ -70,11 +111,19 @@ const REASON_LABELS: Record<string, string> = {
   auth_rejected: '供应商拒绝鉴权：请核对地址、模型与密钥',
   rate_limited: '供应商限流：请稍后再试',
   provider_error: '供应商返回错误',
-  output_invalid: '供应商输出不符合约定结构：本次不会自动纠错重发',
+  output_invalid: '供应商输出不符合约定结构：首次已自动重试一次，仍失败后可手动重试',
   endpoint_blocked: '地址未通过安全校验，已拒绝连接',
   tls_invalid: 'TLS 证书校验失败，已终止本次请求',
   connection_unavailable: '无法连接供应商：请检查网络与地址',
   timeout_after_dispatch: '发送后超时：结果不明，不会自动重发',
+  response_header_timeout: '已发出请求，但等待供应商响应头超时：结果不明，不会自动重发',
+  malformed_response: '供应商响应格式异常，无法解析：不会自动重发',
+  incomplete_transfer: '响应传输中断：结果不明，不会自动重发',
+  wire_framing_invalid: '响应分帧无效，传输未完整结束：结果不明，不会自动重发',
+  reasoning_only: '只收到推理内容，没有可用的最终正文：首次已自动重试一次，仍失败后可手动重试',
+  output_length: '供应商输出达到长度上限，内容已被截断：首次已自动重试一次，仍失败后可手动重试',
+  candidate_contract_invalid: '已收到完整响应，但候选结构校验未通过：首次已自动重试一次，仍失败后可手动重试',
+  split_source_mismatch: '已收到拆分结果，但与原始教案不一致：首次已自动重试一次，仍失败后可手动重试',
   user_stop: '已按你的要求停止等待（不表示供应商已停止处理）',
   restart: '应用重启后暂停：需手动继续',
   source_changed: '生成输入已变化：只能重新发起，不会暗中换输入',
@@ -99,6 +148,7 @@ export function actionLabel(action: string): string {
 export const TARGET_LABELS: Record<string, string> = {
   group_activity: '集体活动六字段',
   'group_activity.process': '集体活动过程',
+  reflection: '反思正文',
   morning_games: '晨间游戏',
   morning_talk: '晨间谈话',
   post_group_games: '集体活动后游戏',
@@ -153,6 +203,16 @@ export const FIELD_LABELS: Record<string, string> = {
   observation_focus: '重点观察',
   guidance: '指导',
   support_strategy: '支持策略',
+  target: '目标对象',
+  language: '输出语言',
+  strict_json: '严格 JSON 输出',
+  no_fabricated_sources: '不伪造来源',
+  allowed_input_fields: '允许使用的输入字段',
+  instructions: '任务指导',
+  shared: '共用指导',
+  task: '任务专属指导',
+  reflection: '反思指导',
+  text: '文字内容',
 }
 
 export function displayFieldLabel(field: {
@@ -258,8 +318,77 @@ function asRecord(value: unknown): Record<string, unknown> {
     : {}
 }
 
+const AI_NUMBER_AFTER = /^[ \t]*(?:\d{1,3}(?:[、)）]|[.．](?![0-9A-Za-z]))|[（(]\d{1,3}[)）])/
+const AI_ROLE_AFTER = /^[ \t]*(?:师|幼|教师|幼儿)[:：]/
+const AI_ROLE_LINE = /^[ \t]*(?:师|幼|教师|幼儿)[:：]/
+const AI_PATH_TOKEN = /(?:[A-Za-z]:[\\/][^\s，。；：！？、]*|\\\\[^\s，。；：！？、\\]+\\[^\s，。；：！？、]*|[^\s\\/，。；：！？、]+\\[^\s\\/，。；：！？、]+\.[A-Za-z0-9]{1,8}|[^\s\\/，。；：！？、]+\\[^\s\\/，。；：！？、]+\\[^\s\\/，。；：！？、]+)/g
+const AI_ESCAPED_BREAK = /\\+n/g
+
+function escapeInsidePath(value: string, position: number): boolean {
+  const start = Math.max(0, position - 256)
+  const window = value.slice(start, position + 64)
+  if (!window.includes('\\') && !window.includes('/')) return false
+  const offset = position - start
+  for (const match of window.matchAll(AI_PATH_TOKEN)) {
+    const index = match.index ?? 0
+    if (index < offset && offset < index + match[0].length) return true
+  }
+  return false
+}
+
+/** Decode only structurally escaped newlines in AI candidate text. */
+export function normalizeAiText(value: string): string {
+  if (!value || (!value.includes('\\n') && !value.includes('\\\\n'))) return value
+  const startsMarker =
+    AI_NUMBER_AFTER.test(value.slice(0, 16)) || AI_ROLE_AFTER.test(value.slice(0, 16))
+  let numbered = 0
+  let lineStart = 0
+  let scan = 0
+  for (const match of value.matchAll(AI_ESCAPED_BREAK)) {
+    const index = match.index ?? 0
+    const chunk = value.slice(scan, index)
+    const newline = chunk.lastIndexOf('\n')
+    if (newline >= 0) lineStart = scan + newline + 1
+    const end = index + match[0].length
+    const after = value.slice(end, end + 64)
+    const nextChar = value.slice(end, end + 1)
+    const pathInternal = escapeInsidePath(value, index)
+    const internalWord = /^[A-Za-z]$/.test(nextChar)
+    if (AI_NUMBER_AFTER.test(after) && !pathInternal && !internalWord) numbered += 1
+    scan = end
+  }
+  let result = ''
+  let cursor = 0
+  lineStart = 0
+  scan = 0
+  for (const match of value.matchAll(AI_ESCAPED_BREAK)) {
+    const index = match.index ?? 0
+    const chunk = value.slice(scan, index)
+    const newline = chunk.lastIndexOf('\n')
+    if (newline >= 0) lineStart = scan + newline + 1
+    const end = index + match[0].length
+    const after = value.slice(end, end + 64)
+    const nextChar = value.slice(end, end + 1)
+    const pathInternal = escapeInsidePath(value, index)
+    const internalWord = /^[A-Za-z]$/.test(nextChar)
+    const roleLine = AI_ROLE_LINE.test(value.slice(lineStart, lineStart + 16))
+    const convert =
+      !pathInternal &&
+      !internalWord &&
+      (AI_ROLE_AFTER.test(after) ||
+        roleLine ||
+        (AI_NUMBER_AFTER.test(after) && (numbered >= 2 || startsMarker)))
+    result += value.slice(cursor, index)
+    result += convert ? '\n' : match[0]
+    cursor = end
+    if (convert) lineStart = end
+    scan = end
+  }
+  return result + value.slice(cursor)
+}
+
 function asString(value: unknown): string {
-  return typeof value === 'string' ? value : ''
+  return normalizeAiText(typeof value === 'string' ? value : '')
 }
 
 function asArray(value: unknown): unknown[] {
@@ -299,6 +428,14 @@ export function adaptEditFromRaw(raw: Record<string, unknown>): string {
 
 export function buildAdaptCandidate(process: string): Record<string, unknown> {
   return { process }
+}
+
+export function reflectionEditFromRaw(raw: Record<string, unknown>): string {
+  return asString(raw.reflection)
+}
+
+export function buildReflectionCandidate(reflection: string): Record<string, unknown> {
+  return { reflection }
 }
 
 function gamesFrom(value: unknown): GameEdit[] {
@@ -450,8 +587,15 @@ export function otherBoardViews(
   }))
 }
 
-export function defaultSelectedTargets(candidate: CandidateDetail): string[] {
-  return selectableTargets(candidate)
+export function defaultSelectedTargets(
+  candidate: CandidateDetail,
+  targetSection?: OtherSection | null,
+): string[] {
+  const targets = selectableTargets(candidate)
+  if (candidate.task_type === 'daily_other_activities' && targetSection) {
+    return targets.filter((target) => target === targetSection)
+  }
+  return targets
 }
 
 /** True when the candidate can be previewed/adopted at all. */
@@ -528,7 +672,13 @@ export function sourceSummaryLines(
   if (taskType === 'daily_process_adapt' && typeof excerpt.process === 'string') {
     lines.push('真实输入过程见下方“本次适龄调整所用过程”')
   }
+  if (taskType === 'daily_reflection_generate') {
+    lines.push('已保存计划只作原定安排；实施材料见下方')
+  }
   if (taskType === 'daily_other_activities') {
+    if (excerpt.target_section) {
+      lines.push(`本次只生成栏目：${otherSectionLabel(String(excerpt.target_section))}`)
+    }
     // Judge by the frozen game-config *content*, not by key presence: the
     // backend returns the key even for an empty/absent revision.
     if (gameConfigPresent(excerpt.game_config)) {
@@ -606,6 +756,40 @@ export function sourceExcerptText(
       return { label: '本次适龄调整所用过程（真实输入，只读）', value: process }
     }
   }
+  if (taskType === 'daily_reflection_generate') {
+    const materials = excerpt.implementation_materials
+    const plan = asRecord(excerpt.plan_snapshot)
+    const group = asRecord(plan.group_activity)
+    const planLines = [
+      ['theme', '活动主题'],
+      ['objectives', '目标'],
+      ['preparation', '准备'],
+      ['key_points', '重点'],
+      ['difficult_points', '难点'],
+      ['process', '过程'],
+    ]
+      .map(([key, label]) => {
+        const value = group[key]
+        return typeof value === 'string' && value !== '' ? `${label}：${value}` : ''
+      })
+      .filter((line) => line !== '')
+    const parts: string[] = []
+    if (typeof excerpt.revision_instruction === 'string' && excerpt.revision_instruction !== '') {
+      parts.push(`定向修改要求：${excerpt.revision_instruction}`)
+    }
+    if (typeof excerpt.current_reflection === 'string' && excerpt.current_reflection !== '') {
+      parts.push(`当前已保存反思（定向修改原稿，只读）：\n${excerpt.current_reflection}`)
+    }
+    if (typeof materials === 'string' && materials !== '') {
+      parts.push(`实施材料：\n${materials}`)
+    }
+    if (planLines.length > 0) {
+      parts.push(`已保存计划（只读，只代表原定安排）：\n${planLines.join('\n')}`)
+    }
+    if (parts.length > 0) {
+      return { label: '本次反思的真实输入（只读）', value: parts.join('\n\n') }
+    }
+  }
   return null
 }
 
@@ -613,6 +797,7 @@ export function sourceExcerptText(
 export function candidateOutputLabel(taskType: TaskType): string {
   if (taskType === 'daily_process_adapt') return '调整后的活动过程（候选输出）'
   if (taskType === 'daily_lesson_split') return '拆分出的集体活动六字段（候选输出）'
+  if (taskType === 'daily_reflection_generate') return '反思正文（候选输出，可编辑）'
   return '候选输出的活动板块'
 }
 

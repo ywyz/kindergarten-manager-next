@@ -11,6 +11,7 @@ from datetime import date, datetime
 from typing import Any
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     Date,
     DateTime,
@@ -122,6 +123,56 @@ class LocalTerm(LocalBase):
         DateTime(timezone=False), default=utc_now, nullable=False
     )
     updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=False), default=utc_now, nullable=False
+    )
+
+
+class LocalTermNameChange(LocalBase):
+    """One committed local term rename and its existing-document scope.
+
+    The row is append-only.  ``old_name``/``new_name`` are the exact committed
+    names, ``changed_at`` is the record-time boundary and
+    ``config_version`` identifies the committed rename.  The legacy
+    ``update_existing_documents`` flag is retained for old clients and audit,
+    but it never rewrites an existing record's display; an explicit historical
+    reissue/confirmation is required for that.  Observation snapshots and
+    already exported Word files are never rewritten by a rename.
+    """
+
+    __tablename__ = "local_term_name_changes"
+    __table_args__ = (
+        CheckConstraint(
+            "length(old_name) BETWEEN 1 AND 80",
+            name="ck_local_term_name_changes_old_name",
+        ),
+        CheckConstraint(
+            "length(new_name) BETWEEN 1 AND 80",
+            name="ck_local_term_name_changes_new_name",
+        ),
+        CheckConstraint(
+            "config_version >= 1",
+            name="ck_local_term_name_changes_config_version",
+        ),
+        ForeignKeyConstraint(
+            ["term_id"],
+            ["local_terms.id"],
+            name="fk_local_term_name_changes_term",
+        ),
+        Index(
+            "ix_local_term_name_changes_term_time",
+            "term_id", "changed_at",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    term_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    old_name: Mapped[str] = mapped_column(String(80), nullable=False)
+    new_name: Mapped[str] = mapped_column(String(80), nullable=False)
+    update_existing_documents: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+    config_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    changed_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=False), default=utc_now, nullable=False
     )
 
@@ -327,6 +378,63 @@ class LocalDailyPlanContent(LocalBase):
     )
 
 
+class LocalDailyPlanActivitySource(LocalBase):
+    """Per-content-version provenance for sections brought in from the library.
+
+    The remote garden activity library is authoritative only for the copied
+    text a teacher explicitly applied.  This local row records which published
+    activity/version a section of one *local* content version came from.  It is
+    never rendered into Word, AI input or a new share; author-side updates or
+    withdrawals never rewrite a local plan.
+    """
+
+    __tablename__ = "local_daily_plan_activity_sources"
+    __table_args__ = (
+        CheckConstraint(
+            "section_code IN ('morning_games', 'morning_talk', "
+            "'group_activity', 'post_group_games', 'afternoon_outdoor')",
+            name="ck_local_daily_plan_activity_sources_section",
+        ),
+        CheckConstraint(
+            "length(activity_id) BETWEEN 1 AND 64",
+            name="ck_local_daily_plan_activity_sources_activity_id",
+        ),
+        CheckConstraint(
+            "typeof(version_no) = 'integer' AND version_no >= 1",
+            name="ck_local_daily_plan_activity_sources_version",
+        ),
+        ForeignKeyConstraint(
+            ["daily_plan_id", "content_id", "content_version"],
+            [
+                "local_daily_plan_contents.daily_plan_id",
+                "local_daily_plan_contents.id",
+                "local_daily_plan_contents.version",
+            ],
+            name="fk_local_daily_plan_activity_sources_content",
+        ),
+        PrimaryKeyConstraint(
+            "content_id",
+            "section_code",
+            name="pk_local_daily_plan_activity_sources",
+        ),
+        Index(
+            "ix_local_daily_plan_activity_sources_plan_version",
+            "daily_plan_id",
+            "content_version",
+        ),
+    )
+
+    content_id: Mapped[str] = mapped_column(String(32), primary_key=False)
+    section_code: Mapped[str] = mapped_column(String(32), primary_key=False)
+    daily_plan_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    content_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    activity_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    version_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=False), default=utc_now, nullable=False
+    )
+
+
 class LocalSettings(LocalBase):
     """Singleton local settings: school name, current class, init retry key."""
 
@@ -425,6 +533,91 @@ class LocalConfigOperation(LocalBase):
     config_version: Mapped[int] = mapped_column(Integer, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=False), default=utc_now, nullable=False
+    )
+
+
+class LocalFeedbackHistory(LocalBase):
+    """The teacher's own online-feedback history (receipt-safe, offline-safe).
+
+    One row per submission this desktop made.  It stores the private receipt
+    that addresses exactly that submission on the collaboration service, the
+    teacher-typed content/contact and the current known admin reply and
+    processing status, so the panel shows known history after an offline
+    reopen.  The table never stores a provider key, backup password or any
+    other credential, and the receipt is local-only (never displayed).
+    """
+
+    __tablename__ = "local_feedback_history"
+    __table_args__ = (
+        CheckConstraint(
+            "length(request_id) = 36", name="ck_local_feedback_request_id"
+        ),
+        CheckConstraint(
+            "length(receipt) BETWEEN 20 AND 128",
+            name="ck_local_feedback_receipt",
+        ),
+        CheckConstraint(
+            "length(content) BETWEEN 1 AND 4000",
+            name="ck_local_feedback_content",
+        ),
+        CheckConstraint(
+            "contact IS NULL OR length(contact) BETWEEN 1 AND 200",
+            name="ck_local_feedback_contact",
+        ),
+        CheckConstraint(
+            "status IS NULL OR status IN ('new', 'processing', 'resolved')",
+            name="ck_local_feedback_status",
+        ),
+        CheckConstraint(
+            "admin_reply IS NULL OR length(admin_reply) BETWEEN 1 AND 4000",
+            name="ck_local_feedback_admin_reply",
+        ),
+        CheckConstraint(
+            "delivery_state IN ('pending', 'confirmed', 'result_unknown')",
+            name="ck_local_feedback_delivery_state",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    # Client-generated submission request id (also the idempotency key).
+    request_id: Mapped[str] = mapped_column(String(36), nullable=False, unique=True)
+    # Private per-submission receipt kept only on this machine.  It is minted
+    # and persisted *before* the network call, so a lost response can never
+    # orphan the teacher's replies.
+    receipt: Mapped[str] = mapped_column(String(128), nullable=False)
+    # The exact canonical upstream body frozen with the pending intent.  A
+    # retry (including after a restart) resends this byte-identical body, so
+    # the server's content fingerprint always matches and the same receipt
+    # keeps addressing the same submission.
+    frozen_body: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Canonical JSON of the diagnostics window actually attached (NULL when
+    # none).  Stored separately from the frozen body so the idempotency check
+    # can compare the attachment even for a row whose body is unavailable.
+    diagnostics_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # pending -> confirmed (200 receipt) or result_unknown (send failed with an
+    # unknown outcome).  Distinct states, never inferred.
+    delivery_state: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="pending"
+    )
+    last_error: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    server_submission_id: Mapped[str | None] = mapped_column(
+        String(64), nullable=True
+    )
+    # Server-received time (ISO) once confirmed.
+    received_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    contact: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    app_version: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    status: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    admin_reply: Mapped[str | None] = mapped_column(Text, nullable=True)
+    replied_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=False), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=False), default=utc_now, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=False), default=utc_now, onupdate=utc_now, nullable=False
     )
 
 
@@ -722,7 +915,12 @@ class LocalPromptBundle(LocalBase):
             "'game_observation_rewrite', 'weekly_games_select', "
             "'weekly_key_week_focus', 'weekly_environment_setup', "
             "'weekly_habit_culture', 'weekly_home_cooperation', "
-            "'weekly_materials_generate')",
+            "'weekly_materials_generate', 'listening_note_draft', "
+            "'listening_domain_evaluate', 'listening_group_notes', "
+            "'listening_goal_suggest', 'class_game_config_extract', "
+            "'daily_reflection_generate', 'curriculum_split', "
+            "'curriculum_review', 'curriculum_edit', "
+            "'weekly_activity_domain', 'directional_revision')",
             name="ck_local_prompt_bundles_task_type",
         ),
         CheckConstraint(
@@ -908,17 +1106,22 @@ class LocalAIInput(LocalBase):
             "'game_observation_rewrite', 'weekly_games_select', "
             "'weekly_key_week_focus', 'weekly_environment_setup', "
             "'weekly_habit_culture', 'weekly_home_cooperation', "
-            "'weekly_materials_generate')",
+            "'weekly_materials_generate', 'listening_note_draft', "
+            "'listening_domain_evaluate', 'listening_group_notes', "
+            "'listening_goal_suggest', 'class_game_config_extract', "
+            "'daily_reflection_generate', 'curriculum_split', "
+            "'curriculum_review', 'curriculum_edit', "
+            "'weekly_activity_domain', 'directional_revision')",
             name="ck_local_ai_inputs_task_type",
         ),
         CheckConstraint(
-            "source_kind IN ('daily_plan', 'game_observation', 'weekly_plan')",
+            "source_kind IN ('daily_plan', 'game_observation', 'weekly_plan', 'one_to_one_listening', 'class_game_config', 'curriculum_deliberation', 'directional_revision')",
             name="ck_local_ai_inputs_source_kind",
         ),
         CheckConstraint(
             "(source_kind = 'daily_plan' "
             "AND task_type IN ('daily_lesson_split', 'daily_process_adapt', "
-            "'daily_other_activities') "
+            "'daily_other_activities', 'daily_reflection_generate', 'weekly_activity_domain') "
             "AND daily_plan_id IS NOT NULL "
             "AND content_id IS NOT NULL "
             "AND content_version IS NOT NULL "
@@ -956,8 +1159,76 @@ class LocalAIInput(LocalBase):
             "AND weekly_plan_id IS NOT NULL AND weekly_draft_id IS NOT NULL "
             "AND source_revision IS NOT NULL "
             "AND typeof(source_revision) = 'integer' AND source_revision >= 1 "
-            "AND create_operation_id IS NOT NULL)",
+            "AND create_operation_id IS NOT NULL) "
+            "OR "
+            "(source_kind = 'one_to_one_listening' "
+            "AND task_type IN ('listening_note_draft', 'listening_domain_evaluate', "
+            "'listening_group_notes', 'listening_goal_suggest') "
+            "AND daily_plan_id IS NULL AND content_id IS NULL "
+            "AND content_version IS NULL AND target_grade IS NULL "
+            "AND observation_id IS NULL AND source_id = listening_record_id "
+            "AND listening_record_id IS NOT NULL AND listening_domain IS NOT NULL "
+            "AND ((task_type = 'listening_note_draft' AND listening_group_id IS NOT NULL) "
+            "OR (task_type IN ('listening_domain_evaluate', 'listening_group_notes', "
+            "'listening_goal_suggest') AND listening_group_id IS NULL)) "
+            "AND source_revision IS NOT NULL "
+            "AND typeof(source_revision) = 'integer' AND source_revision >= 1 "
+            "AND weekly_plan_id IS NULL AND weekly_draft_id IS NULL "
+            "AND create_operation_id IS NOT NULL) "
+            "OR "
+            "(source_kind = 'class_game_config' "
+            "AND task_type = 'class_game_config_extract' "
+            "AND daily_plan_id IS NULL AND content_id IS NULL "
+            "AND content_version IS NULL AND target_grade IS NULL "
+            "AND observation_id IS NULL "
+            "AND weekly_plan_id IS NULL AND weekly_draft_id IS NULL "
+            "AND listening_record_id IS NULL AND listening_domain IS NULL "
+            "AND listening_group_id IS NULL "
+            "AND create_operation_id IS NULL "
+            "AND source_revision IS NOT NULL "
+            "AND typeof(source_revision) = 'integer' AND source_revision >= 1) "
+            "OR "
+            "(source_kind = 'curriculum_deliberation' "
+            "AND task_type IN ('curriculum_split', 'curriculum_review', "
+            "'curriculum_edit') "
+            "AND daily_plan_id IS NULL AND content_id IS NULL "
+            "AND content_version IS NULL "
+            "AND observation_id IS NULL "
+            "AND weekly_plan_id IS NULL AND weekly_draft_id IS NULL "
+            "AND listening_record_id IS NULL AND listening_domain IS NULL "
+            "AND listening_group_id IS NULL "
+            "AND create_operation_id IS NULL "
+            "AND (target_grade IS NULL OR target_grade IN ('small', 'middle', 'large')) "
+            "AND source_revision IS NOT NULL "
+            "AND typeof(source_revision) = 'integer' AND source_revision >= 0) "
+            "OR "
+            "(source_kind = 'directional_revision' "
+            "AND task_type = 'directional_revision' "
+            "AND daily_plan_id IS NULL AND content_id IS NULL "
+            "AND content_version IS NULL "
+            "AND observation_id IS NULL AND target_grade IS NULL "
+            "AND create_operation_id IS NOT NULL "
+            "AND source_revision IS NOT NULL "
+            "AND typeof(source_revision) = 'integer' AND source_revision >= 1 "
+            "AND ("
+            "(source_id = listening_record_id "
+            "AND listening_record_id IS NOT NULL "
+            "AND listening_domain IS NOT NULL "
+            "AND weekly_plan_id IS NULL AND weekly_draft_id IS NULL) "
+            "OR "
+            "(source_id = weekly_plan_id "
+            "AND weekly_plan_id IS NOT NULL AND weekly_draft_id IS NOT NULL "
+            "AND listening_record_id IS NULL AND listening_domain IS NULL "
+            "AND listening_group_id IS NULL)"
+            "))",
             name="ck_local_ai_inputs_source_match",
+        ),
+        CheckConstraint(
+            "source_kind IN ('one_to_one_listening', 'directional_revision') "
+            "OR (listening_record_id IS NULL "
+            "AND listening_domain IS NULL "
+            "AND listening_group_id IS NULL)",
+            name="ck_local_ai_aiinput_listening_columns",
         ),
         ForeignKeyConstraint(
             ["daily_plan_id", "content_id", "content_version"],
@@ -1000,6 +1271,25 @@ class LocalAIInput(LocalBase):
             ["local_ai_operations.profile_id", "local_ai_operations.id"],
             name="fk_local_ai_inputs_create_operation",
         ),
+        ForeignKeyConstraint(
+            ["profile_id", "listening_record_id"],
+            ["local_listening_records.profile_id", "local_listening_records.id"],
+            name="fk_local_ai_inputs_listening_record",
+        ),
+        ForeignKeyConstraint(
+            ["listening_record_id", "listening_domain"],
+            ["local_listening_domains.record_id", "local_listening_domains.domain"],
+            name="fk_local_ai_inputs_listening_domain",
+        ),
+        ForeignKeyConstraint(
+            ["listening_record_id", "listening_domain", "listening_group_id"],
+            [
+                "local_listening_photo_groups.record_id",
+                "local_listening_photo_groups.domain",
+                "local_listening_photo_groups.id",
+            ],
+            name="fk_local_ai_inputs_listening_group",
+        ),
         UniqueConstraint(
             "daily_plan_id", "id", "task_type",
             name="uq_local_ai_inputs_plan_id_task",
@@ -1021,7 +1311,7 @@ class LocalAIInput(LocalBase):
     id: Mapped[str] = mapped_column(String(32), primary_key=True)
     profile_id: Mapped[str] = mapped_column(String(32), nullable=False)
     source_kind: Mapped[str] = mapped_column(String(20), nullable=False)
-    source_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    source_id: Mapped[str] = mapped_column(String(36), nullable=False)
     observation_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     source_revision: Mapped[int | None] = mapped_column(Integer, nullable=True)
     daily_plan_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
@@ -1029,6 +1319,9 @@ class LocalAIInput(LocalBase):
     content_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
     weekly_plan_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     weekly_draft_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    listening_record_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    listening_domain: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    listening_group_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     create_operation_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     task_type: Mapped[str] = mapped_column(String(40), nullable=False)
     target_grade: Mapped[str | None] = mapped_column(String(20), nullable=True)
@@ -1057,13 +1350,13 @@ class LocalAITask(LocalBase):
             name="ck_local_ai_tasks_status",
         ),
         CheckConstraint(
-            "source_kind IN ('daily_plan', 'game_observation', 'weekly_plan')",
+            "source_kind IN ('daily_plan', 'game_observation', 'weekly_plan', 'one_to_one_listening', 'class_game_config', 'curriculum_deliberation', 'directional_revision')",
             name="ck_local_ai_tasks_source_kind",
         ),
         CheckConstraint(
             "(source_kind = 'daily_plan' "
             "AND task_type IN ('daily_lesson_split', 'daily_process_adapt', "
-            "'daily_other_activities') "
+            "'daily_other_activities', 'daily_reflection_generate', 'weekly_activity_domain') "
             "AND daily_plan_id IS NOT NULL "
             "AND observation_id IS NULL "
             "AND weekly_plan_id IS NULL "
@@ -1083,8 +1376,53 @@ class LocalAITask(LocalBase):
             "'weekly_home_cooperation', 'weekly_materials_generate') "
             "AND daily_plan_id IS NULL AND observation_id IS NULL "
             "AND weekly_plan_id IS NOT NULL "
-            "AND source_id = weekly_plan_id)",
+            "AND source_id = weekly_plan_id) "
+            "OR "
+            "(source_kind = 'one_to_one_listening' "
+            "AND task_type IN ('listening_note_draft', 'listening_domain_evaluate', "
+            "'listening_group_notes', 'listening_goal_suggest') "
+            "AND daily_plan_id IS NULL AND observation_id IS NULL "
+            "AND weekly_plan_id IS NULL AND source_id = listening_record_id "
+            "AND listening_record_id IS NOT NULL AND listening_domain IS NOT NULL "
+            "AND ((task_type = 'listening_note_draft' AND listening_group_id IS NOT NULL) "
+            "OR (task_type IN ('listening_domain_evaluate', 'listening_group_notes', "
+            "'listening_goal_suggest') AND listening_group_id IS NULL))) "
+            "OR "
+            "(source_kind = 'class_game_config' "
+            "AND task_type = 'class_game_config_extract' "
+            "AND daily_plan_id IS NULL AND observation_id IS NULL "
+            "AND weekly_plan_id IS NULL "
+            "AND listening_record_id IS NULL AND listening_domain IS NULL "
+            "AND listening_group_id IS NULL) "
+            "OR "
+            "(source_kind = 'curriculum_deliberation' "
+            "AND task_type IN ('curriculum_split', 'curriculum_review', "
+            "'curriculum_edit') "
+            "AND daily_plan_id IS NULL AND observation_id IS NULL "
+            "AND weekly_plan_id IS NULL "
+            "AND listening_record_id IS NULL AND listening_domain IS NULL "
+            "AND listening_group_id IS NULL) "
+            "OR "
+            "(source_kind = 'directional_revision' "
+            "AND task_type = 'directional_revision' "
+            "AND daily_plan_id IS NULL AND observation_id IS NULL "
+            "AND ("
+            "(weekly_plan_id IS NULL AND source_id = listening_record_id "
+            "AND listening_record_id IS NOT NULL "
+            "AND listening_domain IS NOT NULL) "
+            "OR "
+            "(weekly_plan_id IS NOT NULL AND source_id = weekly_plan_id "
+            "AND listening_record_id IS NULL AND listening_domain IS NULL "
+            "AND listening_group_id IS NULL)"
+            "))",
             name="ck_local_ai_tasks_source_match",
+        ),
+        CheckConstraint(
+            "source_kind IN ('one_to_one_listening', 'directional_revision') "
+            "OR (listening_record_id IS NULL "
+            "AND listening_domain IS NULL "
+            "AND listening_group_id IS NULL)",
+            name="ck_local_ai_aitask_listening_columns",
         ),
         ForeignKeyConstraint(
             ["daily_plan_id", "input_id", "task_type"],
@@ -1116,6 +1454,25 @@ class LocalAITask(LocalBase):
             ["local_weekly_plans.profile_id", "local_weekly_plans.id"],
             name="fk_local_ai_tasks_weekly_plan",
         ),
+        ForeignKeyConstraint(
+            ["profile_id", "listening_record_id"],
+            ["local_listening_records.profile_id", "local_listening_records.id"],
+            name="fk_local_ai_tasks_listening_record",
+        ),
+        ForeignKeyConstraint(
+            ["listening_record_id", "listening_domain"],
+            ["local_listening_domains.record_id", "local_listening_domains.domain"],
+            name="fk_local_ai_tasks_listening_domain",
+        ),
+        ForeignKeyConstraint(
+            ["listening_record_id", "listening_domain", "listening_group_id"],
+            [
+                "local_listening_photo_groups.record_id",
+                "local_listening_photo_groups.domain",
+                "local_listening_photo_groups.id",
+            ],
+            name="fk_local_ai_tasks_listening_group",
+        ),
         # Deferred composite self-reference to executions: pending tasks may
         # have no current execution yet.
         ForeignKeyConstraint(
@@ -1142,6 +1499,22 @@ class LocalAITask(LocalBase):
             "profile_id", "source_kind", "source_id", "status", "updated_at",
         ),
         Index(
+            "ix_local_ai_tasks_plan_created",
+            "daily_plan_id", "created_at", "id",
+        ),
+        Index(
+            "ix_local_ai_tasks_status_created",
+            "status", "created_at", "id",
+        ),
+        Index(
+            "uq_local_ai_tasks_active_per_plan_type",
+            "daily_plan_id", "task_type",
+            unique=True,
+            sqlite_where=text(
+                "status IN ('pending', 'claimed', 'dispatching', 'retry_wait')"
+            ),
+        ),
+        Index(
             "uq_local_ai_tasks_active_per_source_type",
             "profile_id", "source_kind", "source_id", "task_type",
             unique=True,
@@ -1159,15 +1532,81 @@ class LocalAITask(LocalBase):
                 "('pending', 'claimed', 'dispatching', 'retry_wait')"
             ),
         ),
+        Index(
+            "uq_local_ai_tasks_active_per_config_type",
+            "profile_id", "source_kind", "source_id", "task_type",
+            unique=True,
+            sqlite_where=text(
+                "source_kind = 'class_game_config' AND status IN "
+                "('pending', 'claimed', 'dispatching', 'retry_wait')"
+            ),
+        ),
+        Index(
+            "uq_local_ai_tasks_active_listening_note",
+            "profile_id", "listening_record_id", "listening_domain",
+            "listening_group_id", "task_type",
+            unique=True,
+            sqlite_where=text(
+                "source_kind = 'one_to_one_listening' "
+                "AND task_type = 'listening_note_draft' "
+                "AND listening_group_id IS NOT NULL "
+                "AND status IN ('pending', 'claimed', 'dispatching', 'retry_wait')"
+            ),
+        ),
+        Index(
+            "uq_local_ai_tasks_active_listening_domain",
+            "profile_id", "listening_record_id", "listening_domain", "task_type",
+            unique=True,
+            sqlite_where=text(
+                "source_kind = 'one_to_one_listening' "
+                "AND task_type = 'listening_domain_evaluate' "
+                "AND listening_group_id IS NULL "
+                "AND status IN ('pending', 'claimed', 'dispatching', 'retry_wait')"
+            ),
+        ),
+        Index(
+            "uq_local_ai_tasks_active_listening_group_notes",
+            "profile_id", "listening_record_id", "listening_domain", "task_type",
+            unique=True,
+            sqlite_where=text(
+                "source_kind = 'one_to_one_listening' "
+                "AND task_type = 'listening_group_notes' "
+                "AND listening_group_id IS NULL "
+                "AND status IN ('pending', 'claimed', 'dispatching', 'retry_wait')"
+            ),
+        ),
+        Index(
+            "uq_local_ai_tasks_active_listening_goal",
+            "profile_id", "listening_record_id", "listening_domain", "task_type",
+            unique=True,
+            sqlite_where=text(
+                "source_kind = 'one_to_one_listening' "
+                "AND task_type = 'listening_goal_suggest' "
+                "AND listening_group_id IS NULL "
+                "AND status IN ('pending', 'claimed', 'dispatching', 'retry_wait')"
+            ),
+        ),
+        Index(
+            "uq_local_ai_tasks_active_curriculum",
+            "profile_id", "source_kind", "source_id", "task_type",
+            unique=True,
+            sqlite_where=text(
+                "source_kind = 'curriculum_deliberation' "
+                "AND status IN ('pending', 'claimed', 'dispatching', 'retry_wait')"
+            ),
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True)
     profile_id: Mapped[str] = mapped_column(String(32), nullable=False)
     source_kind: Mapped[str] = mapped_column(String(20), nullable=False)
-    source_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    source_id: Mapped[str] = mapped_column(String(36), nullable=False)
     observation_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     daily_plan_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     weekly_plan_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    listening_record_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    listening_domain: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    listening_group_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     task_type: Mapped[str] = mapped_column(String(40), nullable=False)
     input_id: Mapped[str] = mapped_column(String(32), nullable=False)
     status: Mapped[str] = mapped_column(String(20), nullable=False)
@@ -1216,13 +1655,13 @@ class LocalAIExecution(LocalBase):
             name="ck_local_ai_executions_state",
         ),
         CheckConstraint(
-            "source_kind IN ('daily_plan', 'game_observation', 'weekly_plan')",
+            "source_kind IN ('daily_plan', 'game_observation', 'weekly_plan', 'one_to_one_listening', 'class_game_config', 'curriculum_deliberation', 'directional_revision')",
             name="ck_local_ai_executions_source_kind",
         ),
         CheckConstraint(
             "(source_kind = 'daily_plan' "
             "AND task_type IN ('daily_lesson_split', 'daily_process_adapt', "
-            "'daily_other_activities') "
+            "'daily_other_activities', 'daily_reflection_generate', 'weekly_activity_domain') "
             "AND daily_plan_id IS NOT NULL "
             "AND observation_id IS NULL "
             "AND weekly_plan_id IS NULL "
@@ -1242,8 +1681,53 @@ class LocalAIExecution(LocalBase):
             "'weekly_home_cooperation', 'weekly_materials_generate') "
             "AND daily_plan_id IS NULL AND observation_id IS NULL "
             "AND weekly_plan_id IS NOT NULL "
-            "AND source_id = weekly_plan_id)",
+            "AND source_id = weekly_plan_id) "
+            "OR "
+            "(source_kind = 'one_to_one_listening' "
+            "AND task_type IN ('listening_note_draft', 'listening_domain_evaluate', "
+            "'listening_group_notes', 'listening_goal_suggest') "
+            "AND daily_plan_id IS NULL AND observation_id IS NULL "
+            "AND weekly_plan_id IS NULL AND source_id = listening_record_id "
+            "AND listening_record_id IS NOT NULL AND listening_domain IS NOT NULL "
+            "AND ((task_type = 'listening_note_draft' AND listening_group_id IS NOT NULL) "
+            "OR (task_type IN ('listening_domain_evaluate', 'listening_group_notes', "
+            "'listening_goal_suggest') AND listening_group_id IS NULL))) "
+            "OR "
+            "(source_kind = 'class_game_config' "
+            "AND task_type = 'class_game_config_extract' "
+            "AND daily_plan_id IS NULL AND observation_id IS NULL "
+            "AND weekly_plan_id IS NULL "
+            "AND listening_record_id IS NULL AND listening_domain IS NULL "
+            "AND listening_group_id IS NULL) "
+            "OR "
+            "(source_kind = 'curriculum_deliberation' "
+            "AND task_type IN ('curriculum_split', 'curriculum_review', "
+            "'curriculum_edit') "
+            "AND daily_plan_id IS NULL AND observation_id IS NULL "
+            "AND weekly_plan_id IS NULL "
+            "AND listening_record_id IS NULL AND listening_domain IS NULL "
+            "AND listening_group_id IS NULL) "
+            "OR "
+            "(source_kind = 'directional_revision' "
+            "AND task_type = 'directional_revision' "
+            "AND daily_plan_id IS NULL AND observation_id IS NULL "
+            "AND ("
+            "(weekly_plan_id IS NULL AND source_id = listening_record_id "
+            "AND listening_record_id IS NOT NULL "
+            "AND listening_domain IS NOT NULL) "
+            "OR "
+            "(weekly_plan_id IS NOT NULL AND source_id = weekly_plan_id "
+            "AND listening_record_id IS NULL AND listening_domain IS NULL "
+            "AND listening_group_id IS NULL)"
+            "))",
             name="ck_local_ai_executions_source_match",
+        ),
+        CheckConstraint(
+            "source_kind IN ('one_to_one_listening', 'directional_revision') "
+            "OR (listening_record_id IS NULL "
+            "AND listening_domain IS NULL "
+            "AND listening_group_id IS NULL)",
+            name="ck_local_ai_aiexecution_listening_columns",
         ),
         ForeignKeyConstraint(
             ["daily_plan_id", "task_id", "input_id", "task_type"],
@@ -1277,6 +1761,25 @@ class LocalAIExecution(LocalBase):
             ["profile_id", "weekly_plan_id"],
             ["local_weekly_plans.profile_id", "local_weekly_plans.id"],
             name="fk_local_ai_executions_weekly_plan",
+        ),
+        ForeignKeyConstraint(
+            ["profile_id", "listening_record_id"],
+            ["local_listening_records.profile_id", "local_listening_records.id"],
+            name="fk_local_ai_executions_listening_record",
+        ),
+        ForeignKeyConstraint(
+            ["listening_record_id", "listening_domain"],
+            ["local_listening_domains.record_id", "local_listening_domains.domain"],
+            name="fk_local_ai_executions_listening_domain",
+        ),
+        ForeignKeyConstraint(
+            ["listening_record_id", "listening_domain", "listening_group_id"],
+            [
+                "local_listening_photo_groups.record_id",
+                "local_listening_photo_groups.domain",
+                "local_listening_photo_groups.id",
+            ],
+            name="fk_local_ai_executions_listening_group",
         ),
         # Pinned configuration version for this execution.
         ForeignKeyConstraint(
@@ -1338,10 +1841,13 @@ class LocalAIExecution(LocalBase):
     id: Mapped[str] = mapped_column(String(32), primary_key=True)
     task_id: Mapped[str] = mapped_column(String(32), nullable=False)
     source_kind: Mapped[str] = mapped_column(String(20), nullable=False)
-    source_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    source_id: Mapped[str] = mapped_column(String(36), nullable=False)
     observation_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     daily_plan_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     weekly_plan_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    listening_record_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    listening_domain: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    listening_group_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     input_id: Mapped[str] = mapped_column(String(32), nullable=False)
     task_type: Mapped[str] = mapped_column(String(40), nullable=False)
     generation: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -1422,13 +1928,13 @@ class LocalAICandidate(LocalBase):
             name="ck_local_ai_candidates_schema_version",
         ),
         CheckConstraint(
-            "source_kind IN ('daily_plan', 'game_observation', 'weekly_plan')",
+            "source_kind IN ('daily_plan', 'game_observation', 'weekly_plan', 'one_to_one_listening', 'class_game_config', 'curriculum_deliberation', 'directional_revision')",
             name="ck_local_ai_candidates_source_kind",
         ),
         CheckConstraint(
             "(source_kind = 'daily_plan' "
             "AND task_type IN ('daily_lesson_split', 'daily_process_adapt', "
-            "'daily_other_activities') "
+            "'daily_other_activities', 'daily_reflection_generate', 'weekly_activity_domain') "
             "AND daily_plan_id IS NOT NULL "
             "AND observation_id IS NULL "
             "AND weekly_plan_id IS NULL "
@@ -1448,8 +1954,53 @@ class LocalAICandidate(LocalBase):
             "'weekly_home_cooperation', 'weekly_materials_generate') "
             "AND daily_plan_id IS NULL AND observation_id IS NULL "
             "AND weekly_plan_id IS NOT NULL "
-            "AND source_id = weekly_plan_id)",
+            "AND source_id = weekly_plan_id) "
+            "OR "
+            "(source_kind = 'one_to_one_listening' "
+            "AND task_type IN ('listening_note_draft', 'listening_domain_evaluate', "
+            "'listening_group_notes', 'listening_goal_suggest') "
+            "AND daily_plan_id IS NULL AND observation_id IS NULL "
+            "AND weekly_plan_id IS NULL AND source_id = listening_record_id "
+            "AND listening_record_id IS NOT NULL AND listening_domain IS NOT NULL "
+            "AND ((task_type = 'listening_note_draft' AND listening_group_id IS NOT NULL) "
+            "OR (task_type IN ('listening_domain_evaluate', 'listening_group_notes', "
+            "'listening_goal_suggest') AND listening_group_id IS NULL))) "
+            "OR "
+            "(source_kind = 'class_game_config' "
+            "AND task_type = 'class_game_config_extract' "
+            "AND daily_plan_id IS NULL AND observation_id IS NULL "
+            "AND weekly_plan_id IS NULL "
+            "AND listening_record_id IS NULL AND listening_domain IS NULL "
+            "AND listening_group_id IS NULL) "
+            "OR "
+            "(source_kind = 'curriculum_deliberation' "
+            "AND task_type IN ('curriculum_split', 'curriculum_review', "
+            "'curriculum_edit') "
+            "AND daily_plan_id IS NULL AND observation_id IS NULL "
+            "AND weekly_plan_id IS NULL "
+            "AND listening_record_id IS NULL AND listening_domain IS NULL "
+            "AND listening_group_id IS NULL) "
+            "OR "
+            "(source_kind = 'directional_revision' "
+            "AND task_type = 'directional_revision' "
+            "AND daily_plan_id IS NULL AND observation_id IS NULL "
+            "AND ("
+            "(weekly_plan_id IS NULL AND source_id = listening_record_id "
+            "AND listening_record_id IS NOT NULL "
+            "AND listening_domain IS NOT NULL) "
+            "OR "
+            "(weekly_plan_id IS NOT NULL AND source_id = weekly_plan_id "
+            "AND listening_record_id IS NULL AND listening_domain IS NULL "
+            "AND listening_group_id IS NULL)"
+            "))",
             name="ck_local_ai_candidates_source_match",
+        ),
+        CheckConstraint(
+            "source_kind IN ('one_to_one_listening', 'directional_revision') "
+            "OR (listening_record_id IS NULL "
+            "AND listening_domain IS NULL "
+            "AND listening_group_id IS NULL)",
+            name="ck_local_ai_aicandidate_listening_columns",
         ),
         ForeignKeyConstraint(
             ["execution_id", "task_id", "daily_plan_id", "input_id", "task_type"],
@@ -1486,6 +2037,25 @@ class LocalAICandidate(LocalBase):
             ["local_weekly_plans.profile_id", "local_weekly_plans.id"],
             name="fk_local_ai_candidates_weekly_plan",
         ),
+        ForeignKeyConstraint(
+            ["profile_id", "listening_record_id"],
+            ["local_listening_records.profile_id", "local_listening_records.id"],
+            name="fk_local_ai_candidates_listening_record",
+        ),
+        ForeignKeyConstraint(
+            ["listening_record_id", "listening_domain"],
+            ["local_listening_domains.record_id", "local_listening_domains.domain"],
+            name="fk_local_ai_candidates_listening_domain",
+        ),
+        ForeignKeyConstraint(
+            ["listening_record_id", "listening_domain", "listening_group_id"],
+            [
+                "local_listening_photo_groups.record_id",
+                "local_listening_photo_groups.domain",
+                "local_listening_photo_groups.id",
+            ],
+            name="fk_local_ai_candidates_listening_group",
+        ),
         UniqueConstraint(
             "execution_id", name="uq_local_ai_candidates_execution"
         ),
@@ -1500,6 +2070,10 @@ class LocalAICandidate(LocalBase):
             "ix_local_ai_candidates_source_created",
             "profile_id", "source_kind", "source_id", "created_at",
         ),
+        Index(
+            "ix_local_ai_candidates_plan_created",
+            "daily_plan_id", "created_at", "id",
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True)
@@ -1507,10 +2081,13 @@ class LocalAICandidate(LocalBase):
     execution_id: Mapped[str] = mapped_column(String(32), nullable=False)
     task_id: Mapped[str] = mapped_column(String(32), nullable=False)
     source_kind: Mapped[str] = mapped_column(String(20), nullable=False)
-    source_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    source_id: Mapped[str] = mapped_column(String(36), nullable=False)
     observation_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     daily_plan_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     weekly_plan_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    listening_record_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    listening_domain: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    listening_group_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     input_id: Mapped[str] = mapped_column(String(32), nullable=False)
     task_type: Mapped[str] = mapped_column(String(40), nullable=False)
     contract_version: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -2556,6 +3133,43 @@ class LocalWeeklyPlanContent(LocalBase):
     )
 
 
+class LocalActivityDomainJudgement(LocalBase):
+    """Cached five-domain judgement for an unlabelled weekly activity title.
+
+    Identity is the exact daily content plus the title, so an unchanged
+    source is free and any later edit asks for its own judgement."""
+
+    __tablename__ = "local_activity_domain_judgement"
+    __table_args__ = (
+        CheckConstraint(
+            "domain IN ('健康', '语言', '社会', '科学', '艺术')",
+            name="ck_local_activity_domain_value",
+        ),
+        CheckConstraint(
+            "typeof(source_revision) = 'integer' AND source_revision >= 1",
+            name="ck_local_activity_domain_version",
+        ),
+        UniqueConstraint(
+            "profile_id", "daily_plan_id", "content_id",
+            "content_version", "title",
+            name="uq_local_activity_domain_source",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    profile_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    daily_plan_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    content_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    content_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    title: Mapped[str] = mapped_column(String(120), nullable=False)
+    domain: Mapped[str] = mapped_column(String(4), nullable=False)
+    candidate_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    source_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=False), default=utc_now, nullable=False
+    )
+
+
 class LocalWeeklyPlanAIAdoption(LocalBase):
     """One atomic AI adoption event per target and resulting draft."""
 
@@ -2623,6 +3237,93 @@ class LocalWeeklyPlanAIAdoption(LocalBase):
     target_key: Mapped[str] = mapped_column(String(32), nullable=False)
     before_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     after_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    operation_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=False), default=utc_now, nullable=False
+    )
+
+
+class LocalListeningAIAdoption(LocalBase):
+    """One adopted AI target on one listening group or domain revision."""
+
+    __tablename__ = "local_listening_ai_adoption"
+    __table_args__ = (
+        CheckConstraint(
+            "source_kind = 'one_to_one_listening'",
+            name="ck_local_listening_ai_adoption_source",
+        ),
+        CheckConstraint(
+            "target_key IN ('listening_text', 'overall_evaluation', "
+            "'support_strategy', 'goal') OR target_key GLOB 'health_[0-9]*' "
+            "OR target_key GLOB 'language_[0-9]*' "
+            "OR target_key GLOB 'social_[0-9]*' "
+            "OR target_key GLOB 'science_[0-9]*' "
+            "OR target_key GLOB 'art_[0-9]*'",
+            name="ck_local_listening_ai_adoption_target",
+        ),
+        CheckConstraint(
+            "length(before_hash) = 64 AND length(after_hash) = 64",
+            name="ck_local_listening_ai_adoption_hash",
+        ),
+        CheckConstraint(
+            "typeof(revision_before) = 'integer' AND revision_before >= 1 "
+            "AND typeof(revision_after) = 'integer' AND revision_after >= 1",
+            name="ck_local_listening_ai_adoption_revision",
+        ),
+        ForeignKeyConstraint(
+            ["profile_id", "record_id"],
+            ["local_listening_records.profile_id", "local_listening_records.id"],
+            name="fk_local_listening_ai_adoption_record",
+        ),
+        ForeignKeyConstraint(
+            ["record_id", "domain"],
+            ["local_listening_domains.record_id", "local_listening_domains.domain"],
+            name="fk_local_listening_ai_adoption_domain",
+        ),
+        ForeignKeyConstraint(
+            ["record_id", "domain", "group_id"],
+            [
+                "local_listening_photo_groups.record_id",
+                "local_listening_photo_groups.domain",
+                "local_listening_photo_groups.id",
+            ],
+            name="fk_local_listening_ai_adoption_group",
+        ),
+        ForeignKeyConstraint(
+            ["profile_id", "source_kind", "record_id", "candidate_id"],
+            [
+                "local_ai_candidates.profile_id",
+                "local_ai_candidates.source_kind",
+                "local_ai_candidates.source_id",
+                "local_ai_candidates.id",
+            ],
+            name="fk_local_listening_ai_adoption_candidate",
+        ),
+        ForeignKeyConstraint(
+            ["profile_id", "operation_id"],
+            ["local_ai_operations.profile_id", "local_ai_operations.id"],
+            name="fk_local_listening_ai_adoption_operation",
+        ),
+        UniqueConstraint(
+            "record_id", "domain", "scope_key", "target_key", "revision_after",
+            name="uq_local_listening_ai_adoption_revision_target",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    profile_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    source_kind: Mapped[str] = mapped_column(String(20), nullable=False)
+    record_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    domain: Mapped[str] = mapped_column(String(20), nullable=False)
+    group_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    scope_key: Mapped[str] = mapped_column(String(32), nullable=False)
+    target_key: Mapped[str] = mapped_column(String(80), nullable=False)
+    candidate_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    input_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    before_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    after_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    revision_before: Mapped[int] = mapped_column(Integer, nullable=False)
+    revision_after: Mapped[int] = mapped_column(Integer, nullable=False)
     operation_id: Mapped[str] = mapped_column(String(32), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=False), default=utc_now, nullable=False
@@ -3027,3 +3728,542 @@ class LocalWeeklyExportAttempt(LocalBase):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=False), default=utc_now, nullable=False
     )
+
+
+# ---------------------------------------------------------------------------
+# One-to-one listening (L1: records, five domains, stable groups, assets)
+# ---------------------------------------------------------------------------
+
+
+class LocalListeningRecord(LocalBase):
+    """Stable listening identity; five domain tables share one revision."""
+
+    __tablename__ = "local_listening_records"
+    __table_args__ = (
+        CheckConstraint(
+            "grade IN ('small', 'middle', 'large')",
+            name="ck_local_listening_records_grade",
+        ),
+        CheckConstraint(
+            "length(child_name) BETWEEN 1 AND 80",
+            name="ck_local_listening_records_child_name",
+        ),
+        CheckConstraint(
+            "typeof(revision) = 'integer' AND revision >= 1",
+            name="ck_local_listening_records_revision",
+        ),
+        ForeignKeyConstraint(
+            ["profile_id"],
+            ["local_profile.id"],
+            name="fk_local_listening_records_profile",
+        ),
+        ForeignKeyConstraint(
+            ["class_id"],
+            ["local_classes.id"],
+            name="fk_local_listening_records_class",
+        ),
+        ForeignKeyConstraint(
+            ["term_id"],
+            ["local_terms.id"],
+            name="fk_local_listening_records_term",
+        ),
+        UniqueConstraint(
+            "profile_id", "id",
+            name="uq_local_listening_records_profile_id",
+        ),
+        Index(
+            "ix_local_listening_records_profile_class_term",
+            "profile_id", "class_id", "term_id", "id",
+        ),
+        Index(
+            "ix_local_listening_records_profile_name",
+            "profile_id", "class_id", "term_id", "child_name",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    profile_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    class_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    term_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    grade: Mapped[str] = mapped_column(String(20), nullable=False)
+    child_name: Mapped[str] = mapped_column(String(80), nullable=False)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=False), default=utc_now, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=False), default=utc_now, nullable=False
+    )
+
+
+class LocalListeningDomain(LocalBase):
+    """One of the five domain forms of a listening record."""
+
+    __tablename__ = "local_listening_domains"
+    __table_args__ = (
+        CheckConstraint(
+            "domain IN ('health', 'language', 'social', 'science', 'art')",
+            name="ck_local_listening_domains_domain",
+        ),
+        CheckConstraint(
+            "length(template_version) BETWEEN 1 AND 20",
+            name="ck_local_listening_domains_template_version",
+        ),
+        CheckConstraint(
+            "length(template_sha256) = 64",
+            name="ck_local_listening_domains_template_sha",
+        ),
+        CheckConstraint(
+            "observation_date_text IS NULL "
+            "OR length(observation_date_text) <= 120",
+            name="ck_local_listening_domains_observation_date",
+        ),
+        CheckConstraint(
+            "adult_count_text IS NULL OR length(adult_count_text) <= 80",
+            name="ck_local_listening_domains_adult_count",
+        ),
+        CheckConstraint(
+            "child_age_text IS NULL OR length(child_age_text) <= 80",
+            name="ck_local_listening_domains_child_age",
+        ),
+        CheckConstraint(
+            "goal IS NULL OR length(goal) <= 4000",
+            name="ck_local_listening_domains_goal",
+        ),
+        CheckConstraint(
+            "observation_area IS NULL OR length(observation_area) <= 4000",
+            name="ck_local_listening_domains_area",
+        ),
+        CheckConstraint(
+            "overall_evaluation IS NULL OR length(overall_evaluation) <= 20000",
+            name="ck_local_listening_domains_overall",
+        ),
+        CheckConstraint(
+            "support_strategy IS NULL OR length(support_strategy) <= 20000",
+            name="ck_local_listening_domains_support",
+        ),
+        ForeignKeyConstraint(
+            ["record_id"],
+            ["local_listening_records.id"],
+            name="fk_local_listening_domains_record",
+        ),
+        PrimaryKeyConstraint(
+            "record_id", "domain",
+            name="pk_local_listening_domains",
+        ),
+    )
+
+    record_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    domain: Mapped[str] = mapped_column(String(20), nullable=False)
+    template_version: Mapped[str] = mapped_column(String(20), nullable=False)
+    template_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    observation_date_text: Mapped[str | None] = mapped_column(
+        String(120), nullable=True
+    )
+    adult_count_text: Mapped[str | None] = mapped_column(
+        String(80), nullable=True
+    )
+    child_age_text: Mapped[str | None] = mapped_column(
+        String(80), nullable=True
+    )
+    goal: Mapped[str | None] = mapped_column(Text, nullable=True)
+    observation_area: Mapped[str | None] = mapped_column(Text, nullable=True)
+    overall_evaluation: Mapped[str | None] = mapped_column(Text, nullable=True)
+    support_strategy: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=False), default=utc_now, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=False), default=utc_now, nullable=False
+    )
+
+
+class LocalListeningEvaluationChoice(LocalBase):
+    """One template item's empty or single 1/2/3 star choice."""
+
+    __tablename__ = "local_listening_evaluation_choices"
+    __table_args__ = (
+        CheckConstraint(
+            "length(item_id) BETWEEN 1 AND 40",
+            name="ck_local_listening_choices_item_id",
+        ),
+        CheckConstraint(
+            "stars IS NULL OR "
+            "(typeof(stars) = 'integer' AND stars IN (1, 2, 3))",
+            name="ck_local_listening_choices_stars",
+        ),
+        ForeignKeyConstraint(
+            ["record_id", "domain"],
+            ["local_listening_domains.record_id",
+             "local_listening_domains.domain"],
+            name="fk_local_listening_choices_domain",
+        ),
+        PrimaryKeyConstraint(
+            "record_id", "domain", "item_id",
+            name="pk_local_listening_evaluation_choices",
+        ),
+    )
+
+    record_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    domain: Mapped[str] = mapped_column(String(20), nullable=False)
+    item_id: Mapped[str] = mapped_column(String(40), nullable=False)
+    stars: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=False), default=utc_now, nullable=False
+    )
+
+
+class LocalListeningAsset(LocalBase):
+    """Immutable managed listening original image."""
+
+    __tablename__ = "local_listening_assets"
+    __table_args__ = (
+        CheckConstraint(
+            "length(relative_path) BETWEEN 1 AND 500",
+            name="ck_local_listening_assets_path",
+        ),
+        CheckConstraint(
+            "substr(relative_path, 1, 30) = 'observations/assets/listening/'",
+            name="ck_local_listening_assets_path_root",
+        ),
+        CheckConstraint(
+            "length(display_name) BETWEEN 1 AND 255",
+            name="ck_local_listening_assets_display_name",
+        ),
+        CheckConstraint(
+            "mime_type IN ('image/jpeg', 'image/png', 'image/webp', "
+            "'image/gif', 'image/bmp')",
+            name="ck_local_listening_assets_mime",
+        ),
+        CheckConstraint(
+            "length(content_hash) = 64",
+            name="ck_local_listening_assets_hash",
+        ),
+        CheckConstraint(
+            "typeof(byte_size) = 'integer' AND byte_size >= 0",
+            name="ck_local_listening_assets_size",
+        ),
+        CheckConstraint(
+            "typeof(width) = 'integer' AND typeof(height) = 'integer' "
+            "AND width >= 0 AND height >= 0",
+            name="ck_local_listening_assets_dimensions",
+        ),
+        CheckConstraint(
+            "orientation IS NULL OR "
+            "(typeof(orientation) = 'integer' AND orientation BETWEEN 1 AND 8)",
+            name="ck_local_listening_assets_orientation",
+        ),
+        CheckConstraint(
+            "typeof(rotation_quarters) = 'integer' "
+            "AND rotation_quarters BETWEEN 0 AND 3",
+            name="ck_local_listening_assets_rotation",
+        ),
+        ForeignKeyConstraint(
+            ["record_id"],
+            ["local_listening_records.id"],
+            name="fk_local_listening_assets_record",
+        ),
+        UniqueConstraint(
+            "record_id", "id",
+            name="uq_local_listening_assets_record_id",
+        ),
+        UniqueConstraint(
+            "relative_path",
+            name="uq_local_listening_assets_path",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    record_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    relative_path: Mapped[str] = mapped_column(String(500), nullable=False)
+    display_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    mime_type: Mapped[str] = mapped_column(String(100), nullable=False)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    byte_size: Mapped[int] = mapped_column(Integer, nullable=False)
+    width: Mapped[int] = mapped_column(Integer, nullable=False)
+    height: Mapped[int] = mapped_column(Integer, nullable=False)
+    orientation: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    rotation_quarters: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=False), default=utc_now, nullable=False
+    )
+
+
+class LocalListeningPhotoGroup(LocalBase):
+    """Stable per-domain text/photo position; position is a swap placeholder."""
+
+    __tablename__ = "local_listening_photo_groups"
+    __table_args__ = (
+        CheckConstraint(
+            "position IS NULL OR "
+            "(typeof(position) = 'integer' AND position BETWEEN 0 AND 2)",
+            name="ck_local_listening_groups_position",
+        ),
+        CheckConstraint(
+            "work_date_text IS NULL OR length(work_date_text) <= 120",
+            name="ck_local_listening_groups_work_date",
+        ),
+        CheckConstraint(
+            "listening_text IS NULL OR length(listening_text) <= 20000",
+            name="ck_local_listening_groups_text",
+        ),
+        CheckConstraint(
+            "asset_id IS NULL OR length(asset_id) BETWEEN 1 AND 32",
+            name="ck_local_listening_groups_asset",
+        ),
+        ForeignKeyConstraint(
+            ["record_id", "domain"],
+            ["local_listening_domains.record_id",
+             "local_listening_domains.domain"],
+            name="fk_local_listening_groups_domain",
+        ),
+        ForeignKeyConstraint(
+            ["record_id", "asset_id"],
+            ["local_listening_assets.record_id",
+             "local_listening_assets.id"],
+            name="fk_local_listening_groups_asset",
+        ),
+        UniqueConstraint(
+            "record_id", "domain", "position",
+            name="uq_local_listening_groups_position",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    record_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    domain: Mapped[str] = mapped_column(String(20), nullable=False)
+    position: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    work_date_text: Mapped[str | None] = mapped_column(
+        String(120), nullable=True
+    )
+    listening_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    asset_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=False), default=utc_now, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=False), default=utc_now, nullable=False
+    )
+
+
+class LocalListeningOperation(LocalBase):
+    """Listening business idempotency envelope (not a content authority)."""
+
+    __tablename__ = "local_listening_operations"
+    __table_args__ = (
+        CheckConstraint(
+            "length(request_id) BETWEEN 1 AND 36",
+            name="ck_local_listening_operations_request_id",
+        ),
+        CheckConstraint(
+            "length(request_fingerprint) = 64",
+            name="ck_local_listening_operations_fingerprint",
+        ),
+        CheckConstraint(
+            "length(operation_kind) BETWEEN 1 AND 40",
+            name="ck_local_listening_operations_kind",
+        ),
+        CheckConstraint(
+            "status IN ('committed', 'failed')",
+            name="ck_local_listening_operations_status",
+        ),
+        ForeignKeyConstraint(
+            ["profile_id"],
+            ["local_profile.id"],
+            name="fk_local_listening_operations_profile",
+        ),
+        ForeignKeyConstraint(
+            ["profile_id", "record_id"],
+            ["local_listening_records.profile_id",
+             "local_listening_records.id"],
+            name="fk_local_listening_operations_record",
+        ),
+        UniqueConstraint(
+            "profile_id", "request_id",
+            name="uq_local_listening_operations_profile_request",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    profile_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    request_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    operation_kind: Mapped[str] = mapped_column(String(40), nullable=False)
+    record_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    request_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    result_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=False), default=utc_now, nullable=False
+    )
+
+
+# ---------------------------------------------------------------------------
+# Desktop curriculum deliberation (teacher-confirmed 2026-11-09)
+# ---------------------------------------------------------------------------
+
+
+class LocalCurriculumDeliberation(LocalBase):
+    """One saved curriculum deliberation, scoped to profile and stable class."""
+
+    __tablename__ = "local_curriculum_deliberations"
+    __table_args__ = (
+        CheckConstraint(
+            "length(id) = 36",
+            name="ck_local_curriculum_deliberations_id",
+        ),
+        CheckConstraint(
+            "typeof(version) = 'integer' AND version >= 1",
+            name="ck_local_curriculum_deliberations_version",
+        ),
+        CheckConstraint(
+            "length(content_hash) = 64",
+            name="ck_local_curriculum_deliberations_hash",
+        ),
+        ForeignKeyConstraint(
+            ["profile_id"],
+            ["local_profile.id"],
+            name="fk_local_curriculum_deliberations_profile",
+        ),
+        ForeignKeyConstraint(
+            ["class_id"],
+            ["local_classes.id"],
+            name="fk_local_curriculum_deliberations_class",
+        ),
+        Index(
+            "ix_local_curriculum_deliberations_profile_class_updated",
+            "profile_id",
+            "class_id",
+            "updated_at",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    profile_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    class_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    activity_name: Mapped[str] = mapped_column(Text, nullable=False)
+    activity_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    content_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=False), default=utc_now, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=False), default=utc_now, nullable=False
+    )
+    document_json: Mapped[dict[str, Any] | None] = mapped_column(
+        JSON, nullable=True
+    )
+
+
+class LocalListeningRecordVersion(LocalBase):
+    """One retained read-only full-content snapshot of a listening save.
+
+    ``version`` mirrors the record revision produced by that save; the JSON
+    content is the exact record detail projection (domains, groups, stars,
+    asset references and rotations) as saved.  A record first modified after
+    this table existed keeps its usable pre-modification original as the
+    lowest retained version; unknown intermediate revisions are never
+    fabricated.
+    """
+
+    __tablename__ = "local_listening_record_versions"
+    __table_args__ = (
+        CheckConstraint(
+            "typeof(version) = 'integer' AND version >= 1",
+            name="ck_local_listening_record_versions_version",
+        ),
+        CheckConstraint(
+            "length(content_hash) = 64",
+            name="ck_local_listening_record_versions_hash",
+        ),
+        ForeignKeyConstraint(
+            ["profile_id"],
+            ["local_profile.id"],
+            name="fk_local_listening_record_versions_profile",
+        ),
+        ForeignKeyConstraint(
+            ["profile_id", "record_id"],
+            ["local_listening_records.profile_id",
+             "local_listening_records.id"],
+            name="fk_local_listening_record_versions_record",
+        ),
+        UniqueConstraint(
+            "record_id", "version",
+            name="uq_local_listening_record_versions_record_version",
+        ),
+        Index(
+            "ix_local_listening_record_versions_profile_record",
+            "profile_id", "record_id", "version",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    record_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    profile_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    content_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=False), default=utc_now, nullable=False
+    )
+
+
+class LocalCurriculumDeliberationVersion(LocalBase):
+    """One retained read-only snapshot of a curriculum deliberation save.
+
+    ``version`` mirrors the deliberation's own content version produced by
+    that save.  A record first saved after this table existed keeps its
+    usable pre-modification original as the lowest retained version.
+    """
+
+    __tablename__ = "local_curriculum_deliberation_versions"
+    __table_args__ = (
+        CheckConstraint(
+            "typeof(version) = 'integer' AND version >= 1",
+            name="ck_local_curriculum_deliberation_versions_version",
+        ),
+        CheckConstraint(
+            "length(content_hash) = 64",
+            name="ck_local_curriculum_deliberation_versions_hash",
+        ),
+        ForeignKeyConstraint(
+            ["profile_id"],
+            ["local_profile.id"],
+            name="fk_local_curriculum_deliberation_versions_profile",
+        ),
+        ForeignKeyConstraint(
+            ["record_id"],
+            ["local_curriculum_deliberations.id"],
+            name="fk_local_curriculum_deliberation_versions_record",
+        ),
+        UniqueConstraint(
+            "record_id", "version",
+            name="uq_local_curriculum_deliberation_versions_record_version",
+        ),
+        Index(
+            "ix_local_curriculum_deliberation_versions_record",
+            "record_id", "version",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    record_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    profile_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    content_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    document_json: Mapped[dict[str, Any] | None] = mapped_column(
+        JSON, nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=False), default=utc_now, nullable=False
+    )
+
+
+# Personal todo tables live in their own module but join the shared local
+# metadata so the single migration chain and backup fingerprints see them.
+from app.local import todo_models as _todo_models  # noqa: E402,F401
+from app.local import todo_sync_models as _todo_sync_models  # noqa: E402,F401

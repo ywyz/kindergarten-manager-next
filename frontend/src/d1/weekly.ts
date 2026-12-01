@@ -9,6 +9,82 @@ import { ApiError, apiGet, apiPatch, apiPost, pathSegment } from './client'
 import type { DailyPlan } from './types'
 
 export type ISODate = string
+const ISO_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/
+
+function parseIsoDateUtc(value: ISODate): Date | null {
+  if (!ISO_DATE_PATTERN.test(value)) return null
+  const [year, month, day] = value.split('-').map(Number)
+  if (year < 1 || year > 9999) return null
+  // Date.UTC maps years 0..99 to 1900..1999.  Build a safe reference date
+  // first and then set the real full year, so server-accepted years
+  // 0001..0099 retain their ISO identity.
+  const parsed = new Date(Date.UTC(2000, month - 1, day))
+  parsed.setUTCFullYear(year)
+  if (
+    parsed.getUTCFullYear() !== year
+    || parsed.getUTCMonth() !== month - 1
+    || parsed.getUTCDate() !== day
+  ) return null
+  return parsed
+}
+
+function formatIsoDateUtc(value: Date): ISODate {
+  const year = String(value.getUTCFullYear()).padStart(4, '0')
+  const month = String(value.getUTCMonth() + 1).padStart(2, '0')
+  const day = String(value.getUTCDate()).padStart(2, '0')
+  return `${year}-${month}-${day}`
+}
+
+export function weeklyIsoWeekday(value: ISODate): number | null {
+  const parsed = parseIsoDateUtc(value)
+  return parsed ? ((parsed.getUTCDay() + 6) % 7) + 1 : null
+}
+
+export function weeklyWeekNumberForDate(termStart: ISODate, day: ISODate): number | null {
+  const start = parseIsoDateUtc(termStart)
+  const target = parseIsoDateUtc(day)
+  if (!start || !target) return null
+  const anchor = new Date(start.getTime())
+  anchor.setUTCDate(anchor.getUTCDate() - ((anchor.getUTCDay() + 6) % 7))
+  const delta = Math.floor((target.getTime() - anchor.getTime()) / 86_400_000)
+  const weekNumber = Math.floor(delta / 7) + 1
+  return weekNumber >= 1 ? weekNumber : null
+}
+
+export function weeklyTermWeekOptions(termStart: ISODate, termEnd: ISODate): number[] {
+  const lastWeek = weeklyWeekNumberForDate(termStart, termEnd)
+  if (lastWeek === null) return []
+  return Array.from({ length: lastWeek }, (_, index) => index + 1)
+}
+
+export function weeklyWeekAnchorForNumber(termStart: ISODate, weekNumber: number): ISODate | null {
+  const start = parseIsoDateUtc(termStart)
+  if (!start || !Number.isInteger(weekNumber) || weekNumber < 1) return null
+  const anchor = new Date(start.getTime())
+  anchor.setUTCDate(anchor.getUTCDate() - ((anchor.getUTCDay() + 6) % 7) + 7 * (weekNumber - 1))
+  return formatIsoDateUtc(anchor)
+}
+
+export function weeklyWeekNumberForAnchor(
+  termStart: ISODate,
+  termEnd: ISODate,
+  anchor: ISODate,
+): number | null {
+  const anchorDate = parseIsoDateUtc(anchor)
+  const endDate = parseIsoDateUtc(termEnd)
+  const firstAnchor = weeklyWeekAnchorForNumber(termStart, 1)
+  const firstDate = firstAnchor ? parseIsoDateUtc(firstAnchor) : null
+  if (
+    !anchorDate
+    || !endDate
+    || !firstDate
+    || anchorDate.getUTCDay() !== 1
+    || anchorDate < firstDate
+    || anchorDate > endDate
+  ) return null
+  return weeklyWeekNumberForDate(termStart, anchor)
+}
+
 export type WeeklySlot = 'collective_1' | 'collective_2' | 'free_choice_1'
 export type WeeklyDayState = 'teaching' | 'rest' | 'outside_term'
 export type WeeklySourceState = 'saved' | 'no_plan' | 'none_required'
@@ -190,7 +266,33 @@ export interface WeeklyManualSelector {
   focus_guidance: string | null
 }
 
-export type WeeklyGamePatch = WeeklyDailySelector | WeeklyManualSelector
+/**
+ * 2026-11-30 teacher_override contract: keep the existing slot/focus source
+ * provenance and replace only its editable text.  Used for both a daily-plan
+ * source and an adopted AI item, so their source history stays intact.
+ */
+export interface WeeklySlotOverridePatch {
+  source_kind: 'teacher_override'
+  name: string
+  shared_objectives: string | null
+  guidance_points: string | null
+  focus_guidance: string | null
+}
+
+export interface WeeklyFocusOverridePatch {
+  source_kind: 'teacher_override'
+  context_kind: 'area' | 'outdoor' | 'special_room'
+  area: string | null
+  name: string
+  objectives: string | null
+  guidance: string | null
+  support_strategy: string | null
+}
+
+export type WeeklyGamePatch =
+  | WeeklyDailySelector
+  | WeeklyManualSelector
+  | WeeklySlotOverridePatch
 
 export interface WeeklyPatch {
   theme?: string
@@ -199,7 +301,7 @@ export interface WeeklyPatch {
     { morning_talk_topic: string | null; group_activity_theme: string | null }
   >
   outdoor_game_slots?: Partial<Record<WeeklySlot, WeeklyGamePatch | null>>
-  focus_area?: WeeklyDailySelector | null
+  focus_area?: WeeklyDailySelector | WeeklyFocusOverridePatch | null
   weekly_columns?: Partial<WeeklyColumns>
   materials?: string | null
 }
@@ -235,20 +337,44 @@ export interface WeeklyConfirmationSummary {
   version: number
   draft_version: number
   snapshot_hash: string
+  term_name?: string | null
 }
 
 export interface WeeklyList {
   items: WeeklyPlanSummary[]
   next_cursor: string | null
+  term_week_numbers?: number[]
+}
+
+export interface WeeklyDailyFollow {
+  deterministic: WeeklyDay[]
+  source_manifest_sources: Array<Record<string, unknown>>
+  content_hash: string
+  changed: boolean
 }
 
 export interface WeeklyDetail {
   plan: WeeklyPlanSummary
   draft: WeeklyDraft
+  /** Read-only projection of the latest saved daily text; never a draft write. */
+  daily_follow?: WeeklyDailyFollow | null
   confirmed: WeeklyConfirmationSummary | null
   source_candidates: WeeklySourceCandidate[]
   source_context_hash: string
   facts: WeeklyFacts
+  /** Unlabelled titles for teaching days, with a cached or pending domain. */
+  activity_domains?: WeeklyActivityDomain[]
+}
+
+export interface WeeklyActivityDomain {
+  date: ISODate
+  daily_plan_id: string
+  content_id: string
+  content_version: number
+  content_hash: string
+  title: string
+  domain: string | null
+  status: 'cached' | 'pending'
 }
 
 export interface WeeklyFacts {
@@ -330,6 +456,8 @@ export interface ConfirmationSnapshotV1 {
   profile_id: string
   class_id: string
   term_id: string
+  term_name?: string | null
+  reissued_from_confirmation_id?: string | null
   draft_id: string
   draft_version: number
   content_hash: string
@@ -351,6 +479,7 @@ export interface WeeklyConfirmationPreview {
 export interface WeeklyConfirmationHistory {
   confirmation: WeeklyConfirmationSummary
   snapshot: ConfirmationSnapshotV1
+  term_name?: string | null
   note: string | null
   confirmed_by: string
   confirmed_at: string
@@ -422,6 +551,29 @@ export function weeklyContextKindLabel(value: WeeklyFocusArea['context_kind'] | 
   return value === 'area' ? '区域' : value === 'outdoor' ? '户外' : '专用室'
 }
 
+const WEEKLY_DOMAINS = ['健康', '语言', '社会', '科学', '艺术'] as const
+
+/** The domain already written in a title ("语言：牵牛花"), if any. */
+export function weeklyTitleDomain(title: string | null | undefined): string | null {
+  const text = (title ?? '').trim()
+  for (const separator of ['：', ':']) {
+    const index = text.indexOf(separator)
+    if (index <= 0) continue
+    const head = text.slice(0, index).trim()
+    const rest = text.slice(index + 1).trim()
+    if ((WEEKLY_DOMAINS as readonly string[]).includes(head) && rest) return head
+  }
+  return null
+}
+
+/** "语言：牵牛花" from a title plus the judged/known domain; never double-prefixes. */
+export function weeklyTitleWithDomain(title: string | null | undefined, domain: string | null | undefined): string {
+  const text = (title ?? '').trim()
+  if (!text || !domain) return text
+  if (weeklyTitleDomain(text)) return text
+  return `${domain}：${text}`
+}
+
 export function weeklyFrozenSourceDates(content: WeeklyDraftContent): WeeklySourceDateMap {
   const dates: WeeklySourceDateMap = {}
   for (const day of content.deterministic) {
@@ -480,8 +632,8 @@ export function formatFrozenWeeklyTarget(snapshot: ConfirmationSnapshotV1, sourc
   lines.push(focus ? (focus.source_kind === 'ai_supplement' ? `重点区域：AI 补充 ${focus.name} · 目标 ${focus.objectives || '—'} · 指导 ${focus.guidance || '—'} · 支持 ${focus.support_strategy || '—'}` : `重点区域：${weeklyContextKindLabel(focus.context_kind)} ${focus.area || ''} · ${focus.name} · ${frozenSourceLabel(focus, dates)} · 目标 ${focus.objectives || '—'} · 指导 ${focus.guidance || '—'} · 支持 ${focus.support_strategy || '—'}`) : '重点区域：未选择')
   lines.push(`本周重点：${content.weekly_columns.key_week_focus || '—'}`)
   lines.push(`环境创设：${content.weekly_columns.environment_setup || '—'}`)
-  lines.push(`习惯与文化：${content.weekly_columns.habit_culture || '—'}`)
-  lines.push(`家园合作：${content.weekly_columns.home_cooperation || '—'}`)
+  lines.push(`生活习惯培养：${content.weekly_columns.habit_culture || '—'}`)
+  lines.push(`家园共育：${content.weekly_columns.home_cooperation || '—'}`)
   if (content.materials === null) lines.push('材料：未选择材料')
   else if (content.materials === '') lines.push('材料：材料为空')
   else {
@@ -508,8 +660,8 @@ const WEEKLY_DETERMINISTIC_LABELS: Record<string, string> = {
 const WEEKLY_COLUMN_LABELS: Record<string, string> = {
   key_week_focus: '本周重点',
   environment_setup: '环境创设',
-  habit_culture: '习惯与文化',
-  home_cooperation: '家园合作',
+  habit_culture: '生活习惯培养',
+  home_cooperation: '家园共育',
 }
 const WEEKLY_FOCUS_FIELD_LABELS: Record<string, string> = {
   name: '名称',
@@ -523,32 +675,50 @@ const WEEKLY_CALENDAR_LABELS: Record<string, string> = {
   term_end: '学期结束日期',
   calendar_revision_id: '日历版本',
 }
-function weeklyFieldPathLabel(path: string): string {
-  if (path === 'theme') return '主题'
-  if (path === 'materials') return '材料'
-  if (path === 'source_manifest.header.header_teacher_names') return '班级教师姓名'
-  if (path === 'source_manifest.header.caregiver_name') return '保育员'
-  if (path === 'source_manifest.source_context_hash') return '来源信息'
-  if (path === 'calendar_basis') return '日历依据'
-  const day = path.match(/^deterministic\[([^\]]+)\]\.effective\.([^.]*)$/)
+function weeklyFieldPathLabelOrNull(path: string): string | null {
+  // Save validation may report the full content path while preview/fact
+  // errors report the draft-relative path; both name the same teacher field.
+  const clean = path.startsWith('content.') ? path.slice('content.'.length) : path
+  if (clean === 'theme') return '主题'
+  if (clean === 'materials') return '材料'
+  if (clean === 'source_manifest.header.header_teacher_names') return '班级教师姓名'
+  if (clean === 'source_manifest.header.caregiver_name') return '保育员'
+  if (clean === 'source_manifest.source_context_hash') return '来源信息'
+  if (clean === 'calendar_basis') return '日历依据'
+  const day = clean.match(/^deterministic\[([^\]]+)\]\.(?:effective|override)\.([^.]*)$/)
   if (day) return `${day[1]} ${WEEKLY_DETERMINISTIC_LABELS[day[2]] ?? '当日安排'}`
-  const daySource = path.match(/^deterministic\[([^\]]+)\]\.source$/)
+  const daySource = clean.match(/^deterministic\[([^\]]+)\]\.source$/)
   if (daySource) return `${daySource[1]} 日计划来源`
-  const column = path.match(/^weekly_columns\.([^.]+)$/)
+  const column = clean.match(/^weekly_columns\.([^.]+)$/)
   if (column) return WEEKLY_COLUMN_LABELS[column[1]] ?? '周计划栏目'
-  const slot = path.match(/^outdoor_game_slots\.([^.]+)(?:\.([^.]+))?$/)
+  const slot = clean.match(/^outdoor_game_slots\.([^.]+)(?:\.([^.]+))?$/)
   if (slot) {
     const slotLabel = WEEKLY_SLOT_LABELS[slot[1]] ?? '户外游戏'
     return slot[2] ? `${slotLabel}·${WEEKLY_GAME_FIELD_LABELS[slot[2]] ?? '内容'}` : slotLabel
   }
-  const focus = path.match(/^focus_area(?:\.([^.]+))?$/)
+  const focus = clean.match(/^focus_area(?:\.([^.]+))?$/)
   if (focus) return focus[1] ? `重点区域·${WEEKLY_FOCUS_FIELD_LABELS[focus[1]] ?? '内容'}` : '重点区域'
-  const calendarDay = path.match(/^calendar_basis\.days\[([^\]]+)\]\.day_state$/)
+  const calendarDay = clean.match(/^calendar_basis\.days\[([^\]]+)\]\.day_state$/)
   if (calendarDay) return `${calendarDay[1]} 日期状态`
-  const calendar = path.match(/^calendar_basis\.([^.]+)$/)
+  const calendar = clean.match(/^calendar_basis\.([^.]+)$/)
   if (calendar) return WEEKLY_CALENDAR_LABELS[calendar[1]] ?? '日历依据'
-  if (path.startsWith('source_manifest.header.')) return '班级表头'
-  return '周计划内容'
+  if (clean.startsWith('source_manifest.header.')) return '班级表头'
+  return null
+}
+function weeklyFieldPathLabel(path: string): string {
+  return weeklyFieldPathLabelOrNull(path) ?? '周计划内容'
+}
+/** Precise teacher-facing location for a projected error, if the path is known. */
+export function weeklyErrorFieldLabel(fieldPath: unknown): string | null {
+  return typeof fieldPath === 'string' && fieldPath
+    ? weeklyFieldPathLabelOrNull(fieldPath)
+    : null
+}
+/** True only for a non-empty Chinese backend explanation, never raw codes/HTTP text. */
+function isTeacherFacingBackendMessage(message: string): boolean {
+  return /[一-鿿]/.test(message)
+    && !message.includes('请求失败（HTTP')
+    && !message.includes('WEEKLY_')
 }
 export function formatWeeklyFieldLabel(path: string): string {
   return weeklyFieldPathLabel(path)
@@ -629,6 +799,7 @@ export interface WeeklyApi {
   }): Promise<WeeklyWriteResult>
   list(query?: {
     term_id?: string
+    week_number?: number
     from?: ISODate
     to?: ISODate
     cursor?: string
@@ -646,7 +817,7 @@ export interface WeeklyApi {
     expected_draft_version: number
     preview_token: string
   }): Promise<WeeklyWriteResult>
-  confirmationPreview(planId: string, expectedDraftVersion: number): Promise<WeeklyConfirmationPreview>
+  confirmationPreview(planId: string, expectedDraftVersion: number, sourceConfirmationId?: string): Promise<WeeklyConfirmationPreview>
   confirm(planId: string, input: {
     request_id: string
     expected_draft_version: number
@@ -654,10 +825,21 @@ export interface WeeklyApi {
     ack_missing: boolean
     ack_stale: boolean
     note?: string | null
+    source_confirmation_id?: string | null
   }): Promise<WeeklyWriteResult>
   listConfirmations(planId: string): Promise<{ items: WeeklyConfirmationSummary[] }>
   getConfirmation(planId: string, confirmationId: string): Promise<WeeklyConfirmationHistory>
   getBusinessOperation(requestId: string): Promise<WeeklyWriteResult>
+  activityDomain(planId: string, input: {
+    date: ISODate
+    request_id: string
+  }): Promise<WeeklyActivityDomainResult>
+}
+
+export interface WeeklyActivityDomainResult {
+  status: 'cached' | 'pending' | 'created'
+  domain: string | null
+  task_id: string | null
 }
 
 export interface WeeklyExportApi {
@@ -710,6 +892,7 @@ export function createWeeklyApi(): WeeklyApi {
     list: (query = {}) =>
       apiGet(`/api/weekly-plans${queryString({
         term_id: query.term_id,
+        week_number: query.week_number,
         from: query.from,
         to: query.to,
         cursor: query.cursor,
@@ -724,9 +907,12 @@ export function createWeeklyApi(): WeeklyApi {
       }),
     refreshSources: (planId, input) =>
       apiPost(`/api/weekly-plans/${pathSegment(planId)}/refresh-sources`, input),
-    confirmationPreview: (planId, expectedDraftVersion) =>
+    confirmationPreview: (planId, expectedDraftVersion, sourceConfirmationId) =>
       apiPost(`/api/weekly-plans/${pathSegment(planId)}/confirmation-preview`, {
         expected_draft_version: expectedDraftVersion,
+        ...(sourceConfirmationId
+          ? { source_confirmation_id: sourceConfirmationId }
+          : {}),
       }),
     confirm: (planId, input) =>
       apiPost(`/api/weekly-plans/${pathSegment(planId)}/confirm`, input),
@@ -738,6 +924,8 @@ export function createWeeklyApi(): WeeklyApi {
       ),
     getBusinessOperation: (requestId) =>
       apiGet(`/api/weekly-plans/operations/${pathSegment(requestId)}`),
+    activityDomain: (planId, input) =>
+      apiPost(`/api/weekly-plans/${pathSegment(planId)}/activity-domain`, input),
   }
 }
 
@@ -826,7 +1014,21 @@ export function projectWeeklyError(error: unknown): WeeklyUiError {
       }
     }
     const known = error.code ? ERROR_MESSAGES[error.code] : undefined
-    if (known) return { ...known, details: error.details }
+    if (known) {
+      if (error.code === 'WEEKLY_INVALID' && isTeacherFacingBackendMessage(error.message)) {
+        // The save/export validator returns the exact rule (for example a
+        // duplicate collective game) plus field_path. Keep that reason instead
+        // of replacing it with a generic message, and name the field so the
+        // teacher can locate and fix only the offending input.
+        const location = weeklyErrorFieldLabel(error.details?.field_path)
+        return {
+          ...known,
+          message: location ? `${error.message}（位置：${location}）` : error.message,
+          details: error.details,
+        }
+      }
+      return { ...known, details: error.details }
+    }
     return {
       code: error.code ?? 'WEEKLY_REQUEST_FAILED',
       message: '周计划请求未完成，请核对后重试',

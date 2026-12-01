@@ -98,8 +98,8 @@ if ($pythonVersion -ne 'Python 3.14.10') {
 if ($LASTEXITCODE -ne 0) {
     Fail 'Python is not the required CPython 3.14.10 x64 standard-GIL build'
 }
-if ($nodeVersion -ne 'v26.12.1') {
-    Fail "Expected Node v26.12.1, got: $nodeVersion"
+if ($nodeVersion -ne 'v26.13.0') {
+    Fail "Expected Node v26.13.0, got: $nodeVersion"
 }
 $commit = (& git -C $repo rev-parse HEAD 2>&1 | Out-String).Trim()
 if ($commit -notmatch '^[0-9a-f]{40}$') {
@@ -167,12 +167,40 @@ $pipArgs = @(
     '--build-constraint', $constraints
 )
 Invoke-External $venvPython $pipArgs $pipLog
+Invoke-External $venvPython @('-m', 'pip', 'check') (Join-Path $privateRoot 'pip-check.log')
 
 Push-Location $frontendRoot
 try {
     Invoke-External 'npm' @('ci', '--no-audit', '--no-fund') $npmLog
 } finally {
     Pop-Location
+}
+
+if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch' -and
+    $env:GITHUB_REF -eq 'refs/heads/codex/desktop-one-to-one-listening') {
+    $env:DISABLE_SQLALCHEMY_CEXT_RUNTIME = '1'
+    $sourceTests = @(
+        'backend/tests/local/test_listening_api.py',
+        'backend/tests/local/test_listening_backup.py',
+        'backend/tests/local/test_listening_export_api.py',
+        'desktop/tests/test_d1_listening_export_host.py',
+        'desktop/tests/test_e14_build_guard.py',
+        'desktop/tests/test_windows11_portable_static.py'
+    )
+    Push-Location $repo
+    try {
+        $pytestArgs = @('-m', 'pytest', '-q', '-p', 'no:cacheprovider') + $sourceTests
+        Invoke-External $venvPython $pytestArgs (Join-Path $privateRoot 'source-pytest.log')
+    } finally {
+        Pop-Location
+    }
+    Push-Location $frontendRoot
+    try {
+        Invoke-External 'npm' @('run', 'typecheck') (Join-Path $privateRoot 'source-typecheck.log')
+        Invoke-External 'npm' @('run', 'test:d1') (Join-Path $privateRoot 'source-frontend-tests.log')
+    } finally {
+        Pop-Location
+    }
 }
 
 $portableDir = Join-Path $buildRoot 'dist'
@@ -219,6 +247,9 @@ if ([string]$packageInfo.database_revision -ne [string]$freeze.database_revision
 if ([string]$packageInfo.source_commit -ne $commit) {
     Fail 'package-info source commit mismatch'
 }
+if ([string]$packageInfo.source_commit -ne [string]$freeze.commit) {
+    Fail 'package-info source commit does not match source freeze'
+}
 
 $portableManifestPath = Join-Path $portableDir 'package-files.json'
 $portableSumsPath = Join-Path $portableDir 'SHA256SUMS.txt'
@@ -261,6 +292,15 @@ if ([string]$buildIdentity.python -ne '3.14.10') {
 }
 if ([string]$buildIdentity.platform -ne 'windows' -or [string]$buildIdentity.arch -ne 'x64') {
     Fail 'build_identity platform/arch mismatch'
+}
+if ([string]$buildIdentity.app_id -ne 'kindergarten-manager-next') {
+    Fail 'build_identity app_id mismatch'
+}
+if ([string]$buildIdentity.app_name -ne 'KindergartenManager') {
+    Fail 'build_identity app_name mismatch'
+}
+if ([string]$buildIdentity.package_format -ne 'pyinstaller-onedir-zip-v1') {
+    Fail 'build_identity package_format mismatch'
 }
 if ([string]$portableManifest.source_freeze_digest -ne [string]$freeze.before.digest) {
     Fail 'portable manifest freeze digest mismatch'
@@ -607,6 +647,7 @@ $summary = [ordered]@{
         build_id = [string]$packageInfo.build_id
         database_revision = [string]$packageInfo.database_revision
         source_freeze_digest = [string]$freeze.before.digest
+        source_freeze_commit = [string]$freeze.commit
         source_freeze_stable = [bool]$freeze.stable
         source_freeze_file_count = @($freeze.before.files).Count
         frontend_output_digest = [string]$freeze.frontend_output_digest
