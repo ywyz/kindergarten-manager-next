@@ -27,6 +27,7 @@ def build_d1_app(
     executor: object | None = None,
     prompt_package_client_version: str | None = None,
     forget_credentials: object | None = None,
+    release_profile: str = "full",
 ) -> FastAPI:
     app = create_local_app(
         port=port,
@@ -34,6 +35,7 @@ def build_d1_app(
         runtime=runtime,
         executor=executor,
         prompt_package_client_version=prompt_package_client_version,
+        release_profile=release_profile,
     )
     if forget_credentials is not None:
         # The maintenance host owns the managed credential stores (WebDAV,

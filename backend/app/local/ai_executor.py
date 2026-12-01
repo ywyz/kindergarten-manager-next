@@ -279,7 +279,13 @@ class AiExecutor:
 
             if session.scalars(select(LocalProfile)).first() is None:
                 return True
-            ai_task_service.recover_on_start(session, now=utc_now())
+            ai_task_service.recover_on_start(
+                session,
+                now=utc_now(),
+                release_profile=getattr(
+                    self._runtime, "release_profile", "full"
+                ),
+            )
             return True
         except Exception:  # noqa: BLE001
             try:
@@ -411,7 +417,13 @@ class AiExecutor:
         try:
             session = self._runtime.session()
             try:
-                ai_task_service.revoke_all_for_close(session, now=utc_now())
+                ai_task_service.revoke_all_for_close(
+                    session,
+                    now=utc_now(),
+                    release_profile=getattr(
+                        self._runtime, "release_profile", "full"
+                    ),
+                )
             finally:
                 session.close()
         except Exception:  # noqa: BLE001 - never kill without a committed revoke

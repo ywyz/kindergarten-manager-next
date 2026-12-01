@@ -326,6 +326,24 @@ const MODULE_LABELS: Record<ModuleKey, string> = {
   observations: '游戏观察', listening: '一对一倾听', curriculum: '课程审议',
   collaboration: '在线协作', settings: '设置',
 }
+const ALL_MODULE_KEYS: ModuleKey[] = [
+  'workbench', 'todos', 'daily', 'weekly', 'observations', 'listening',
+  'curriculum', 'collaboration', 'settings',
+]
+/** Host-declared modules; the stable package omits hidden business modules. */
+const allowedModules = ref<Set<string>>(new Set(ALL_MODULE_KEYS))
+function moduleEnabled(module: ModuleKey): boolean {
+  return allowedModules.value.has(module)
+}
+function applyAllowedModules(value: unknown): void {
+  if (!Array.isArray(value)) {
+    allowedModules.value = new Set(ALL_MODULE_KEYS)
+    return
+  }
+  allowedModules.value = new Set(
+    value.filter((item): item is string => typeof item === 'string'),
+  )
+}
 const moduleNavExpanded = ref(true)
 const activeModuleLabel = computed(() => MODULE_LABELS[activeModule.value])
 /**
@@ -530,6 +548,7 @@ async function probeLiveSource(source: 'daily_plan' | 'game_observation'): Promi
 async function probeLiveTasks(): Promise<LiveProbe> {
   const daily = await probeLiveSource('daily_plan')
   if (daily === 'live') return 'live'
+  if (!moduleEnabled('observations')) return daily === 'unknown' ? 'unknown' : 'none'
   const observation = await probeLiveSource('game_observation')
   if (observation === 'live') return 'live'
   if (daily === 'unknown' || observation === 'unknown') return 'unknown'
@@ -1185,9 +1204,15 @@ function moduleNavBlocked(): boolean {
   return false
 }
 
+function moduleUnavailable(module: ModuleKey): boolean {
+  if (moduleEnabled(module)) return false
+  ElMessage.warning('该模块未在当前版本开放')
+  return true
+}
+
 /** Top-level module buttons reuse the existing route/leave guards. */
 async function goModule(module: ModuleKey): Promise<void> {
-  if (moduleNavBlocked()) return
+  if (moduleNavBlocked() || moduleUnavailable(module)) return
   if (module === 'workbench' || module === 'todos' || module === 'daily') {
     const panel = module === 'workbench' ? 'home' : module
     if (
@@ -1347,6 +1372,7 @@ async function backFromWeeklyEditor(): Promise<void> {
 }
 
 async function openListeningFromWorkbench(termId?: string): Promise<void> {
+  if (moduleUnavailable('listening')) return
   if (closeLocked.value || closeFinalAllowed.value) {
     ElMessage.warning('关闭请求处理中：窗口可能即将关闭，暂不可切换页面')
     return
@@ -1364,6 +1390,7 @@ async function openListeningFromWorkbench(termId?: string): Promise<void> {
 }
 
 async function openListeningRecordFromList(recordId: string): Promise<void> {
+  if (moduleUnavailable('listening')) return
   if (closeLocked.value || closeFinalAllowed.value) {
     ElMessage.warning('关闭请求处理中：窗口可能即将关闭，暂不可切换页面')
     return
@@ -1402,6 +1429,7 @@ async function backFromListeningEditor(): Promise<void> {
 }
 
 function openCurriculumFromWorkbench(): void {
+  if (moduleUnavailable('curriculum')) return
   if (closeLocked.value || closeFinalAllowed.value) {
     ElMessage.warning('关闭请求处理中：窗口可能即将关闭，暂不可切换页面')
     return
@@ -1415,6 +1443,7 @@ async function openCurriculumFromList(
   isNew: boolean,
   defaults: CurriculumContent | null,
 ): Promise<void> {
+  if (moduleUnavailable('curriculum')) return
   if (closeLocked.value || closeFinalAllowed.value) {
     ElMessage.warning('关闭请求处理中：窗口可能即将关闭，暂不可切换页面')
     return
@@ -1472,6 +1501,7 @@ async function openSettingsFromListening(): Promise<void> {
 }
 
 function openObservationsFromWorkbench(): void {
+  if (moduleUnavailable('observations')) return
   if (closeLocked.value || closeFinalAllowed.value) {
     ElMessage.warning('关闭请求处理中：窗口可能即将关闭，暂不可切换页面')
     return
@@ -1483,6 +1513,7 @@ function openObservationsFromWorkbench(): void {
 }
 
 function requestObservationExport(item: ObservationListItem): void {
+  if (moduleUnavailable('observations')) return
   if (closeLocked.value || closeFinalAllowed.value) {
     ElMessage.warning('关闭请求处理中：窗口可能即将关闭，暂不可导出')
     return
@@ -1496,6 +1527,7 @@ function requestObservationExport(item: ObservationListItem): void {
 }
 
 function openObservationFromList(observationId: string): void {
+  if (moduleUnavailable('observations')) return
   if (closeLocked.value || closeFinalAllowed.value) {
     ElMessage.warning('关闭请求处理中：窗口可能即将关闭，暂不可切换页面')
     return
@@ -2307,6 +2339,7 @@ async function bootstrap(): Promise<void> {
     if (bootstrapInfo.launch_token) {
       setSessionToken(bootstrapInfo.launch_token)
     }
+    applyAllowedModules(bootstrapInfo.allowed_modules)
     pageTicket =
       typeof bootstrapInfo.page_ticket === 'string'
         ? bootstrapInfo.page_ticket
@@ -2591,6 +2624,7 @@ onMounted(() => {
           周计划
         </el-button>
         <el-button
+          v-if="moduleEnabled('observations')"
           size="small"
           data-d1="module-nav-observations"
           :type="activeModule === 'observations' ? 'primary' : ''"
@@ -2602,6 +2636,7 @@ onMounted(() => {
           游戏观察
         </el-button>
         <el-button
+          v-if="moduleEnabled('listening')"
           size="small"
           data-d1="module-nav-listening"
           :type="activeModule === 'listening' ? 'primary' : ''"
@@ -2613,6 +2648,7 @@ onMounted(() => {
           一对一倾听
         </el-button>
         <el-button
+          v-if="moduleEnabled('curriculum')"
           size="small"
           data-d1="module-nav-curriculum"
           :type="activeModule === 'curriculum' ? 'primary' : ''"

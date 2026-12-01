@@ -427,6 +427,34 @@ def _prompt_package_client_version(runtime) -> str | None:
         return None
 
 
+def _release_profile(runtime) -> str:
+    """Trusted packaged stable identity selects the plans-only profile.
+
+    The source checkout's default stable *version label* is deliberately not
+    enough: only a frozen package with a valid packaged build identity can
+    restrict modules.  No CLI flag or environment value participates.
+    """
+    from app.local import release_profile as profiles
+
+    frozen = bool(getattr(sys, "frozen", False))
+    identity = None
+    if frozen:
+        try:
+            import update_identity
+
+            identity = update_identity.load_app_identity(
+                database_revision=runtime.current_revision or "",
+                require_packaged=True,
+            )
+        except Exception:  # noqa: BLE001 - missing identity stays full/manual
+            identity = None
+    return profiles.resolve_release_profile(
+        frozen=frozen,
+        identity_valid=identity is not None,
+        channel=identity.channel if identity is not None else None,
+    )
+
+
 def build_runtime(args):
     """Create (service, host_api, runtime) for one window run."""
     _startup_log("build_runtime:start")
@@ -475,6 +503,8 @@ def build_runtime(args):
         from app.local.app import initialize_prompt_package
 
         initialize_prompt_package(runtime, client_version=prompt_version)
+        release_profile = _release_profile(runtime)
+        runtime.release_profile = release_profile
         port = free_loopback_port()
         token = secrets.token_urlsafe(32)
         # One AI executor per application launch; it owns the coordinator
@@ -498,6 +528,7 @@ def build_runtime(args):
             frontend_dir=args.frontend,
             executor=executor,
             prompt_package_client_version=prompt_version,
+            release_profile=release_profile,
         )
         _startup_log(f"build_runtime:app built port {port}")
         service = ServiceRun(app, port)
@@ -669,6 +700,7 @@ def build_runtime(args):
             install_coordinator=install_coordinator,
             ready_receipt=ready_receipt,
             service_port=port,
+            release_profile=release_profile,
             weekly_export_manager=getattr(
                 app.state, "weekly_export_manager", None
             ),
@@ -7968,6 +8000,8 @@ def _run_reopen_sequence(
         from app.local.app import initialize_prompt_package
 
         initialize_prompt_package(runtime, client_version=prompt_version)
+        release_profile = _release_profile(runtime)
+        runtime.release_profile = release_profile
         executor, reason, unconfirmed = _start_ai_executor(
             runtime, args, recovery_safe=recovery_mode
         )
@@ -7995,6 +8029,7 @@ def _run_reopen_sequence(
                 frontend_dir=args.frontend,
                 executor=executor,
                 prompt_package_client_version=prompt_version,
+                release_profile=release_profile,
             )
             host_api = d1_host_api.D1HostApi(
                 launch_token=token,
@@ -8005,6 +8040,7 @@ def _run_reopen_sequence(
                 update_manager=getattr(old_bundle.host_api, "_update_manager", None),
                 install_coordinator=None,
                 maintenance_notice=notice,
+                release_profile=release_profile,
                 weekly_export_manager=getattr(
                     app.state, "weekly_export_manager", None
                 ),

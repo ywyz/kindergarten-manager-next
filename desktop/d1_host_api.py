@@ -51,6 +51,7 @@ from datetime import datetime, timezone
 import webview
 
 import d1_paths
+from app.local import release_profile as release_profiles
 
 BRIDGE_PROTOCOL = 1
 CLOSE_TIMEOUT_SECONDS = 30.0
@@ -1622,8 +1623,10 @@ class D1HostApi:
         maintenance_notice: str | None = None,
         weekly_export_manager=None,
         listening_export_manager=None,
+        release_profile: str = release_profiles.FULL,
     ):
         self._launch_token = launch_token
+        self._release_profile = release_profiles.normalize_profile(release_profile)
         self._window_getter = window_getter or self._default_window
         self._verify_save_dir = verify_save_dir or d1_paths.verify_save_dir()
         self._update_manager = update_manager
@@ -2243,6 +2246,10 @@ class D1HostApi:
                 "page_ticket": self._page_ticket,
                 "document_generation": self._document_generation,
                 "retired": False,
+                "release_profile": self._release_profile,
+                "allowed_modules": list(
+                    release_profiles.allowed_modules(self._release_profile)
+                ),
             }
             if self._maintenance_notice:
                 result["maintenance_notice"] = self._maintenance_notice
@@ -2817,7 +2824,19 @@ class D1HostApi:
             }
 
     # -- restricted observation export host channel -----------------------
+    def _module_refusal(self, module: str) -> dict | None:
+        if release_profiles.module_enabled(self._release_profile, module):
+            return None
+        return {
+            "status": "failed",
+            "code": "MODULE_UNAVAILABLE",
+            "message": "该模块未在当前版本开放",
+        }
+
     def save_observation_export(self, payload: object = None) -> dict:
+        refusal = self._module_refusal("observations")
+        if refusal is not None:
+            return refusal
         refusal = self._native_io_refusal()
         if refusal is not None:
             return refusal
@@ -2914,6 +2933,9 @@ class D1HostApi:
         return result
 
     def get_observation_export_result(self, payload: object = None) -> dict:
+        refusal = self._module_refusal("observations")
+        if refusal is not None:
+            return refusal
         if not self._page_ready:
             return {"status": "unknown", "code": "BRIDGE_NOT_READY"}
         export_id = ""
@@ -2960,6 +2982,9 @@ class D1HostApi:
         this host process is re-sent idempotently. Read-only result queries
         remain in ``get_observation_export_result`` and never POST.
         """
+        refusal = self._module_refusal("observations")
+        if refusal is not None:
+            return refusal
         if not self._page_ready:
             return {"status": "unknown", "code": "BRIDGE_NOT_READY"}
         export_id = ""
@@ -3249,6 +3274,9 @@ class D1HostApi:
 
     # -- restricted listening export host channel ------------------------
     def save_listening_export(self, payload: object = None) -> dict:
+        refusal = self._module_refusal("listening")
+        if refusal is not None:
+            return refusal
         refusal = self._native_io_refusal()
         if refusal is not None:
             return refusal
@@ -3345,6 +3373,9 @@ class D1HostApi:
         return result
 
     def get_listening_export_result(self, payload: object = None) -> dict:
+        refusal = self._module_refusal("listening")
+        if refusal is not None:
+            return refusal
         if not self._page_ready:
             return {"status": "unknown", "code": "BRIDGE_NOT_READY"}
         export_id = ""

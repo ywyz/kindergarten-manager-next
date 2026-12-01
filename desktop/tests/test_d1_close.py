@@ -1697,6 +1697,9 @@ def _run_interactive_case(
             self.error = ""
             self.weekly_export_manager = None
             self.stop_calls = 0
+            # Match the production service shape needed by the reset callback:
+            # the maintenance host installs forget_credentials on app.state.
+            self.app = SimpleNamespace(state=SimpleNamespace())
 
         def start_and_wait(self):
             return not start_fails
@@ -1790,8 +1793,11 @@ def _run_interactive_case(
     monkeypatch.setattr(
         d1_main, "_install_renderer_recovery", fake_install_recovery
     )
+    maintenance_stub = SimpleNamespace(forget_credentials=lambda: None)
     monkeypatch.setattr(
-        d1_main, "_build_maintenance_host", lambda *args, **kwargs: None
+        d1_main,
+        "_build_maintenance_host",
+        lambda *args, **kwargs: maintenance_stub,
     )
     exit_code = d1_main.run_interactive(SimpleNamespace())
     return exit_code, tracking

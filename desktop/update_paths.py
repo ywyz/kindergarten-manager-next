@@ -1,11 +1,12 @@
 """Managed update paths, separate from the data and credential roots.
 
-The signed preview installer allows a user-selected application root.  The
-application and updater therefore resolve the *registered* install root instead
-of assuming one fixed directory.  Raw paths and reparse/safety attributes are
-checked before any ``resolve`` so a junction or alias cannot hide a different
-root.  A legacy fixed root remains accepted for the existing per-user preview;
-an arbitrary copied directory is never trusted.
+The stable and signed-preview installers allow a user-selected application
+root and use distinct Inno AppIds.  The application and updater therefore
+resolve the *registered* install root for their own channel instead of assuming
+one fixed directory.  Raw paths and reparse/safety attributes are checked
+before any ``resolve`` so a junction or alias cannot hide a different root.
+The legacy fixed stable root ``KindergartenManager`` remains accepted; an
+arbitrary copied directory is never trusted.
 """
 
 from __future__ import annotations
@@ -20,10 +21,17 @@ STAGING_DIR_NAME = "staging"
 PROGRAMS_DIR_NAME = "Programs"
 DEFAULT_INSTALL_ROOT_NAME = "KindergartenManagerSignedPreview"
 LEGACY_INSTALL_ROOT_NAMES = ("KindergartenManager",)
-UNINSTALL_KEY = (
+STABLE_UNINSTALL_KEY = (
+    r"Software\Microsoft\Windows\CurrentVersion\Uninstall"
+    r"\{D3E6F1A2-7B4C-4D8E-A1F9-5C2B8E6D4A70}_is1"
+)
+PREVIEW_UNINSTALL_KEY = (
     r"Software\Microsoft\Windows\CurrentVersion\Uninstall"
     r"\{FD74C3C8-0EEB-4C88-9E7D-3F3042CFF823}_is1"
 )
+# Compatibility alias for existing callers/tests that inspect the preview key.
+UNINSTALL_KEY = PREVIEW_UNINSTALL_KEY
+UNINSTALL_KEYS = (STABLE_UNINSTALL_KEY, PREVIEW_UNINSTALL_KEY)
 
 
 def _local_appdata() -> Path:
@@ -73,7 +81,7 @@ def _has_app(root: Path) -> bool:
     return _safe_exists(app) and _safe_exists(app / f"{APP_NAME}.exe")
 
 
-def _registered_location() -> Path | None:
+def _read_uninstall_location(key: str) -> Path | None:
     if os.name != "nt":
         return None
     try:
@@ -89,24 +97,68 @@ def _registered_location() -> Path | None:
         try:
             with winreg.OpenKey(
                 winreg.HKEY_CURRENT_USER,
-                UNINSTALL_KEY,
+                key,
                 0,
                 winreg.KEY_READ | view,
-            ) as key:
-                value, _kind = winreg.QueryValueEx(key, "InstallLocation")
+            ) as handle:
+                value, _kind = winreg.QueryValueEx(handle, "InstallLocation")
         except OSError:
             continue
         if not isinstance(value, str):
             continue
         text = value.strip().strip('"')
-        if not text:
+        if not text or not Path(text).is_absolute():
             continue
         candidate = raw_path(text)
-        if not Path(text).is_absolute():
-            continue
         if _has_app(candidate):
             return candidate
     return None
+
+
+def _executable_install_root() -> Path | None:
+    """The managed root of this frozen app/helper executable, if any."""
+    import sys
+
+    if not getattr(sys, "frozen", False):
+        return None
+    exe = raw_path(sys.executable)
+    if exe.name == "KindergartenManager.exe" and exe.parent.name == "app":
+        return exe.parent.parent
+    if (
+        exe.name == "KindergartenManagerUpdater.exe"
+        and exe.parent.name == "updater"
+    ):
+        return exe.parent.parent
+    return None
+
+
+def _registered_locations() -> list[Path]:
+    locations: list[Path] = []
+    for key in UNINSTALL_KEYS:
+        candidate = _read_uninstall_location(key)
+        if candidate is not None and not any(
+            same_path(candidate, current) for current in locations
+        ):
+            locations.append(candidate)
+    return locations
+
+
+def _registered_location() -> Path | None:
+    """Return this executable's registered root, else the first registered one.
+
+    Stable and signed-preview installations intentionally use separate AppIds.
+    Reading both keys keeps custom installs resolvable for each channel, while
+    an executable/helper always prefers the root that contains itself.
+    """
+    locations = _registered_locations()
+    if not locations:
+        return None
+    own_root = _executable_install_root()
+    if own_root is not None:
+        for candidate in locations:
+            if same_path(candidate, own_root):
+                return candidate
+    return locations[0]
 
 
 def registered_install_root() -> Path | None:

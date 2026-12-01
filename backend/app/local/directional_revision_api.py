@@ -9,8 +9,13 @@ from pydantic import BaseModel, ConfigDict, StrictInt, StrictStr
 from sqlalchemy.orm import Session
 
 from app.local import ai_task_service, directional_revision
+from app.local import release_profile as release_profiles
 from app.local.api import _require_executor, get_session
-from app.local.errors import LocalAiExecutorUnavailable, LocalAiNotFound
+from app.local.errors import (
+    LocalAiExecutorUnavailable,
+    LocalAiNotFound,
+    LocalModuleUnavailable,
+)
 from app.local.models import LocalAITask
 from app.local.observation_api import _profile_id
 from app.local.tx import read_scope, storage_errors
@@ -66,6 +71,15 @@ def create_directional_revision(
     session: Session = Depends(get_session),
 ):
     scope = data.scope.model_dump()
+    profile = getattr(
+        request.app.state, "release_profile", release_profiles.FULL
+    )
+    if (
+        release_profiles.normalize_profile(profile)
+        == release_profiles.STABLE_PLANS
+        and scope.get("kind") in ("listening_record", "listening_candidate")
+    ):
+        raise LocalModuleUnavailable()
     with storage_errors():
         replay = ai_task_service.peek_directional_revision_create(
             session,
@@ -100,6 +114,7 @@ def create_directional_revision(
 @router.get("/{task_id}", response_model=dict[str, Any])
 def get_directional_revision(
     task_id: str,
+    request: Request,
     session: Session = Depends(get_session),
 ):
     profile_id = _profile_id(session)
@@ -112,6 +127,16 @@ def get_directional_revision(
                 or task.source_kind != directional_revision.SOURCE_KIND
             ):
                 raise LocalAiNotFound("未找到该定向修改任务")
+            profile = getattr(
+                request.app.state, "release_profile", release_profiles.FULL
+            )
+            if not release_profiles.task_enabled(
+                profile,
+                source_kind=task.source_kind,
+                task_type=task.task_type,
+                listening_record_id=task.listening_record_id,
+            ):
+                raise LocalModuleUnavailable()
             return directional_revision.task_payload(session, task)
 
 

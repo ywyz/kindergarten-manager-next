@@ -7,6 +7,7 @@ param(
     [Parameter(Mandatory = $true)][string]$BuildId,
     [string]$NumericVersion = '',
     [Parameter(Mandatory = $true)][string]$IsccPath,
+    [ValidateSet('preview', 'stable')][string]$Channel = 'preview',
     [string]$CertumSignCommand = '',
     [switch]$SyntaxCheck
 )
@@ -19,6 +20,8 @@ $IsccPath = [IO.Path]::GetFullPath($IsccPath)
 $issPath = Join-Path $PSScriptRoot 'windows11-signed-preview-installer.iss'
 $appExe = Join-Path $AppSource 'KindergartenManager.exe'
 $updaterExe = Join-Path $UpdaterSource 'KindergartenManagerUpdater.exe'
+$publicCaRelativePath = '_internal/certifi/cacert.pem'
+$publicCaSha256 = '2ef52ad56b4803e264045c915e55c236cbfa045b84b81efefc218a19eb44bd2b'
 
 function Assert-NoVisibleReparse([string]$Path, [string]$Label) {
     $current = [IO.Path]::GetFullPath($Path)
@@ -109,6 +112,7 @@ function Read-PublicReleaseConfig([string]$Path, [string]$Label) {
     return [pscustomobject]@{
         path = $Path
         sha256 = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+        data = $parsed
     }
 }
 
@@ -159,13 +163,97 @@ if ($NumericVersion -notmatch '^\d+\.\d+\.\d+\.\d+$') {
     throw 'NumericVersion must be four numeric components (e.g. 0.1.0.0).'
 }
 
-# The installer inputs are release payloads only. A private key in either tree
-# is a packaging error; signing is performed later by Codex with Certum.
+# The installer channel must match the trusted packaged build identity. This
+# prevents a stable payload from being wrapped with preview registry/shortcut
+# roots (or vice versa) merely by passing a different installer argument.
+$identityPath = Join-Path $AppSource '_internal\build_identity.json'
+if (-not (Test-Path -LiteralPath $identityPath -PathType Leaf)) {
+    throw "AppSource is missing the packaged build identity: $identityPath"
+}
+try {
+    $identity = Get-Content -LiteralPath $identityPath -Raw | ConvertFrom-Json -ErrorAction Stop
+} catch {
+    throw "Packaged build identity is not valid JSON: $identityPath"
+}
+if ($identity.app_id -cne 'kindergarten-manager-next' -or
+    $identity.app_name -cne 'KindergartenManager' -or
+    $identity.package_format -cne 'pyinstaller-onedir-zip-v1' -or
+    $identity.platform -cne 'windows' -or
+    $identity.arch -cne 'x64') {
+    throw 'Packaged build identity is not the expected Windows x64 product identity.'
+}
+if ($identity.channel -cne $Channel) {
+    throw "Installer Channel=$Channel does not match packaged identity channel=$($identity.channel)."
+}
+if ($identity.version -cne $AppVersion) {
+    throw "Installer AppVersion=$AppVersion does not match packaged identity version=$($identity.version)."
+}
+if ($identity.build_id -ne $BuildId) {
+    throw "Installer BuildId=$BuildId does not match packaged identity build_id=$($identity.build_id)."
+}
+$packageInfoPath = Join-Path $AppSource 'package-info.json'
+if (Test-Path -LiteralPath $packageInfoPath -PathType Leaf) {
+    try {
+        $packageInfo = Get-Content -LiteralPath $packageInfoPath -Raw | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        throw "App package-info.json is not valid JSON: $packageInfoPath"
+    }
+    if ($packageInfo.version -cne $identity.version -or
+        $packageInfo.channel -cne $identity.channel -or
+        $packageInfo.build_id -ne $identity.build_id -or
+        $packageInfo.database_revision -cne $identity.database_revision) {
+        throw 'App package-info.json does not match the packaged build identity.'
+    }
+} elseif (-not $SyntaxCheck) {
+    throw "AppSource is missing package-info.json for a signed build: $packageInfoPath"
+}
+$appConfig = Read-PublicReleaseConfig (Join-Path $AppSource '_internal\update_release.json') 'App'
+$updaterConfig = Read-PublicReleaseConfig (Join-Path $UpdaterSource 'update_release.json') 'Updater'
+if ($appConfig.sha256 -ne $updaterConfig.sha256) {
+    throw 'App and updater update_release.json must have identical content.'
+}
+foreach ($config in @($appConfig, $updaterConfig)) {
+    if ($config.data.channel -cne $Channel) {
+        throw "Release config channel=$($config.data.channel) does not match installer Channel=$Channel."
+    }
+    if ($config.data.provider -cne 'github' -or
+        $config.data.github_repo -cne 'ywyz/kindergarten-manager-next' -or
+        $config.data.metadata_path -cne '/repos/ywyz/kindergarten-manager-next/releases/latest') {
+        throw 'Release config is not the fixed formal GitHub update source.'
+    }
+    if ($null -eq $config.data.public_keys -or
+        $config.data.public_keys.PSObject.Properties.Count -lt 1) {
+        throw 'Release config carries no public update keys.'
+    }
+    foreach ($forbidden in @('test_only', 'ca_pem', 'connect_host', 'connect_port', 'server_hostname')) {
+        if ($null -ne $config.data.PSObject.Properties[$forbidden]) {
+            throw "Release config contains test-only field: $forbidden"
+        }
+    }
+}
+
+# The only PEM admitted into installer inputs is certifi's public CA bundle at
+# its exact package-relative path and pinned SHA-256. All other key material is
+# refused; this block only hashes public bytes and never reads a private key.
 foreach ($source in @($AppSource, $UpdaterSource)) {
     $keyFiles = @(Get-ChildItem -LiteralPath $source -Recurse -File -ErrorAction Stop |
         Where-Object { $_.Extension -in @('.pfx', '.p12', '.pem', '.key') })
-    if ($keyFiles.Count -gt 0) {
-        throw "Private-key material is not allowed in installer inputs: $($keyFiles[0].FullName)"
+    foreach ($keyFile in $keyFiles) {
+        $prefix = $source.TrimEnd('\') + '\'
+        if (-not $keyFile.FullName.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Key material escaped its installer input root: $($keyFile.FullName)"
+        }
+        $relative = $keyFile.FullName.Substring($prefix.Length).Replace('\', '/')
+        $isAppCertifiCa = [string]::Equals($source, $AppSource, [StringComparison]::OrdinalIgnoreCase) -and
+            $relative -ceq $publicCaRelativePath
+        if ($isAppCertifiCa) {
+            $actual = (Get-FileHash -LiteralPath $keyFile.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -cne $publicCaSha256) {
+                throw "certifi public CA hash mismatch: $actual"
+            }
+            continue
+        }
+        throw "Private-key material is not allowed in installer inputs: $($keyFile.FullName)"
     }
 }
 
@@ -175,8 +263,6 @@ if (-not (Test-Path -LiteralPath $issPath -PathType Leaf)) {
 $signedInputsOnly = $false
 $appSignature = $null
 $updaterSignature = $null
-$appConfig = $null
-$updaterConfig = $null
 if ($SyntaxCheck) {
     if ($CertumSignCommand) {
         throw 'Do not combine -SyntaxCheck with -CertumSignCommand.'
@@ -196,11 +282,6 @@ if ($SyntaxCheck) {
     }
     $appSignature = Get-VerifiedEntrySignature $appExe 'KindergartenManager.exe'
     $updaterSignature = Get-VerifiedEntrySignature $updaterExe 'KindergartenManagerUpdater.exe'
-    $appConfig = Read-PublicReleaseConfig (Join-Path $AppSource '_internal\update_release.json') 'App'
-    $updaterConfig = Read-PublicReleaseConfig (Join-Path $UpdaterSource 'update_release.json') 'Updater'
-    if ($appConfig.sha256 -ne $updaterConfig.sha256) {
-        throw 'App and updater update_release.json must have identical content.'
-    }
     $signedInputsOnly = $true
 }
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
@@ -210,8 +291,12 @@ $isccArgs = @(
     "/DOutputDir=$OutputDir",
     "/DAppVersion=$AppVersion",
     "/DNumericVersion=$NumericVersion",
-    "/DBuildId=$BuildId"
+    "/DBuildId=$BuildId",
+    "/DChannel=$Channel"
 )
+if ($Channel -eq 'stable') {
+    $isccArgs += '/DStable=1'
+}
 if ($SyntaxCheck) {
     $isccArgs = @('/DUnsignedSyntaxCheck=1') + $isccArgs
 } else {
@@ -232,7 +317,12 @@ if (-not $engineMatch.Success -or $engineMatch.Groups[1].Value -notmatch '6\.7\.
     throw 'Compile log does not contain the verified Inno Setup 6.7.3 engine banner.'
 }
 $isccEngineVersion = $engineMatch.Groups[1].Value.Trim()
-$installer = Join-Path $OutputDir 'KGNext-Win11-x64-Preview-Setup.exe'
+$installerName = if ($Channel -eq 'stable') {
+    'KGNext-Win11-x64-Setup.exe'
+} else {
+    'KGNext-Win11-x64-Preview-Setup.exe'
+}
+$installer = Join-Path $OutputDir $installerName
 if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) {
     throw "Compiler did not produce $installer"
 }
@@ -258,6 +348,11 @@ $summary = [ordered]@{
     updater_source = $UpdaterSource
     updater_exe = 'KindergartenManagerUpdater.exe'
     updater_exe_sha256 = (Get-FileHash -LiteralPath $updaterExe -Algorithm SHA256).Hash.ToLowerInvariant()
+    channel = $Channel
+    packaged_identity_channel = [string]$identity.channel
+    public_ca_exception = $publicCaRelativePath
+    public_ca_sha256 = $publicCaSha256
+    packaged_identity_version = [string]$identity.version
     app_version = $AppVersion
     numeric_version = $NumericVersion
     build_id = $BuildId

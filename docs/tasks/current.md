@@ -1,5 +1,9 @@
 # 当前任务
 
+## Windows 11 正式版 0.1.0
+
+本轮正式版只开放日计划、周计划。一对一倾听、游戏观察和课程审议暂缓开放。原 OpenCode 负责实现与 Git 整合，Codex 复验后从 `dev/0.1` 合并到 `main`，以合并提交为来源制作签名安装包及更新文件。[正式版发行记录](../bootstrap/desktop-stable-0.1.0-review.md)
+
 ## 2026-12-01 教师初测反馈
 
 教师报告中的一日反思、周计划来源与生成、各记录模块三栏编辑已修复。OpenCode 和 Command Code 使用 DeepSeek V4.1 Flash max 分工修复，Codex 独立复现并把失败项退回原会话。两条分支 `fix/desktop-feedback-20261201`、`dev/0.1` 已收到验收源码。[12 月 1 日教师初测复验](../bootstrap/desktop-feedback-20261201-review.md)

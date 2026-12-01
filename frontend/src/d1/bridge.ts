@@ -78,6 +78,10 @@ export interface HostApi {
     retired?: boolean
     /** Display-only restore completion/protection text; never a path capability. */
     maintenance_notice?: string
+    /** Trusted release capability: full or stable-plans. */
+    release_profile?: string
+    /** Module keys reachable in this release; absent means the full preview. */
+    allowed_modules?: string[]
     update_install?: {
       plan_id: string
       nonce: string

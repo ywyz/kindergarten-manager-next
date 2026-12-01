@@ -375,6 +375,65 @@ async function mountApp({ hostCalls, editor, fetchImpl, document } = {}) {
   return { harness, host, state, emitted }
 }
 
+async function testStableReleaseHidesPausedModulesAndNavigation() {
+  const stable = hostApi()
+  stable.api.get_bootstrap = async () => ({
+    bridge_protocol: 1,
+    launch_token: 'T',
+    release_profile: 'stable-plans',
+    allowed_modules: [
+      'workbench', 'todos', 'daily', 'weekly', 'collaboration', 'settings',
+    ],
+  })
+  const app = await mountApp({ hostCalls: stable })
+  app.harness.runMounted()
+  await waitUntil(() => app.state.bootState.value === 'ready', 'stable boot')
+  assert.equal(app.state.moduleEnabled('daily'), true)
+  assert.equal(app.state.moduleEnabled('weekly'), true)
+  assert.equal(app.state.moduleEnabled('settings'), true)
+  assert.equal(app.state.moduleEnabled('observations'), false)
+  assert.equal(app.state.moduleEnabled('listening'), false)
+  assert.equal(app.state.moduleEnabled('curriculum'), false)
+
+  const moduleBefore = app.state.activeModule.value
+  await app.state.goModule('observations')
+  await app.state.goModule('listening')
+  await app.state.goModule('curriculum')
+  app.state.openObservationsFromWorkbench()
+  await app.state.openListeningFromWorkbench()
+  app.state.openCurriculumFromWorkbench()
+  assert.equal(app.state.activeModule.value, moduleBefore)
+  assert.notEqual(app.state.view.value.name, 'observations')
+  assert.notEqual(app.state.view.value.name, 'listening-records')
+  assert.notEqual(app.state.view.value.name, 'curriculum-plans')
+  assert.ok(app.harness.messages.includes('该模块未在当前版本开放'))
+
+  const full = hostApi()
+  full.api.get_bootstrap = async () => ({
+    bridge_protocol: 1,
+    launch_token: 'T',
+    release_profile: 'full',
+    allowed_modules: [
+      'workbench', 'todos', 'daily', 'weekly', 'observations', 'listening',
+      'curriculum', 'collaboration', 'settings',
+    ],
+  })
+  const preview = await mountApp({ hostCalls: full })
+  preview.harness.runMounted()
+  await waitUntil(() => preview.state.bootState.value === 'ready', 'full boot')
+  assert.equal(preview.state.moduleEnabled('observations'), true)
+  assert.equal(preview.state.moduleEnabled('listening'), true)
+  assert.equal(preview.state.moduleEnabled('curriculum'), true)
+  const appSource = fs.readFileSync(path.join(d1Dir, 'App.vue'), 'utf8')
+  for (const module of ['observations', 'listening', 'curriculum']) {
+    assert.ok(
+      appSource.includes(`v-if="moduleEnabled('${module}')"`),
+      `missing nav gate for ${module}`,
+    )
+  }
+  ok('stable release hides and blocks observation/listening/curriculum; preview keeps all five')
+}
+
 async function testCloseFreezesBeforeAllowAndKeepsFinalClosing() {
   const host = hostApi({
     completeClose: (payload) => ({ accepted: true, state: 'closing' }),
@@ -4830,6 +4889,7 @@ async function testReplayKeepsExistingAiAndWebdavWithoutReentryOrImplicitClear()
 // ---------------------------------------------------------------------------
 
 const tests = [
+  testStableReleaseHidesPausedModulesAndNavigation,
   testCloseFreezesBeforeAllowAndKeepsFinalClosing,
   testCloseUnconfirmedKeepsFreezeAndId,
   testClosePendingKeepsFreezeUntilAbort,

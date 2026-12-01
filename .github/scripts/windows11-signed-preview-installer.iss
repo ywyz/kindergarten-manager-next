@@ -28,6 +28,35 @@
 #ifndef BuildId
   #error BuildId is required (pass /DBuildId=<opaque build id>)
 #endif
+#ifdef Stable
+  #define MyAppId "{{D3E6F1A2-7B4C-4D8E-A1F9-5C2B8E6D4A70}"
+  #define MyDisplayName "幼儿园信息管理系统（正式版）"
+  #define MyDefaultDir "{localappdata}\Programs\KindergartenManager"
+  #define MyDataDir "{localappdata}\KindergartenManager\data"
+  #define MyCredentialDir "{localappdata}\KindergartenManager\credentials"
+  #define MyShortcutGroup "幼儿园信息管理系统（正式版）"
+  #define MyShortcutName "幼儿园信息管理系统（正式版）"
+  #define MyOutputBase "KGNext-Win11-x64-Setup"
+  #define MyComments "Windows 11 x64 stable; build "
+  #define MyOtherDefaultDir "{localappdata}\Programs\KindergartenManagerSignedPreview"
+  #define MyOtherDataDir "{localappdata}\KindergartenManagerSignedPreview\data"
+  #define MyOtherCredentialDir "{localappdata}\KindergartenManagerSignedPreview\credentials"
+  #define MyOtherUninstallKey "Software\Microsoft\Windows\CurrentVersion\Uninstall\{FD74C3C8-0EEB-4C88-9E7D-3F3042CFF823}_is1"
+#else
+  #define MyAppId "{{FD74C3C8-0EEB-4C88-9E7D-3F3042CFF823}"
+  #define MyDisplayName "幼儿园信息管理系统（签名预览）"
+  #define MyDefaultDir "{localappdata}\Programs\KindergartenManagerSignedPreview"
+  #define MyDataDir "{localappdata}\KindergartenManagerSignedPreview\data"
+  #define MyCredentialDir "{localappdata}\KindergartenManagerSignedPreview\credentials"
+  #define MyShortcutGroup "幼儿园信息管理系统"
+  #define MyShortcutName "幼儿园信息管理系统"
+  #define MyOutputBase "KGNext-Win11-x64-Preview-Setup"
+  #define MyComments "Windows 11 x64 signed preview; build "
+  #define MyOtherDefaultDir "{localappdata}\Programs\KindergartenManager"
+  #define MyOtherDataDir "{localappdata}\KindergartenManager\data"
+  #define MyOtherCredentialDir "{localappdata}\KindergartenManager\credentials"
+  #define MyOtherUninstallKey "Software\Microsoft\Windows\CurrentVersion\Uninstall\{D3E6F1A2-7B4C-4D8E-A1F9-5C2B8E6D4A70}_is1"
+#endif
 
 #define AppExeName "KindergartenManager.exe"
 ; The installer and its uninstall entry share the application icon artwork
@@ -35,15 +64,15 @@
 #define AppIcon "..\..\desktop\assets\app_icon.ico"
 
 [Setup]
-AppId={{FD74C3C8-0EEB-4C88-9E7D-3F3042CFF823}
+AppId={#MyAppId}
 SetupIconFile={#AppIcon}
-AppName=幼儿园信息管理系统（签名预览）
+AppName={#MyDisplayName}
 AppVersion={#AppVersion}
-AppVerName=幼儿园信息管理系统（签名预览） {#AppVersion} ({#BuildId})
+AppVerName={#MyDisplayName} {#AppVersion} ({#BuildId})
 AppPublisher=Kindergarten Manager
-AppComments=Windows 11 x64 signed preview; build {#BuildId}
-DefaultDirName={localappdata}\Programs\KindergartenManagerSignedPreview
-DefaultGroupName=幼儿园信息管理系统
+AppComments={#MyComments}{#BuildId}
+DefaultDirName={#MyDefaultDir}
+DefaultGroupName={#MyShortcutGroup}
 DisableDirPage=no
 DisableProgramGroupPage=yes
 UsePreviousAppDir=yes
@@ -51,7 +80,7 @@ UsePreviousGroup=yes
 UsePreviousTasks=yes
 DirExistsWarning=auto
 OutputDir={#OutputDir}
-OutputBaseFilename=KGNext-Win11-x64-Preview-Setup
+OutputBaseFilename={#MyOutputBase}
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
@@ -62,15 +91,15 @@ MinVersion=10.0.22000
 RestartApplications=no
 CloseApplications=no
 UninstallDisplayIcon={app}\app\{#AppExeName}
-UninstallDisplayName=幼儿园信息管理系统（签名预览）
+UninstallDisplayName={#MyDisplayName}
 Uninstallable=yes
 CreateUninstallRegKey=yes
 VersionInfoVersion={#NumericVersion}
 VersionInfoProductVersion={#NumericVersion}
 VersionInfoTextVersion={#AppVersion} ({#BuildId})
-VersionInfoProductName=幼儿园信息管理系统（签名预览）
-VersionInfoDescription=幼儿园信息管理系统签名预览 {#BuildId}
-VersionInfoOriginalFileName=KGNext-Win11-x64-Preview-Setup.exe
+VersionInfoProductName={#MyDisplayName}
+VersionInfoDescription={#MyDisplayName} {#BuildId}
+VersionInfoOriginalFileName={#MyOutputBase}.exe
 VersionInfoCompany=Kindergarten Manager
 ; The signed branch must declare SignTool before SignedUninstaller.
 #ifdef UnsignedSyntaxCheck
@@ -95,13 +124,16 @@ Source: "{#UpdaterSource}\*"; DestDir: "{app}\updater"; Flags: ignoreversion rec
 ; shortcut (newly created or refreshed by an overwrite install) never depends
 ; on an older icon association: the shell resolves the icon from the current
 ; exe resource at this exact path.
-Name: "{userprograms}\幼儿园信息管理系统\幼儿园信息管理系统"; Filename: "{app}\app\{#AppExeName}"; IconFilename: "{app}\app\{#AppExeName}"; IconIndex: 0; WorkingDir: "{app}\app"; Parameters: "--data ""{localappdata}\KindergartenManagerSignedPreview\data"" --credential-root ""{localappdata}\KindergartenManagerSignedPreview\credentials"""
-Name: "{userdesktop}\幼儿园信息管理系统"; Filename: "{app}\app\{#AppExeName}"; IconFilename: "{app}\app\{#AppExeName}"; IconIndex: 0; WorkingDir: "{app}\app"; Parameters: "--data ""{localappdata}\KindergartenManagerSignedPreview\data"" --credential-root ""{localappdata}\KindergartenManagerSignedPreview\credentials"""; Tasks: desktopicon
+Name: "{userprograms}\{#MyShortcutGroup}\{#MyShortcutName}"; Filename: "{app}\app\{#AppExeName}"; IconFilename: "{app}\app\{#AppExeName}"; IconIndex: 0; WorkingDir: "{app}\app"; Parameters: "--data ""{#MyDataDir}"" --credential-root ""{#MyCredentialDir}"""
+Name: "{userdesktop}\{#MyShortcutName}"; Filename: "{app}\app\{#AppExeName}"; IconFilename: "{app}\app\{#AppExeName}"; IconIndex: 0; WorkingDir: "{app}\app"; Parameters: "--data ""{#MyDataDir}"" --credential-root ""{#MyCredentialDir}"""; Tasks: desktopicon
 
 [InstallDelete]
-; Remove only the previously verified Start Menu shortcut. Never delete the
-; old KGNext-E14.exe, app/, updater/, or any business/credential data.
+; Preview may remove only its previously verified legacy Start Menu shortcut.
+; Stable installs remove nothing from an existing preview/data tree. Neither
+; channel deletes app/, updater/, business data or credentials from the other.
+#ifndef Stable
 Type: files; Name: "{userprograms}\KindergartenManager Signed Preview\KindergartenManager Signed Preview.lnk"
+#endif
 
 [Run]
 ; Refresh (never create) an existing desktop shortcut during an overwrite
@@ -114,7 +146,7 @@ Filename: "{app}\app\{#AppExeName}"; Parameters: "--refresh-shortcut-only"; Flag
 function DesktopShortcutExists(): Boolean;
 begin
   { Only refresh a shortcut the teacher already has; never create one here. }
-  Result := FileExists(ExpandConstant('{userdesktop}\幼儿园信息管理系统.lnk'));
+  Result := FileExists(ExpandConstant('{userdesktop}\{#MyShortcutName}.lnk'));
 end;
 
 function WithTrailingSlash(Value: String): String;
@@ -135,13 +167,32 @@ begin
     or (Pos(RightPath, LeftPath) = 1);
 end;
 
+function RegisteredOtherRoot(): String;
+var
+  Value: String;
+begin
+  Result := '';
+  if RegQueryStringValue(HKCU, '{#MyOtherUninstallKey}', 'InstallLocation', Value) then
+    Result := Trim(Value);
+  if (Length(Result) >= 2) and (Copy(Result, 1, 1) = '"')
+    and (Copy(Result, Length(Result), 1) = '"') then
+    Result := Copy(Result, 2, Length(Result) - 2);
+end;
+
 function AppRootConflicts(AppDir: String): Boolean;
 var
-  DataDir, CredentialDir: String;
+  DataDir, CredentialDir, OtherDir: String;
 begin
-  DataDir := ExpandConstant('{localappdata}\KindergartenManagerSignedPreview\data');
-  CredentialDir := ExpandConstant('{localappdata}\KindergartenManagerSignedPreview\credentials');
-  Result := SameOrNested(AppDir, DataDir) or SameOrNested(AppDir, CredentialDir);
+  DataDir := ExpandConstant('{#MyDataDir}');
+  CredentialDir := ExpandConstant('{#MyCredentialDir}');
+  OtherDir := RegisteredOtherRoot();
+  Result := SameOrNested(AppDir, DataDir)
+    or SameOrNested(AppDir, CredentialDir)
+    or SameOrNested(AppDir, ExpandConstant('{#MyOtherDefaultDir}'))
+    or SameOrNested(AppDir, ExpandConstant('{#MyOtherDataDir}'))
+    or SameOrNested(AppDir, ExpandConstant('{#MyOtherCredentialDir}'));
+  if (OtherDir <> '') and SameOrNested(AppDir, OtherDir) then
+    Result := True;
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;

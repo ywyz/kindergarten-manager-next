@@ -101,6 +101,43 @@ def _frozen_helper(monkeypatch, root: Path) -> None:
     )
 
 
+def test_stable_and_preview_registration_keys_select_the_running_channel(
+    monkeypatch, tmp_path
+):
+    programs = tmp_path / "Programs"
+    stable = _layout(programs / "KindergartenManager")
+    preview = _layout(programs / "KindergartenManagerSignedPreview")
+    assert update_paths.STABLE_UNINSTALL_KEY != update_paths.PREVIEW_UNINSTALL_KEY
+    assert "D3E6F1A2-7B4C-4D8E-A1F9-5C2B8E6D4A70" in update_paths.STABLE_UNINSTALL_KEY
+    assert "FD74C3C8-0EEB-4C88-9E7D-3F3042CFF823" in update_paths.PREVIEW_UNINSTALL_KEY
+    assert set(update_paths.UNINSTALL_KEYS) == {
+        update_paths.STABLE_UNINSTALL_KEY,
+        update_paths.PREVIEW_UNINSTALL_KEY,
+    }
+
+    monkeypatch.setattr(
+        update_paths,
+        "_read_uninstall_location",
+        lambda key: (
+            stable
+            if key == update_paths.STABLE_UNINSTALL_KEY
+            else preview
+            if key == update_paths.PREVIEW_UNINSTALL_KEY
+            else None
+        ),
+    )
+    monkeypatch.setattr(update_paths, "programs_root", lambda: programs)
+    monkeypatch.setattr(update_paths, "_executable_install_root", lambda: stable)
+    assert update_paths._registered_location() == stable
+    monkeypatch.setattr(update_paths, "_executable_install_root", lambda: preview)
+    assert update_paths._registered_location() == preview
+
+    monkeypatch.setattr(update_paths, "_registered_location", lambda: stable)
+    assert update_paths.resolve_install_root(stable / "app") == stable
+    monkeypatch.setattr(update_paths, "_registered_location", lambda: preview)
+    assert update_paths.resolve_install_root(preview / "app") == preview
+
+
 def test_product_helper_accepts_registered_custom_root(monkeypatch, tmp_path):
     root = _layout(tmp_path / "Custom Install")
     monkeypatch.setattr(update_paths, "_registered_location", lambda: root)

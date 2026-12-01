@@ -84,6 +84,7 @@ from app.local.models import (
     LocalWeeklyPlanContent,
 )
 from app.local import config_ai_contracts
+from app.local import release_profile as release_profiles
 from app.local import weekly_activity_domain_contracts
 from app.local.prompt_bundles import (
     PACKAGE_CONTRACT_VERSION,
@@ -2523,7 +2524,19 @@ def _pick_candidate(runtime: Any, now: datetime) -> tuple[_Pick | None, bool]:
                 ).all()
             )
             target = None
+            profile = getattr(
+                runtime, "release_profile", release_profiles.FULL
+            )
             for candidate in rows:
+                if not release_profiles.task_enabled(
+                    profile,
+                    source_kind=candidate.source_kind,
+                    task_type=candidate.task_type,
+                    listening_record_id=candidate.listening_record_id,
+                ):
+                    # A restricted stable package leaves hidden-module tasks
+                    # exactly as stored: it neither replays nor rewrites them.
+                    continue
                 if candidate.status == "pending":
                     target = candidate
                     break
@@ -3757,7 +3770,9 @@ def _retry_wait(
         raise
 
 
-def revoke_all_for_close(session: Session, *, now: datetime) -> dict[str, int]:
+def revoke_all_for_close(
+    session: Session, *, now: datetime, release_profile: str = release_profiles.FULL
+) -> dict[str, int]:
     """One transaction: revoke every unfinished permit for a stop-and-exit.
 
     Classification follows the persisted send evidence (spec §4.3): a task
@@ -3775,6 +3790,16 @@ def revoke_all_for_close(session: Session, *, now: datetime) -> dict[str, int]:
                 select(LocalAITask).where(LocalAITask.status.in_(LIVE_STATUSES))
             ).all()
         )
+        rows = [
+            task
+            for task in rows
+            if release_profiles.task_enabled(
+                release_profile,
+                source_kind=task.source_kind,
+                task_type=task.task_type,
+                listening_record_id=task.listening_record_id,
+            )
+        ]
         counts = {"paused": 0, "unknown": 0, "touched": 0}
         for task in rows:
             execution = None
@@ -3809,13 +3834,25 @@ def revoke_all_for_close(session: Session, *, now: datetime) -> dict[str, int]:
         raise
 
 
-def recover_on_start(session: Session, *, now: datetime) -> dict[str, int]:
+def recover_on_start(
+    session: Session, *, now: datetime, release_profile: str = release_profiles.FULL
+) -> dict[str, int]:
     """Cold-start classification only; never starts an outbound request."""
     begin_immediate(session)
     try:
         counts = {"paused": 0, "unknown": 0, "execution_ended": 0}
         profile_id = _profile_id(session)
         rows = list(session.scalars(select(LocalAITask).where(LocalAITask.status.in_(LIVE_STATUSES))).all())
+        rows = [
+            task
+            for task in rows
+            if release_profiles.task_enabled(
+                release_profile,
+                source_kind=task.source_kind,
+                task_type=task.task_type,
+                listening_record_id=task.listening_record_id,
+            )
+        ]
         for task in rows:
             execution = None
             if task.current_execution_id:

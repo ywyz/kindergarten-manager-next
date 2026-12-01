@@ -55,10 +55,12 @@ from app.local.ai_config_service import (
 from app.local.diagnostics import records_save_event
 from app.local.errors import (
     LocalAiExecutorUnavailable,
+    LocalModuleUnavailable,
     LocalPromptSyncUnavailable,
     LocalValidationError,
 )
 from app.local.normalize import normalize_initialization
+from app.local import release_profile as release_profiles
 from app.local import reset_service
 from app.local.models import LocalProfile
 from app.local.prompt_service import (
@@ -506,6 +508,18 @@ def _require_prompt_sync(request: Request) -> None:
         raise LocalPromptSyncUnavailable(details={"reason": error})
 
 
+def _task_type_visible(request: Request, task_type: object) -> bool:
+    profile = getattr(
+        request.app.state, "release_profile", release_profiles.FULL
+    )
+    return release_profiles.task_type_enabled(profile, task_type)
+
+
+def _require_task_type_visible(request: Request, task_type: object) -> None:
+    if not _task_type_visible(request, task_type):
+        raise LocalModuleUnavailable()
+
+
 def _prompt_package_service(request: Request):
     service = getattr(request.app.state, "prompt_package", None)
     if service is None:
@@ -541,7 +555,13 @@ def ai_prompts_list(
 ):
     with storage_errors():
         _require_prompt_sync(request)
-        return list_prompts(session, scope=scope)
+        result = list_prompts(session, scope=scope)
+        result["items"] = [
+            item
+            for item in result["items"]
+            if _task_type_visible(request, item.get("task_type"))
+        ]
+        return result
 
 
 @local_router.get(
@@ -555,6 +575,7 @@ def ai_prompt_default(
     request: Request,
     session: Session = Depends(get_session),
 ):
+    _require_task_type_visible(request, task_type)
     with storage_errors():
         _require_prompt_sync(request)
         return get_default(
@@ -571,6 +592,7 @@ def ai_prompt_get(
     request: Request,
     session: Session = Depends(get_session),
 ):
+    _require_task_type_visible(request, task_type)
     with storage_errors():
         _require_prompt_sync(request)
         return get_prompt(session, task_type=task_type)
@@ -583,6 +605,7 @@ def ai_prompt_patch(
     request: Request,
     session: Session = Depends(get_session),
 ):
+    _require_task_type_visible(request, task_type)
     with storage_errors():
         _require_prompt_sync(request)
         return save_prompt(
@@ -604,6 +627,7 @@ def ai_prompt_accept_default(
     request: Request,
     session: Session = Depends(get_session),
 ):
+    _require_task_type_visible(request, task_type)
     with storage_errors():
         _require_prompt_sync(request)
         return accept_default(
@@ -626,6 +650,7 @@ def ai_prompt_reject_default(
     request: Request,
     session: Session = Depends(get_session),
 ):
+    _require_task_type_visible(request, task_type)
     with storage_errors():
         _require_prompt_sync(request)
         return reject_default(
@@ -645,6 +670,7 @@ def ai_prompt_adapt(
     request: Request,
     session: Session = Depends(get_session),
 ):
+    _require_task_type_visible(request, task_type)
     with storage_errors():
         _require_prompt_sync(request)
         return adapt_prompt(
@@ -878,6 +904,7 @@ def create_ai_task(
     request: Request,
     session: Session = Depends(get_session),
 ):
+    _require_task_type_visible(request, data.task_type)
     # Receipt priority: a committed same-key operation is read back even when
     # the executor is unavailable (never a 503 over a completed operation).
     # Historical same-key retries omit the #20 fields; only include them when

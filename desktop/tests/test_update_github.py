@@ -1684,6 +1684,28 @@ def test_stable_release_comparison_allows_same_base_promotion_and_blocks_downgra
     assert below.value.code == "UPDATE_STABLE_BELOW_INSTALLED"
 
 
+def test_stable_identity_defaults_to_stable_and_keeps_explicit_preview_switch(
+    tmp_path,
+):
+    preference = tmp_path / "channel-preference.json"
+    manager = update_service.UpdateManager(
+        CURRENT,
+        source=_source(),
+        enabled=True,
+        staging_root=tmp_path / "stable-staging",
+        allow_install=False,
+        channel_preference_path=preference,
+    )
+    state = manager.state()
+    assert state["installed_channel"] == "stable"
+    assert state["check_channel"] == "stable"
+    assert state["available_channels"] == ["stable", "preview"]
+    switched = manager.set_channel("preview")
+    assert switched["check_channel"] == "preview"
+    assert switched["channel_switch_error"] is None
+    assert json.loads(preference.read_text(encoding="utf-8"))["channel"] == "preview"
+
+
 def test_preview_manager_discovers_switches_to_stable_and_persists_preference(
     monkeypatch, tmp_path
 ):

@@ -585,7 +585,7 @@ def test_archive_rejects_wrong_identity_version_channel_and_head(tmp_path):
     }
     assert verify_e14_package.discover_migration_chain(
         verify_e14_package.MIGRATIONS
-    )["head_revision"] == "20261126_0023_local_todo_nextcloud_sync"
+    )["head_revision"] == "20261201_0030_local_weekly_domain"
     reports = {}
     for name, mutation in cases.items():
         root = tmp_path / name
@@ -1587,12 +1587,12 @@ def test_listening_template_static_contract_is_current_and_complete():
     import verify_e14_package
 
     chain = verify_e14_package.discover_migration_chain(build_e14.MIGRATIONS_DIR)
-    assert chain["head_revision"] == "20261126_0023_local_todo_nextcloud_sync"
-    assert chain["head_file"] == "20261126_0023_local_todo_nextcloud_sync.py"
-    assert len(chain["files"]) == 23
+    assert chain["head_revision"] == "20261201_0030_local_weekly_domain"
+    assert chain["head_file"] == "20261201_0030_local_weekly_domain.py"
+    assert len(chain["files"]) == 30
     expected = verify_e14_package.source_migration_files(build_e14.MIGRATIONS_DIR)
     assert expected == sorted(expected)
-    assert len(expected) == 24
+    assert len(expected) == 31
     for filename in chain["files"]:
         assert (build_e14.MIGRATIONS_DIR / "versions" / filename).is_file()
     assert len(build_e14.LISTENING_TEMPLATE_DOCX) == 15
@@ -1863,3 +1863,86 @@ def test_product_display_title_contract():
     assert "幼儿园教育工作支持系统" not in index_source
 
 
+
+
+def test_signed_installer_supports_stable_and_preview_channels():
+    repo = Path(__file__).resolve().parents[2]
+    scripts = repo / ".github" / "scripts"
+    ps1 = (
+        scripts / "build-windows11-signed-preview-installer.ps1"
+    ).read_text(encoding="utf-8-sig")
+    iss = (
+        scripts / "windows11-signed-preview-installer.iss"
+    ).read_text(encoding="utf-8-sig")
+
+    assert "[ValidateSet('preview', 'stable')][string]$Channel = 'preview'" in ps1
+    assert '"/DChannel=$Channel"' in ps1
+    assert "if ($Channel -eq 'stable') {\n    $isccArgs += '/DStable=1'\n}" in ps1
+    assert "KGNext-Win11-x64-Setup.exe" in ps1
+    assert "KGNext-Win11-x64-Preview-Setup.exe" in ps1
+    assert r"_internal\build_identity.json" in ps1
+    assert "$identity.channel -cne $Channel" in ps1
+    assert "$identity.version -cne $AppVersion" in ps1
+    assert "$identity.build_id -ne $BuildId" in ps1
+    assert "$packageInfoPath = Join-Path $AppSource 'package-info.json'" in ps1
+    assert "App package-info.json does not match" in ps1
+    assert "_internal/certifi/cacert.pem" in ps1
+    assert (
+        "2ef52ad56b4803e264045c915e55c236cbfa045b84b81efefc218a19eb44bd2b"
+        in ps1
+    )
+    assert "Private-key material is not allowed in installer inputs" in ps1
+    assert "Release config channel=" in ps1
+    assert "App and updater update_release.json must have identical content." in ps1
+    assert "test-only field" in ps1
+    assert "pyinstaller-onedir-zip-v1" in ps1
+
+    assert "#ifdef Stable" in iss
+    assert (
+        r'#define MyAppId "{{D3E6F1A2-7B4C-4D8E-A1F9-5C2B8E6D4A70}"'
+        in iss
+    )
+    assert (
+        r'#define MyAppId "{{FD74C3C8-0EEB-4C88-9E7D-3F3042CFF823}"'
+        in iss
+    )
+    assert (
+        r'#define MyDefaultDir "{localappdata}\Programs\KindergartenManager"'
+        in iss
+    )
+    assert (
+        r'#define MyDefaultDir "{localappdata}\Programs\KindergartenManagerSignedPreview"'
+        in iss
+    )
+    assert (
+        r'#define MyDataDir "{localappdata}\KindergartenManager\data"' in iss
+    )
+    assert (
+        r'#define MyCredentialDir "{localappdata}\KindergartenManager\credentials"'
+        in iss
+    )
+    assert (
+        r'#define MyDataDir "{localappdata}\KindergartenManagerSignedPreview\data"'
+        in iss
+    )
+    assert '#define MyShortcutName "幼儿园信息管理系统（正式版）"' in iss
+    assert '#define MyShortcutName "幼儿园信息管理系统"' in iss
+    assert '#define MyOutputBase "KGNext-Win11-x64-Setup"' in iss
+    assert '#define MyOutputBase "KGNext-Win11-x64-Preview-Setup"' in iss
+    assert '#define MyComments "Windows 11 x64 signed preview; build "' in iss
+    assert "AppComments={#MyComments}{#BuildId}" in iss
+    assert "AppId={#MyAppId}" in iss
+    assert "OutputBaseFilename={#MyOutputBase}" in iss
+    assert (
+        r'Name: "{userdesktop}\{#MyShortcutName}"' in iss
+    )
+    assert "#ifndef Stable" in iss
+    assert "DataDir := ExpandConstant('{#MyDataDir}');" in iss
+    assert "CredentialDir := ExpandConstant('{#MyCredentialDir}');" in iss
+    assert "RegisteredOtherRoot" in iss
+    assert "function PrepareToInstall" in iss
+    assert "if AppRootConflicts(ExpandConstant('{app}')) then" in iss
+    assert "if AppRootConflicts(WizardDirValue) then" in iss
+    assert r'#define MyOtherUninstallKey "Software\Microsoft\Windows\CurrentVersion\Uninstall\{FD74C3C8-0EEB-4C88-9E7D-3F3042CFF823}_is1"' in iss
+    assert r'#define MyOtherUninstallKey "Software\Microsoft\Windows\CurrentVersion\Uninstall\{D3E6F1A2-7B4C-4D8E-A1F9-5C2B8E6D4A70}_is1"' in iss
+    assert "SameOrNested(AppDir, ExpandConstant('{#MyOtherDefaultDir}'))" in iss

@@ -32,7 +32,7 @@ from app.local.curriculum_api import curriculum_router
 from app.local.directional_revision_api import (
     router as directional_revision_router,
 )
-from app.local.errors import LocalError
+from app.local.errors import LocalError, LocalModuleUnavailable
 from app.local.listening_api import listening_router
 from app.local.listening_export_api import listening_exports_router
 from app.local.listening_export_service import ListeningExportManager
@@ -40,6 +40,7 @@ from app.local.listening_ai_api import router as listening_ai_router
 from app.local.library_proxy import library_router
 from app.local.observation_api import observations_router
 from app.local.observation_export_api import observation_exports_router
+from app.local import release_profile as release_profiles
 from app.local.runtime import LocalRuntime
 from app.local.schemas import LocalHealthOut
 from app.local.todo_api import todos_router
@@ -121,19 +122,25 @@ def create_local_app(
     runtime: LocalRuntime | None = None,
     executor: object | None = None,
     prompt_package_client_version: str | None = None,
+    release_profile: str = release_profiles.FULL,
 ) -> FastAPI:
     """Create the local API for one launch (loopback host/port fixed).
 
     ``prompt_package_client_version`` lets the desktop entry pass its actual
     stable/preview identity without adding a readable package-resource field.
-    Source runs keep the deterministic packaged default.
+    Source runs keep the deterministic packaged default.  ``release_profile``
+    is computed from the trusted packaged identity by the desktop entry; a
+    restricted stable build refuses hidden-module HTTP paths here as well as in
+    the page and native bridge.
     """
     if not port or not session_token:
         raise ValueError("local app requires a port and a per-launch session token")
     if host != "127.0.0.1":
         raise ValueError("local app only supports the loopback host 127.0.0.1")
+    release_profile = release_profiles.normalize_profile(release_profile)
 
     runtime = runtime or LocalRuntime(data_dir)
+    runtime.release_profile = release_profile
     # Baseline/upgrade with real Alembic before any writable API exists; a
     # refused database state raises here and keeps the original file.
     if not runtime.prepared:
@@ -146,6 +153,7 @@ def create_local_app(
         openapi_url=None,
     )
     app.state.runtime = runtime
+    app.state.release_profile = release_profile
     app.state.executor = executor
     # Bind the bounded diagnostics event store to this data directory (the
     # same in-process store the desktop host records into). Best-effort and
@@ -284,6 +292,13 @@ def create_local_app(
         if path != LOCAL_HEALTH_PATH:
             if not _matches(request.headers.get(SESSION_HEADER), token_ref):
                 return _error(401, "APP_SESSION_REQUIRED", "缺少有效的应用会话")
+
+        if not release_profiles.http_path_enabled(release_profile, path):
+            return _error(
+                404,
+                LocalModuleUnavailable.code,
+                LocalModuleUnavailable.message,
+            )
 
         response = await call_next(request)
         response.headers.setdefault("Cache-Control", "no-store")
