@@ -15,3 +15,17 @@
 | 前端 | TypeScript 检查、桌面页面构建及 72 个前端测试文件通过。在 Edge 中分别打开正式、预览配置的工作台并进入两类计划编辑页。 |
 | 安装器 | Inno Setup 6.7.3 对正式和预览两套输入分别编译成功。渠道或构建身份错配均被拒绝，附带的 certifi 公共 CA 文件需匹配锁定摘要。 |
 | 备份恢复 | 对含五类教学记录的隔离档案实际创建完整备份并恢复。逐表和逐文件核对，38 张表的 137 行数据及 4 份图片均一致。 |
+
+## 正式发行
+
+北京时间 2026-12-02 00:25 发布 `v0.1.0`，GitHub 将该版本列为 Latest。发行说明、签名安装程序、更新文件和摘要文件均已公开。[GitHub Release](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0) · [下载安装程序](https://github.com/ywyz/kindergarten-manager-next/releases/download/v0.1.0/KGNext-Win11-x64-Setup.exe)
+
+| 核验项目 | 结果 |
+| --- | --- |
+| Git 来源 | 开发分支收到 [`6717a7952ac4`](https://github.com/ywyz/kindergarten-manager-next/commit/6717a7952ac4d93a6ff937c30280cb73b402383d)，随后以原稳定提交为第一父、开发提交为第二父合入 [`main@fdd66920ff9f`](https://github.com/ywyz/kindergarten-manager-next/commit/fdd66920ff9ff1d82856a831828e0dadf8dc6cd1)。标签指向该合并提交，构建 ID 为 `736a6d49-0f33-4050-9d3c-cc6dd06821b9`。 |
+| 签名 | 安装和卸载程序、主程序与更新器均通过 Certum Authenticode 验签并有可信时间戳。正式更新清单签名与 ZIP 摘要、包内构建身份一致。 |
+| 实际运行 | 在 Windows 11 的签名程序内打开合成日计划和周计划。另三类教学入口从导航中隐藏，访问已有记录及课程审议 Word 均被拒绝。退出后比对了 25 张表中的 126 行和 4 份合成图片文件，原记录保留。 |
+| 从预览转入正式 | 使用已发布的 `0.1.0-listening-test.20261202` 及其原签名更新器，在隔离档案上实际转入 `0.1.0`。新版页面与服务就绪，旧、新进程均正常退出。23 张非空业务表中的原记录比对一致，数据库版本为 `20261201_0030_local_weekly_domain`。 |
+| 公开发行 | 从 GitHub 草稿重新下载并逐项校验全部四个文件。公开后匿名下载的安装程序为 47,828,264 字节，签名有效且含时间戳。签名程序通过正式更新渠道实测得到「已是最新版本」。 |
+
+安装程序 SHA-256 为 `84ea60d9d29af7bd97277d24a2a7036153c07a4e1c66ffd84988e3d36c23cd40`。本轮运行证据来自 Windows 11 x64 和隔离的合成档案。

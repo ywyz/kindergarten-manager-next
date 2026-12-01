@@ -2,7 +2,7 @@
 
 ## Windows 11 正式版 0.1.0
 
-本轮正式版只开放日计划、周计划。一对一倾听、游戏观察和课程审议暂缓开放。原 OpenCode 负责实现与 Git 整合，Codex 复验后从 `dev/0.1` 合并到 `main`，以合并提交为来源制作签名安装包及更新文件。[正式版发行记录](../bootstrap/desktop-stable-0.1.0-review.md)
+本轮正式版只开放日计划、周计划。一对一倾听、游戏观察和课程审议暂缓开放。已从 `dev/0.1` 合入 `main`，从 [`fdd66920ff9f`](https://github.com/ywyz/kindergarten-manager-next/commit/fdd66920ff9ff1d82856a831828e0dadf8dc6cd1) 构建并发布了签名安装包与更新文件。Windows 11 签名程序、从前一预览版转入正式版、公开下载及正式渠道更新检查均已通过。[GitHub Release](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0) · [正式版发行记录](../bootstrap/desktop-stable-0.1.0-review.md)
 
 ## 2026-12-01 教师初测反馈
 
