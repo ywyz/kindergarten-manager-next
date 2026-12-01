@@ -4,9 +4,9 @@
 
 默认分支 `main` 保存稳定源码，开发集成使用 `dev/0.1`，`docs` 用于文档维护。12 月 1 日的教师反馈覆盖一日反思、周计划、AI 结果入稿和各模块的编辑区。[当前任务](docs/tasks/current.md) · [本轮复验记录](docs/bootstrap/desktop-feedback-20261201-review.md)
 
-Windows 11 x64 预览版提供签名安装程序和应用内更新。打开对应预览版本，下载 `KGNext-Win11-x64-Preview-Setup.exe`。[下载签名安装包](https://github.com/ywyz/kindergarten-manager-next/releases/download/v0.1.0-listening-test.20261201/KGNext-Win11-x64-Preview-Setup.exe) · [发行说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0-listening-test.20261201)
+Windows 11 x64 预览版提供签名安装程序和应用内更新。打开对应预览版本，下载 `KGNext-Win11-x64-Preview-Setup.exe`。[下载签名安装包](https://github.com/ywyz/kindergarten-manager-next/releases/download/v0.1.0-listening-test.20261202/KGNext-Win11-x64-Preview-Setup.exe) · [发行说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0-listening-test.20261202)
 
-This Windows desktop application helps kindergarten teachers prepare daily and weekly plans, record game observations, document one-to-one listening, discuss the curriculum, and collaborate with colleagues in their class. Personal records stay on the teacher’s computer. The signed Windows 11 x64 preview ships as a Setup EXE and supports in-app updates. Original code and documentation are MIT licensed. The stable source is on `main` and active development uses `dev/0.1`. [Maintainer](https://github.com/ywyz) · [Windows preview](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0-listening-test.20261201)
+This Windows desktop application helps kindergarten teachers prepare daily and weekly plans, record game observations, document one-to-one listening, discuss the curriculum, and collaborate with colleagues in their class. Personal records stay on the teacher’s computer. The signed Windows 11 x64 preview ships as a Setup EXE and supports in-app updates. Original code and documentation are MIT licensed. The stable source is on `main` and active development uses `dev/0.1`. [Maintainer](https://github.com/ywyz) · [Windows preview](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0-listening-test.20261202)
 
 ## 当前可以做什么
 

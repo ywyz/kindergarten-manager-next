@@ -4,7 +4,7 @@
 
 ## 当前状态（2026-12-01）
 
-- 当前集成为 `dev/0.1`，`main` 为稳定线。12 月 1 日在 `fix/desktop-feedback-20261201` 修复教师报告的一日反思、周计划和各模块编辑问题。[当前任务](../tasks/current.md) · [12 月 1 日复验](desktop-feedback-20261201-review.md) · [此前签名预览](desktop-feedback-20261130-review.md)
+- 当前集成为 `dev/0.1`，`main` 为稳定线。12 月 1 日在 `fix/desktop-feedback-20261201` 修复教师报告的一日反思、周计划和各模块编辑问题。[当前任务](../tasks/current.md) · [12 月 1 日复验](desktop-feedback-20261201-review.md) · [GitHub 预览发行](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0-listening-test.20261202) · [上一版复验](desktop-feedback-20261130-review.md)
 - 多设备反馈、长文本、备份/提示词兼容和更新验签见[多设备预览验收](desktop-multi-device-preview-review.md)。
 - 在线管理端、学期更名、共享周和提示词发布见[在线协作联调](online-collaboration-integration-review.md#2026-11-12-管理端学期更名部署与联调)，模块合同见[在线协作 Contract](../modules/online-collaboration.md)。
 - 备份恢复、倾听、定向修改和课程审议分别见[备份核查](desktop-backup-restore-release-review.md)、[倾听核查](desktop-one-to-one-listening-review.md)、[定向修改核查](desktop-directional-revision-review.md)和[课程审议核查](desktop-curriculum-deliberation-review.md)。
