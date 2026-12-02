@@ -552,6 +552,26 @@ class FeedbackEndToEndTests(LocalTestCase):
         self.assertTrue(data["configured"])
         self.assertEqual(data["app_version"], APP_VERSION)
 
+    def test_feedback_reports_runtime_app_version_after_1_0_upgrade(self):
+        self.runtime.app_version = "1.0.0"
+        status, data = self.local.get("/api/local/feedback/status")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["app_version"], "1.0.0")
+        request_id = uuid4()
+        send_status, receipt = self.submit_feedback(request_id=request_id)
+        self.assertEqual(send_status, 200)
+        self.assertTrue(receipt["submission_id"])
+        self.admin.login()
+        status, page, _cookies = self.admin.request(
+            "GET", "/api/collaboration/admin/feedback?limit=10"
+        )
+        self.assertEqual(status, 200)
+        item = next(
+            row for row in page["items"]
+            if row["request_id"] == str(request_id)
+        )
+        self.assertEqual(item["app_version"], "1.0.0")
+
     def test_status_reports_unconfigured_without_origin(self):
         saved = os.environ.pop(UPSTREAM_ORIGIN_ENV)
         try:

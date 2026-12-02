@@ -71,6 +71,7 @@ export type SettingsDraftTargetKind =
   | 'ai-config' | 'ai-prompts'
   | 'game-config'
   | 'online-collaboration'
+  | 'feedback'
 
 export interface SettingsDraftTarget {
   kind: SettingsDraftTargetKind

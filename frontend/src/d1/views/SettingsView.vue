@@ -23,6 +23,7 @@ import AiSettingsPanel from './AiSettingsPanel.vue'
 import TodoSyncPanel from './TodoSyncPanel.vue'
 import GameConfigPanel from './GameConfigPanel.vue'
 import CollaborationPanel from './CollaborationPanel.vue'
+import FeedbackPanel from './FeedbackPanel.vue'
 import { createCollaborationApi } from '../collaboration'
 import {
   AUTO_SAVE_OPTIONS,
@@ -36,7 +37,7 @@ import type { CollaborationPromotionTerm } from '../collaboration'
 const props = defineProps<{
   context: LocalContext
   frozen?: boolean
-  section?: 'collaboration' | null
+  section?: 'collaboration' | 'feedback' | null
   focusPrompt?: string
   reloadContext?: () => Promise<LocalContext>
   updateStatus?: UpdateStatus | null
@@ -46,15 +47,14 @@ const emit = defineEmits<{
   (e: 'draft-targets', targets: SettingsDraftTarget[]): void
   (e: 'draft-active', active: boolean): void
   (e: 'leave', run: () => Promise<'left' | 'stayed'> | 'left' | 'stayed'): void
-  (e: 'section', section: 'collaboration' | null): void
+  (e: 'section', section: 'collaboration' | 'feedback' | null): void
   (e: 'check-update'): void
-  (e: 'open-feedback'): void
   (e: 'replay-setup'): void
 }>()
 
 type SettingsSection = 'main' | 'collaboration'
 type SettingsGroup = 'backup' | 'terms' | 'calendar' | 'games'
-type SettingsPage = 'identity' | 'terms' | 'ai' | 'games' | 'backup' | 'about'
+type SettingsPage = 'identity' | 'terms' | 'ai' | 'games' | 'backup' | 'feedback' | 'about'
 type SettingsEditor = 'profile' | 'class' | 'term' | 'new-term' | 'override'
 
 const prefs = desktopPreferences.state
@@ -77,7 +77,9 @@ const DAILY_SHARE_OPTIONS: Array<{ label: string; value: DailyShareChoice }> = [
   { label: '再次询问', value: 'unset' },
 ]
 
-const activeSettingsPage = ref<SettingsPage>('identity')
+const activeSettingsPage = ref<SettingsPage>(
+  props.section === 'feedback' ? 'feedback' : 'identity',
+)
 
 /**
  * "删除本人所有数据，重新开始".
@@ -150,6 +152,11 @@ function newRequestId(): string {
 
 function setSettingsPage(page: SettingsPage): void {
   activeSettingsPage.value = page
+  // The shell only needs the section for collaboration/feedback routing;
+  // moving to another settings page releases the feedback route.
+  if (page !== 'feedback' && props.section === 'feedback') {
+    emit('section', null)
+  }
 }
 
 /**
@@ -227,7 +234,14 @@ function onGroupToggle(name: SettingsGroup, event: Event): void {
 watch(
   () => props.section,
   (value) => {
-    activeSection.value = value === 'collaboration' ? 'collaboration' : 'main'
+    if (value === 'collaboration') {
+      activeSection.value = 'collaboration'
+      return
+    }
+    activeSection.value = 'main'
+    if (value === 'feedback') {
+      activeSettingsPage.value = 'feedback'
+    }
   },
 )
 
@@ -462,6 +476,13 @@ const confirmedContext = ref<LocalContext>(props.context)
 const aiDraftActive = ref(false)
 const gameDraftActive = ref(false)
 const collaborationDraftActive = ref(false)
+const feedbackDraftActive = ref(false)
+const feedbackPanelRef = ref<{
+  focus?: () => void
+  submit?: () => Promise<void> | void
+  canSubmit?: boolean
+  submitting?: boolean
+} | null>(null)
 const aiPanelRef = ref<{ draftTargets?: () => SettingsDraftTargetKind[]; focusDraftTarget?: (kind?: string) => void; focusPromptTask?: (taskType: string) => void | Promise<void> } | null>(null)
 const gamePanelRef = ref<{ draftTargets?: () => SettingsDraftTargetKind[]; focusDraftTarget?: (kind?: string) => void } | null>(null)
 watch(
@@ -621,6 +642,7 @@ const draftActive = computed(() => {
   if (previewData.value || pendingConfirm.value || queuedConfirm.value) return true
   if (aiDraftActive.value || gameDraftActive.value) return true
   if (collaborationDraftActive.value) return true
+  if (feedbackDraftActive.value) return true
   if (editorDirty.value) return true
   return false
 })
@@ -629,7 +651,7 @@ watch(draftActive, (value) => emit('draft-active', value), { immediate: true })
 
 /** The shell uses this ordered list; it never writes to the page. */
 watch(
-  () => [draftActive.value, confirmedContext.value, termForms.value, profileName.value, schoolName.value, className.value, classGrade.value, caregiverName.value, newTermName.value, newTermRange.value, overrideDate.value, overrideReason.value, pendingConfirm.value, awaitingContextVersion.value, contextReloadFailed.value, previewData.value, editorDirty.value, editorTarget.value, aiPanelRef.value?.draftTargets?.(), gamePanelRef.value?.draftTargets?.(), collaborationPanelRef.value?.draftTargets?.()],
+  () => [draftActive.value, confirmedContext.value, termForms.value, profileName.value, schoolName.value, className.value, classGrade.value, caregiverName.value, newTermName.value, newTermRange.value, overrideDate.value, overrideReason.value, pendingConfirm.value, awaitingContextVersion.value, contextReloadFailed.value, previewData.value, editorDirty.value, editorTarget.value, aiPanelRef.value?.draftTargets?.(), gamePanelRef.value?.draftTargets?.(), collaborationPanelRef.value?.draftTargets?.(), feedbackDraftActive.value],
   () => emit('draft-targets', draftTargets()),
   { deep: true, immediate: true },
 )
@@ -1728,6 +1750,7 @@ function draftTargets(): SettingsDraftTarget[] {
   ) {
     targets.push({ kind: 'online-collaboration' })
   }
+  if (feedbackDraftActive.value) targets.push({ kind: 'feedback' })
   const modalTarget = editorTarget.value
   if (
     modalTarget
@@ -1753,6 +1776,7 @@ const FOCUS_SELECTORS: Record<SettingsDraftTargetKind, string> = {
   'ai-prompts': '[data-d1="ai-prompts"]',
   'game-config': '[data-d1="game-config"]',
   'online-collaboration': '[data-d1="collaboration"]',
+  feedback: '[data-d1="feedback-content"]',
 }
 
 /**
@@ -1850,6 +1874,13 @@ async function focusTarget(target: SettingsDraftTarget): Promise<void> {
     return
   }
 
+  if (target.kind === 'feedback') {
+    setSettingsSection('main')
+    setSettingsPage('feedback')
+    await nextTick()
+    feedbackPanelRef.value?.focus?.()
+    return
+  }
   setSettingsSection('main')
   if (target.kind === 'profile' || target.kind === 'class') {
     setSettingsPage('identity')
@@ -2217,8 +2248,14 @@ defineExpose({
             在线协作
           </el-button>
           <el-button
-            data-d1="settings-open-feedback" :disabled="frozen" @click="emit('open-feedback')"
             size="small"
+            data-d1="settings-page-feedback"
+            data-d1-feedback-entry="settings-open-feedback"
+            :type="activeSettingsPage === 'feedback' ? 'primary' : ''"
+            :class="{ 'kgm-page-nav-active': activeSettingsPage === 'feedback' }"
+            :aria-current="activeSettingsPage === 'feedback' ? 'page' : undefined"
+            :disabled="frozen"
+            @click="setSettingsPage('feedback')"
           >
             问题反馈
           </el-button>
@@ -2230,7 +2267,7 @@ defineExpose({
             :aria-current="activeSettingsPage === 'about' ? 'page' : undefined"
             @click="setSettingsPage('about')"
           >
-            版本说明
+            个人数据安全
           </el-button>
           </div>
         </Teleport>
@@ -2239,7 +2276,17 @@ defineExpose({
           <div class="kgm-page-main" data-d1="settings-page-main">
             <section v-show="activeSettingsPage === 'identity'" data-d1="settings-page-identity-content">
               <div class="kgm-sheet" data-d1="settings-profile">
-                <div class="kgm-sheet-header">姓名、园所与本地班级</div>
+                <div class="kgm-sheet-header kgm-sheet-header-actions" data-d1="settings-identity-header">
+                  <span>姓名与班级</span>
+                  <div class="kgm-sheet-actions">
+                    <el-button size="small" data-d1="edit-profile" :disabled="frozen" @click="openProfileEditor">
+                      编辑姓名与园所
+                    </el-button>
+                    <el-button size="small" data-d1="edit-class" :disabled="frozen" @click="openClassEditor">
+                      编辑当前班级
+                    </el-button>
+                  </div>
+                </div>
                 <div class="kgm-sheet-row">
                   <div class="kgm-sheet-label">姓名与园所</div>
                   <div class="kgm-sheet-value" data-d1="settings-profile-summary">
@@ -2410,6 +2457,23 @@ defineExpose({
               </div>
             </section>
 
+            <section v-show="activeSettingsPage === 'feedback'" data-d1="settings-page-feedback-content">
+              <div class="kgm-sheet" data-d1="settings-feedback">
+                <div class="kgm-sheet-header">问题反馈</div>
+                <p class="muted">
+                  反馈会先显示将发送的内容；服务未连接或发送结果未知时，表单和诊断选择保留在当前页面，
+                  已确认回执从本机历史读取。未发送内容不会写入本机档案。
+                </p>
+                <FeedbackPanel
+                  ref="feedbackPanelRef"
+                  :frozen="frozen"
+                  :open="activeSettingsPage === 'feedback'"
+                  submit-in-rail
+                  @draft-active="(value: boolean) => (feedbackDraftActive = value)"
+                />
+              </div>
+            </section>
+
             <section v-show="activeSettingsPage === 'about'" data-d1="settings-page-about-content">
               <el-card class="section" shadow="never" data-d1="settings-desktop-preferences">
                 <template #header>使用偏好</template>
@@ -2511,7 +2575,7 @@ defineExpose({
                 </el-button>
               </el-card>
               <div class="kgm-sheet" data-d1="settings-group-about">
-                <div class="kgm-sheet-header">版本与说明</div>
+                <div class="kgm-sheet-header">个人数据安全</div>
                 <div class="kgm-sheet-row">
                   <div class="kgm-sheet-label">配置版本</div>
                   <div class="kgm-sheet-value">
@@ -2531,11 +2595,9 @@ defineExpose({
           <aside class="kgm-page-rail" data-d1="settings-page-rail" aria-label="设置操作">
             <div v-if="activeSettingsPage === 'identity'" class="kgm-rail-panel">
               <h3 class="kgm-rail-title">操作</h3>
-              <el-button data-d1="edit-profile" :disabled="frozen" @click="openProfileEditor">编辑姓名与园所</el-button>
               <el-button data-d1="preview-profile" data-d1-confirm="confirm-profile" type="primary" class="kgm-primary-action" :loading="previewing || applying" :disabled="frozen || !!pendingConfirm || awaitingContextVersion !== null" @click="confirmChange(changeProfile())">
                 确认修改姓名与园所
               </el-button>
-              <el-button data-d1="edit-class" :disabled="frozen" @click="openClassEditor">编辑当前班级</el-button>
               <el-button data-d1="confirm-class" type="primary" class="kgm-primary-action" :loading="previewing || applying" :disabled="frozen || !!pendingConfirm || awaitingContextVersion !== null" @click="confirmChange(changeClass())">
                 确认修改班级
               </el-button>
@@ -2573,7 +2635,24 @@ defineExpose({
               <p class="muted">仅在已连接在线班级时读取园所学期名称；只填入起止日期唯一匹配的名称，不提交修改。</p>
             </div>
 
-            <div class="kgm-rail-panel">
+            <div v-if="activeSettingsPage === 'feedback'" class="kgm-rail-panel" data-d1="settings-feedback-rail">
+              <h3 class="kgm-rail-title">操作</h3>
+              <el-button
+                type="primary"
+                class="kgm-primary-action"
+                data-d1="feedback-submit-rail"
+                :loading="feedbackPanelRef?.submitting === true"
+                :disabled="frozen || feedbackPanelRef?.canSubmit !== true"
+                @click="feedbackPanelRef?.submit?.()"
+              >
+                发送反馈
+              </el-button>
+              <p class="muted">
+                发送前请核对中栏预览；结果未知时可回到中栏用同一请求核对或重试，不会重复提交。
+              </p>
+            </div>
+
+            <div v-if="activeSettingsPage !== 'feedback'" class="kgm-rail-panel">
               <h3 class="kgm-rail-title">草稿</h3>
               <el-button data-d1="cancel-draft" :disabled="frozen" @click="cancelDraft">
                 取消编辑（还原当前配置）
@@ -3007,5 +3086,21 @@ defineExpose({
   display: flex;
   gap: 8px;
   flex-wrap: wrap;
+}
+.kgm-sheet-header-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  text-align: left;
+}
+.kgm-sheet-header-actions .kgm-sheet-actions {
+  flex: 0 0 auto;
+}
+@media (max-width: 640px) {
+  .kgm-sheet-header-actions {
+    align-items: flex-start;
+    flex-direction: column;
+  }
 }
 </style>

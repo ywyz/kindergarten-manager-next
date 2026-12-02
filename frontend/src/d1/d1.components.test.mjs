@@ -375,7 +375,7 @@ async function mountApp({ hostCalls, editor, fetchImpl, document } = {}) {
   return { harness, host, state, emitted }
 }
 
-async function testStableReleaseHidesPausedModulesAndNavigation() {
+async function testRestrictedReleaseHidesPausedModulesAndNavigation() {
   const stable = hostApi()
   stable.api.get_bootstrap = async () => ({
     bridge_protocol: 1,
@@ -4307,6 +4307,545 @@ function apiResponse(status, body) {
   }
 }
 
+async function testSetupStartsAtTeacherAfterServicesWereDisplayedOnce() {
+  const harness = new Harness({ fetchImpl: async () => apiResponse(404, {}) })
+  const first = harness.setup('views/SetupView.vue', {
+    context: null,
+    setupServicesSeen: false,
+  })
+  harness.runMounted()
+  await settle()
+  assert.equal(first.state.stage.value, 'services')
+  assert.equal(
+    first.emitted.filter(([event]) => event === 'services-seen').length,
+    1,
+    'actual first wizard display is recorded without a click',
+  )
+
+  const secondHarness = new Harness({ fetchImpl: async () => apiResponse(404, {}) })
+  const second = secondHarness.setup('views/SetupView.vue', {
+    context: null,
+    setupServicesSeen: true,
+  })
+  secondHarness.runMounted()
+  await settle()
+  assert.equal(second.state.stage.value, 'teacher')
+  assert.equal(
+    second.emitted.filter(([event]) => event === 'services-seen').length,
+    0,
+    'a recorded wizard display is not rewritten on every launch',
+  )
+  assert.equal(
+    second.state.returnToServices(),
+    undefined,
+  )
+  assert.equal(second.state.stage.value, 'services')
+  ok('first-run teacher form starts after the wizard was seen, with manual return to services')
+}
+
+async function testReplayLocalSettingsLoadAndWriteOnlyExplicitChanges() {
+  const calls = []
+  const fetchImpl = async (url, init = {}) => {
+    const method = String(init.method || 'GET').toUpperCase()
+    const body = init.body ? JSON.parse(String(init.body)) : undefined
+    if (method === 'GET' && url === '/api/local/ai/config') {
+      return apiResponse(200, {
+        ai_config_version: 3,
+        protocol_id: 'chat_completions_v1',
+        base_url: 'https://api.deepseek.com',
+        model: 'deepseek-flash',
+        has_secret: true,
+        configured: true,
+        ready: true,
+        reason: null,
+      })
+    }
+    if (url === '/api/local/todos/desktop-preferences') {
+      calls.push({ method, url, body })
+      const current = {
+        autoSaveMinutes: 10,
+        todoSyncMinutes: 15,
+        firstRunGuideSeen: true,
+        dailyShareChoice: 'unset',
+        showCompletedTodos: false,
+      }
+      if (method === 'GET') return apiResponse(200, current)
+      if (method === 'PUT') return apiResponse(200, { ...current, ...body })
+    }
+    return apiResponse(404, { error: { code: 'NOT_FOUND', message: 'no route' } })
+  }
+  const harness = new Harness({ fetchImpl })
+  harness.window.pywebview = {
+    api: {
+      async webdav_get_config() {
+        return {
+          available: true,
+          config: {
+            configured: true,
+            url: 'https://dav.example/backup/',
+            username: 'teacher',
+            password_available: true,
+          },
+        }
+      },
+      async get_backup_schedule() {
+        return {
+          schedule: {
+            enabled: true,
+            destination: 'local',
+            local_time: '08:20',
+            interval_hours: 2,
+            interval_days: 1,
+            folder_display: '合成备份',
+            encrypted: true,
+            last_success: '2026-12-02T08:20:00Z',
+            last_error: null,
+          },
+        }
+      },
+      async set_backup_schedule(payload) {
+        calls.push({ method: 'SCHEDULE', payload })
+        return {
+          ok: true,
+          schedule: {
+            enabled: payload.enabled,
+            destination: payload.destination,
+            local_time: payload.local_time,
+            interval_hours: payload.interval_hours,
+            interval_days: 1,
+            folder_display: '合成备份',
+            encrypted: payload.encrypted,
+            last_success: '2026-12-02T09:15:00Z',
+            last_error: null,
+          },
+        }
+      },
+      async choose_backup_schedule_folder() {
+        return { folder_id: 'folder-1', display_name: '合成备份' }
+      },
+    },
+  }
+  const { state, emitted } = harness.setup('views/SetupServicesStep.vue', {
+    mode: 'replay',
+    profileId: 'u1',
+  })
+  harness.runMounted()
+  await settle()
+  assert.equal(state.autoSaveMinutes.value, 10)
+  assert.equal(state.autoSaveLoaded.value, true)
+  assert.equal(state.localBackup.localTime, '08:20')
+  assert.equal(state.localBackup.intervalHours, 2)
+  assert.equal(state.localBackup.folderDisplay, '合成备份')
+  assert.equal(state.localPlanState.value, 'ready')
+
+  state.finish()
+  await settle()
+  assert.equal(emitted.filter(([event]) => event === 'finished').length, 1)
+  assert.equal(
+    calls.some((call) => call.method === 'PUT' || call.method === 'SCHEDULE'),
+    false,
+    'untouched replay does not rewrite autosave or the existing plan',
+  )
+
+  state.autoSaveMinutes.value = 0
+  state.markAutoSave()
+  state.finish()
+  await settle()
+  const puts = calls.filter((call) => call.method === 'PUT')
+  assert.equal(puts.length, 1, 'explicit disable is saved once')
+  assert.equal(puts[0].body.autoSaveMinutes, 0)
+  assert.equal(
+    calls.some((call) => call.method === 'SCHEDULE'),
+    false,
+    'autosave-only change keeps the backup plan untouched',
+  )
+
+  state.localBackup.localTime = '09:15'
+  state.localBackup.intervalHours = 1
+  state.markLocalBackup()
+  state.finish()
+  await settle()
+  const saves = calls.filter((call) => call.method === 'SCHEDULE')
+  assert.equal(saves.length, 1)
+  assert.equal(saves[0].payload.encrypted, true)
+  assert.equal(saves[0].payload.explicit_plaintext, false)
+  assert.equal(saves[0].payload.local_time, '09:15')
+  assert.equal(saves[0].payload.interval_hours, 1)
+  assert.equal(
+    calls.filter((call) => call.method === 'PUT').length,
+    1,
+    'retrying a later change does not rewrite the already-applied autosave',
+  )
+  ok('replay loads current local settings and writes only explicit autosave/plan changes')
+}
+
+async function testReplayNeverRewritesCloudOrDisabledPlansWhenUntouched() {
+  async function runScenario(schedule) {
+    const calls = []
+    const fetchImpl = async (url, init = {}) => {
+      const method = String(init.method || 'GET').toUpperCase()
+      const body = init.body ? JSON.parse(String(init.body)) : undefined
+      if (method === 'GET' && url === '/api/local/ai/config') {
+        return apiResponse(200, {
+          ai_config_version: 2,
+          protocol_id: 'chat_completions_v1',
+          base_url: 'https://api.deepseek.com',
+          model: 'deepseek-flash',
+          has_secret: true,
+          configured: true,
+          ready: true,
+          reason: null,
+        })
+      }
+      if (url === '/api/local/todos/desktop-preferences') {
+        calls.push({ method, url, body })
+        const current = {
+          autoSaveMinutes: 0,
+          todoSyncMinutes: 15,
+          firstRunGuideSeen: true,
+          dailyShareChoice: 'unset',
+          showCompletedTodos: false,
+        }
+        if (method === 'GET') return apiResponse(200, current)
+        if (method === 'PUT') return apiResponse(200, { ...current, ...body })
+      }
+      return apiResponse(404, { error: { code: 'NOT_FOUND', message: 'no route' } })
+    }
+    const harness = new Harness({ fetchImpl })
+    harness.window.pywebview = {
+      api: {
+        async webdav_get_config() {
+          return {
+            available: true,
+            config: {
+              configured: true,
+              url: 'https://dav.example/backup/',
+              username: 'teacher',
+              password_available: true,
+            },
+          }
+        },
+        async get_backup_schedule() {
+          return { schedule }
+        },
+        async set_backup_schedule(payload) {
+          calls.push({ method: 'SCHEDULE', payload })
+          return { ok: true, schedule: { ...schedule, ...payload } }
+        },
+      },
+    }
+    const { state, emitted } = harness.setup('views/SetupServicesStep.vue', {
+      mode: 'replay',
+      profileId: 'u1',
+    })
+    harness.runMounted()
+    await settle()
+    assert.equal(state.autoSaveMinutes.value, 0)
+    assert.equal(state.localBackup.intervalHours, 6)
+    state.finish()
+    await settle()
+    assert.equal(emitted.filter(([event]) => event === 'finished').length, 1)
+    assert.equal(
+      calls.some((call) => call.method === 'PUT' || call.method === 'SCHEDULE'),
+      false,
+      'untouched replay keeps 0 autosave and the existing plan byte-equivalent',
+    )
+    return state
+  }
+
+  const cloud = await runScenario({
+    enabled: true,
+    destination: 'webdav',
+    local_time: '06:30',
+    interval_hours: 6,
+    interval_days: 1,
+    folder_display: '',
+    encrypted: true,
+    last_success: null,
+    last_error: null,
+  })
+  assert.equal(cloud.localBackupManagedElsewhere.value, true)
+  assert.equal(cloud.localBackup.enabled, true)
+
+  const disabled = await runScenario({
+    enabled: false,
+    destination: 'local',
+    local_time: '06:30',
+    interval_hours: 6,
+    interval_days: 1,
+    folder_display: '已有目录',
+    encrypted: false,
+    last_success: null,
+    last_error: null,
+  })
+  assert.equal(disabled.localBackupManagedElsewhere.value, false)
+  assert.equal(disabled.localBackup.enabled, false)
+  assert.equal(disabled.localPlanState.value, 'unset')
+  ok('replay reads but never rewrites cloud, custom-interval or disabled plans when untouched')
+}
+
+async function testCloudTargetStatusDrivesLocalBackupRecommendation() {
+  async function runScenario({ webdav, nextcloud }) {
+    const harness = new Harness({ fetchImpl: async () => apiResponse(404, {}) })
+    harness.window.pywebview = {
+      api: {
+        async webdav_get_config() {
+          if (webdav === 'error') throw new Error('合成 WebDAV 读取失败')
+          return {
+            available: true,
+            config: webdav,
+          }
+        },
+        async nextcloud_get_config() {
+          if (nextcloud === 'error') throw new Error('合成 Nextcloud 读取失败')
+          return {
+            available: true,
+            config: nextcloud,
+          }
+        },
+        async get_backup_schedule() {
+          return {
+            schedule: {
+              enabled: false,
+              destination: 'local',
+              local_time: '02:00',
+              interval_hours: 1,
+              interval_days: 1,
+              encrypted: true,
+              last_success: null,
+              last_error: null,
+            },
+          }
+        },
+      },
+    }
+    const { state } = harness.setup('views/SetupServicesStep.vue', {
+      mode: 'first-run',
+    })
+    harness.runMounted()
+    await settle()
+    return state
+  }
+
+  const none = await runScenario({
+    webdav: { configured: false, passwordAvailable: false },
+    nextcloud: { configured: false, passwordAvailable: false },
+  })
+  assert.equal(none.noCloudBackupTargets.value, true)
+  assert.deepEqual([...none.cloudTargetLabels.value], [])
+  assert.equal(none.webdavConfigStatus.value, 'ready')
+  assert.equal(none.nextcloudConfigStatus.value, 'ready')
+
+  const webdav = await runScenario({
+    webdav: {
+      configured: true,
+      passwordAvailable: true,
+      url: 'https://dav.example/backup/',
+    },
+    nextcloud: { configured: false, passwordAvailable: false },
+  })
+  assert.equal(webdav.noCloudBackupTargets.value, false)
+  assert.deepEqual([...webdav.cloudTargetLabels.value], ['WebDAV'])
+
+  const nextcloud = await runScenario({
+    webdav: { configured: false, passwordAvailable: false },
+    nextcloud: {
+      configured: true,
+      passwordAvailable: true,
+      url: 'https://cloud.example/remote.php/dav/files/teacher/',
+    },
+  })
+  assert.equal(nextcloud.noCloudBackupTargets.value, false)
+  assert.deepEqual([...nextcloud.cloudTargetLabels.value], ['Nextcloud'])
+
+  const draft = await runScenario({
+    webdav: { configured: false, passwordAvailable: false },
+    nextcloud: { configured: false, passwordAvailable: false },
+  })
+  draft.webdavChoice.value = 'yes'
+  await settle()
+  assert.equal(draft.noCloudBackupTargets.value, false)
+  assert.deepEqual([...draft.cloudTargetLabels.value], ['WebDAV（正在配置）'])
+
+  const failed = await runScenario({
+    webdav: { configured: false, passwordAvailable: false },
+    nextcloud: 'error',
+  })
+  assert.equal(failed.nextcloudConfigStatus.value, 'error')
+  assert.match(failed.nextcloudConfigError.value, /Nextcloud/)
+  assert.equal(failed.noCloudBackupTargets.value, false)
+  assert.equal(failed.cloudTargetLabels.value.length, 0)
+
+  const invalid = await runScenario({
+    webdav: {
+      configured: true,
+      passwordAvailable: false,
+      detail: '本机保存的 WebDAV 密码不可用',
+    },
+    nextcloud: { configured: false, passwordAvailable: false },
+  })
+  assert.equal(invalid.webdavCredentialsUnavailable.value, true)
+  assert.deepEqual([...invalid.cloudTargetLabels.value], ['WebDAV'])
+  assert.equal(invalid.noCloudBackupTargets.value, false)
+  ok('cloud target detection separates none, WebDAV, Nextcloud, drafts, read failure and invalid credentials')
+}
+
+async function testFirstRunWizardCollectsLocalAutosaveAndBackup() {
+  const hostCalls = []
+  const harness = new Harness({ fetchImpl: async () => apiResponse(404, {}) })
+  harness.window.pywebview = {
+    api: {
+      async webdav_get_config() {
+        return { available: false, config: { configured: false, password_available: false } }
+      },
+      async get_backup_schedule() {
+        return {
+          schedule: {
+            enabled: false,
+            destination: 'local',
+            local_time: '02:00',
+            interval_hours: 24,
+            interval_days: 1,
+            encrypted: true,
+          },
+        }
+      },
+      async choose_backup_schedule_folder() {
+        hostCalls.push({ method: 'choose' })
+        return { folder_id: 'folder-local-1', display_name: 'D:/合成备份' }
+      },
+      async set_backup_schedule(payload) {
+        hostCalls.push({ method: 'save', payload })
+        return { schedule: { ...payload, folder_display: 'D:/合成备份' } }
+      },
+    },
+  }
+  const { state, emitted } = harness.setup('views/SetupServicesStep.vue', {
+    mode: 'first-run',
+  })
+  harness.runMounted()
+  await settle()
+
+  state.skipAi()
+  state.chooseWebdav('no')
+  state.autoSaveMinutes.value = 1
+  state.markAutoSave()
+  state.onLocalBackupEnabled(true)
+  await state.chooseLocalBackupFolder()
+  state.localBackup.localTime = '03:30'
+  state.localBackup.intervalHours = 1
+  state.localBackup.password = 'synthetic-schedule-password'
+  state.markLocalBackup()
+  state.finish()
+
+  const collected = emitted.filter(([event]) => event === 'collected').at(-1)?.[1]
+  assert.ok(collected)
+  assert.equal(collected.local.autoSaveMinutes, 1)
+  assert.equal(collected.local.backup.enabled, true)
+  assert.equal(collected.local.backup.folderId, 'folder-local-1')
+  assert.equal(collected.local.backup.localTime, '03:30')
+  assert.equal(collected.local.backup.intervalHours, 1, 'local plan defaults to one hour')
+  assert.equal(collected.local.backup.encrypted, true)
+  assert.equal(collected.local.backup.password, 'synthetic-schedule-password')
+  assert.equal(
+    hostCalls.some((call) => call.method === 'save'),
+    false,
+    'first-run only collects; it never writes before the profile exists',
+  )
+  ok('first-run wizard collects autosave and a one-hour local backup plan without early host writes')
+}
+
+async function testFirstRunLocalSettingsApplyAfterProfileOnce() {
+  const calls = []
+  const scheduleCalls = []
+  const fetchImpl = async (url, init = {}) => {
+    const method = String(init.method || 'GET').toUpperCase()
+    const body = init.body ? JSON.parse(String(init.body)) : undefined
+    calls.push({ method, url, body })
+    if (method === 'POST' && url === '/api/local/initialize') {
+      return apiResponse(201, contextFixture())
+    }
+    if (url === '/api/local/todos/desktop-preferences') {
+      const current = {
+        autoSaveMinutes: 5,
+        todoSyncMinutes: 15,
+        firstRunGuideSeen: false,
+        dailyShareChoice: 'unset',
+        showCompletedTodos: false,
+      }
+      if (method === 'GET') return apiResponse(200, current)
+      if (method === 'PUT') return apiResponse(200, { ...current, ...body })
+    }
+    return apiResponse(404, { error: { code: 'NOT_FOUND', message: 'no route' } })
+  }
+  const harness = new Harness({ fetchImpl })
+  harness.window.pywebview = {
+    api: {
+      async set_backup_schedule(payload) {
+        scheduleCalls.push(payload)
+        return {
+          schedule: {
+            enabled: payload.enabled,
+            destination: payload.destination,
+            local_time: payload.local_time,
+            interval_hours: payload.interval_hours,
+            encrypted: payload.encrypted !== false,
+            folder_display: 'D:/合成备份',
+          },
+        }
+      },
+    },
+  }
+  const { state, emitted } = harness.setup('views/SetupView.vue', { context: null })
+  state.stage.value = 'teacher'
+  state.form.value = {
+    display_name: '王老师',
+    grade: 'middle',
+    class_number: 1,
+    term_name: '秋季学期',
+    range: ['2026-09-01', '2027-01-31'],
+    school_name: '',
+  }
+  state.serviceResult.value = {
+    ai: null,
+    webdav: null,
+    local: {
+      autoSaveMinutes: 1,
+      backup: {
+        enabled: true,
+        localTime: '03:30',
+        intervalHours: 1,
+        folderId: 'folder-local-1',
+        folderDisplay: 'D:/合成备份',
+        encrypted: true,
+        password: 'synthetic-schedule-password',
+        plaintextAcknowledged: false,
+      },
+    },
+  }
+
+  await state.submit()
+
+  const put = calls.find(
+    (call) => call.method === 'PUT' && call.url === '/api/local/todos/desktop-preferences',
+  )
+  assert.ok(put, 'autosave is applied through the profile-bound preference API')
+  assert.equal(put.body.autoSaveMinutes, 1)
+  assert.equal(scheduleCalls.length, 1)
+  const saved = scheduleCalls[0]
+  assert.equal(saved.enabled, true)
+  assert.equal(saved.destination, 'local')
+  assert.equal(saved.local_time, '03:30')
+  assert.equal(saved.interval_hours, 1)
+  assert.equal(saved.interval_days, 1)
+  assert.equal(saved.folder_id, 'folder-local-1')
+  assert.equal(saved.password, 'synthetic-schedule-password')
+  assert.equal(saved.encrypted, true)
+  assert.equal(saved.explicit_plaintext, false)
+  assert.equal(emitted.filter(([event]) => event === 'initialized').length, 1)
+  ok('first-run local settings apply once after the single profile initialization')
+}
+
 async function testFirstRunServicesWaitForProfileAndRetryOnlyRemainingWrites() {
   let initializeCount = 0
   let failPatch = true
@@ -4889,7 +5428,7 @@ async function testReplayKeepsExistingAiAndWebdavWithoutReentryOrImplicitClear()
 // ---------------------------------------------------------------------------
 
 const tests = [
-  testStableReleaseHidesPausedModulesAndNavigation,
+  testRestrictedReleaseHidesPausedModulesAndNavigation,
   testCloseFreezesBeforeAllowAndKeepsFinalClosing,
   testCloseUnconfirmedKeepsFreezeAndId,
   testClosePendingKeepsFreezeUntilAbort,
@@ -4958,6 +5497,12 @@ const tests = [
   testLateInputDuringApplyIsPreserved,
   testTermCreateApplyListsNewTermAndKeepsDrafts,
   testFirstRunServicesWaitForProfileAndRetryOnlyRemainingWrites,
+  testSetupStartsAtTeacherAfterServicesWereDisplayedOnce,
+  testReplayLocalSettingsLoadAndWriteOnlyExplicitChanges,
+  testReplayNeverRewritesCloudOrDisabledPlansWhenUntouched,
+  testCloudTargetStatusDrivesLocalBackupRecommendation,
+  testFirstRunWizardCollectsLocalAutosaveAndBackup,
+  testFirstRunLocalSettingsApplyAfterProfileOnce,
   testFirstRunWebdavFailureRetriesWithoutDuplicateInitialization,
   testReplayModelOnlyKeepsKeyButOriginChangeRequiresKey,
   testSkippedAiCanBeReenteredAfterGoingBack,

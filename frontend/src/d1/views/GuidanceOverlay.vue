@@ -23,9 +23,13 @@ interface GuidanceStep {
 const props = defineProps<{
   view: string
   subview?: string
+  /** One automatic display for this archive/profile; false keeps manual replay. */
+  autoShow?: boolean
+  autoReady?: boolean
 }>()
-
-const STORAGE_PREFIX = 'kgm.guidance.'
+const emit = defineEmits<{
+  (e: 'auto-seen'): void
+}>()
 const stepsByPage: Record<string, GuidanceStep[]> = {
   setup: [
     { id: 'setup-identity', target: '[data-d1="setup"]', title: '先建立本机教师档案', body: '填写姓名、园所、班级和学期。档案只保存在本机；以后可在设置中修改。' },
@@ -133,7 +137,7 @@ const stepsByPage: Record<string, GuidanceStep[]> = {
 const index = ref(0)
 const visible = ref(false)
 const activeSteps = ref<GuidanceStep[]>([])
-const skipped = ref(false)
+const autoAnnounced = ref(false)
 const rect = ref<{ top: number; left: number } | null>(null)
 let observer: MutationObserver | null = null
 let refreshTimer: ReturnType<typeof setTimeout> | null = null
@@ -194,12 +198,24 @@ function refreshSteps(): void {
   index.value = previousIndex >= 0
     ? previousIndex
     : Math.min(index.value, activeSteps.value.length - 1)
-  if (!visible.value && !skipped.value && !readFlag('done')) {
-    visible.value = true
-    void nextTick().then(updatePosition)
-    return
-  }
+  maybeAutoShow()
   updatePosition()
+}
+
+function maybeAutoShow(): void {
+  if (
+    visible.value
+    || autoAnnounced.value
+    || !props.autoShow
+    || props.autoReady === false
+    || !activeSteps.value.length
+  ) return
+  visible.value = true
+  // Mark on the first actual display, not only on Skip/Finish: closing the
+  // app at any later moment must not replay guidance at the next launch.
+  autoAnnounced.value = true
+  emit('auto-seen')
+  void nextTick().then(updatePosition)
 }
 
 function updatePosition(): void {
@@ -226,28 +242,6 @@ function updatePosition(): void {
   rect.value = { top, left }
 }
 
-function storageKey(kind: 'skip' | 'done'): string {
-  return `${STORAGE_PREFIX}${kind}.${pageKey.value}`
-}
-
-function readFlag(kind: 'skip' | 'done'): boolean {
-  try {
-    const storage = (globalThis as { localStorage?: Storage }).localStorage
-    return storage?.getItem(storageKey(kind)) === '1'
-  } catch {
-    return false
-  }
-}
-
-function writeFlag(kind: 'skip' | 'done'): void {
-  try {
-    const storage = (globalThis as { localStorage?: Storage }).localStorage
-    storage?.setItem(storageKey(kind), '1')
-  } catch {
-    // Guidance state is UI-only; failure only means it may show again.
-  }
-}
-
 function show(): void {
   refreshSteps()
   if (!activeSteps.value.length) {
@@ -260,19 +254,15 @@ function show(): void {
 }
 
 function replay(): void {
-  skipped.value = false
   show()
 }
 
 function skip(): void {
-  skipped.value = true
-  writeFlag('skip')
   visible.value = false
 }
 
 function next(): void {
   if (index.value + 1 >= activeSteps.value.length) {
-    writeFlag('done')
     visible.value = false
     return
   }
@@ -336,16 +326,17 @@ watch(pageKey, () => {
     emptyRefreshTimer = null
   }
   index.value = 0
-  skipped.value = readFlag('skip')
   if (typeof document === 'undefined') return
   void nextTick().then(() => {
     refreshSteps()
-    if (!skipped.value && !readFlag('done') && activeSteps.value.length) {
-      visible.value = true
-      void nextTick().then(updatePosition)
-    }
+    maybeAutoShow()
   })
 }, { immediate: true })
+
+watch(
+  () => [props.autoShow, props.autoReady] as const,
+  () => maybeAutoShow(),
+)
 
 onMounted(() => {
   if (typeof document !== 'undefined' && document.body) {
@@ -357,7 +348,7 @@ onMounted(() => {
   }
   void nextTick().then(() => {
     refreshSteps()
-    if (!skipped.value && !readFlag('done') && activeSteps.value.length) visible.value = true
+    maybeAutoShow()
   })
 })
 

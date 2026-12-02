@@ -24,7 +24,7 @@ from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 import update_github
-from update_identity import AppIdentity
+from update_identity import APP_VERSION, AppIdentity
 from update_fs import PathSafetyError, ensure_safe_path
 from update_manifest import (
     MAX_METADATA_BYTES,
@@ -273,7 +273,7 @@ def _request(
     conn.putheader("Accept", "application/json, application/octet-stream")
     conn.putheader("Accept-Encoding", "identity")
     conn.putheader("Connection", "close")
-    conn.putheader("User-Agent", "KindergartenManager/0.1.0")
+    conn.putheader("User-Agent", f"KindergartenManager/{APP_VERSION}")
     conn.endheaders()
     _set_socket_timeout(conn.sock, read_timeout, deadline)
     return conn
@@ -338,7 +338,7 @@ def _open_url(
             for name, value in extra_headers.items():
                 conn.putheader(name, value)
         conn.putheader("Connection", "close")
-        conn.putheader("User-Agent", "KindergartenManager/0.1.0")
+        conn.putheader("User-Agent", f"KindergartenManager/{APP_VERSION}")
         conn.endheaders()
         _set_socket_timeout(conn.sock, read_timeout, deadline)
         response = conn.getresponse()

@@ -774,4 +774,54 @@ function baseStatus(overrides = {}) {
   ok('missing WebDAV host degrades without inventing success')
 }
 
+{
+  const calls = []
+  installApi({
+    async set_backup_schedule(payload) {
+      calls.push(payload)
+      return {
+        ok: true,
+        schedule: {
+          enabled: payload.enabled,
+          destination: payload.destination,
+          local_time: payload.local_time,
+          interval_hours: payload.interval_hours,
+          interval_days: Math.max(1, Math.floor(payload.interval_hours / 24) || 1),
+          folder_display: '合成备份',
+          encrypted: payload.encrypted,
+          last_success: null,
+          last_error: null,
+        },
+      }
+    },
+  })
+  const { createBackupScheduleHost } = await import('./backupMaintenance.ts')
+  const schedule = createBackupScheduleHost()
+  const plain = await schedule.setBackupSchedule({
+    enabled: true,
+    destination: 'local',
+    local_time: '09:15',
+    interval_hours: 1,
+    folder_id: 'folder-1',
+    password: null,
+    explicit_plaintext: true,
+  })
+  assert.equal(calls[0].encrypted, false, 'plaintext is an explicit host mode')
+  assert.equal(calls[0].explicit_plaintext, true)
+  assert.equal(plain.encrypted, false, 'the read-back reflects the plaintext mode')
+  const encrypted = await schedule.setBackupSchedule({
+    enabled: true,
+    destination: 'local',
+    local_time: '09:15',
+    interval_hours: 1,
+    folder_id: 'folder-1',
+    password: 'synthetic',
+    explicit_plaintext: false,
+  })
+  assert.equal(calls[1].encrypted, true, 'password mode is explicit too')
+  assert.equal(calls[1].explicit_plaintext, false)
+  assert.equal(encrypted.encrypted, true)
+  ok('automatic schedule carries and reads back the explicit encrypted/plaintext mode')
+}
+
 console.log(`OK B2 backup host adapter (${passed} groups)`)

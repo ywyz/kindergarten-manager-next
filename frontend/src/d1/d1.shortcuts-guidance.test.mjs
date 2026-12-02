@@ -76,7 +76,9 @@ for (const marker of [
   assert.ok(guidanceSource.includes(marker), `guidance keeps ${marker}`)
 }
 assert.match(guidanceSource, /childList: true, subtree: true/)
-assert.match(guidanceSource, /readFlag\('skip'\)/)
+assert.match(guidanceSource, /emit\('auto-seen'\)/)
+assert.match(guidanceSource, /autoAnnounced/)
+assert.doesNotMatch(guidanceSource, /localStorage/, 'guidance authority is not browser storage')
 assert.match(guidanceSource, /if \(now < interactionUntil\)[\s\S]{0,500}scheduleRefresh\(interactionUntil - now/)
 assert.match(guidanceSource, /watch\(pageKey, \(\) => \{[\s\S]{0,260}interactionUntil = 0/)
 ok('dynamic guidance covers setup/workbench/todo/daily/weekly/observation/curriculum/listening with skip and replay')

@@ -68,6 +68,19 @@ export interface SaveWeeklyExportResult {
 }
 
 export interface HostApi {
+  get_ui_state?: () => Promise<{
+    setup_guide_seen?: boolean
+    setup_services_seen?: boolean
+  }>
+  set_ui_state?: (payload: {
+    setup_guide_seen?: boolean
+    setup_services_seen?: boolean
+  }) => Promise<{
+    ok?: boolean
+    setup_guide_seen?: boolean
+    setup_services_seen?: boolean
+    error?: { code?: string; message?: string }
+  }>
   get_bootstrap?: () => Promise<{
     bridge_protocol?: number
     launch_token?: string

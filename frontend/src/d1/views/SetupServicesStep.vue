@@ -13,18 +13,32 @@ import type { AiConfig } from '../types'
 import {
   aiDraftFromConfig,
   applyAiSetup,
+  applyAutoSaveSetup,
+  applyBackupSetup,
   baseUrlOrigin,
   applyWebdavSetup,
   webdavHost,
+  LOCAL_BACKUP_DEFAULT_INTERVAL_HOURS,
+  LOCAL_BACKUP_INTERVAL_OPTIONS,
   type AiSetupDraft,
+  type LocalBackupSetupDraft,
+  type LocalSetupResult,
   type SetupServicesResult,
   type WebdavSetupDraft,
 } from '../setupOnboarding'
-import type { WebdavConfigView } from '../backupMaintenance'
+import {
+  createBackupScheduleHost,
+  createNextcloudHost,
+  type BackupScheduleView,
+  type WebdavConfigView,
+} from '../backupMaintenance'
+import { AUTO_SAVE_OPTIONS } from '../desktopPreferences'
 
 const props = withDefaults(defineProps<{
   mode?: 'first-run' | 'replay'
   frozen?: boolean
+  /** Replay applies explicit local changes to the existing profile. */
+  profileId?: string
   /** First-run return to edit a failed draft without losing memory-only input. */
   initial?: SetupServicesResult | null
 }>(), {
@@ -59,9 +73,45 @@ const webdavDraft = reactive<WebdavSetupDraft>(
 const webdavExisting = ref<WebdavConfigView | null>(null)
 const webdavAvailable = ref(true)
 const webdavLoading = ref(false)
+const webdavConfigStatus = ref<'loading' | 'ready' | 'unavailable' | 'error'>('loading')
+const webdavConfigError = ref('')
+const nextcloudHost = createNextcloudHost()
+const nextcloudExisting = ref<WebdavConfigView | null>(null)
+const nextcloudConfigStatus = ref<'loading' | 'ready' | 'unavailable' | 'error'>('loading')
+const nextcloudConfigError = ref('')
 const webdavChoice = ref<'unset' | 'yes' | 'no' | 'keep'>(
   initialWebdav ? 'yes' : props.initial ? 'no' : 'unset',
 )
+const initialLocal = props.initial?.local ?? null
+const localBackup = reactive<LocalBackupSetupDraft>(
+  initialLocal?.backup
+    ? { ...initialLocal.backup }
+    : {
+        enabled: false,
+        localTime: '02:00',
+        intervalHours: LOCAL_BACKUP_DEFAULT_INTERVAL_HOURS,
+        folderId: '',
+        folderDisplay: '',
+        encrypted: true,
+        password: '',
+        plaintextAcknowledged: false,
+      },
+)
+const autoSaveMinutes = ref(initialLocal?.autoSaveMinutes ?? 5)
+const autoSaveTouched = ref(initialLocal?.autoSaveMinutes !== undefined)
+const autoSaveLoading = ref(false)
+const autoSaveLoaded = ref(
+  initialLocal?.autoSaveMinutes !== undefined || props.mode !== 'replay',
+)
+const autoSaveError = ref('')
+const localBackupTouched = ref(Boolean(initialLocal?.backup))
+const localBackupWasEnabled = ref(Boolean(initialLocal?.backup?.enabled))
+const localBackupExisting = ref<BackupScheduleView | null>(null)
+const localPlanState = ref<'loading' | 'ready' | 'unset' | 'error'>('loading')
+const localPlanError = ref('')
+const localBackupLoading = ref(false)
+const localBackupError = ref('')
+const scheduleHost = createBackupScheduleHost()
 const errorText = ref('')
 const applying = ref(false)
 watch(
@@ -71,9 +121,80 @@ watch(
 )
 let aiRequestId = ''
 let aiRequestSignature = ''
+let replayAutoSaveApplied: number | null = null
+let replayBackupAppliedSignature = ''
 let disposed = false
 
 const isReplay = computed(() => props.mode === 'replay')
+const localBackupManagedElsewhere = computed(() =>
+  localBackupExisting.value?.enabled === true
+  && localBackupExisting.value.destination !== 'local',
+)
+const localBackupDestinationLabel = computed(() =>
+  localBackupExisting.value?.destination === 'nextcloud'
+    ? 'Nextcloud'
+    : localBackupExisting.value?.destination === 'webdav'
+      ? 'WebDAV'
+      : '本地',
+)
+const webdavConfigured = computed(
+  () => webdavExisting.value?.configured === true,
+)
+const nextcloudConfigured = computed(
+  () => nextcloudExisting.value?.configured === true,
+)
+const webdavDraftTarget = computed(
+  () => webdavChoice.value === 'yes',
+)
+const webdavCredentialsUnavailable = computed(
+  () => webdavConfigured.value
+    && webdavExisting.value?.passwordAvailable !== true,
+)
+const nextcloudCredentialsUnavailable = computed(
+  () => nextcloudConfigured.value
+    && nextcloudExisting.value?.passwordAvailable !== true,
+)
+const cloudTargetLabels = computed(() => {
+  const labels: string[] = []
+  if (webdavConfigured.value || webdavDraftTarget.value) {
+    labels.push(
+      webdavDraftTarget.value && !webdavConfigured.value
+        ? 'WebDAV（正在配置）'
+        : 'WebDAV',
+    )
+  }
+  if (nextcloudConfigured.value) labels.push('Nextcloud')
+  return labels
+})
+// Only a positive, successfully read absence of both targets justifies the
+// local-backup recommendation.  Errors or an unavailable host stay unknown.
+const noCloudBackupTargets = computed(() =>
+  webdavConfigStatus.value === 'ready'
+  && nextcloudConfigStatus.value === 'ready'
+  && !webdavConfigured.value
+  && !nextcloudConfigured.value
+  && !webdavDraftTarget.value,
+)
+const cloudTargetMessage = computed(() => {
+  if (!cloudTargetLabels.value.length) return ''
+  const plan = localBackupExisting.value?.enabled
+    ? `当前自动备份计划使用${localBackupDestinationLabel.value}`
+    : '当前未启用自动备份计划'
+  return `已配置 ${cloudTargetLabels.value.join('、')} 账户；${plan}。仍可有意选择本地备份，不会修改原云配置。`
+})
+const localBackupWillSave = computed(() =>
+  localBackupTouched.value
+  && !localBackupManagedElsewhere.value
+  && (
+    Boolean(initialLocal?.backup)
+    || localBackup.enabled
+    || localBackupWasEnabled.value
+  ),
+)
+const localBackupNeedsPassword = computed(() =>
+  !localBackupWasEnabled.value
+  || localBackupExisting.value?.encrypted !== true,
+)
 const aiChanged = computed(() => {
   const existing = aiExisting.value
   if (!existing) return true
@@ -137,6 +258,120 @@ const webdavChoiceNoLabel = computed(() =>
   webdavExisting.value?.configured ? '暂不更改，保留现有 WebDAV 配置' : '暂不配置 WebDAV 备份',
 )
 
+function markAutoSave(): void {
+  autoSaveTouched.value = true
+}
+
+function markLocalBackup(): void {
+  localBackupTouched.value = true
+  localBackupError.value = ''
+}
+
+function onLocalBackupEnabled(value: boolean | string | number): void {
+  localBackup.enabled = value === true
+  markLocalBackup()
+}
+
+function onLocalBackupEncryption(value: string | number | boolean): void {
+  localBackup.encrypted = value === 'password'
+  localBackup.password = ''
+  localBackup.plaintextAcknowledged = false
+  markLocalBackup()
+}
+
+async function chooseLocalBackupFolder(): Promise<void> {
+  if (
+    props.frozen
+    || localBackupLoading.value
+    || localPlanState.value === 'error'
+  ) return
+  localBackupError.value = ''
+  localBackupLoading.value = true
+  try {
+    const folder = await scheduleHost.chooseBackupScheduleFolder()
+    if (disposed) return
+    // A canceled native dialog is not a selection: keep the previous folder
+    // and the rest of the form exactly as the teacher left them.
+    if (!folder.folderId && !folder.displayName) return
+    localBackup.folderId = folder.folderId
+    localBackup.folderDisplay = folder.displayName
+    localBackup.enabled = true
+    markLocalBackup()
+  } catch (error) {
+    if (disposed) return
+    localBackupError.value = `选择本地备份文件夹失败：${errorMessage(error)}`
+  } finally {
+    if (!disposed) localBackupLoading.value = false
+  }
+}
+
+async function loadLocalBackup(): Promise<void> {
+  localBackupLoading.value = true
+  localPlanError.value = ''
+  localPlanState.value = 'loading'
+  try {
+    const current = await scheduleHost.getBackupSchedule()
+    if (disposed) return
+    localBackupExisting.value = current
+    localBackupWasEnabled.value = current.enabled
+    localPlanState.value = current.enabled ? 'ready' : 'unset'
+    if (initialLocal?.backup) return
+    if (current.enabled) {
+      localBackup.enabled = true
+      localBackup.localTime = current.local_time || '02:00'
+      localBackup.intervalHours = current.interval_hours
+        || LOCAL_BACKUP_DEFAULT_INTERVAL_HOURS
+      localBackup.folderDisplay = current.folder_display ?? ''
+      localBackup.encrypted = current.encrypted
+      localBackup.plaintextAcknowledged = !current.encrypted
+    } else {
+      localBackup.localTime = current.local_time || '02:00'
+      if (isReplay.value) {
+        // Replay shows the current preferred interval even while disabled;
+        // first-run keeps the requested one-hour local default.
+        localBackup.intervalHours = current.interval_hours
+          || LOCAL_BACKUP_DEFAULT_INTERVAL_HOURS
+      }
+      localBackup.encrypted = current.encrypted
+      localBackup.plaintextAcknowledged = !current.encrypted
+    }
+  } catch (error) {
+    if (disposed) return
+    localPlanState.value = 'error'
+    localPlanError.value = `读取现有自动备份计划失败：${errorMessage(error)}`
+  } finally {
+    if (!disposed) localBackupLoading.value = false
+  }
+}
+
+async function loadReplayAutoSave(): Promise<void> {
+  if (!isReplay.value || initialLocal?.autoSaveMinutes !== undefined) return
+  autoSaveLoading.value = true
+  autoSaveError.value = ''
+  try {
+    const value = await apiGet<{ autoSaveMinutes?: number }>(
+      '/api/local/todos/desktop-preferences',
+    )
+    if (disposed) return
+    if (typeof value.autoSaveMinutes === 'number') {
+      autoSaveMinutes.value = value.autoSaveMinutes
+    }
+    autoSaveLoaded.value = true
+  } catch (error) {
+    if (disposed) return
+    autoSaveLoaded.value = false
+    autoSaveError.value = `读取现有自动保存设置失败：${errorMessage(error)}`
+  } finally {
+    if (!disposed) autoSaveLoading.value = false
+  }
+}
+
+function validLocalTime(value: string): boolean {
+  const match = /^(\d{2}):(\d{2})$/.exec(value)
+  if (!match) return false
+  return Number(match[1]) <= 23 && Number(match[2]) <= 59
+}
+
 function errorMessage(error: unknown): string {
   if (error instanceof ApiError) return error.message
   if (error instanceof Error && error.message) return error.message
@@ -169,24 +404,41 @@ async function loadReplay(): Promise<void> {
   // Availability is independent of the profile; check it on first run too so
   // an unavailable host can be skipped before the teacher form.
   webdavLoading.value = true
+  webdavConfigStatus.value = 'loading'
+  webdavConfigError.value = ''
   try {
     const result = await host.getWebdavConfig()
     if (disposed) return
     webdavAvailable.value = result.available
-    if (isReplay.value) {
-      webdavExisting.value = result.config
-      if (result.config.configured) {
-        webdavChoice.value = 'keep'
-        webdavDraft.url = result.config.url || ''
-        webdavDraft.username = result.config.username || ''
-      }
+    webdavExisting.value = result.config
+    webdavConfigStatus.value = result.available ? 'ready' : 'unavailable'
+    if (isReplay.value && result.config.configured) {
+      webdavChoice.value = 'keep'
+      webdavDraft.url = result.config.url || ''
+      webdavDraft.username = result.config.username || ''
     }
   } catch (error) {
     if (disposed) return
     webdavAvailable.value = false
-    errorText.value = `读取 WebDAV 配置失败：${errorMessage(error)}`
+    webdavConfigStatus.value = 'error'
+    webdavConfigError.value = `读取 WebDAV 配置失败：${errorMessage(error)}`
   } finally {
     if (!disposed) webdavLoading.value = false
+  }
+}
+
+async function loadNextcloudConfig(): Promise<void> {
+  nextcloudConfigStatus.value = 'loading'
+  nextcloudConfigError.value = ''
+  try {
+    const result = await nextcloudHost.getNextcloudConfig()
+    if (disposed) return
+    nextcloudExisting.value = result.config
+    nextcloudConfigStatus.value = result.available ? 'ready' : 'unavailable'
+  } catch (error) {
+    if (disposed) return
+    nextcloudConfigStatus.value = 'error'
+    nextcloudConfigError.value = `读取 Nextcloud 配置失败：${errorMessage(error)}`
   }
 }
 
@@ -221,6 +473,26 @@ function chooseWebdav(value: string | number | boolean): void {
 }
 
 function buildResult(): SetupServicesResult {
+  const local: LocalSetupResult | null =
+    autoSaveTouched.value || localBackupWillSave.value
+      ? {
+          autoSaveMinutes: autoSaveTouched.value
+            ? autoSaveMinutes.value
+            : undefined,
+          backup: localBackupWillSave.value
+            ? {
+                enabled: localBackup.enabled,
+                localTime: localBackup.localTime,
+                intervalHours: localBackup.intervalHours,
+                folderId: localBackup.folderId || undefined,
+                folderDisplay: localBackup.folderDisplay || undefined,
+                encrypted: localBackup.encrypted,
+                password: localBackup.password || undefined,
+                plaintextAcknowledged: localBackup.plaintextAcknowledged,
+              }
+            : null,
+        }
+      : null
   return {
     ai: aiSkipped.value
       ? null
@@ -231,12 +503,14 @@ function buildResult(): SetupServicesResult {
     webdav: webdavWillWrite.value
       ? { draft: { ...webdavDraft, enabled: true } }
       : null,
+    local,
   }
 }
 
 function clearLocalSecrets(): void {
   aiForm.secret = ''
   webdavDraft.password = ''
+  localBackup.password = ''
 }
 
 function finish(): void {
@@ -249,6 +523,31 @@ function finish(): void {
   if (!webdavReady.value) {
     errorText.value = '请填写完整的 WebDAV 地址、用户名和密码，或选择暂不配置'
     return
+  }
+  if (localBackupWillSave.value && localBackup.enabled) {
+    if (!localBackup.folderId && !localBackup.folderDisplay) {
+      errorText.value = '请选择本地自动备份文件夹，或关闭自动备份'
+      return
+    }
+    if (!validLocalTime(localBackup.localTime)) {
+      errorText.value = '请填写自动备份的本地时间（HH:MM）'
+      return
+    }
+    if (
+      !Number.isInteger(localBackup.intervalHours)
+      || localBackup.intervalHours < 1
+    ) {
+      errorText.value = '自动备份间隔必须是正整数小时'
+      return
+    }
+    if (localBackup.encrypted && localBackupNeedsPassword.value && !localBackup.password) {
+      errorText.value = '首次启用加密自动备份需要输入密码；密码丢失后无法恢复'
+      return
+    }
+    if (!localBackup.encrypted && !localBackup.plaintextAcknowledged) {
+      errorText.value = '请确认明文自动备份包含可读业务和照片'
+      return
+    }
   }
   const result = buildResult()
   if (!isReplay.value) {
@@ -304,6 +603,24 @@ async function applyReplay(result: SetupServicesResult): Promise<void> {
         webdavChoice.value = 'keep'
       }
     }
+    if (result.local) {
+      if (
+        result.local.autoSaveMinutes !== undefined
+        && result.local.autoSaveMinutes !== replayAutoSaveApplied
+      ) {
+        await applyAutoSaveSetup(result.local, props.profileId)
+        if (disposed) return
+        replayAutoSaveApplied = result.local.autoSaveMinutes
+      }
+      if (result.local.backup) {
+        const signature = JSON.stringify(result.local.backup)
+        if (signature !== replayBackupAppliedSignature) {
+          await applyBackupSetup(result.local.backup)
+          if (disposed) return
+          replayBackupAppliedSignature = signature
+        }
+      }
+    }
     clearLocalSecrets()
     emit('finished')
   } catch (error) {
@@ -315,6 +632,9 @@ async function applyReplay(result: SetupServicesResult): Promise<void> {
 
 onMounted(() => {
   void loadReplay()
+  void loadNextcloudConfig()
+  void loadReplayAutoSave()
+  void loadLocalBackup()
 })
 
 onBeforeUnmount(() => {
@@ -497,6 +817,232 @@ onBeforeUnmount(() => {
           />
         </el-form-item>
       </el-form>
+
+      <section class="local-setup" data-d1="setup-local-settings">
+        <h4>本地自动保存与备份</h4>
+        <p v-if="isReplay" class="muted" data-d1="setup-local-replay-note">
+          下面是当前自动保存与自动备份设置。只有明确改动才会保存；不会覆盖已有云计划、
+          自定义间隔或你已关闭的计划。
+        </p>
+        <p v-else class="muted">
+          自动保存只写本机档案，可随时在设置中修改。未配置 WebDAV 或 Nextcloud 时，
+          也可把完整和增量备份保存到本地文件夹；开启后第一次创建完整基线，以后按计划增量，
+          错过的时段下次只补一次。
+        </p>
+        <el-form label-width="112px" class="setup-services-form" @submit.prevent>
+          <el-form-item label="自动保存">
+            <el-alert
+              v-if="autoSaveError"
+              type="error"
+              :closable="false"
+              :title="autoSaveError"
+              data-d1="setup-auto-save-error"
+            />
+            <p v-if="autoSaveLoading" class="muted field-hint" data-d1="setup-auto-save-loading">
+              正在读取现有自动保存设置…
+            </p>
+            <el-select
+              v-model="autoSaveMinutes"
+              :disabled="
+                props.frozen
+                || applying
+                || (isReplay && (!autoSaveLoaded || autoSaveLoading))
+              "
+              data-d1="setup-auto-save"
+              @change="markAutoSave"
+            >
+              <el-option
+                v-for="minutes in AUTO_SAVE_OPTIONS"
+                :key="minutes"
+                :label="minutes === 0 ? '关闭自动保存' : `每 ${minutes} 分钟`"
+                :value="minutes"
+              />
+            </el-select>
+            <p class="muted field-hint">只影响本机编辑页；关闭后仍可手动保存。</p>
+          </el-form-item>
+        </el-form>
+
+        <div class="cloud-backup-status" data-d1="setup-cloud-backup-status">
+          <el-alert
+            v-if="webdavConfigStatus === 'error'"
+            type="error"
+            :closable="false"
+            :title="webdavConfigError"
+            data-d1="setup-webdav-config-error"
+          />
+          <el-alert
+            v-if="nextcloudConfigStatus === 'error'"
+            type="error"
+            :closable="false"
+            :title="nextcloudConfigError"
+            data-d1="setup-nextcloud-config-error"
+          />
+          <el-alert
+            v-if="webdavConfigStatus === 'unavailable'"
+            type="info"
+            :closable="false"
+            data-d1="setup-webdav-config-unavailable"
+            title="未读取到 WebDAV 账户状态：可能尚未配置或本机未启用，不会据此建议新建本地计划。"
+          />
+          <el-alert
+            v-if="nextcloudConfigStatus === 'unavailable'"
+            type="info"
+            :closable="false"
+            data-d1="setup-nextcloud-config-unavailable"
+            title="未读取到 Nextcloud 账户状态：可能尚未配置或本机未启用，不会据此建议新建本地计划。"
+          />
+          <el-alert
+            v-if="webdavCredentialsUnavailable"
+            type="warning"
+            :closable="false"
+            :title="`WebDAV 已配置，但本机保存的凭据不可用：${webdavExisting?.detail || '请重新填写密码'}；不会当作未配置处理。`"
+            data-d1="setup-webdav-credentials-unavailable"
+          />
+          <el-alert
+            v-if="nextcloudCredentialsUnavailable"
+            type="warning"
+            :closable="false"
+            :title="`Nextcloud 已配置，但本机保存的凭据不可用：${nextcloudExisting?.detail || '请重新填写密码'}；不会当作未配置处理。`"
+            data-d1="setup-nextcloud-credentials-unavailable"
+          />
+          <el-alert
+            v-if="noCloudBackupTargets"
+            type="info"
+            :closable="false"
+            data-d1="setup-local-no-cloud-recommendation"
+            title="尚未配置 WebDAV 或 Nextcloud，建议开启本地自动保存和每小时增量备份"
+          />
+          <el-alert
+            v-else-if="cloudTargetLabels.length && !localBackupManagedElsewhere"
+            type="info"
+            :closable="false"
+            data-d1="setup-cloud-targets"
+            :title="cloudTargetMessage"
+          />
+        </div>
+
+        <el-alert
+          v-if="localPlanError"
+          type="error"
+          :closable="false"
+          :title="localPlanError"
+          data-d1="setup-local-backup-read-error"
+        />
+        <el-alert
+          v-else-if="localBackupLoading"
+          type="info"
+          :closable="false"
+          title="正在检查本机自动备份计划…"
+        />
+        <template v-else>
+          <el-alert
+            v-if="localBackupManagedElsewhere"
+            type="info"
+            :closable="false"
+            data-d1="setup-local-backup-managed-elsewhere"
+            :title="`已启用 ${localBackupDestinationLabel} 自动备份（${localBackup.localTime}，每 ${localBackup.intervalHours} 小时，${localBackup.encrypted ? '密码加密' : '明文'}）；本页不会覆盖现有云计划。`"
+          />
+          <el-form
+            v-if="!localBackupManagedElsewhere"
+            label-width="112px"
+            class="setup-services-form"
+            @submit.prevent
+          >
+            <el-form-item label="本地自动备份">
+              <el-switch
+                :model-value="localBackup.enabled"
+                :disabled="props.frozen || applying || localBackupLoading"
+                data-d1="setup-backup-enabled"
+                @change="onLocalBackupEnabled"
+              />
+              <p class="muted field-hint">
+                {{ isReplay ? '只有明确开启或修改后才会保存。' : '默认关闭；开启后保存到下面选择的本地文件夹。' }}
+              </p>
+            </el-form-item>
+            <template v-if="localBackup.enabled">
+              <el-form-item label="备份文件夹" required>
+                <p class="muted" data-d1="setup-backup-folder">{{ localBackup.folderDisplay || '尚未选择' }}</p>
+                <el-button
+                  size="small"
+                  :disabled="props.frozen || applying || localBackupLoading"
+                  data-d1="setup-backup-choose-folder"
+                  @click="chooseLocalBackupFolder"
+                >
+                  选择文件夹
+                </el-button>
+              </el-form-item>
+              <el-form-item label="备份时间" required>
+                <el-input
+                  v-model="localBackup.localTime"
+                  maxlength="5"
+                  placeholder="02:00"
+                  data-d1="setup-backup-time"
+                  :disabled="props.frozen || applying"
+                  @input="markLocalBackup"
+                />
+                <p class="muted field-hint">本地时间（00:00–23:59）；应用打开时检查。</p>
+              </el-form-item>
+              <el-form-item label="备份间隔" required>
+                <el-select
+                  v-model="localBackup.intervalHours"
+                  :disabled="props.frozen || applying"
+                  data-d1="setup-backup-interval"
+                  @change="markLocalBackup"
+                >
+                  <el-option
+                    v-for="hours in LOCAL_BACKUP_INTERVAL_OPTIONS"
+                    :key="hours"
+                    :label="`每 ${hours} 小时`"
+                    :value="hours"
+                  />
+                </el-select>
+                <p class="muted field-hint">默认每 1 小时检查；首次完整，之后增量。</p>
+              </el-form-item>
+              <el-form-item label="加密方式" required>
+                <el-radio-group
+                  :model-value="localBackup.encrypted ? 'password' : 'plaintext'"
+                  :disabled="props.frozen || applying"
+                  data-d1="setup-backup-encryption"
+                  @change="onLocalBackupEncryption"
+                >
+                  <el-radio value="password">密码加密</el-radio>
+                  <el-radio value="plaintext">明文（含可读业务与照片）</el-radio>
+                </el-radio-group>
+              </el-form-item>
+              <el-form-item v-if="localBackup.encrypted" label="备份密码" :required="localBackupNeedsPassword">
+                <el-input
+                  v-model="localBackup.password"
+                  type="password"
+                  show-password
+                  autocomplete="new-password"
+                  :placeholder="localBackupNeedsPassword ? '设置自动备份密码；丢失后无法恢复' : '留空沿用已保存密码'"
+                  data-d1="setup-backup-password"
+                  :disabled="props.frozen || applying"
+                  @input="markLocalBackup"
+                />
+              </el-form-item>
+              <el-form-item v-else label="明文确认">
+                <el-checkbox
+                  v-model="localBackup.plaintextAcknowledged"
+                  data-d1="setup-backup-plaintext-ack"
+                  :disabled="props.frozen || applying"
+                  @change="markLocalBackup"
+                >
+                  我了解明文备份包含可读业务和照片
+                </el-checkbox>
+              </el-form-item>
+            </template>
+          </el-form>
+          <el-alert
+            v-if="localBackupError"
+            type="error"
+            :closable="false"
+            :title="localBackupError"
+            data-d1="setup-local-backup-error"
+          />
+        </template>
+      </section>
+
       <div class="setup-services-actions">
         <el-button :disabled="props.frozen || applying" @click="step = 'ai'">上一步</el-button>
         <el-button
@@ -535,6 +1081,14 @@ onBeforeUnmount(() => {
 }
 .webdav-guidance p:last-child {
   margin-bottom: 0;
+}
+.local-setup {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--kgm-border);
+}
+.local-setup h4 {
+  margin: 0 0 6px;
 }
 .webdav-choice {
   display: flex;

@@ -12,9 +12,12 @@ import type { LocalContext } from '../types'
 import SetupServicesStep from './SetupServicesStep.vue'
 import {
   applyAiSetup,
+  applyAutoSaveSetup,
+  applyBackupSetup,
   applyWebdavSetup,
   clearDraftSecrets,
   webdavHost,
+  type LocalBackupSetupDraft,
   type SetupServicesResult,
 } from '../setupOnboarding'
 
@@ -26,10 +29,15 @@ const GRADE_PREFIX: Record<Grade, string> = {
 }
 const CLASS_NUMBER_LABELS = ['一', '二', '三', '四', '五', '六']
 
-defineProps<{ context: LocalContext | null }>()
+const props = defineProps<{
+  context: LocalContext | null
+  /** The service wizard was actually shown before; start at the teacher form. */
+  setupServicesSeen?: boolean
+}>()
 const emit = defineEmits<{
   (e: 'initialized', context: LocalContext): void
   (e: 'open-maintenance'): void
+  (e: 'services-seen'): void
 }>()
 
 const form = ref({
@@ -42,7 +50,9 @@ const form = ref({
 })
 const submitting = ref(false)
 const errorText = ref('')
-const stage = ref<'services' | 'teacher'>('services')
+const stage = ref<'services' | 'teacher'>(
+  props.setupServicesSeen ? 'teacher' : 'services',
+)
 const serviceResult = ref<SetupServicesResult | null>(null)
 const profileCreated = ref(false)
 let createdContext: LocalContext | null = null
@@ -51,6 +61,8 @@ let aiRequestSignature = ''
 let aiAppliedSignature = ''
 let aiExpectedVersion = 0
 let webdavApplied = false
+let autoSaveApplied: number | null = null
+let backupAppliedSignature = ''
 const submitLabel = computed(() =>
   profileCreated.value ? '重试保存连接设置' : '完成设置并进入工作台',
 )
@@ -250,6 +262,23 @@ async function applyQueuedServices(): Promise<void> {
     await applyWebdavSetup(webdavHost(), result.webdav.draft)
     webdavApplied = true
   }
+  if (result.local) {
+    const profileId = createdContext?.profile?.id ?? ''
+    if (
+      result.local.autoSaveMinutes !== undefined
+      && result.local.autoSaveMinutes !== autoSaveApplied
+    ) {
+      await applyAutoSaveSetup(result.local, profileId)
+      autoSaveApplied = result.local.autoSaveMinutes
+    }
+    if (result.local.backup) {
+      const signature = JSON.stringify(result.local.backup)
+      if (signature !== backupAppliedSignature) {
+        await applyBackupSetup(result.local.backup)
+        backupAppliedSignature = signature
+      }
+    }
+  }
 }
 
 function clearBufferedServices(): void {
@@ -259,6 +288,8 @@ function clearBufferedServices(): void {
   aiRequestSignature = ''
   aiAppliedSignature = ''
   aiExpectedVersion = 0
+  autoSaveApplied = null
+  backupAppliedSignature = ''
 }
 
 function enterWithoutServices(): void {
@@ -269,6 +300,11 @@ function enterWithoutServices(): void {
 }
 
 onMounted(() => {
+  if (stage.value === 'services' && !props.setupServicesSeen) {
+    // Record the actual first display, not a Skip/Finish click: closing the
+    // app while reading the wizard must not show the whole wizard again.
+    emit('services-seen')
+  }
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.addEventListener('kgm-request-save', onSetupSaveShortcut)
   }
@@ -346,7 +382,7 @@ async function submit(): Promise<void> {
       // The profile is already durable. Retrying only resumes the remaining
       // connection writes; it never posts /initialize again.
       errorText.value =
-        `教师档案已创建，但连接设置未完整保存：${errorMessage(err)}。`
+        `教师档案已创建，但连接或本地自动保存/备份设置未完整保存：${errorMessage(err)}。`
         + '可重试，不会重复创建档案；也可先进入工作台，稍后在设置中重新打开向导。'
       return
     }
@@ -385,8 +421,8 @@ async function submit(): Promise<void> {
 <template>
   <div class="setup" data-d1="setup">
     <el-card v-if="stage === 'services'" shadow="never" data-d1="setup-services-card">
-      <template #header><span>首次设置 · 先连接 AI 与备份</span></template>
-      <p class="muted">先设置 AI 和备份，再填写教师、班级与学期。</p>
+      <template #header><span>首次设置 · 连接、自动保存与备份</span></template>
+      <p class="muted">先设置 AI、自动保存和备份，再填写教师、班级与学期。</p>
       <SetupServicesStep
         mode="first-run"
         :initial="serviceResult"
@@ -407,7 +443,7 @@ async function submit(): Promise<void> {
           :disabled="submitting"
           @click="onServicesSkipped"
         >
-          暂时跳过 AI 与备份，先填写教师资料
+          暂时跳过连接与自动备份，先填写教师资料
         </el-button>
         <span class="muted">无需先建立临时档案；恢复会替换本次尚未提交的连接草稿。</span>
       </div>
@@ -480,7 +516,6 @@ async function submit(): Promise<void> {
               {{ submitLabel }}
             </el-button>
             <el-button
-              v-if="serviceResult"
               data-d1="setup-return-services"
               :disabled="submitting"
               @click="returnToServices"

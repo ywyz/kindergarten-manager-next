@@ -414,45 +414,76 @@ def _source_verification_context(args) -> bool:
     )
 
 
-def _prompt_package_client_version(runtime) -> str | None:
-    """Read the actual stable/preview identity without inventing a version."""
+_IDENTITY_UNSET = object()
+
+
+def _load_verified_identity(runtime):
+    """Load the validated identity once; never invent a missing package one."""
     try:
         import update_identity
 
-        identity = update_identity.load_app_identity(
-            database_revision=runtime.current_revision or ""
+        return update_identity.load_app_identity(
+            database_revision=getattr(runtime, "current_revision", "") or "",
+            require_packaged=bool(getattr(sys, "frozen", False)),
         )
-        return identity.version if identity is not None else None
+    except Exception:  # noqa: BLE001 - missing identity is a controlled absence
+        return None
+
+
+def _prompt_package_client_version(runtime, identity=_IDENTITY_UNSET) -> str | None:
+    """Return the prompt-package compatibility contract, not the app version.
+
+    Prompt packages keep their own ``0.1.x`` client contract while the product
+    package advances to 1.0.0.  Without a trusted app identity the version is
+    left absent rather than fabricated; the prompt package's own fixed trust
+    default remains in control.
+    """
+    if identity is _IDENTITY_UNSET:
+        identity = _load_verified_identity(runtime)
+    if identity is None:
+        return None
+    try:
+        from app.local.prompt_package import PACKAGED_CLIENT_VERSION
+
+        return PACKAGED_CLIENT_VERSION
     except Exception:  # noqa: BLE001 - package version is not a launch gate
         return None
 
 
-def _release_profile(runtime) -> str:
-    """Trusted packaged stable identity selects the plans-only profile.
+def _release_profile(runtime, identity=_IDENTITY_UNSET) -> str:
+    """Resolve the module profile from the trusted packaged identity.
 
-    The source checkout's default stable *version label* is deliberately not
-    enough: only a frozen package with a valid packaged build identity can
-    restrict modules.  No CLI flag or environment value participates.
+    A valid frozen stable or preview identity opens the full module set.  Only
+    a missing, damaged or unknown frozen identity falls back to the restricted
+    plans-only profile.  The source checkout's default stable version label and
+    no CLI/environment value participate in this decision.
     """
     from app.local import release_profile as profiles
 
-    frozen = bool(getattr(sys, "frozen", False))
-    identity = None
-    if frozen:
-        try:
-            import update_identity
-
-            identity = update_identity.load_app_identity(
-                database_revision=runtime.current_revision or "",
-                require_packaged=True,
-            )
-        except Exception:  # noqa: BLE001 - missing identity stays full/manual
-            identity = None
+    if identity is _IDENTITY_UNSET:
+        identity = _load_verified_identity(runtime)
     return profiles.resolve_release_profile(
-        frozen=frozen,
+        frozen=bool(getattr(sys, "frozen", False)),
         identity_valid=identity is not None,
         channel=identity.channel if identity is not None else None,
     )
+
+
+def _initialize_runtime_identity(runtime) -> tuple[str | None, str]:
+    """Set the exact version and module profile from one validated identity.
+
+    ``runtime.app_version`` is the real teacher-visible application version
+    (including source and preview identities) and is what feedback reports.
+    The prompt-package client version remains its separate compatibility
+    contract.  A missing frozen identity leaves the app version absent
+    (``None``) instead of claiming the source or a fabricated release version.
+    """
+    identity = _load_verified_identity(runtime)
+    runtime.app_version = identity.version if identity is not None else None
+    prompt_version = _prompt_package_client_version(runtime, identity)
+    release_profile = _release_profile(runtime, identity)
+    runtime.release_profile = release_profile
+    return prompt_version, release_profile
 
 
 def build_runtime(args):
@@ -498,13 +529,10 @@ def build_runtime(args):
         # The verified package/cache and built-in fallback must be settled
         # before the executor can claim a pending AI task.  This is
         # synchronous and independent of the later background check.
-        prompt_version = _prompt_package_client_version(runtime)
-        runtime.app_version = prompt_version
+        prompt_version, release_profile = _initialize_runtime_identity(runtime)
         from app.local.app import initialize_prompt_package
 
         initialize_prompt_package(runtime, client_version=prompt_version)
-        release_profile = _release_profile(runtime)
-        runtime.release_profile = release_profile
         port = free_loopback_port()
         token = secrets.token_urlsafe(32)
         # One AI executor per application launch; it owns the coordinator
@@ -701,6 +729,7 @@ def build_runtime(args):
             ready_receipt=ready_receipt,
             service_port=port,
             release_profile=release_profile,
+            ui_state_path=runtime.data_dir / "ui-state.json",
             weekly_export_manager=getattr(
                 app.state, "weekly_export_manager", None
             ),
@@ -7995,13 +8024,10 @@ def _run_reopen_sequence(
         token = secrets.token_urlsafe(32)
         # Restore/reopen must settle the verified cache (or real built-in
         # fallback) before the new executor can claim anything.
-        prompt_version = _prompt_package_client_version(runtime)
-        runtime.app_version = prompt_version
+        prompt_version, release_profile = _initialize_runtime_identity(runtime)
         from app.local.app import initialize_prompt_package
 
         initialize_prompt_package(runtime, client_version=prompt_version)
-        release_profile = _release_profile(runtime)
-        runtime.release_profile = release_profile
         executor, reason, unconfirmed = _start_ai_executor(
             runtime, args, recovery_safe=recovery_mode
         )
@@ -8041,6 +8067,7 @@ def _run_reopen_sequence(
                 install_coordinator=None,
                 maintenance_notice=notice,
                 release_profile=release_profile,
+                ui_state_path=runtime.data_dir / "ui-state.json",
                 weekly_export_manager=getattr(
                     app.state, "weekly_export_manager", None
                 ),
@@ -8049,6 +8076,9 @@ def _run_reopen_sequence(
                 ),
             )
             service_run = ServiceRun(app, port)
+            # The maintenance host's reset callback is installed on the app
+            # state below; keep the same service shape as the normal launch.
+            service_run.app = app
             service_run.weekly_export_manager = getattr(
                 app.state, "weekly_export_manager", None
             )

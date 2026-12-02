@@ -1,4 +1,4 @@
-"""Stable plans-only profile: bootstrap and native export boundaries."""
+"""Restricted frozen profile: bootstrap and native export boundaries."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from app.local import release_profile as profiles
 from update_identity import AppIdentity
 
 
-def test_stable_host_bootstrap_and_native_exports_are_plans_only():
+def test_restricted_plans_host_bootstrap_and_native_exports():
     stable = d1_host_api.D1HostApi(
         launch_token="synthetic",
         release_profile=profiles.STABLE_PLANS,
@@ -46,7 +46,29 @@ def test_stable_host_bootstrap_and_native_exports_are_plans_only():
     assert full.get_observation_export_result({})["code"] != "MODULE_UNAVAILABLE"
 
 
-def test_release_profile_comes_from_frozen_stable_identity(monkeypatch):
+def test_trusted_stable_identity_keeps_full_host_and_native_exports():
+    profile = profiles.resolve_release_profile(
+        frozen=True, identity_valid=True, channel="stable"
+    )
+    assert profile == profiles.FULL
+    host = d1_host_api.D1HostApi(
+        launch_token="synthetic",
+        release_profile=profile,
+    )
+    bootstrap = host.get_bootstrap()
+    assert bootstrap["release_profile"] == profiles.FULL
+    assert set(bootstrap["allowed_modules"]) == set(profiles.MODULES)
+    assert (
+        host.get_observation_export_result({})["code"]
+        != "MODULE_UNAVAILABLE"
+    )
+    assert (
+        host.get_listening_export_result({})["code"]
+        != "MODULE_UNAVAILABLE"
+    )
+
+
+def test_release_profile_comes_from_validated_frozen_identity(monkeypatch):
     class Runtime:
         current_revision = "20261201_0030_local_weekly_domain"
 
@@ -54,7 +76,7 @@ def test_release_profile_comes_from_frozen_stable_identity(monkeypatch):
         app_id="kindergarten-manager-next",
         app_name="KindergartenManager",
         channel="stable",
-        version="0.1.0",
+        version="1.0.0",
         build_id="f7ac37b2-8af4-4aa6-847b-345a73a9e25c",
         package_format="pyinstaller-onedir-zip-v1",
         platform="windows",
@@ -71,7 +93,7 @@ def test_release_profile_comes_from_frozen_stable_identity(monkeypatch):
     assert d1_main._release_profile(Runtime()) == profiles.FULL
 
     monkeypatch.setattr(sys, "frozen", True, raising=False)
-    assert d1_main._release_profile(Runtime()) == profiles.STABLE_PLANS
+    assert d1_main._release_profile(Runtime()) == profiles.FULL
     monkeypatch.setattr(
         update_identity,
         "load_app_identity",
@@ -81,6 +103,14 @@ def test_release_profile_comes_from_frozen_stable_identity(monkeypatch):
         ),
     )
     assert d1_main._release_profile(Runtime()) == profiles.FULL
+    monkeypatch.setattr(
+        update_identity,
+        "load_app_identity",
+        lambda **_kwargs: AppIdentity(
+            **{**stable_identity.as_dict(), "channel": "unknown"}
+        ),
+    )
+    assert d1_main._release_profile(Runtime()) == profiles.STABLE_PLANS
     monkeypatch.setattr(update_identity, "load_app_identity", lambda **_kwargs: None)
     assert d1_main._release_profile(Runtime()) == profiles.STABLE_PLANS
 
