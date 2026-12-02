@@ -33,3 +33,11 @@
 ## 源码回归
 
 Windows 11、CPython 3.14.10 下，独立运行了 243 项桌面测试及 66 项后端测试，覆盖维护窗口、恢复、备份链、桌面偏好和反馈。73 个前端测试文件均通过，TypeScript 类型检查和桌面前端构建通过。WebDAV 恢复使用合成 HTTPS 服务；本地每小时调度通过推进测试时钟验证。云服务上线的实际 HTTPS 验证另见[协作部署记录](online-collaboration-integration-review.md#2026-12-02-正式与预览协作服务分开部署)。
+
+## 签名预览版与上一版升级
+
+Windows 11 x64 预览版 `0.1.0-listening-test.20261203` 从提交 `165598052e59` 构建，构建标识为 `7b4a3718-6021-4271-b193-3277d6119884`。复核了应用与更新器的 167 个 Windows 二进制文件，其中本轮签署的 29 个文件均有时间戳，原有供应商签名文件的摘要保持一致。
+
+在签名应用中用合成档案复验引导和设置，并从回环 HTTPS WebDAV 恢复到新工作台。另从上一版签名预览启动，使用其自带更新器就地升级到本次构建。旧进程正常退出，新进程、服务和页面均就绪，档案保留，包内协作地址为 `https://manager-next-preview.ywyz.tech`。
+
+已逐个校验 GitHub 草稿的签名安装程序、更新 ZIP、签名清单和摘要文件，发布后匿名下载的安装程序签名、时间戳与 SHA-256 均通过。安装程序 SHA-256 为 `81c19023fa1f09bf9d9a5943a6a909caab965afe833dadf9996aa157c98e7aa7`。[签名预览发行](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0-listening-test.20261203)

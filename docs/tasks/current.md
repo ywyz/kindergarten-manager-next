@@ -10,6 +10,8 @@
 - 正式版使用 `1.0.0`，沿用正式渠道、安装与数据目录，核对五个教学模块的实际可用性及从正式版 `0.1.0` 的直接升级。后续编号按[正式版本号规则](../specs/desktop-application-update.md#正式版本号)递增。
 - 阿里云正式协作已清理测试园和测试账号。搬瓦工已部署独立预览协作服务，新预览包连接 `manager-next-preview.ywyz.tech`，正式包连接 `manager-next.ywyz.tech`。[协作部署与清理验收](../bootstrap/online-collaboration-integration-review.md#2026-12-02-正式与预览协作服务分开部署)
 
+本轮签名预览已发布。上一版预览使用原更新器升级成功，首次 WebDAV 恢复已在签名窗口复验。[签名预览版](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0-listening-test.20261203) · [Windows 复验](../bootstrap/desktop-feedback-20261202-review.md)
+
 ## Windows 11 正式版 0.1.0
 
 本轮正式版只开放日计划、周计划。一对一倾听、游戏观察和课程审议暂缓开放。已从 `dev/0.1` 合入 `main`，从 [`fdd66920ff9f`](https://github.com/ywyz/kindergarten-manager-next/commit/fdd66920ff9ff1d82856a831828e0dadf8dc6cd1) 构建并发布了签名安装包与更新文件。Windows 11 签名程序、从前一预览版转入正式版、公开下载及正式渠道更新检查均已通过。[GitHub Release](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0) · [正式版发行记录](../bootstrap/desktop-stable-0.1.0-review.md)
