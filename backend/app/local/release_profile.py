@@ -1,11 +1,12 @@
 """Stable-release capability profile.
 
-A trustworthy frozen package whose packaged identity declares the stable
-channel opens only the two teaching-plan modules. Source checkouts and valid
-preview packages keep every existing module. A frozen package with a missing
-or damaged identity stays restricted, because it cannot be trusted as preview.
-The profile is computed from the trusted package identity, never from an
-environment variable, command-line switch or front-end preference.
+A trustworthy frozen package whose packaged identity declares either the
+stable or preview channel opens the full module set. Source checkouts also keep
+every module. A frozen package with a missing, damaged or unknown identity
+stays restricted to the plan modules, because it cannot be trusted as a valid
+release package. The profile is computed from the trusted package identity,
+never from an environment variable, command-line switch or front-end
+preference.
 """
 
 from __future__ import annotations
@@ -70,15 +71,16 @@ def normalize_profile(value: object) -> str:
 def resolve_release_profile(
     *, frozen: bool, identity_valid: bool, channel: str | None
 ) -> str:
-    """A frozen package is restricted unless a valid preview identity says full.
+    """A frozen package is restricted unless its identity is a known channel.
 
-    Source runs keep the full preview suite.  A frozen package with a missing or
-    damaged build identity cannot be trusted as preview, so it stays restricted
-    rather than silently opening the three held modules.
+    Source runs keep the full suite.  Both the stable and preview channels are
+    valid, trusted release identities and therefore open every module.  A
+    frozen package with a missing/damaged identity or an unknown channel stays
+    restricted rather than silently opening the held modules.
     """
     if not frozen:
         return FULL
-    if identity_valid and channel == "preview":
+    if identity_valid and channel in ("stable", "preview"):
         return FULL
     return STABLE_PLANS
 

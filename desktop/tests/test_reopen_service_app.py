@@ -85,8 +85,8 @@ def test_reopen_builds_service_run_with_app_for_new_window(monkeypatch, tmp_path
 
     monkeypatch.setattr(d1_main, "ServiceRun", _FakeService)
     monkeypatch.setattr(d1_main, "_start_ai_executor", lambda *_a, **_k: (None, None, False))
-    monkeypatch.setattr(d1_main, "_prompt_package_client_version", lambda _runtime: "test")
-    monkeypatch.setattr(d1_main, "_release_profile", lambda _runtime: "full")
+    monkeypatch.setattr(d1_main, "_prompt_package_client_version", lambda *_args, **_kwargs: "test")
+    monkeypatch.setattr(d1_main, "_release_profile", lambda *_args, **_kwargs: "full")
     monkeypatch.setattr(d1_main, "_build_maintenance_host", lambda *_a, **_k: maintenance)
     monkeypatch.setattr(d1_main, "_install_close_handlers", lambda *_a, **_k: None)
     monkeypatch.setattr(d1_main, "_install_renderer_recovery", lambda *_a, **_k: None)

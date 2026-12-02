@@ -14,7 +14,7 @@ from app.local.normalize import normalize_initialization
 from app.local.runtime import LocalRuntime
 
 
-def test_only_frozen_validated_stable_identity_restricts_modules():
+def test_only_invalid_frozen_identity_restricts_modules():
     assert (
         profiles.resolve_release_profile(
             frozen=False, identity_valid=True, channel="stable"
@@ -43,11 +43,35 @@ def test_only_frozen_validated_stable_identity_restricts_modules():
         profiles.resolve_release_profile(
             frozen=True, identity_valid=True, channel="stable"
         )
+        == profiles.FULL
+    )
+    assert (
+        profiles.resolve_release_profile(
+            frozen=True, identity_valid=True, channel="unknown"
+        )
         == profiles.STABLE_PLANS
     )
 
 
-def test_stable_profile_allows_only_plan_modules_and_fulldays_keep_hidden():
+def test_trusted_stable_and_preview_identities_open_every_shared_decision():
+    for channel in ("stable", "preview"):
+        assert (
+            profiles.resolve_release_profile(
+                frozen=True, identity_valid=True, channel=channel
+            )
+            == profiles.FULL
+        )
+    assert set(profiles.allowed_modules(profiles.FULL)) == set(profiles.MODULES)
+    for module in profiles.HIDDEN_MODULES:
+        assert profiles.module_enabled(profiles.FULL, module)
+    for task_type in profiles.HIDDEN_TASK_TYPES:
+        assert profiles.task_type_enabled(profiles.FULL, task_type)
+    for path in profiles.HIDDEN_HTTP_PREFIXES:
+        assert profiles.http_path_enabled(profiles.FULL, path)
+        assert not profiles.http_path_enabled(profiles.STABLE_PLANS, path)
+
+
+def test_restricted_plans_profile_allows_only_plan_modules_and_fulldays_keep_hidden():
     stable = profiles.allowed_modules(profiles.STABLE_PLANS)
     assert set(stable) == {
         "workbench", "todos", "daily", "weekly", "collaboration", "settings"
@@ -94,7 +118,7 @@ def test_stable_profile_allows_only_plan_modules_and_fulldays_keep_hidden():
     )
 
 
-def test_stable_http_guard_blocks_hidden_module_paths_only():
+def test_restricted_http_guard_blocks_hidden_module_paths_only():
     for path in (
         "/api/observations",
         "/api/observations/obs-1",
@@ -118,7 +142,42 @@ def test_stable_http_guard_blocks_hidden_module_paths_only():
         assert profiles.http_path_enabled(profiles.STABLE_PLANS, path)
 
 
-def test_stable_app_refuses_hidden_http_paths_before_handlers(tmp_path: Path):
+def test_trusted_stable_profile_does_not_install_hidden_http_guard(tmp_path: Path):
+    profile = profiles.resolve_release_profile(
+        frozen=True, identity_valid=True, channel="stable"
+    )
+    assert profile == profiles.FULL
+    runtime = LocalRuntime(
+        tmp_path / "trusted-data", credential_root=tmp_path / "trusted-credentials"
+    )
+    runtime.prepare()
+    port = 43126
+    token = "synthetic-trusted-session"
+    app = create_local_app(
+        port=port,
+        session_token=token,
+        runtime=runtime,
+        release_profile=profile,
+    )
+    try:
+        assert app.state.release_profile == profiles.FULL
+        assert runtime.release_profile == profiles.FULL
+        with TestClient(
+            app,
+            base_url=f"http://127.0.0.1:{port}",
+            headers={"X-App-Session": token},
+        ) as client:
+            response = client.get("/api/observations")
+            assert not (
+                response.status_code == 404
+                and response.json().get("error", {}).get("code")
+                == LocalModuleUnavailable.code
+            ), response.text
+    finally:
+        runtime.dispose()
+
+
+def test_restricted_app_refuses_hidden_http_paths_before_handlers(tmp_path: Path):
     runtime = LocalRuntime(
         tmp_path / "data", credential_root=tmp_path / "credentials"
     )
@@ -199,7 +258,7 @@ def test_stable_app_refuses_hidden_http_paths_before_handlers(tmp_path: Path):
         runtime.dispose()
 
 
-def test_stable_prompt_list_and_hidden_prompt_edits_are_filtered(tmp_path: Path):
+def test_restricted_prompt_list_and_hidden_prompt_edits_are_filtered(tmp_path: Path):
     runtime = LocalRuntime(
         tmp_path / "prompt-data", credential_root=tmp_path / "prompt-credentials"
     )

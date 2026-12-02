@@ -1303,11 +1303,17 @@ class DesktopStartupOrderTests(unittest.TestCase):
             if "_start_ai_executor" not in names:
                 continue
             self.assertIn("initialize_prompt_package", names)
-            self.assertIn("_prompt_package_client_version", names)
-            self.assertLess(
-                min(names["_prompt_package_client_version"]),
-                min(names["initialize_prompt_package"]),
-            )
+            if "_initialize_runtime_identity" in names:
+                self.assertLess(
+                    min(names["_initialize_runtime_identity"]),
+                    min(names["initialize_prompt_package"]),
+                )
+            else:
+                self.assertIn("_prompt_package_client_version", names)
+                self.assertLess(
+                    min(names["_prompt_package_client_version"]),
+                    min(names["initialize_prompt_package"]),
+                )
             self.assertLess(
                 min(names["initialize_prompt_package"]),
                 min(names["_start_ai_executor"]),

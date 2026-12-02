@@ -375,7 +375,7 @@ async function mountApp({ hostCalls, editor, fetchImpl, document } = {}) {
   return { harness, host, state, emitted }
 }
 
-async function testStableReleaseHidesPausedModulesAndNavigation() {
+async function testRestrictedReleaseHidesPausedModulesAndNavigation() {
   const stable = hostApi()
   stable.api.get_bootstrap = async () => ({
     bridge_protocol: 1,
@@ -5428,7 +5428,7 @@ async function testReplayKeepsExistingAiAndWebdavWithoutReentryOrImplicitClear()
 // ---------------------------------------------------------------------------
 
 const tests = [
-  testStableReleaseHidesPausedModulesAndNavigation,
+  testRestrictedReleaseHidesPausedModulesAndNavigation,
   testCloseFreezesBeforeAllowAndKeepsFinalClosing,
   testCloseUnconfirmedKeepsFreezeAndId,
   testClosePendingKeepsFreezeUntilAbort,

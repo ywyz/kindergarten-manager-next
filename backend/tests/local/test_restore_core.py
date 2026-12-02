@@ -303,6 +303,36 @@ class RestoreCoreCase(LocalTestCase):
             text("SELECT COUNT(*) FROM local_profile")
         ).scalar_one() == 0
 
+    def test_legacy_0_1_0_snapshot_restores_under_1_0_0(self):
+        source, _ = self._source()
+        package = self.tmp_root / "legacy-0.1.0.kgmbackup"
+        SnapshotService(
+            source,
+            app_version="0.1.0",
+            source_identity={"app_version": "0.1.0"},
+        ).create(
+            package,
+            password=None,
+            cancel=threading.Event(),
+        )
+        target = self.make_runtime(data_dir=self.tmp_root / "legacy-target")
+        core = RestoreCore(target, app_version="1.0.0")
+        preview = core.preview(
+            package,
+            None,
+            operation_id=uuid.uuid4().hex,
+            cancel=threading.Event(),
+        )
+        assert preview.app_version == "0.1.0"
+        assert preview.profile_present is True
+        prepared = core.prepare(preview, cancel=threading.Event())
+        result = core.install(prepared, hooks=_Hooks(), cancel=threading.Event())
+        assert result.state == "installed_retired", result
+        assert core.reopen().state == "reopened"
+        assert target.session().execute(
+            text("SELECT COUNT(*) FROM local_profile")
+        ).scalar_one() == 1
+
     def test_retired_engine_cannot_reconnect_after_close(self):
         runtime = self.make_runtime(data_dir=self.tmp_root / "retire-data")
         old_session = runtime.session()
