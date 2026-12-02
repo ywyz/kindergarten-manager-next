@@ -1,14 +1,14 @@
 # kindergarten-manager-next
 
-面向幼儿园教师的本地教育工作支持应用，Windows 11 正式版 0.1.0 开放日计划和周计划。项目由个人维护，原创内容采用 MIT 许可，暂无商业发行计划。
+面向幼儿园教师的本地教育工作支持应用，Windows 11 正式版 1.0.0 支持日计划、周计划、游戏观察、一对一倾听和课程审议。项目由个人维护，原创内容采用 MIT 许可，暂无商业发行计划。
 
-默认分支 `main` 保存稳定源码，开发集成使用 `dev/0.1`，`docs` 用于文档维护。12 月 1 日的教师反馈覆盖一日反思、周计划、AI 结果入稿和各模块的编辑区。[当前任务](docs/tasks/current.md) · [本轮复验记录](docs/bootstrap/desktop-feedback-20261201-review.md)
+默认分支 `main` 保存稳定源码，开发集成使用 `dev/0.1`，`docs` 用于文档维护。12 月 2 日的教师反馈已修复，覆盖首次引导、自动保存与备份、个人设置及首次 WebDAV 恢复。[当前任务](docs/tasks/current.md) · [本轮复验记录](docs/bootstrap/desktop-feedback-20261202-review.md)
 
-Windows 11 x64 正式版 0.1.0 已发布。首次安装请下载 `KGNext-Win11-x64-Setup.exe`。[正式版安装包](https://github.com/ywyz/kindergarten-manager-next/releases/download/v0.1.0/KGNext-Win11-x64-Setup.exe) · [正式版发行说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0)
+Windows 11 x64 正式版 1.0.0 已发布。已有正式版 0.1.0 可在工作台「检查更新」直接升级。首次安装请下载 `KGNext-Win11-x64-Setup.exe`。[正式版安装包](https://github.com/ywyz/kindergarten-manager-next/releases/download/v1.0.0/KGNext-Win11-x64-Setup.exe) · [正式版发行说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.0)
 
 Windows 11 x64 预览版提供签名安装程序和应用内更新。打开对应预览版本，下载 `KGNext-Win11-x64-Preview-Setup.exe`。[下载签名安装包](https://github.com/ywyz/kindergarten-manager-next/releases/download/v0.1.0-listening-test.20261203/KGNext-Win11-x64-Preview-Setup.exe) · [发行说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0-listening-test.20261203)
 
-The Windows 11 x64 stable edition supports daily and weekly planning for kindergarten teachers. The preview edition also includes game observation, one-to-one listening and curriculum discussion. Personal records stay on the teacher’s computer. Original code and documentation are MIT licensed. [Maintainer](https://github.com/ywyz)
+The Windows 11 x64 stable edition includes daily and weekly planning, game observation, one-to-one listening and curriculum discussion. Personal records stay on the teacher’s computer. Original code and documentation are MIT licensed. [Maintainer](https://github.com/ywyz)
 
 ## 正式版功能
 
@@ -20,7 +20,7 @@ The Windows 11 x64 stable edition supports daily and weekly planning for kinderg
 - 在工作台或设置中打开问题反馈，查看本机提交的反馈、管理员答复和处理状态。[在线反馈说明](docs/specs/desktop-webdav-and-online-feedback.md)
 - 在「个人待办」输入标题后按回车即可创建，默认隐藏已完成项。连接自己的 Nextcloud 清单后，可设置自动同步间隔或手动同步。[待办同步](docs/adr/0006-optional-nextcloud-tasks.md)
 
-预览版另开放一对一倾听、游戏观察和课程审议。游戏观察支持整理文字、照片、版本历史和 Word 导出。[预览版复验](docs/bootstrap/desktop-feedback-20261201-review.md)
+- 记录一对一倾听、整理游戏观察文字和照片，或编写课程审议。已有记录可从对应模块继续编辑。[倾听规格](docs/specs/desktop-one-to-one-listening.md) · [课程审议规格](docs/specs/desktop-curriculum-deliberation.md) · [五模块复验](docs/bootstrap/desktop-feedback-20261202-review.md)
 
 首发面向 Windows 11。当前采用 Vue 3、TypeScript、Element Plus，Python/FastAPI、SQLAlchemy/Alembic、SQLite，以及 pywebview/WebView2。系统架构见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
@@ -30,9 +30,9 @@ The Windows 11 x64 stable edition supports daily and weekly planning for kinderg
 
 周计划首片的指定 Word 和教师确认、后续周 AI 与材料的实际操作各有独立记录。旧候选的结果按各自来源保存；Windows 10、WPS、其它显示配置及干净机仍待验证。见[周计划目标机收口](docs/bootstrap/desktop-weekly-target-test-closeout.md)和[周 AI 目标机报告](docs/bootstrap/desktop-weekly-ai-windows11-target-review.md)。
 
-一对一倾听记录和课程审议已实现并纳入当前桌面源码；可选同班在线协作已部署到隔离测试范围，桌面仍以本地 SQLite 保存个人资料，在线服务保存同班共享字段。见[倾听产品规格](docs/specs/desktop-one-to-one-listening.md)、[倾听工程设计](docs/specs/desktop-one-to-one-listening-engineering.md)、[课程审议规格](docs/specs/desktop-curriculum-deliberation.md)及[当前任务](docs/tasks/current.md)。
+一对一倾听记录和课程审议已实现并纳入当前桌面源码；可选同班在线协作分别部署到正式与预览服务，桌面仍以本地 SQLite 保存个人资料，在线服务保存同班共享字段。见[倾听产品规格](docs/specs/desktop-one-to-one-listening.md)、[倾听工程设计](docs/specs/desktop-one-to-one-listening-engineering.md)、[课程审议规格](docs/specs/desktop-curriculum-deliberation.md)及[当前任务](docs/tasks/current.md)。
 
-应用更新通过本项目 GitHub Releases 判断版本，普通代码提交不会触发更新提示；源码运行只读检查版本，禁止下载／安装替换仓库程序。稳定正式渠道尚无发行。需要体验公开预览时，在工作台打开“检查更新”，切到预览渠道并检查，下载完成且验签通过后选择“安装并重启”。AI 失败时保留原内容，结果不明的重试须确认可能重复处理或计费。[在线更新核查](docs/bootstrap/desktop-update-fix-20261117-review.md)和[多设备反馈](docs/bootstrap/desktop-multi-device-preview-review.md)保留各版本的验证边界。
+应用更新通过本项目 GitHub Releases 判断版本，普通代码提交不会触发更新提示；源码运行只读检查版本，禁止下载／安装替换仓库程序。正式版默认从正式渠道接收更新。需要同时体验预览功能时，可另行安装上方的签名预览版。已安装预览版的教师可在预览程序的工作台选择「检查更新 → 预览」，下载并验签后选择「安装并重启」。AI 失败时保留原内容，结果不明的重试须确认可能重复处理或计费。[在线更新核查](docs/bootstrap/desktop-update-fix-20261117-review.md)和[多设备反馈](docs/bootstrap/desktop-multi-device-preview-review.md)保留各版本的验证边界。
 
 ## 数据和 AI
 

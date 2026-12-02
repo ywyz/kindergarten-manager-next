@@ -1,18 +1,14 @@
 # 当前任务
 
-## 2026-12-02 教师反馈与预览更新
+## 2026-12-03 已发布 Windows 11 正式版 1.0.0
 
-从 `dev/0.1@a985bdb` 建立 `fix/desktop-feedback-20261202`。先复验并发布 Windows 11 x64 签名预览版。教师追加确认，预览验收成功后，将修复合入正式版，同时开放一对一倾听、游戏观察和课程审议。正式版单独构建、签名和发布。原 OpenCode 负责实现和回归，Codex 负责独立复验、文档和发行核查。
+12 月 2 日报告中的首次引导、自动保存与本地每小时增量备份、三栏设置和首次 WebDAV 恢复已修复。修复分支为 `fix/desktop-feedback-20261202`。签名预览通过上一版实际升级和公开下载核验后，`fix/stable-modules-1.0.0` 开放了游戏观察、一对一倾听和课程审议。[签名预览版](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0-listening-test.20261203)
 
-- 在新档案、已建档和重新启动后核对引导的一次展示、跳过与手动重看。在引导设置自动保存和备份，用独立目录验证本地每小时增量备份及首次完整点。
-- 在设置中核对姓名与班级的编辑、确认、取消，以及三栏问题反馈和「个人数据安全」入口。
-- 从未建档首屏连接隔离 WebDAV，选择备份，确认恢复。在同一次启动中核对新工作台、恢复的档案及新窗口的备份操作。
-- 正式版使用 `1.0.0`，沿用正式渠道、安装与数据目录，核对五个教学模块的实际可用性及从正式版 `0.1.0` 的直接升级。后续编号按[正式版本号规则](../specs/desktop-application-update.md#正式版本号)递增。
-- 阿里云正式协作已清理测试园和测试账号。搬瓦工已部署独立预览协作服务，新预览包连接 `manager-next-preview.ywyz.tech`，正式包连接 `manager-next.ywyz.tech`。[协作部署与清理验收](../bootstrap/online-collaboration-integration-review.md#2026-12-02-正式与预览协作服务分开部署)
+正式版从 `main@3df43ec57df7` 构建。使用 0.1.0 原更新器直接升到 1.0.0，已读回原档案。五个教学模块、反馈版本、首次恢复、公开安装包签名和正式渠道检查均已通过。后续版本按主版本、功能版本、修复版本递增。[正式版发行](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.0) · [复验记录](../bootstrap/desktop-feedback-20261202-review.md) · [版本号规则](../specs/desktop-application-update.md#正式版本号)
 
-本轮签名预览已发布。上一版预览使用原更新器升级成功，首次 WebDAV 恢复已在签名窗口复验。[签名预览版](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0-listening-test.20261203) · [Windows 复验](../bootstrap/desktop-feedback-20261202-review.md)
+阿里云正式协作已清理 14 个测试园和 30 个测试账号，保留正式园的共享周计划和确认版本。搬瓦工预览协作已独立部署，在公网完成管理员登录和教师加入码兑换。[协作部署与清理验收](../bootstrap/online-collaboration-integration-review.md#2026-12-02-正式与预览协作服务分开部署)
 
-## Windows 11 正式版 0.1.0
+## Windows 11 正式版 0.1.0（历史）
 
 本轮正式版只开放日计划、周计划。一对一倾听、游戏观察和课程审议暂缓开放。已从 `dev/0.1` 合入 `main`，从 [`fdd66920ff9f`](https://github.com/ywyz/kindergarten-manager-next/commit/fdd66920ff9ff1d82856a831828e0dadf8dc6cd1) 构建并发布了签名安装包与更新文件。Windows 11 签名程序、从前一预览版转入正式版、公开下载及正式渠道更新检查均已通过。[GitHub Release](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0) · [正式版发行记录](../bootstrap/desktop-stable-0.1.0-review.md)
 
