@@ -869,6 +869,10 @@ export function createBackupScheduleHost(): BackupScheduleHost {
           interval_days: Math.max(1, Math.floor(input.interval_hours / 24) || 1),
           ...(input.folder_id ? { folder_id: input.folder_id } : {}),
           ...(input.password ? { password: input.password } : {}),
+          // The host stores encryption as an explicit mode; deriving it from
+          // the acknowledgement keeps password/plaintext switching real
+          // instead of silently retaining the previous mode.
+          encrypted: input.explicit_plaintext !== true,
           explicit_plaintext: input.explicit_plaintext === true,
         })) ?? {}
       return scheduleResult(raw)

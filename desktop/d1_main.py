@@ -701,6 +701,7 @@ def build_runtime(args):
             ready_receipt=ready_receipt,
             service_port=port,
             release_profile=release_profile,
+            ui_state_path=runtime.data_dir / "ui-state.json",
             weekly_export_manager=getattr(
                 app.state, "weekly_export_manager", None
             ),
@@ -8041,6 +8042,7 @@ def _run_reopen_sequence(
                 install_coordinator=None,
                 maintenance_notice=notice,
                 release_profile=release_profile,
+                ui_state_path=runtime.data_dir / "ui-state.json",
                 weekly_export_manager=getattr(
                     app.state, "weekly_export_manager", None
                 ),
@@ -8049,6 +8051,9 @@ def _run_reopen_sequence(
                 ),
             )
             service_run = ServiceRun(app, port)
+            # The maintenance host's reset callback is installed on the app
+            # state below; keep the same service shape as the normal launch.
+            service_run.app = app
             service_run.weekly_export_manager = getattr(
                 app.state, "weekly_export_manager", None
             )

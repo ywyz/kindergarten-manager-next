@@ -285,68 +285,52 @@ assert.match(
 )
 ok('panel submission/receipt/retry/diagnostics contract')
 
-// -- shared entry: workbench home + settings, ONE shell-hosted panel --------
-
-assert.match(
+// -- shared entry: workbench home + ONE inline settings feedback page -------
+assert.doesNotMatch(
   app,
   /import FeedbackPanel from '\.\/views\/FeedbackPanel\.vue'/,
-  'the shell imports the feedback panel',
+  'the shell no longer owns a feedback dialog copy',
 )
 assert.match(
   app,
-  /const feedbackOpen = ref\(false\)/,
-  'the shell owns the single shared feedback dialog state',
+  /function openFeedback\(\): void \{[\s\S]{0,120}openSettingsView\('feedback'\)/,
+  'both entries route to the same inline settings page',
 )
+assert.doesNotMatch(app, /data-d1="feedback-dialog"/, 'no duplicate shell dialog remains')
 assert.match(
   app,
-  /function openFeedback\(\): void \{\s*\n\s*feedbackOpen\.value = true\s*\n\s*\}/,
-  'both entries open the same shared dialog',
+  /@open-feedback="openFeedback"[\s\S]{0,120}@reload-context="reloadContext"/,
+  'the workbench wiring opens the shared settings page',
 )
+assert.match(panel, /v-if="!submitInRail"/)
+assert.match(panel, /canSubmit/)
 assert.match(
-  app,
-  /data-d1="feedback-dialog"/,
-  'the shared feedback dialog has a locator',
-)
-assert.match(
-  app,
-  /<FeedbackPanel :frozen="closeLocked" :open="feedbackOpen" \/>/,
-  'the shared dialog mounts the panel with the close freeze and open state',
-)
-const feedbackDialogIndex = app.indexOf('data-d1="feedback-dialog"')
-assert.ok(feedbackDialogIndex > 0, 'the feedback dialog locator is present')
-const feedbackDialogStart = app.lastIndexOf('<el-dialog', feedbackDialogIndex)
-const feedbackDialogEnd = app.indexOf('</el-dialog>', feedbackDialogIndex)
-assert.ok(feedbackDialogStart >= 0 && feedbackDialogEnd > feedbackDialogIndex)
-assert.doesNotMatch(
-  app.slice(feedbackDialogStart, feedbackDialogEnd),
-  /destroy-on-close/,
-  'the shared feedback dialog itself never destroys its panel instance',
-)
-assert.match(
-  app,
-  /@open-feedback="openFeedback"\s*\n\s*@reload-context="reloadContext"/,
-  'the workbench wiring opens the shared dialog',
-)
-assert.match(
-  app,
-  /@check-update="openUpdateManual"\s*\n\s*@open-feedback="openFeedback"/,
-  'the settings wiring opens the shared dialog',
-)
-assert.doesNotMatch(
   settings,
   /<FeedbackPanel/,
-  'settings no longer hosts its own panel copy',
+  'settings hosts the one shared panel inline',
 )
 assert.match(
   settings,
-  /data-d1="settings-open-feedback"/,
-  'settings keeps its feedback entry button',
+  /data-d1="settings-page-feedback"/,
+  'settings keeps its feedback page entry',
 )
 assert.match(
   settings,
-  /data-d1="settings-open-feedback" :disabled="frozen" @click="emit\('open-feedback'\)"/,
-  'the settings entry opens the shared dialog instead of a local one',
+  /data-d1="settings-page-feedback-content"[\s\S]{0,900}<FeedbackPanel/,
+  'the feedback panel renders in the settings content column',
 )
+assert.match(
+  settings,
+  /data-d1="settings-feedback-rail"/,
+  'the feedback page keeps the standard three-column rail',
+)
+assert.match(
+  settings,
+  /data-d1="feedback-submit-rail"/,
+  'the rail carries the real send action',
+)
+assert.match(settings, /submit-in-rail/)
+assert.doesNotMatch(settings, /反馈说明/, 'the rail is not a second explanation panel')
 assert.match(
   workbench,
   /data-d1="workbench-open-feedback"/,
@@ -367,7 +351,7 @@ assert.match(
   /\(e: 'open-feedback'\): void/,
   'the workbench emits open-feedback',
 )
-ok('one shared feedback panel reachable from workbench home and settings')
+ok('one inline feedback page reachable from workbench home and settings')
 // The backup/restore copy now lives in the shared embedded BackupRestorePanel
 // (which Settings hosts), so the guarantees are asserted on the panel source
 // that is actually rendered rather than on the Settings wrapper text.
@@ -761,7 +745,7 @@ function isCheckboxChecked(root, locator) {
   return input.props.checked === true
 }
 
-// The workbench home entry is visible, labelled, and opens the shared dialog;
+// The workbench home entry is visible, labelled, and routes to the same inline page;
 // the todos/daily panels keep their own pages without it.
 {
   const harness = new Harness()
@@ -790,10 +774,10 @@ function isCheckboxChecked(root, locator) {
     onOpenFeedback: () => {},
   })
   assert.equal(byD1(todosView.mountEl, 'workbench-open-feedback'), null, 'the entry is a home-page entry, not a per-panel duplicate')
-  ok('workbench home entry renders, is labelled, and opens the shared dialog')
+  ok('workbench home entry renders, is labelled, and routes to the inline page')
 }
 
-// The shell handler flips the one shared dialog state.
+// The shell handler routes both entries to the inline settings feedback page.
 {
   const harness = new Harness({
     overrides: {
@@ -810,10 +794,83 @@ function isCheckboxChecked(root, locator) {
     },
   })
   const { state } = harness.setup('App.vue', {}, { inlineTemplate: false })
-  assert.equal(state.feedbackOpen.value, false)
   state.openFeedback()
-  assert.equal(state.feedbackOpen.value, true, 'openFeedback opens the shared dialog')
-  ok('shell openFeedback drives the single shared dialog')
+  await settle()
+  assert.equal(state.view.value.name, 'settings')
+  assert.equal(state.view.value.section, 'feedback')
+  ok('shell openFeedback routes to the inline settings feedback page')
+}
+
+// The settings rail owns a real send action; the panel exposes its exact
+// submit state so the button is enabled only for a sendable draft.
+{
+  const posts = []
+  class ApiError extends Error {
+    constructor(status, message) {
+      super(message)
+      this.status = status
+    }
+  }
+  const clientStub = {
+    ApiError,
+    apiGet: async (url) => {
+      if (url === '/api/local/feedback/status') {
+        return { configured: true, app_version: '0.1.0-test', message: null }
+      }
+      if (url === '/api/local/feedback/diagnostics-events') return { events: [] }
+      if (url === '/api/local/feedback/history') return { items: [] }
+      throw new ApiError(404, 'unexpected path')
+    },
+    apiPost: async (url, body) => {
+      assert.equal(url, '/api/local/feedback/submissions')
+      posts.push(body)
+      return {
+        request_id: body.request_id,
+        submission_id: '00000000-0000-4000-8000-000000000099',
+        received_at: '2026-12-02T12:00:00Z',
+        replayed: false,
+      }
+    },
+  }
+  const harness = new Harness({
+    overrides: { '../client': clientStub, './client': clientStub },
+  })
+  const panelComponent = harness.loadSfc('views/FeedbackPanel.vue')
+  let panelRef
+  const Parent = {
+    setup() {
+      panelRef = vue.ref(null)
+      return () => vue.h('div', [
+        vue.h(panelComponent, {
+          ref: panelRef,
+          frozen: false,
+          open: true,
+          submitInRail: true,
+        }),
+        vue.h('button', {
+          'data-d1': 'feedback-submit-rail',
+          disabled: panelRef.value?.canSubmit !== true,
+          onClick: () => panelRef.value?.submit?.(),
+        }, '发送反馈'),
+      ])
+    },
+  }
+  const { mountEl } = mountWith(Parent, {})
+  harness.runMounted()
+  await settle()
+  assert.equal(byD1(mountEl, 'feedback-submit'), null, 'inline mode has no duplicate submit')
+  let rail = byD1(mountEl, 'feedback-submit-rail')
+  assert.equal(rail.props.disabled, true, 'empty draft cannot be sent')
+  setInput(mountEl, 'feedback-content', '右侧发送合成反馈')
+  await settle()
+  rail = byD1(mountEl, 'feedback-submit-rail')
+  assert.equal(rail.props.disabled, false, 'a sendable draft enables the rail action')
+  rail.props.onClick({})
+  await settle()
+  assert.equal(posts.length, 1)
+  assert.equal(posts[0].content, '右侧发送合成反馈')
+  assert.equal(byD1(mountEl, 'feedback-receipt') !== null, true)
+  ok('settings rail send action uses the panel submit/idempotency contract')
 }
 
 const SAMPLE_EVENTS = [

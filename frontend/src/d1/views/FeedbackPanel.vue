@@ -34,7 +34,14 @@ import type {
   FeedbackStatus,
 } from '../feedback'
 
-const props = defineProps<{ frozen?: boolean; open?: boolean }>()
+const props = defineProps<{
+  frozen?: boolean
+  open?: boolean
+  /** The settings rail owns the explicit send action in inline mode. */
+  submitInRail?: boolean
+}>()
+const emit = defineEmits<{(e: 'draft-active', value: boolean): void}>()
+const contentInputRef = ref<{ focus?: () => void } | null>(null)
 
 const MAX_CONTENT_CHARS = 4000
 const MAX_CONTACT_CHARS = 200
@@ -81,6 +88,16 @@ const submitting = ref(false)
 const errorText = ref('')
 const receipt = ref<FeedbackReceipt | null>(null)
 const unknownOutcome = ref(false)
+const canSubmit = computed(
+  () => !props.frozen
+    && configured.value
+    && !submitting.value
+    && content.value.trim() !== '',
+)
+const draftActive = computed(
+  () => content.value.trim() !== '' || contact.value.trim() !== '' || unknownOutcome.value,
+)
+watch(draftActive, (value) => emit('draft-active', value), { immediate: true })
 /** Fixed while a submission's outcome is unknown; cleared on any intent edit. */
 let pendingRequestId = ''
 /**
@@ -280,6 +297,13 @@ watch(
     }
   },
 )
+
+defineExpose({
+  focus: () => contentInputRef.value?.focus?.(),
+  submit,
+  canSubmit,
+  submitting,
+})
 
 /** A receipt is only trusted when it answers exactly this submission. */
 function validReceipt(
@@ -504,6 +528,7 @@ function dismissReceipt(): void {
           show-word-limit
           placeholder="例如：点了保存后没有反应"
           :disabled="frozen || !configured || submitting"
+          ref="contentInputRef"
           data-d1="feedback-content"
         />
       </div>
@@ -553,7 +578,7 @@ function dismissReceipt(): void {
 
     <el-alert v-if="errorText" type="error" :closable="false" class="section" data-d1="feedback-error" :title="errorText" />
 
-    <div class="row">
+    <div v-if="!submitInRail" class="row">
       <el-button
         data-d1="feedback-submit"
         type="primary"
@@ -563,7 +588,7 @@ function dismissReceipt(): void {
       >
         确认提交反馈
       </el-button>
-      <p class="muted">提交期间输入会短暂锁定；失败或结果未知时表单内容保留。</p>
+      <p class="muted">提交期间输入会短暂锁定；失败或结果未知时表单内容保留在当前页面。</p>
     </div>
   </div>
 </template>

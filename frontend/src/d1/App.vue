@@ -58,7 +58,6 @@ import ObservationEditorView from './views/ObservationEditorView.vue'
 import SettingsView from './views/SettingsView.vue'
 import UpdatePanel from './views/UpdatePanel.vue'
 import BackupRestorePanel from './views/BackupRestorePanel.vue'
-import FeedbackPanel from './views/FeedbackPanel.vue'
 import WeeklyPlansView from './views/WeeklyPlansView.vue'
 import WeeklyPlanEditorView from './views/WeeklyPlanEditorView.vue'
 import ListeningRecordsView from './views/ListeningRecordsView.vue'
@@ -90,7 +89,7 @@ type View =
       isNew: boolean
       defaults?: CurriculumContent
     }
-  | { name: 'settings'; section?: 'collaboration'; focusPrompt?: string }
+  | { name: 'settings'; section?: 'collaboration' | 'feedback'; focusPrompt?: string }
 
 let pageTicket = ''
 const bootState = ref<'connecting' | 'uninitialized' | 'ready' | 'error'>(
@@ -163,17 +162,46 @@ const todoSyncRunnerStore = createTodoSyncStore()
 let autoSaveRunner: ReturnType<typeof createEditorAutoSave> | null = null
 let todoSyncRunner: ReturnType<typeof createTodoSyncRunner> | null = null
 
-/**
- * Shared in-app online feedback (2026-11-22): ONE FeedbackPanel instance
- * hosted by the shell for both entries — the workbench home 在线反馈 button
- * and the settings 版本说明 entry. The dialog lives outside the view switch,
- * so a draft or an unknown submission's fixed request id and receipt survive
- * switching entries; the submit/receipt flow itself stays inside the panel.
- */
-const feedbackOpen = ref(false)
+const setupGuideSeen = ref(false)
+const setupGuideReady = ref(false)
+const setupServicesSeen = ref(false)
+
+const guideAutoReady = computed(() =>
+  context.value?.profile ? desktopPreferences.ready.value : setupGuideReady.value,
+)
+const guideAutoShow = computed(() =>
+  context.value?.profile
+    ? desktopPreferences.state.firstRunGuideSeen !== true
+    : setupGuideSeen.value !== true,
+)
+
+async function markGuideSeen(): Promise<void> {
+  if (context.value?.profile) {
+    if (desktopPreferences.state.firstRunGuideSeen) return
+    await desktopPreferences.update({ firstRunGuideSeen: true })
+    return
+  }
+  if (setupGuideSeen.value) return
+  setupGuideSeen.value = true
+  try {
+    await pageHost.value?.set_ui_state?.({ setup_guide_seen: true })
+  } catch {
+    // The first-run screen remains usable; the next display retries the flag.
+  }
+}
+
+async function markSetupServicesSeen(): Promise<void> {
+  if (setupServicesSeen.value) return
+  setupServicesSeen.value = true
+  try {
+    await pageHost.value?.set_ui_state?.({ setup_services_seen: true })
+  } catch {
+    // The wizard remains usable; a failed marker retries on the next launch.
+  }
+}
 
 function openFeedback(): void {
-  feedbackOpen.value = true
+  openSettingsView('feedback')
 }
 
 function onSetupReplayBeforeClose(done: () => void): void {
@@ -751,6 +779,7 @@ const BLOCKED_TARGET_LABELS: Record<SettingsDraftTargetKind, string> = {
   'ai-prompts': 'AI 指导',
   'game-config': '班级游戏配置',
   'online-collaboration': '在线协作（待核对或预览）',
+  feedback: '问题反馈草稿',
 }
 
 function blockedTargetLabel(target: SettingsDraftTarget): string {
@@ -1015,7 +1044,14 @@ function updateContext(next: LocalContext): void {
   }
   initializeTheme(next)
   if (next.status === 'ready' && next.profile?.id) {
-    void desktopPreferences.setProfile(next.profile.id)
+    void desktopPreferences.setProfile(next.profile.id).then(() => {
+      if (
+        setupGuideSeen.value
+        && !desktopPreferences.state.firstRunGuideSeen
+      ) {
+        void desktopPreferences.update({ firstRunGuideSeen: true })
+      }
+    })
   } else {
     desktopPreferences.clear()
   }
@@ -1166,7 +1202,7 @@ function onSettingsLeave(
 }
 
 async function goSettings(
-  section?: 'collaboration',
+  section?: 'collaboration' | 'feedback',
 ): Promise<'left' | 'stayed'> {
   clearListeningState()
   view.value = section
@@ -1175,7 +1211,7 @@ async function goSettings(
   return 'left'
 }
 
-function openSettingsView(section?: 'collaboration'): void {
+function openSettingsView(section?: 'collaboration' | 'feedback'): void {
   void leaveForAction('settings', () => goSettings(section))
 }
 
@@ -1190,7 +1226,7 @@ function onEditorOpenSettings(focus?: string): void {
   void openSettingsForPrompt(focus)
 }
 
-function onSettingsSection(section: 'collaboration' | null): void {
+function onSettingsSection(section: 'collaboration' | 'feedback' | null): void {
   view.value = section
     ? { name: 'settings', section }
     : { name: 'settings' }
@@ -2340,6 +2376,16 @@ async function bootstrap(): Promise<void> {
       setSessionToken(bootstrapInfo.launch_token)
     }
     applyAllowedModules(bootstrapInfo.allowed_modules)
+    try {
+      const ui = await host.api.get_ui_state?.()
+      setupGuideSeen.value = ui?.setup_guide_seen === true
+      setupServicesSeen.value = ui?.setup_services_seen === true
+    } catch {
+      setupGuideSeen.value = false
+      setupServicesSeen.value = false
+    } finally {
+      setupGuideReady.value = true
+    }
     pageTicket =
       typeof bootstrapInfo.page_ticket === 'string'
         ? bootstrapInfo.page_ticket
@@ -2545,8 +2591,10 @@ onMounted(() => {
     <SetupView
       v-else-if="bootState === 'uninitialized'"
       :context="context"
+      :setup-services-seen="setupServicesSeen"
       @initialized="updateContext"
       @open-maintenance="openMaintenance"
+      @services-seen="() => void markSetupServicesSeen()"
     />
     <template v-else>
       <div class="d1-shell">
@@ -2854,7 +2902,6 @@ onMounted(() => {
         @leave="onSettingsLeave"
         @replay-setup="setupReplayOpen = true"
         @check-update="openUpdateManual"
-        @open-feedback="openFeedback"
       >
         <template #backup-panel>
           <BackupRestorePanel
@@ -2877,7 +2924,7 @@ onMounted(() => {
 
     <el-dialog
       v-model="setupReplayOpen"
-      title="重新检查 AI 与 WebDAV 设置"
+      title="重新检查 AI、自动保存与备份设置"
       width="min(720px, 94vw)"
       :close-on-click-modal="false"
       :before-close="onSetupReplayBeforeClose"
@@ -2888,10 +2935,11 @@ onMounted(() => {
       <SetupServicesStep
         mode="replay"
         :frozen="closeLocked"
+        :profile-id="context?.profile?.id ?? ''"
         @busy="setupReplayBusy = $event"
         @finished="
           setupReplayOpen = false;
-          ElMessage.success('AI 与 WebDAV 设置已检查；未填写的凭据保持不变')
+          ElMessage.success('设置已检查；未明确修改的项目保持不变')
         "
       />
     </el-dialog>
@@ -2911,7 +2959,13 @@ onMounted(() => {
       @completed="onMaintenanceCompleted"
     />
 
-    <GuidanceOverlay :view="guidanceView" :subview="guidanceSubview" />
+    <GuidanceOverlay
+      :view="guidanceView"
+      :subview="guidanceSubview"
+      :auto-show="guideAutoShow"
+      :auto-ready="guideAutoReady"
+      @auto-seen="() => void markGuideSeen()"
+    />
 
     <el-card
       v-if="blockedDraftNotice"
@@ -2977,15 +3031,6 @@ onMounted(() => {
       @refresh="() => void refreshUpdateStatus()"
     />
 
-    <el-dialog
-      v-model="feedbackOpen"
-      title="问题反馈"
-      width="640px"
-      :close-on-click-modal="false"
-      data-d1="feedback-dialog"
-    >
-      <FeedbackPanel :frozen="closeLocked" :open="feedbackOpen" />
-    </el-dialog>
   </div>
 </template>
 

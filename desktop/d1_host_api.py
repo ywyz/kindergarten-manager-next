@@ -84,6 +84,8 @@ LISTENING_EXPORT_TIMEOUT_SECONDS = 120.0
 BRIDGE_ALLOWED_ENDPOINTS = frozenset(
     {
         "get_bootstrap",
+        "get_ui_state",
+        "set_ui_state",
         "get_app_identity",
         "check_for_update",
         "set_update_channel",
@@ -1624,8 +1626,10 @@ class D1HostApi:
         weekly_export_manager=None,
         listening_export_manager=None,
         release_profile: str = release_profiles.FULL,
+        ui_state_path: str | Path | None = None,
     ):
         self._launch_token = launch_token
+        self._ui_state_path = Path(ui_state_path) if ui_state_path else None
         self._release_profile = release_profiles.normalize_profile(release_profile)
         self._window_getter = window_getter or self._default_window
         self._verify_save_dir = verify_save_dir or d1_paths.verify_save_dir()
@@ -1649,6 +1653,7 @@ class D1HostApi:
         self._page_ticket_bound = False
         self._page_ticket_mode = False
         self._page_lock = threading.RLock()
+        self._ui_state_lock = threading.RLock()
         self._close_coordinator: CloseCoordinator | None = None
         self._maintenance_host = maintenance_host
         self._weekly_export_manager = weekly_export_manager
@@ -2229,6 +2234,67 @@ class D1HostApi:
             return {"released": False}
 
     # -- session / bridge --------------------------------------------------
+    def _read_ui_state(self) -> dict:
+        """Small app-level UI state that must exist before a profile row does."""
+        if self._ui_state_path is None:
+            return {}
+        try:
+            raw = json.loads(self._ui_state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return raw if isinstance(raw, dict) else {}
+
+    def get_ui_state(self) -> dict:
+        with self._ui_state_lock:
+            state = self._read_ui_state()
+        return {
+            "setup_guide_seen": state.get("setup_guide_seen") is True,
+            "setup_services_seen": state.get("setup_services_seen") is True,
+        }
+
+    def set_ui_state(self, payload: object = None) -> dict:
+        with self._ui_state_lock:
+            return self._set_ui_state_locked(payload)
+
+    def _set_ui_state_locked(self, payload: object = None) -> dict:
+        if self._retired:
+            return {
+                "ok": False,
+                "error": {
+                    "code": "HOST_RETIRED",
+                    "message": "宿主已退休，不再写入旧档案状态",
+                },
+            }
+        if not isinstance(payload, dict):
+            return {"ok": False, "error": {"code": "INVALID_PAYLOAD", "message": "状态字段不合法"}}
+        state = self._read_ui_state()
+        changed = False
+        for key in ("setup_guide_seen", "setup_services_seen"):
+            value = payload.get(key)
+            if isinstance(value, bool) and state.get(key) is not value:
+                state[key] = value
+                changed = True
+        # Never rewrite the same state; repeated page loads must not create
+        # write churn after the first actual display was recorded.
+        if changed and self._ui_state_path is not None:
+            try:
+                self._ui_state_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self._ui_state_path.with_name(
+                    f".{self._ui_state_path.name}.{secrets.token_hex(6)}.tmp"
+                )
+                tmp.write_text(
+                    json.dumps(state, ensure_ascii=False, sort_keys=True),
+                    encoding="utf-8",
+                )
+                os.replace(tmp, self._ui_state_path)
+            except OSError:
+                try:
+                    tmp.unlink()
+                except (OSError, UnboundLocalError):
+                    pass
+                return {"ok": False, "error": {"code": "UI_STATE_WRITE_FAILED", "message": "引导状态保存失败"}}
+        return {"ok": True, **self.get_ui_state()}
+
     def get_bootstrap(self) -> dict:
         if self._retired:
             return {"bridge_protocol": BRIDGE_PROTOCOL, "retired": True}

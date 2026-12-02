@@ -1,5 +1,15 @@
 # 当前任务
 
+## 2026-12-02 教师反馈与预览更新
+
+从 `dev/0.1@a985bdb` 建立 `fix/desktop-feedback-20261202`。先复验并发布 Windows 11 x64 签名预览版。教师追加确认，预览验收成功后，将修复合入正式版，同时开放一对一倾听、游戏观察和课程审议。正式版单独构建、签名和发布。原 OpenCode 负责实现和回归，Codex 负责独立复验、文档和发行核查。
+
+- 在新档案、已建档和重新启动后核对引导的一次展示、跳过与手动重看。在引导设置自动保存和备份，用独立目录验证本地每小时增量备份及首次完整点。
+- 在设置中核对姓名与班级的编辑、确认、取消，以及三栏问题反馈和「个人数据安全」入口。
+- 从未建档首屏连接隔离 WebDAV，选择备份，确认恢复。在同一次启动中核对新工作台、恢复的档案及新窗口的备份操作。
+- 正式版使用 `1.0.0`，沿用正式渠道、安装与数据目录，核对五个教学模块的实际可用性及从正式版 `0.1.0` 的直接升级。后续编号按[正式版本号规则](../specs/desktop-application-update.md#正式版本号)递增。
+- 阿里云正式协作已清理测试园和测试账号。搬瓦工已部署独立预览协作服务，新预览包连接 `manager-next-preview.ywyz.tech`，正式包连接 `manager-next.ywyz.tech`。[协作部署与清理验收](../bootstrap/online-collaboration-integration-review.md#2026-12-02-正式与预览协作服务分开部署)
+
 ## Windows 11 正式版 0.1.0
 
 本轮正式版只开放日计划、周计划。一对一倾听、游戏观察和课程审议暂缓开放。已从 `dev/0.1` 合入 `main`，从 [`fdd66920ff9f`](https://github.com/ywyz/kindergarten-manager-next/commit/fdd66920ff9ff1d82856a831828e0dadf8dc6cd1) 构建并发布了签名安装包与更新文件。Windows 11 签名程序、从前一预览版转入正式版、公开下载及正式渠道更新检查均已通过。[GitHub Release](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0) · [正式版发行记录](../bootstrap/desktop-stable-0.1.0-review.md)
