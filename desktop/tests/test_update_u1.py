@@ -939,7 +939,7 @@ def test_frozen_identity_missing_or_damaged_is_not_source_fallback(tmp_path):
     )
     assert valid is not None and valid.app_id == base["app_id"]
     source = load_app_identity(path=missing, require_packaged=False)
-    assert source is not None and source.version == "1.0.0"
+    assert source is not None and source.version == "1.0.1"
 
 
 def test_strict_json_rejects_duplicate_and_bool_schema(tmp_path):

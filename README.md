@@ -6,6 +6,8 @@
 
 Windows 11 x64 正式版 1.0.0 已发布。已有正式版 0.1.0 可在工作台「检查更新」直接升级。首次安装请下载 `KGNext-Win11-x64-Setup.exe`。[正式版安装包](https://github.com/ywyz/kindergarten-manager-next/releases/download/v1.0.0/KGNext-Win11-x64-Setup.exe) · [正式版发行说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.0)
 
+Windows 10 x64 的安装兼容修复在 1.0.1 候选中验收。1.0.0 的安装程序要求 Windows 11。1.0.1 正式版将在 Windows 10 实机通过后提供。[修复与验收进展](docs/bootstrap/desktop-windows10-installer-review.md)
+
 Windows 11 x64 预览版提供签名安装程序和应用内更新。打开对应预览版本，下载 `KGNext-Win11-x64-Preview-Setup.exe`。[下载签名安装包](https://github.com/ywyz/kindergarten-manager-next/releases/download/v0.1.0-listening-test.20261203/KGNext-Win11-x64-Preview-Setup.exe) · [发行说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0-listening-test.20261203)
 
 The Windows 11 x64 stable edition includes daily and weekly planning, game observation, one-to-one listening and curriculum discussion. Personal records stay on the teacher’s computer. Original code and documentation are MIT licensed. [Maintainer](https://github.com/ywyz)

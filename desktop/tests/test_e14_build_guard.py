@@ -873,7 +873,7 @@ def test_build_identity_and_package_info_are_portable(monkeypatch, tmp_path):
     build_id = str(uuid.uuid4())
     info = build_e14.install_package_metadata(package, build_id, "f" * 64)
     assert info["build_id"] == build_id
-    assert info["version"] == "1.0.0"
+    assert info["version"] == "1.0.1"
     assert info["channel"] == "stable"
     head = verify_e14_package.discover_migration_chain(
         build_e14.MIGRATIONS_DIR
@@ -897,7 +897,7 @@ def test_build_identity_and_package_info_are_portable(monkeypatch, tmp_path):
     assert identity.build_id == build_id
     assert identity.build_id != update_identity.SOURCE_BUILD_ID
     assert identity.channel == "stable"
-    assert identity.version == "1.0.0"
+    assert identity.version == "1.0.1"
     assert identity.database_revision == head
     payload = json.loads(identity_path.read_text(encoding="utf-8"))
     assert payload["app_id"] == update_identity.APP_ID
@@ -925,7 +925,7 @@ def test_build_identity_and_package_info_are_portable(monkeypatch, tmp_path):
 
 def test_release_identity_accepts_default_and_explicit_pairs():
     resolve = verify_e14_package.resolve_release_identity
-    assert resolve() == ("1.0.0", "stable")
+    assert resolve() == ("1.0.1", "stable")
     assert resolve("0.1.0", "stable") == ("0.1.0", "stable")
     assert resolve("1.2.3", "stable") == ("1.2.3", "stable")
     preview = "1.2.3-listening-test.1"
@@ -1120,7 +1120,7 @@ def test_preview_metadata_identity_and_directory_checks_agree(tmp_path):
     assert identity["matches_package_info"] is True
 
     stable_package, stable_info, _ = _metadata_package(tmp_path, "stable")
-    assert stable_info["version"] == "1.0.0"
+    assert stable_info["version"] == "1.0.1"
     assert stable_info["channel"] == "stable"
     assert (
         verify_e14_package._package_info_checks(stable_info, "KGNext-E14")[

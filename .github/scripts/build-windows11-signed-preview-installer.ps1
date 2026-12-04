@@ -318,9 +318,9 @@ if (-not $engineMatch.Success -or $engineMatch.Groups[1].Value -notmatch '6\.7\.
 }
 $isccEngineVersion = $engineMatch.Groups[1].Value.Trim()
 $installerName = if ($Channel -eq 'stable') {
-    'KGNext-Win11-x64-Setup.exe'
+    'KGNext-Windows-x64-Setup.exe'
 } else {
-    'KGNext-Win11-x64-Preview-Setup.exe'
+    'KGNext-Windows-x64-Preview-Setup.exe'
 }
 $installer = Join-Path $OutputDir $installerName
 if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) {

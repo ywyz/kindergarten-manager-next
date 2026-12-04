@@ -1,4 +1,6 @@
-; Signed per-user Windows 11 x64 preview installer.
+; Signed per-user Windows x64 installer.
+; Stable and preview both admit Windows 10 and 11 x64. The desktop runtime
+; requires WebView2, which is verified separately.
 ; AppSource/UpdaterSource/OutputDir/AppVersion/NumericVersion/BuildId are
 ; injected with /D... by build-windows11-signed-preview-installer.ps1.
 ; Signed build: pass /Scertum="<SignTool command containing $f>"; the signed
@@ -36,8 +38,8 @@
   #define MyCredentialDir "{localappdata}\KindergartenManager\credentials"
   #define MyShortcutGroup "幼儿园信息管理系统（正式版）"
   #define MyShortcutName "幼儿园信息管理系统（正式版）"
-  #define MyOutputBase "KGNext-Win11-x64-Setup"
-  #define MyComments "Windows 11 x64 stable; build "
+  #define MyOutputBase "KGNext-Windows-x64-Setup"
+  #define MyComments "Windows 10 / 11 x64; build "
   #define MyOtherDefaultDir "{localappdata}\Programs\KindergartenManagerSignedPreview"
   #define MyOtherDataDir "{localappdata}\KindergartenManagerSignedPreview\data"
   #define MyOtherCredentialDir "{localappdata}\KindergartenManagerSignedPreview\credentials"
@@ -50,8 +52,8 @@
   #define MyCredentialDir "{localappdata}\KindergartenManagerSignedPreview\credentials"
   #define MyShortcutGroup "幼儿园信息管理系统"
   #define MyShortcutName "幼儿园信息管理系统"
-  #define MyOutputBase "KGNext-Win11-x64-Preview-Setup"
-  #define MyComments "Windows 11 x64 signed preview; build "
+  #define MyOutputBase "KGNext-Windows-x64-Preview-Setup"
+  #define MyComments "Windows 10 / 11 x64; build "
   #define MyOtherDefaultDir "{localappdata}\Programs\KindergartenManager"
   #define MyOtherDataDir "{localappdata}\KindergartenManager\data"
   #define MyOtherCredentialDir "{localappdata}\KindergartenManager\credentials"
@@ -87,7 +89,8 @@ WizardStyle=modern
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64os
 ArchitecturesInstallIn64BitMode=x64compatible
-MinVersion=10.0.22000
+; Both channels use the same Windows 10 x64 floor; WebView2 is verified separately.
+MinVersion=10.0
 RestartApplications=no
 CloseApplications=no
 UninstallDisplayIcon={app}\app\{#AppExeName}

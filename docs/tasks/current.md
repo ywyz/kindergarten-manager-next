@@ -1,5 +1,9 @@
 # 当前任务
 
+## 2026-12-04 Windows 10 安装问题
+
+在 `fix/windows-10-installer` 准备 1.0.1 的 Windows x64 签名预览。1.0.0 安装器将最低系统设为 Windows 11 的内部版本 22000。OpenCode 负责正式与预览安装器，Command Code 负责补丁版本和升级回归，两个原生会话均使用 DeepSeek V4.1 Flash max。Codex 核查签名、安装门槛和程序运行后先发布 GitHub 预览版。用户拟重装 Windows 10 22H2 x64，待实机完成安装、首启及重开后发布正式版。[故障与验收记录](../bootstrap/desktop-windows10-installer-review.md)
+
 ## 2026-12-03 已发布 Windows 11 正式版 1.0.0
 
 12 月 2 日报告中的首次引导、自动保存与本地每小时增量备份、三栏设置和首次 WebDAV 恢复已修复。修复分支为 `fix/desktop-feedback-20261202`。签名预览通过上一版实际升级和公开下载核验后，`fix/stable-modules-1.0.0` 开放了游戏观察、一对一倾听和课程审议。[签名预览版](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0-listening-test.20261203)

@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import zipfile
@@ -1878,8 +1879,10 @@ def test_signed_installer_supports_stable_and_preview_channels():
     assert "[ValidateSet('preview', 'stable')][string]$Channel = 'preview'" in ps1
     assert '"/DChannel=$Channel"' in ps1
     assert "if ($Channel -eq 'stable') {\n    $isccArgs += '/DStable=1'\n}" in ps1
-    assert "KGNext-Win11-x64-Setup.exe" in ps1
-    assert "KGNext-Win11-x64-Preview-Setup.exe" in ps1
+    assert "KGNext-Windows-x64-Setup.exe" in ps1
+    assert "KGNext-Windows-x64-Preview-Setup.exe" in ps1
+    assert "KGNext-Win11-x64-Setup.exe" not in ps1
+    assert "KGNext-Win11-x64-Preview-Setup.exe" not in ps1
     assert r"_internal\build_identity.json" in ps1
     assert "$identity.channel -cne $Channel" in ps1
     assert "$identity.version -cne $AppVersion" in ps1
@@ -1927,12 +1930,18 @@ def test_signed_installer_supports_stable_and_preview_channels():
     )
     assert '#define MyShortcutName "幼儿园信息管理系统（正式版）"' in iss
     assert '#define MyShortcutName "幼儿园信息管理系统"' in iss
-    assert '#define MyOutputBase "KGNext-Win11-x64-Setup"' in iss
-    assert '#define MyOutputBase "KGNext-Win11-x64-Preview-Setup"' in iss
-    assert '#define MyComments "Windows 11 x64 signed preview; build "' in iss
+    assert '#define MyOutputBase "KGNext-Windows-x64-Setup"' in iss
+    assert '#define MyOutputBase "KGNext-Windows-x64-Preview-Setup"' in iss
+    assert '#define MyOutputBase "KGNext-Win11-x64-Setup"' not in iss
+    assert '#define MyOutputBase "KGNext-Win11-x64-Preview-Setup"' not in iss
+    assert iss.count('#define MyComments "Windows 10 / 11 x64; build "') == 2
+    assert '#define MyComments "Windows 11 x64 stable; build "' not in iss
+    assert '#define MyComments "Windows 11 x64 signed preview; build "' not in iss
     assert "AppComments={#MyComments}{#BuildId}" in iss
     assert "AppId={#MyAppId}" in iss
     assert "OutputBaseFilename={#MyOutputBase}" in iss
+    assert "ArchitecturesAllowed=x64os" in iss
+    assert "ArchitecturesInstallIn64BitMode=x64compatible" in iss
     assert (
         r'Name: "{userdesktop}\{#MyShortcutName}"' in iss
     )
@@ -1946,3 +1955,24 @@ def test_signed_installer_supports_stable_and_preview_channels():
     assert r'#define MyOtherUninstallKey "Software\Microsoft\Windows\CurrentVersion\Uninstall\{FD74C3C8-0EEB-4C88-9E7D-3F3042CFF823}_is1"' in iss
     assert r'#define MyOtherUninstallKey "Software\Microsoft\Windows\CurrentVersion\Uninstall\{D3E6F1A2-7B4C-4D8E-A1F9-5C2B8E6D4A70}_is1"' in iss
     assert "SameOrNested(AppDir, ExpandConstant('{#MyOtherDefaultDir}'))" in iss
+
+
+def test_signed_installer_shared_windows_floor_and_output_names():
+    repo = Path(__file__).resolve().parents[2]
+    scripts = repo / ".github" / "scripts"
+    ps1 = (
+        scripts / "build-windows11-signed-preview-installer.ps1"
+    ).read_text(encoding="utf-8-sig")
+    iss = (
+        scripts / "windows11-signed-preview-installer.iss"
+    ).read_text(encoding="utf-8-sig")
+
+    assert re.search(r"^MinVersion=10\.0$", iss, re.M)
+    assert len(re.findall(r"^MinVersion=", iss, re.M)) == 1
+    assert not re.search(r"#ifdef Stable\s*\nMinVersion=", iss)
+    for base in (
+        "KGNext-Windows-x64-Setup",
+        "KGNext-Windows-x64-Preview-Setup",
+    ):
+        assert f'#define MyOutputBase "{base}"' in iss
+        assert f"'{base}.exe'" in ps1

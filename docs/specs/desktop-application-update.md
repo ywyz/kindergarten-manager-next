@@ -12,6 +12,10 @@
 
 Windows 11 首个完整稳定版本为 `1.0.0`。五个教学模块首次一起进入正式版，以此作为首个完整稳定版本的起点。已在 Windows 11 验证正式渠道从 `0.1.0` 直接升级并读回原档案。[发行复验](../bootstrap/desktop-feedback-20261202-review.md)
 
+## Windows 10 x64 安装兼容修复（1.0.1 候选）
+
+Windows 10 兼容修复先通过预览渠道提供。预览安装程序为 `KGNext-Windows-x64-Preview-Setup.exe`，正式安装程序为 `KGNext-Windows-x64-Setup.exe`。两者均允许 Windows 10 和 Windows 11 的 x64 系统，桌面界面需要 Microsoft Edge WebView2 Runtime。各渠道沿用原有安装登记、程序目录、教师档案和更新信任。Windows 10 实机完成安装、首启和重开验收后再发布正式版。[候选包复验](../bootstrap/desktop-windows10-installer-review.md)
+
 ## Windows 11 正式版 1.0.0
 
 正式教学工作区开放日计划、周计划、游戏观察、一对一倾听和课程审议。桌面从打包身份决定可用模块，前端入口、后端记录、相关任务与导出使用同一范围。身份损坏或渠道未知时保持原有限制。

@@ -19,7 +19,7 @@ from typing import Any
 APP_ID = "kindergarten-manager-next"
 APP_NAME = "KindergartenManager"
 CHANNEL = "stable"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 PACKAGE_FORMAT = "pyinstaller-onedir-zip-v1"
 PLATFORM = "windows"
 ARCH = "x64"
