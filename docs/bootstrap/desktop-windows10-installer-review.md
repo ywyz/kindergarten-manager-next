@@ -39,3 +39,11 @@ Codex 使用项目的 Inno 编译器，分别编译正式和预览条件下的�
 用户选择随完整安装包附带微软 x64 Evergreen Standalone Installer。Codex 从微软 x64 下载地址取得 294,666,976 字节的原件，核实 Microsoft Corporation 的 Authenticode 签名和时间戳。原件 SHA-256 为 `e5b687c6ac28691e4d367f2f697e702f387cac7d41c3eacb28a81af1661ad81b`。其外层文件的产品名为 Microsoft Edge Update，内部原始文件名为 MicrosoftEdgeUpdateSetup.exe。构建按微软官方 x64 文件的摘要和签名认证输入。更新该摘要前需重新从微软取得并核验原件。[微软离线分发说明](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution#offline-deployment)
 
 OpenCode 修正安装脚本后，两套渠道配置均通过 Inno Setup 6.7.3 编译并读回各自的安装登记和 Windows 10 门槛。Command Code 首次编写的输入检查会误拒微软原件，Codex 复现后退回同一会话修正。隔离测试执行了实际 Pascal 判断和真实内嵌文件解包，模拟注册表、用户选择及微软安装程序的返回状态。9 种情形通过，覆盖已安装、静默缺失、拒绝、解包失败、无法启动、安装失败、返回成功但未登记、登记成功和全零版本。实际测试机上的运行时安装、建档及重开待验。
+
+## 内置运行时的签名预览
+
+预览 `1.0.1-listening-test.20261205` 冻结自 `0acee3c323db75631456e874a13613b388f7007f`，构建 ID 为 `d97bedf2-272c-4907-8956-cac90b9a9690`。Codex 用真实微软原件执行了安装、运行时检测、许可布局和版本回归，88 项通过。冻结包和便携归档分别通过 63 项和 74 项静态检查。签名后的应用与更新器共通过 167 项 PE 签名核查，29 项为本轮签署并带时间戳。安装器和卸载器均通过发布证书与时间戳验证。
+
+最终安装器为 342,507,328 字节。从其 Inno 数据中读回了正确的预览登记、x64 架构、Windows 10 门槛、内嵌文件名与摘要，并与微软原件逐字节核对。应用更新 ZIP 为 46,834,653 字节，未包含离线运行时安装程序。Windows 11 实际打开了新签名安装向导，旧预览 `.20261204` 自带的更新器成功升级，桌面、服务和工作台就绪，合成档案及既有快捷方式保留。新版实际打开了五个教学模块。
+
+GitHub 以 Pre-release 发布。草稿四项资产与本地文件相符。匿名回下载的安装程序 SHA-256 为 `9e458f12d4e454868184243a2c0437de87f46cc74676bd1a0acdebffb0ab3e43`，证书签名和时间戳有效。上一预览的工作台识别到了此次版本。Latest 仍为 `v1.0.0`。[下载签名预览安装包](https://github.com/ywyz/kindergarten-manager-next/releases/download/v1.0.1-listening-test.20261205/KGNext-Windows-x64-Preview-Setup.exe) · [预览发行说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.1-listening-test.20261205)

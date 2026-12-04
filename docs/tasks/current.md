@@ -2,9 +2,9 @@
 
 ## 2026-12-04 Windows 10 安装问题
 
-Windows 10 22H2 `19045.3803` 已实机完成预览版安装。用户看到 SmartScreen 信誉提示，并报告证书签名正常。首次启动提示缺少 WebView2 Runtime。当前验收停在首次进入工作台之前，待验证新版预览随包附带的微软 x64 离线安装程序，再核对建档和重开。[实机反馈](../bootstrap/desktop-windows10-installer-review.md#windows-10-实机验收)
+已从 `fix/windows-10-installer@0acee3c` 构建并发布签名预览 `1.0.1-listening-test.20261205`。完整安装程序内含微软签名的 WebView2 x64 离线安装程序，缺少时征得同意后补装。Codex 已核对公开下载文件、签名、内嵌原件、Windows 11 安装向导和上一版实际升级。[下载签名预览安装包](https://github.com/ywyz/kindergarten-manager-next/releases/download/v1.0.1-listening-test.20261205/KGNext-Windows-x64-Preview-Setup.exe) · [复验记录](../bootstrap/desktop-windows10-installer-review.md#webview2-离线安装复验)
 
-已从 `fix/windows-10-installer@2e4b163` 构建并发布签名预览 `1.0.1-listening-test.20261204`。OpenCode 与 Command Code 使用 DeepSeek V4.1 Flash max 分工修复安装门槛和补丁版本。Codex 核查了编译后门槛、签名、Windows 11 安装向导与上一版预览实际升级。该包的 Windows 10 实机结果见上。通过后再发布 1.0.1 正式版。[下载签名预览](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.1-listening-test.20261204) · [故障与验收记录](../bootstrap/desktop-windows10-installer-review.md)
+上一预览在 Windows 10 22H2 内部版本 19045.3803 已完成安装，用户确认安装包证书正常，首启提示缺少 WebView2。下一步在这台电脑验证新预览离线补装、进入工作台、建立测试档案及重开读回。通过后再发布正式版 1.0.1。
 
 ## 2026-12-03 已发布 Windows 11 正式版 1.0.0
 

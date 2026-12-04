@@ -6,7 +6,7 @@
 
 Windows 11 x64 正式版 1.0.0 已发布。已有正式版 0.1.0 可在工作台「检查更新」直接升级。首次安装请下载 `KGNext-Win11-x64-Setup.exe`。[正式版安装包](https://github.com/ywyz/kindergarten-manager-next/releases/download/v1.0.0/KGNext-Win11-x64-Setup.exe) · [正式版发行说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.0)
 
-Windows 10 x64 测试请下载 `KGNext-Windows-x64-Preview-Setup.exe`。12 月 4 日签名预览修复了旧安装程序拒绝 Windows 10 的问题。已有签名预览可在工作台检查更新。桌面需要 WebView2 Runtime。Windows 10 实机通过后再发布 1.0.1 正式版。[下载签名预览安装包](https://github.com/ywyz/kindergarten-manager-next/releases/download/v1.0.1-listening-test.20261204/KGNext-Windows-x64-Preview-Setup.exe) · [预览发行说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.1-listening-test.20261204) · [验收记录](docs/bootstrap/desktop-windows10-installer-review.md)
+Windows 10 x64 测试请下载完整安装程序 `KGNext-Windows-x64-Preview-Setup.exe`。签名预览 `1.0.1-listening-test.20261205` 内含微软 WebView2 x64 离线安装程序。若首次启动提示缺少运行时，使用原 Windows 账号重新运行完整安装包，并在向导中确认安装。已有可用运行时的电脑会直接继续。待 Windows 10 实机完成首启、建档和重开后发布 1.0.1 正式版。[下载签名预览安装包](https://github.com/ywyz/kindergarten-manager-next/releases/download/v1.0.1-listening-test.20261205/KGNext-Windows-x64-Preview-Setup.exe) · [预览发行说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.1-listening-test.20261205) · [验收记录](docs/bootstrap/desktop-windows10-installer-review.md)
 
 The Windows 11 x64 stable edition includes daily and weekly planning, game observation, one-to-one listening and curriculum discussion. Personal records stay on the teacher’s computer. Original code and documentation are MIT licensed. [Maintainer](https://github.com/ywyz)
 
