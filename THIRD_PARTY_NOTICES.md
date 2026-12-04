@@ -14,6 +14,7 @@ Python 表记录 2026-10-30 桌面验证环境的 47 个分发包及包内许可
 - 2026-11-07，用户另行确认一对一倾听的小、中、大班五领域共 15 份指定空表可按 MIT 随公开仓库和应用分发；个人文档属性已清理，15 份空表已入库 `backend/app/assets/listening_templates/v1`，哈希与评价原文见 [倾听模板资源说明](backend/app/assets/listening_templates/README.md)。许可范围限于指定空表；教师填好的幼儿记录、作品照片和私有资料另行保管。见[一对一倾听产品规格](docs/specs/desktop-one-to-one-listening.md)。
 - 仓库中的历史界面截图是合成验证资料，不包含真实儿童照片；其中展示的 Microsoft 等产品界面、名称和商标仍归原权利人。
 - Windows、Microsoft Word、WebView2、.NET 以及系统字体不因项目采用 MIT 而取得额外分发授权；本源码仓库不提供这些产品的安装包或嵌入字体文件。
+- Windows x64 离线预览安装器内含 Microsoft Corporation 签名的 Evergreen Standalone Installer。WebView2 Runtime 适用微软随附条款。构建时从微软获取原始 x64 文件，预览应用更新 ZIP 只分发应用。[微软分发说明](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution#offline-deployment)
 - CPython 及其运行时组件遵守 Python Software Foundation 及所附许可。后续冻结包需保留实际随包组件的许可文件。
 
 [PyInstaller 官方说明](https://pyinstaller.org/en/stable/license.html)包含打包例外，允许在符合依赖许可的前提下选择所打包应用的许可证；不能仅因构建工具使用 GPL 就改变本项目许可，也不能据此忽略其他依赖条件。

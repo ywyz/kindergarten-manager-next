@@ -1878,7 +1878,10 @@ def test_signed_installer_supports_stable_and_preview_channels():
 
     assert "[ValidateSet('preview', 'stable')][string]$Channel = 'preview'" in ps1
     assert '"/DChannel=$Channel"' in ps1
-    assert "if ($Channel -eq 'stable') {\n    $isccArgs += '/DStable=1'\n}" in ps1
+    assert re.search(
+        r"if \(\$Channel -eq 'stable'\) \{\s*\$isccArgs \+= '/DStable=1'\s*\}",
+        ps1,
+    )
     assert "KGNext-Windows-x64-Setup.exe" in ps1
     assert "KGNext-Windows-x64-Preview-Setup.exe" in ps1
     assert "KGNext-Win11-x64-Setup.exe" not in ps1
@@ -1976,3 +1979,151 @@ def test_signed_installer_shared_windows_floor_and_output_names():
     ):
         assert f'#define MyOutputBase "{base}"' in iss
         assert f"'{base}.exe'" in ps1
+
+# --- Signed installer WebView2 offline runtime contract -----------------------
+
+WEBVIEW2_OFFICIAL_SHA256 = (
+    "e5b687c6ac28691e4d367f2f697e702f387cac7d41c3eacb28a81af1661ad81b"
+)
+WEBVIEW2_VENDOR_ENV = "KGM_WEBVIEW2_RUNTIME_INSTALLER_X64"
+
+
+def _signed_wrapper_source() -> str:
+    repo = Path(__file__).resolve().parents[2]
+    return (
+        repo / ".github" / "scripts" / "build-windows11-signed-preview-installer.ps1"
+    ).read_text(encoding="utf-8-sig")
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _vendor_runtime() -> Path | None:
+    """Optional genuine installer supplied only through the environment."""
+    raw = os.environ.get(WEBVIEW2_VENDOR_ENV)
+    if not raw:
+        return None
+    path = Path(raw)
+    return path if path.is_file() else None
+
+
+def _run_signed_wrapper(tmp_path, *, runtime, sha="", syntax=False, app=None):
+    import shutil
+
+    shell = shutil.which("pwsh") or shutil.which("powershell")
+    assert shell, "PowerShell is required for the signed installer check"
+    repo = Path(__file__).resolve().parents[2]
+    wrapper = repo / ".github" / "scripts" / "build-windows11-signed-preview-installer.ps1"
+    # Empty app/updater inputs are enough: the WebView2 gate runs first, so a
+    # rejected runtime stops before any payload or compiler is needed.
+    app_source = app or (tmp_path / "inputs" / "app")
+    updater_source = tmp_path / "inputs" / "updater"
+    app_source.mkdir(parents=True, exist_ok=True)
+    updater_source.mkdir(parents=True, exist_ok=True)
+    command = [
+        shell, "-NoProfile", "-NonInteractive", "-File", str(wrapper),
+        "-AppSource", str(app_source), "-UpdaterSource", str(updater_source),
+        "-OutputDir", str(tmp_path / "out"), "-AppVersion", "1.0.1",
+        "-BuildId", "webview2-contract", "-NumericVersion", "1.0.1.0",
+        "-WebView2RuntimeInstaller", str(runtime),
+        "-IsccPath", str(tmp_path / "absent-ISCC.exe"),
+    ]
+    if sha:
+        command += ["-WebView2RuntimeInstallerSha256", sha]
+    if syntax:
+        command += ["-SyntaxCheck"]
+    return subprocess.run(
+        command, capture_output=True, timeout=900,
+        text=True, encoding="utf-8", errors="replace",
+    )
+
+def test_signed_wrapper_pins_official_webview2_runtime_digest():
+    source = _signed_wrapper_source()
+    assert "[Parameter(Mandatory = $true)][string]$WebView2RuntimeInstaller" in source
+    assert "[string]$WebView2RuntimeInstallerSha256 = ''" in source
+    assert f"$webView2OfficialSha256 = '{WEBVIEW2_OFFICIAL_SHA256}'" in source
+    assert '"/DWebView2RuntimeInstaller=$webView2Path"' in source
+    assert "$Label must not contain parent traversal" in source
+    assert "$Label contains a visible reparse point" in source
+    assert "$Label must not address an alternate data stream" in source
+    assert "WebView2RuntimeInstaller must stay outside the repository" in source
+    assert (
+        "if (-not $SyntaxCheck -and $webView2Sha256 -ne $webView2OfficialSha256)"
+        in source
+    )
+    assert "Assert-MicrosoftSigner $webView2Signature" in source
+    assert "Assert-WebView2StandaloneMetadata" not in source
+    assert "Get-PeMachine" not in source
+    # Bytes are bound by a held read handle, not only by a pre-compile hash.
+    assert "[IO.FileShare]::Read" in source
+    assert "$webView2Handle.Dispose()" in source
+
+def test_signed_wrapper_rejects_unrelated_file_with_matching_caller_sha(tmp_path):
+    fake = tmp_path / "renamed-runtime.exe"
+    fake.write_bytes(b"MZ" + b"\1" * 4096)
+    completed = _run_signed_wrapper(tmp_path, runtime=fake, sha=_file_sha256(fake))
+    assert completed.returncode != 0
+    output = completed.stdout + completed.stderr
+    assert "pinned official" in output
+    assert "ISCC.exe not found" not in output
+
+def test_signed_wrapper_rejects_invalid_runtime_paths(tmp_path):
+    fake = tmp_path / "runtime.exe"
+    fake.write_bytes(b"MZ" + b"\0" * 512)
+    app = tmp_path / "inputs" / "app"
+    inside_app = app / "runtime.exe"
+    inside_app.parent.mkdir(parents=True, exist_ok=True)
+    inside_app.write_bytes(b"MZ")
+    inside_repo = Path(__file__).resolve().parents[2] / "desktop" / "build_e14.py"
+    cases = [
+        ("relative", "vendor/MicrosoftEdgeWebView2RuntimeInstallerX64.exe", "absolute"),
+        ("parent-traversal", str(tmp_path / "inputs" / ".." / "runtime.exe"),
+         "parent traversal"),
+        ("missing", str(tmp_path / "absent.exe"), "not a file"),
+        ("alternate-data-stream", str(fake) + ":hidden", "alternate data stream"),
+        ("inside-repository", str(inside_repo), "outside the repository"),
+        ("inside-app-source", str(inside_app), "overlap"),
+    ]
+    for name, runtime, expected in cases:
+        completed = _run_signed_wrapper(tmp_path / name, runtime=runtime, app=app)
+        assert completed.returncode != 0, name
+        assert expected in (completed.stdout + completed.stderr), name
+
+def test_signed_wrapper_syntax_check_keeps_bounds_without_pin(tmp_path):
+    placeholder = tmp_path / "placeholder.exe"
+    placeholder.write_bytes(b"MZ" + b"\0" * 2048)
+    accepted = _run_signed_wrapper(tmp_path / "ok", runtime=placeholder, syntax=True)
+    output = accepted.stdout + accepted.stderr
+    # Syntax mode skips the pin; the run then stops on the dummy payload, so it
+    # never reaches a compile or emits a Setup from an unverified runtime.
+    assert "KindergartenManager.exe" in output
+    assert "pinned official" not in output
+    traversal = _run_signed_wrapper(
+        tmp_path / "traversal",
+        runtime=str(tmp_path / "inputs" / ".." / "placeholder.exe"),
+        syntax=True,
+    )
+    assert traversal.returncode != 0
+    assert "parent traversal" in (traversal.stdout + traversal.stderr)
+
+
+def test_signed_wrapper_accepts_genuine_runtime_when_supplied(tmp_path):
+    vendor = _vendor_runtime()
+    if vendor is None:
+        pytest.skip(f"set {WEBVIEW2_VENDOR_ENV} to the official x64 installer")
+    assert _file_sha256(vendor) == WEBVIEW2_OFFICIAL_SHA256, (
+        "vendor runtime no longer matches the wrapper pin; refresh "
+        "$webView2OfficialSha256 from the vendor download"
+    )
+    completed = _run_signed_wrapper(tmp_path, runtime=vendor)
+    output = completed.stdout + completed.stderr
+    # The verified vendor bytes are accepted; the run then stops at the missing
+    # dummy app payload, never reaching a build.
+    assert "pinned official" not in output
+    assert "SHA-256 mismatch" not in output
+    assert "AppSource is missing" in output

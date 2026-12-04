@@ -1,6 +1,9 @@
 ; Signed per-user Windows x64 installer.
 ; Stable and preview both admit Windows 10 and 11 x64. The desktop runtime
-; requires WebView2, which is verified separately.
+; requires WebView2; the wrapper supplies the genuine Microsoft offline x64
+; Evergreen installer via /DWebView2RuntimeInstaller=<absolute exe path>. The
+; payload is embedded dontcopy and is extracted/run only after explicit
+; consent when the runtime is missing. Silent setup never installs it implicitly.
 ; AppSource/UpdaterSource/OutputDir/AppVersion/NumericVersion/BuildId are
 ; injected with /D... by build-windows11-signed-preview-installer.ps1.
 ; Signed build: pass /Scertum="<SignTool command containing $f>"; the signed
@@ -29,6 +32,9 @@
 #endif
 #ifndef BuildId
   #error BuildId is required (pass /DBuildId=<opaque build id>)
+#endif
+#ifndef WebView2RuntimeInstaller
+  #error WebView2RuntimeInstaller is required (pass /DWebView2RuntimeInstaller=<absolute offline WebView2 x64 installer>)
 #endif
 #ifdef Stable
   #define MyAppId "{{D3E6F1A2-7B4C-4D8E-A1F9-5C2B8E6D4A70}"
@@ -89,7 +95,7 @@ WizardStyle=modern
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64os
 ArchitecturesInstallIn64BitMode=x64compatible
-; Both channels use the same Windows 10 x64 floor; WebView2 is verified separately.
+; Both channels use the same Windows 10 x64 floor.
 MinVersion=10.0
 RestartApplications=no
 CloseApplications=no
@@ -116,6 +122,11 @@ SignedUninstaller=yes
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加任务："; Flags: unchecked
 
 [Files]
+; Genuine Microsoft signed offline x64 Evergreen payload. It is embedded as-is
+; (nocompression), never copied into app/ or updater/, and extracted to {tmp}
+; only after the missing-runtime confirmation below. Keep this entry first so
+; solid compression never has to decompress prior application files to extract it.
+Source: "{#WebView2RuntimeInstaller}"; DestDir: "{tmp}"; DestName: "MicrosoftEdgeWebView2RuntimeInstallerX64.exe"; Flags: dontcopy noencryption nocompression
 ; Two explicitly verified inputs: application payload and updater payload
 ; (including the release-prepared trust JSON). No private key is accepted.
 Source: "{#AppSource}\*"; DestDir: "{app}\app"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -198,6 +209,114 @@ begin
     Result := True;
 end;
 
+{ Reject empty/malformed pv values and all-zero values such as 0.0.0.0. }
+function IsNonZeroWebView2Version(Value: String): Boolean;
+var
+  Index: Integer;
+  VersionText: String;
+  SegmentHasDigit, AnyDigit, AnyNonZero: Boolean;
+begin
+  Result := False;
+  VersionText := Trim(Value);
+  if VersionText = '' then
+    Exit;
+  SegmentHasDigit := False;
+  AnyDigit := False;
+  AnyNonZero := False;
+  for Index := 1 to Length(VersionText) do
+  begin
+    if (VersionText[Index] >= '0') and (VersionText[Index] <= '9') then
+    begin
+      SegmentHasDigit := True;
+      AnyDigit := True;
+      if VersionText[Index] <> '0' then
+        AnyNonZero := True;
+    end
+    else if VersionText[Index] = '.' then
+    begin
+      if not SegmentHasDigit then
+        Exit;
+      SegmentHasDigit := False;
+    end
+    else
+      Exit;
+  end;
+  Result := AnyDigit and SegmentHasDigit and AnyNonZero;
+end;
+
+{ Microsoft-documented WebView2 detection: per-user HKCU/HKCU32 and the
+  machine-wide 32-bit EdgeUpdate Clients key, requiring a nonzero pv value. }
+function WebView2RuntimeInstalled(): Boolean;
+var
+  Value: String;
+begin
+  Result := False;
+  if RegQueryStringValue(HKCU,
+    'Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
+    'pv', Value) and IsNonZeroWebView2Version(Value) then
+  begin
+    Result := True;
+    Exit;
+  end;
+  if RegQueryStringValue(HKCU32,
+    'Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
+    'pv', Value) and IsNonZeroWebView2Version(Value) then
+  begin
+    Result := True;
+    Exit;
+  end;
+  if RegQueryStringValue(HKLM32,
+    'Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
+    'pv', Value) and IsNonZeroWebView2Version(Value) then
+    Result := True;
+end;
+
+function EnsureWebView2Runtime(): String;
+var
+  InstallerPath: String;
+  ResultCode: Integer;
+begin
+  Result := '';
+  if WebView2RuntimeInstalled() then
+    Exit;
+  if WizardSilent then
+  begin
+    Result := '缺少 Microsoft Edge WebView2 Runtime。静默安装不会在未确认的情况下安装运行时；请先手动安装 WebView2 Runtime，或以交互方式运行本安装器。';
+    Exit;
+  end;
+  if MsgBox('未检测到 Microsoft Edge WebView2 Runtime，程序需要它才能打开界面。' + #13#10 + #13#10
+    + '是否现在安装随安装包提供的 Microsoft WebView2 Runtime？安装过程无需联网下载运行时，也不会更改教师档案。',
+    mbConfirmation, MB_YESNO or MB_DEFBUTTON1) <> IDYES then
+  begin
+    Result := '安装已取消：程序需要 Microsoft Edge WebView2 Runtime 才能启动。请手动安装后再运行本安装器。';
+    Exit;
+  end;
+  try
+    ExtractTemporaryFile('MicrosoftEdgeWebView2RuntimeInstallerX64.exe');
+  except
+    Result := '无法从安装包中解压 Microsoft WebView2 Runtime 安装程序。请重新下载完整的安装包后重试；程序文件尚未写入。';
+    Exit;
+  end;
+  InstallerPath := ExpandConstant('{tmp}\MicrosoftEdgeWebView2RuntimeInstallerX64.exe');
+  if not FileExists(InstallerPath) then
+  begin
+    Result := '无法从安装包中解压 Microsoft Edge WebView2 Runtime 安装程序。';
+    Exit;
+  end;
+  ResultCode := -1;
+  if not Exec(InstallerPath, '/silent /install', '', SW_SHOW,
+    ewWaitUntilTerminated, ResultCode) then
+  begin
+    Result := '无法启动 Microsoft Edge WebView2 Runtime 安装程序。';
+    Exit;
+  end;
+  if not WebView2RuntimeInstalled() then
+  begin
+    Result := Format('Microsoft Edge WebView2 Runtime 安装未完成（退出代码 %d）。请手动安装运行时后重新运行本安装器。', [ResultCode]);
+    Exit;
+  end;
+end;
+
 function NextButtonClick(CurPageID: Integer): Boolean;
 begin
   Result := True;
@@ -216,7 +335,11 @@ begin
   NeedsRestart := False;
   Result := '';
   if AppRootConflicts(ExpandConstant('{app}')) then
+  begin
     Result := '程序安装目录不能与业务数据或凭据目录相同或相互包含。请返回安装位置页面重新选择。';
+    Exit;
+  end;
+  Result := EnsureWebView2Runtime();
 end;
 
 function InitializeSetup(): Boolean;

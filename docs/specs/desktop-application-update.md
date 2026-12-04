@@ -14,7 +14,7 @@ Windows 11 首个完整稳定版本为 `1.0.0`。五个教学模块首次一起�
 
 ## Windows 10 x64 安装兼容修复（1.0.1 候选）
 
-Windows 10 兼容修复先通过预览渠道提供。预览安装程序为 `KGNext-Windows-x64-Preview-Setup.exe`，正式安装程序为 `KGNext-Windows-x64-Setup.exe`。两者均允许 Windows 10 和 Windows 11 的 x64 系统，桌面界面需要 Microsoft Edge WebView2 Runtime。各渠道沿用原有安装登记、程序目录、教师档案和更新信任。Windows 10 实机完成安装、首启和重开验收后再发布正式版。[候选包复验](../bootstrap/desktop-windows10-installer-review.md)
+Windows 10 兼容修复先通过预览渠道提供。预览安装程序为 `KGNext-Windows-x64-Preview-Setup.exe`，正式安装程序为 `KGNext-Windows-x64-Setup.exe`。两者均允许 Windows 10 和 Windows 11 的 x64 系统，桌面界面需要 Microsoft Edge WebView2 Runtime。完整安装器随包附带微软签名的 x64 Evergreen Standalone Installer，运行前检查当前用户和系统的运行时登记。已存在时直接继续，缺失时提示用途并征得同意，离线安装后复查登记。用户拒绝、未能启动运行时安装程序或复查失败时停在向导。缺失运行时的静默安装返回失败。应用内更新 ZIP 仅供已能打开的应用升级。各渠道沿用原有安装登记、程序目录、教师档案和更新信任。Windows 10 实机完成安装、首启和重开验收后再发布正式版。[候选包复验](../bootstrap/desktop-windows10-installer-review.md)
 
 ## Windows 11 正式版 1.0.0
 

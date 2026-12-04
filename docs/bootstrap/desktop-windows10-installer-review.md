@@ -28,4 +28,14 @@ Codex 使用项目的 Inno 编译器，分别编译正式和预览条件下的�
 
 ## Windows 10 实机验收
 
+12 月 4 日用户在新装的 Windows 10 22H2（内部版本 `19045.3803`）上报告：安装器已打开并完成安装，原来的系统版本拦截未再出现。SmartScreen 显示“未识别的应用”，用户核对的安装包证书签名正常。首次打开应用提示未检测到 WebView2 Runtime，尚未进入工作台。
+
+该次实机使用的 .20261204 预览安装器未附带运行时。Codex 核对了启动器使用的产品 GUID、当前用户与系统安装的注册表位置，均与微软的 x64 检测说明一致。7 项合成检测测试通过。仅凭首启提示无法区分未安装与安装登记异常。此机可用同一 Windows 账号运行微软 Evergreen Standalone Installer（x64），再重开预览版，核对建档与重开后的读取结果。[微软运行时下载](https://developer.microsoft.com/zh-cn/microsoft-edge/webview2/#download) · [微软检测说明](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution#detect-if-a-webview2-runtime-is-already-installed)
+
 使用 Windows 10 22H2 简体中文 x64，在 `winver` 记录完整内部版本。核对签名和安装程序摘要后，以普通用户完成安装。打开应用，使用合成资料建档，进入工作台，关闭后重新打开并读回同一档案。记录安装提示、WebView2 Runtime 状态和首启结果。若再次失败，记录发生在打开安装器、复制文件还是首次打开主窗口，并退回本轮实现会话。正式发行须待用户的 Windows 10 实机通过。
+
+## WebView2 离线安装复验
+
+用户选择随完整安装包附带微软 x64 Evergreen Standalone Installer。Codex 从微软 x64 下载地址取得 294,666,976 字节的原件，核实 Microsoft Corporation 的 Authenticode 签名和时间戳。原件 SHA-256 为 `e5b687c6ac28691e4d367f2f697e702f387cac7d41c3eacb28a81af1661ad81b`。其外层文件的产品名为 Microsoft Edge Update，内部原始文件名为 MicrosoftEdgeUpdateSetup.exe。构建按微软官方 x64 文件的摘要和签名认证输入。更新该摘要前需重新从微软取得并核验原件。[微软离线分发说明](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution#offline-deployment)
+
+OpenCode 修正安装脚本后，两套渠道配置均通过 Inno Setup 6.7.3 编译并读回各自的安装登记和 Windows 10 门槛。Command Code 首次编写的输入检查会误拒微软原件，Codex 复现后退回同一会话修正。隔离测试执行了实际 Pascal 判断和真实内嵌文件解包，模拟注册表、用户选择及微软安装程序的返回状态。9 种情形通过，覆盖已安装、静默缺失、拒绝、解包失败、无法启动、安装失败、返回成功但未登记、登记成功和全零版本。实际测试机上的运行时安装、建档及重开待验。

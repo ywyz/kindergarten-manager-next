@@ -2,7 +2,9 @@
 
 ## 2026-12-04 Windows 10 安装问题
 
-已从 `fix/windows-10-installer@2e4b163` 构建并发布签名预览 `1.0.1-listening-test.20261204`。OpenCode 与 Command Code 使用 DeepSeek V4.1 Flash max 分工修复安装门槛和补丁版本。Codex 核查了编译后门槛、签名、Windows 11 安装向导与上一版预览实际升级。下一步在用户重装的 Windows 10 x64 上验收安装、建档与重开。通过后再发布 1.0.1 正式版。[下载签名预览](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.1-listening-test.20261204) · [故障与验收记录](../bootstrap/desktop-windows10-installer-review.md)
+Windows 10 22H2 `19045.3803` 已实机完成预览版安装。用户看到 SmartScreen 信誉提示，并报告证书签名正常。首次启动提示缺少 WebView2 Runtime。当前验收停在首次进入工作台之前，待验证新版预览随包附带的微软 x64 离线安装程序，再核对建档和重开。[实机反馈](../bootstrap/desktop-windows10-installer-review.md#windows-10-实机验收)
+
+已从 `fix/windows-10-installer@2e4b163` 构建并发布签名预览 `1.0.1-listening-test.20261204`。OpenCode 与 Command Code 使用 DeepSeek V4.1 Flash max 分工修复安装门槛和补丁版本。Codex 核查了编译后门槛、签名、Windows 11 安装向导与上一版预览实际升级。该包的 Windows 10 实机结果见上。通过后再发布 1.0.1 正式版。[下载签名预览](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.1-listening-test.20261204) · [故障与验收记录](../bootstrap/desktop-windows10-installer-review.md)
 
 ## 2026-12-03 已发布 Windows 11 正式版 1.0.0
 

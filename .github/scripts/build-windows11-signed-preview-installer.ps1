@@ -1,3 +1,51 @@
+<#
+.SYNOPSIS
+    Compiles the signed Windows x64 KindergartenManager installer.
+
+.DESCRIPTION
+    Validates the packaged app/updater payload and the offline WebView2 runtime
+    installer, compiles windows11-signed-preview-installer.iss with the verified
+    Inno Setup compiler, and verifies the resulting Setup signature.
+
+    Signed builds require signed app/updater inputs, a Certum SignTool command
+    and a genuine Microsoft x64 Evergreen Standalone WebView2 runtime
+    installer. -SyntaxCheck compiles an unsigned placeholder instead; that
+    output is not a distributable installer.
+
+.PARAMETER WebView2RuntimeInstaller
+    Absolute path to the official Microsoft x64 Evergreen Standalone WebView2
+    Runtime installer (MicrosoftEdgeWebView2RuntimeInstallerX64.exe). The file
+    must exist outside the repository and outside AppSource, UpdaterSource and
+    OutputDir. Parent traversal, control characters, alternate data streams and
+    reparse points are rejected.
+
+    Signed builds identify the package by its pinned official SHA-256 plus a
+    valid Microsoft Corporation Authenticode signer with an RFC3161 timestamp.
+    The genuine package is an Edge Update Setup outer binary, so its outer PE
+    type, names and product version do not identify the runtime and are not
+    used as gates; the digest pin rejects the online bootstrapper and unrelated
+    Microsoft binaries. Refresh the pin from the vendor download when Microsoft
+    publishes a new Evergreen Standalone installer, and never accept a caller
+    digest in place of the pin. The path is passed to Inno as
+    /DWebView2RuntimeInstaller.
+
+.PARAMETER WebView2RuntimeInstallerSha256
+    Optional additional expected SHA-256 of the WebView2 runtime installer as
+    64 hexadecimal digits. When supplied, the verified bytes must match before
+    compilation; it can never replace the official pin on a signed build. The
+    digest of the bytes actually compiled is always recorded in
+    build-summary.json.
+
+.PARAMETER CertumSignCommand
+    Inno SignTool command for signed builds. It must contain the $f file
+    placeholder, /fd sha256, RFC3161 /tr <url> and /td sha256. Omit it only with
+    -SyntaxCheck.
+
+.PARAMETER SyntaxCheck
+    Compiles an unsigned placeholder for syntax only. The WebView2 runtime
+    installer must still exist at a bounded path, but Microsoft signature and
+    installer metadata are not asserted. Do not distribute the result.
+#>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$AppSource,
@@ -5,6 +53,8 @@ param(
     [Parameter(Mandatory = $true)][string]$OutputDir,
     [Parameter(Mandatory = $true)][string]$AppVersion,
     [Parameter(Mandatory = $true)][string]$BuildId,
+    [Parameter(Mandatory = $true)][string]$WebView2RuntimeInstaller,
+    [string]$WebView2RuntimeInstallerSha256 = '',
     [string]$NumericVersion = '',
     [Parameter(Mandatory = $true)][string]$IsccPath,
     [ValidateSet('preview', 'stable')][string]$Channel = 'preview',
@@ -22,6 +72,16 @@ $appExe = Join-Path $AppSource 'KindergartenManager.exe'
 $updaterExe = Join-Path $UpdaterSource 'KindergartenManagerUpdater.exe'
 $publicCaRelativePath = '_internal/certifi/cacert.pem'
 $publicCaSha256 = '2ef52ad56b4803e264045c915e55c236cbfa045b84b81efefc218a19eb44bd2b'
+# Official Microsoft x64 Evergreen Standalone WebView2 Runtime installer, as
+# offered by the Microsoft x64 forwarding link
+# https://go.microsoft.com/fwlink/?linkid=2124701 (MicrosoftEdgeWebView2RuntimeInstallerX64.exe).
+# The genuine package is an Edge Update Setup outer binary (PE machine 0x14c,
+# MicrosoftEdgeUpdateSetup.exe, version 1.3.323.19); its outer PE type and
+# names do not identify the runtime, so the exact official bytes are pinned.
+# Refresh this pin from the vendor download when Microsoft publishes a new
+# Evergreen Standalone installer; never accept a caller digest instead.
+$webView2OfficialSha256 = 'e5b687c6ac28691e4d367f2f697e702f387cac7d41c3eacb28a81af1661ad81b'
+$webView2OfficialSourceUrl = 'https://go.microsoft.com/fwlink/?linkid=2124701'
 
 function Assert-NoVisibleReparse([string]$Path, [string]$Label) {
     $current = [IO.Path]::GetFullPath($Path)
@@ -55,6 +115,39 @@ function Assert-InputDirectory([string]$Path, [string]$Label) {
         throw "$Label is not a directory: $Path"
     }
 }
+
+function Assert-AbsolutePlainPath([string]$RawPath, [string]$Label) {
+    if ([string]::IsNullOrWhiteSpace($RawPath)) {
+        throw "$Label must be a non-empty absolute path."
+    }
+    if ($RawPath -match '[\x00-\x1f"]') {
+        throw "$Label must not contain control characters or quotes: $RawPath"
+    }
+    foreach ($segment in $RawPath.Split([char[]]@('\', '/'))) {
+        if ($segment -ceq '..') {
+            throw "$Label must not contain parent traversal: $RawPath"
+        }
+    }
+    if ($RawPath -notmatch '^(?:[A-Za-z]:\\|\\\\)') {
+        throw "$Label must be an absolute drive or UNC path: $RawPath"
+    }
+    if ($RawPath -match '^[A-Za-z]:.*:') {
+        throw "$Label must not address an alternate data stream: $RawPath"
+    }
+}
+
+
+function Assert-MicrosoftSigner($Signature, [string]$Label) {
+    $subject = [string]$Signature.SignerCertificate.Subject
+    if ($subject -notmatch '(?i)(?:^|,\s*)CN=Microsoft Corporation(?:,|$)') {
+        throw "$Label signer is not Microsoft Corporation: $subject"
+    }
+    if ($subject -notmatch '(?i)(?:^|,\s*)O=Microsoft Corporation(?:,|$)') {
+        throw "$Label signer organization is not Microsoft Corporation: $subject"
+    }
+}
+
+
 function Get-VerifiedEntrySignature([string]$Path, [string]$Label) {
     $signature = Get-AuthenticodeSignature -LiteralPath $Path
     if ($signature.Status -ne 'Valid' -or $null -eq $signature.SignerCertificate) {
@@ -115,6 +208,36 @@ function Read-PublicReleaseConfig([string]$Path, [string]$Label) {
         data = $parsed
     }
 }
+
+# @@WEBVIEW2_VALIDATION_BEGIN
+Assert-AbsolutePlainPath $WebView2RuntimeInstaller 'WebView2RuntimeInstaller'
+$webView2Path = [IO.Path]::GetFullPath($WebView2RuntimeInstaller)
+if (-not (Test-Path -LiteralPath $webView2Path -PathType Leaf)) {
+    throw "WebView2RuntimeInstaller is not a file: $webView2Path"
+}
+Assert-NoVisibleReparse $webView2Path 'WebView2RuntimeInstaller'
+Assert-DisjointPaths $webView2Path $AppSource 'WebView2RuntimeInstaller/AppSource'
+Assert-DisjointPaths $webView2Path $UpdaterSource 'WebView2RuntimeInstaller/UpdaterSource'
+Assert-DisjointPaths $webView2Path $OutputDir 'WebView2RuntimeInstaller/OutputDir'
+$repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
+$repoPrefix = $repoRoot.TrimEnd('\') + '\'
+if (($webView2Path + '\').StartsWith($repoPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+    throw "WebView2RuntimeInstaller must stay outside the repository: $webView2Path"
+}
+if ($WebView2RuntimeInstallerSha256 -and
+    $WebView2RuntimeInstallerSha256 -notmatch '^[0-9A-Fa-f]{64}$') {
+    throw 'WebView2RuntimeInstallerSha256 must be 64 hexadecimal digits.'
+}
+$webView2Item = Get-Item -LiteralPath $webView2Path -Force
+$webView2Sha256 = (Get-FileHash -LiteralPath $webView2Path -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($WebView2RuntimeInstallerSha256 -and
+    $webView2Sha256 -ne $WebView2RuntimeInstallerSha256.ToLowerInvariant()) {
+    throw "WebView2RuntimeInstaller SHA-256 mismatch: got $webView2Sha256"
+}
+if (-not $SyntaxCheck -and $webView2Sha256 -ne $webView2OfficialSha256) {
+    throw "WebView2RuntimeInstaller is not the pinned official Microsoft x64 Evergreen Standalone installer: got $webView2Sha256"
+}
+# @@WEBVIEW2_VALIDATION_END
 
 Assert-InputDirectory $AppSource 'AppSource'
 Assert-InputDirectory $UpdaterSource 'UpdaterSource'
@@ -263,6 +386,8 @@ if (-not (Test-Path -LiteralPath $issPath -PathType Leaf)) {
 $signedInputsOnly = $false
 $appSignature = $null
 $updaterSignature = $null
+$webView2Signature = $null
+$webView2FileProductVersion = [string]$webView2Item.VersionInfo.ProductVersion
 if ($SyntaxCheck) {
     if ($CertumSignCommand) {
         throw 'Do not combine -SyntaxCheck with -CertumSignCommand.'
@@ -282,31 +407,48 @@ if ($SyntaxCheck) {
     }
     $appSignature = Get-VerifiedEntrySignature $appExe 'KindergartenManager.exe'
     $updaterSignature = Get-VerifiedEntrySignature $updaterExe 'KindergartenManagerUpdater.exe'
+    $webView2Signature = Get-VerifiedEntrySignature $webView2Path 'WebView2RuntimeInstaller'
+    Assert-MicrosoftSigner $webView2Signature 'WebView2RuntimeInstaller'
     $signedInputsOnly = $true
 }
-New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
-$isccArgs = @(
-    "/DAppSource=$AppSource",
-    "/DUpdaterSource=$UpdaterSource",
-    "/DOutputDir=$OutputDir",
-    "/DAppVersion=$AppVersion",
-    "/DNumericVersion=$NumericVersion",
-    "/DBuildId=$BuildId",
-    "/DChannel=$Channel"
-)
-if ($Channel -eq 'stable') {
-    $isccArgs += '/DStable=1'
-}
-if ($SyntaxCheck) {
-    $isccArgs = @('/DUnsignedSyntaxCheck=1') + $isccArgs
-} else {
-    $isccArgs = @("/Scertum=$CertumSignCommand") + $isccArgs
-}
-$isccArgs += $issPath
-$compileLog = Join-Path $OutputDir 'installer-compile.log'
-& $IsccPath @isccArgs 2>&1 | Tee-Object -FilePath $compileLog
-if ($LASTEXITCODE -ne 0) {
-    throw "ISCC failed with exit code $LASTEXITCODE; see $compileLog"
+# Hold a read handle (FileShare.Read: no writer, delete or rename) from the
+# final digest verification through ISCC so the bytes compiled are exactly the
+# bytes verified. The handle is always released, including on failure.
+$webView2Handle = $null
+try {
+    $webView2Handle = [IO.File]::Open(
+        $webView2Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    $heldSha256 = (Get-FileHash -LiteralPath $webView2Path -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($heldSha256 -ne $webView2Sha256) {
+        throw "WebView2RuntimeInstaller changed during validation: $webView2Path"
+    }
+    New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
+    $isccArgs = @(
+        "/DAppSource=$AppSource",
+        "/DUpdaterSource=$UpdaterSource",
+        "/DOutputDir=$OutputDir",
+        "/DAppVersion=$AppVersion",
+        "/DNumericVersion=$NumericVersion",
+        "/DBuildId=$BuildId",
+        "/DChannel=$Channel",
+        "/DWebView2RuntimeInstaller=$webView2Path"
+    )
+    if ($Channel -eq 'stable') {
+        $isccArgs += '/DStable=1'
+    }
+    if ($SyntaxCheck) {
+        $isccArgs = @('/DUnsignedSyntaxCheck=1') + $isccArgs
+    } else {
+        $isccArgs = @("/Scertum=$CertumSignCommand") + $isccArgs
+    }
+    $isccArgs += $issPath
+    $compileLog = Join-Path $OutputDir 'installer-compile.log'
+    & $IsccPath @isccArgs 2>&1 | Tee-Object -FilePath $compileLog
+    if ($LASTEXITCODE -ne 0) {
+        throw "ISCC failed with exit code $LASTEXITCODE; see $compileLog"
+    }
+} finally {
+    if ($null -ne $webView2Handle) { $webView2Handle.Dispose() }
 }
 $compileText = Get-Content -LiteralPath $compileLog -Raw
 $engineMatch = [regex]::Match(
@@ -350,6 +492,17 @@ $summary = [ordered]@{
     updater_exe_sha256 = (Get-FileHash -LiteralPath $updaterExe -Algorithm SHA256).Hash.ToLowerInvariant()
     channel = $Channel
     packaged_identity_channel = [string]$identity.channel
+    webview2_runtime_installer = $webView2Path
+    webview2_runtime_installer_bytes = $webView2Item.Length
+    webview2_runtime_installer_sha256 = $webView2Sha256
+    webview2_runtime_installer_expected_sha256 = if ($WebView2RuntimeInstallerSha256) { $WebView2RuntimeInstallerSha256.ToLowerInvariant() } else { $null }
+    webview2_runtime_installer_official_sha256 = $webView2OfficialSha256
+    webview2_runtime_installer_official_source = $webView2OfficialSourceUrl
+    webview2_runtime_installer_file_product_version = $webView2FileProductVersion
+    webview2_runtime_installer_version_source = 'pinned digest identifies the package; the outer file is the Edge Update Setup and does not expose the runtime version'
+    webview2_runtime_installer_signature_status = if ($webView2Signature) { [string]$webView2Signature.Status } else { $null }
+    webview2_runtime_installer_signer_subject = if ($webView2Signature -and $webView2Signature.SignerCertificate) { $webView2Signature.SignerCertificate.Subject } else { $null }
+    webview2_runtime_installer_timestamp_subject = if ($webView2Signature -and $webView2Signature.TimeStamperCertificate) { $webView2Signature.TimeStamperCertificate.Subject } else { $null }
     public_ca_exception = $publicCaRelativePath
     public_ca_sha256 = $publicCaSha256
     packaged_identity_version = [string]$identity.version
