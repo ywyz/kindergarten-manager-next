@@ -37,6 +37,7 @@ def _stable_release(tag: str = "v1.0.1") -> bytes:
         }
     ).encode("utf-8")
 
+
 def test_default_source_identity_is_patch_1_0_1():
     identity = update_identity.load_app_identity()
     assert update_identity.APP_VERSION == "1.0.1"
@@ -60,6 +61,7 @@ def test_stable_1_0_1_is_offered_to_the_matching_preview():
     assert release.version == "1.0.1"
     assert release.channel == "stable"
 
+
 def test_repeated_and_older_stable_releases_are_not_offered():
     for tag, current in (("v1.0.1", "1.0.1"), ("v1.0.0", "1.0.1")):
         try:
@@ -68,6 +70,18 @@ def test_repeated_and_older_stable_releases_are_not_offered():
             assert exc.code == "UPDATE_NO_NEW_VERSION"
         else:  # pragma: no cover - the assertion above is the contract
             raise AssertionError(f"{tag} must not be offered over {current}")
+
+
+def test_stable_patch_is_not_offered_to_a_newer_preview():
+    for tag in ("v1.0.1", "v1.0.0"):
+        try:
+            update_github.parse_latest_release(
+                _stable_release(tag), "1.0.2-listening-test.1"
+            )
+        except ManifestError as exc:
+            assert exc.code == "UPDATE_STABLE_BELOW_INSTALLED"
+        else:  # pragma: no cover - the assertion above is the contract
+            raise AssertionError(f"{tag} must not be offered to preview 1.0.2")
 
 
 def test_prompt_package_compatibility_stays_on_its_own_0_1_contract():
@@ -80,6 +94,7 @@ def test_prompt_package_compatibility_stays_on_its_own_0_1_contract():
         )
         == "0.1.0"
     )
+
 
 def _identity(version: str, channel: str = "stable") -> AppIdentity:
     return AppIdentity(
@@ -108,6 +123,7 @@ def test_source_launch_reports_its_real_1_0_1_identity(monkeypatch):
     assert runtime.app_version == "1.0.1"
     assert prompt == "0.1.0"
     assert profile == "full"
+
 
 def test_launch_identity_sets_real_app_version_and_separate_prompt_contract(monkeypatch):
     runtime = types.SimpleNamespace(
@@ -145,6 +161,7 @@ def test_launch_identity_sets_real_app_version_and_separate_prompt_contract(monk
     assert source.read_text(encoding="utf-8").count(
         "prompt_version, release_profile = _initialize_runtime_identity(runtime)"
     ) == 2
+
 
 def test_project_version_metadata_agrees_with_desktop_identity():
     repo = Path(__file__).resolve().parents[2]
