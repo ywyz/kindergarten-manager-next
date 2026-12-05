@@ -2,7 +2,11 @@
 
 当前工作只从[任务入口](../tasks/current.md)接续。[项目协作规则](../../AGENTS.md)、[v2 实施状态](architecture-v2-readiness.md)及[系统架构](../../ARCHITECTURE.md)分别说明权限、证据和架构职责。
 
-## 当前状态（2026-12-02）
+## 当前发行
+
+- Windows 10 / 11 x64 正式版 1.0.1 及签名预览版已发布。[版权与双渠道复验](desktop-copyright-release-1.0.1.md)
+
+## 2026-12-02 状态记录
 
 - Windows 11 x64 正式版 0.1.0 已发布，开放日计划和周计划。[GitHub 正式发行](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0) · [功能范围与发行核验](desktop-stable-0.1.0-review.md)
 - 当前集成为 `dev/0.1`，`main` 为稳定线。12 月 1 日在 `fix/desktop-feedback-20261201` 修复教师报告的一日反思、周计划和各模块编辑问题。[当前任务](../tasks/current.md) · [12 月 1 日复验](desktop-feedback-20261201-review.md) · [GitHub 预览发行](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0-listening-test.20261202) · [上一版复验](desktop-feedback-20261130-review.md)

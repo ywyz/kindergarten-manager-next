@@ -1,6 +1,8 @@
 # 当前任务
 
-## 版权信息与 Windows 1.0.1 发行
+## Windows 1.0.1 正式版和签名预览已发布
+
+[正式版](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.1) · [签名预览](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.1-listening-test.20261207) · [版权、升级与公开下载复验](../bootstrap/desktop-copyright-release-1.0.1.md)
 
 教师已确认 Windows 10 22H2（19045.3803）通过轻量安装程序的实机验收，并确认使用 `Copyright © 2026 ywyz`。预览版和正式版均在「设置 → 关于本软件」提供版权与许可、免责声明以及可离线查看的 MIT 许可全文和第三方说明。主程序、更新器和安装包的 Windows 文件属性保留相同署名。
 

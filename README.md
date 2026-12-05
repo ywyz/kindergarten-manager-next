@@ -1,30 +1,35 @@
 # kindergarten-manager-next
 
-面向幼儿园教师的本地教育工作支持应用，Windows 11 正式版 1.0.0 支持日计划、周计划、游戏观察、一对一倾听和课程审议。项目由个人维护，原创内容采用 MIT 许可，暂无商业发行计划。
+面向幼儿园教师的本地教育工作支持应用。Windows 10 / 11 x64 正式版 1.0.1 支持日计划、周计划、游戏观察、一对一倾听和课程审议。项目由个人维护，原创内容采用 MIT 许可，暂无商业发行计划。
 
-默认分支 `main` 保存稳定源码，开发集成使用 `dev/0.1`，`docs` 用于文档维护。12 月 2 日的教师反馈已修复，覆盖首次引导、自动保存与备份、个人设置及首次 WebDAV 恢复。[当前任务](docs/tasks/current.md) · [本轮复验记录](docs/bootstrap/desktop-feedback-20261202-review.md)
+默认分支 `main` 保存稳定源码，`dev/0.1` 用于开发集成，`docs` 用于文档维护。
 
-Windows 11 x64 正式版 1.0.0 已发布。已有正式版 0.1.0 可在工作台「检查更新」直接升级。首次安装请下载 `KGNext-Win11-x64-Setup.exe`。[正式版安装包](https://github.com/ywyz/kindergarten-manager-next/releases/download/v1.0.0/KGNext-Win11-x64-Setup.exe) · [正式版发行说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.0)
+首次安装或调整 Nextcloud 组件，请下载完整安装程序。缺少 WebView2 时，向导会询问是否联网补装。已有正式版或预览版可在工作台检查更新。
 
-Windows 10 / 11 x64 可使用轻量签名预览。安装器会检查 WebView2，缺少时提示联网，由微软引导程序下载适合本机的运行时。需要 Nextcloud 的教师可在安装时勾选「Nextcloud 文件备份与待办同步」。Windows 10 新安装流程通过实机验证后发布正式版 1.0.1。[下载签名预览安装程序](https://github.com/ywyz/kindergarten-manager-next/releases/download/v1.0.1-listening-test.20261206/KGNext-Windows-x64-Preview-Setup.exe) · [发行说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.1-listening-test.20261206) · [本轮复验](docs/bootstrap/desktop-feedback-20261205-review.md)
+| 渠道 | 完整安装程序 | 发行说明 |
+| --- | --- | --- |
+| 正式版 1.0.1 | [下载正式版](https://github.com/ywyz/kindergarten-manager-next/releases/download/v1.0.1/KGNext-Windows-x64-Setup.exe) | [查看正式版说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.1) |
+| 签名预览版 1.0.1-listening-test.20261207 | [下载预览版](https://github.com/ywyz/kindergarten-manager-next/releases/download/v1.0.1-listening-test.20261207/KGNext-Windows-x64-Preview-Setup.exe) | [查看预览版说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.1-listening-test.20261207) |
 
-此预览版支持通过 WebDAV 自动备份迁移 AI 密钥。在「设置 → 备份与更新 → 自动备份计划」选择密码加密，勾选「同时备份 AI 配置和密钥」后保存。换机时，使用该备份密码恢复新生成的完整或增量版本。旧备份缺少可迁移密钥时，需要在新电脑填写一次。[备份与恢复说明](docs/specs/desktop-backup-restore.md)
+在「设置 → 关于本软件」可查看版权署名、免责声明及两份离线许可材料。[本轮复验](docs/bootstrap/desktop-copyright-release-1.0.1.md) · [当前任务](docs/tasks/current.md)
 
-The Windows 11 x64 stable edition includes daily and weekly planning, game observation, one-to-one listening and curriculum discussion. Personal records stay on the teacher’s computer. Original code and documentation are MIT licensed. [Maintainer](https://github.com/ywyz)
+两个渠道均支持通过 WebDAV 自动备份迁移 AI 密钥。在「设置 → 备份与更新 → 自动备份计划」选择密码加密，勾选「同时备份 AI 配置和密钥」后保存。换机时，使用该备份密码恢复新生成的完整或增量版本。旧备份缺少可迁移密钥时，需要在新电脑填写一次。[备份与恢复说明](docs/specs/desktop-backup-restore.md)
+
+The Windows 10 and 11 x64 stable edition includes daily and weekly planning, game observation, one-to-one listening and curriculum discussion. Personal records stay on the teacher’s computer. Original code and documentation are MIT licensed. [Maintainer](https://github.com/ywyz)
 
 ## 正式版功能
 
 - 从工作台日期打开日计划，拆分原教案、调整活动过程或编辑其它栏目。当天活动各栏填好后，在「今日活动状况」写一句观察或下一步设想即可生成反思。生成后自动保存并定位到「一日反思」。[日计划说明](docs/modules/daily-plans.md)
 - 使用本人的日计划和手填内容制作周计划，一次带入周游戏与重点区域。缺少领域的集体活动可由 AI 判断。游戏、栏目和材料可以分别生成，结果直接进入相应草稿。选定确认版本后可导出 Word。[周计划规格](docs/specs/desktop-weekly-plan.md)
 - 在日计划和周计划编辑页右下方查看 AI 进度。成功结果带入教师发起生成时选定的内容。教师在等待期间改写的文字得以保留。首次确认失败后自动再试一次，第二次失败可手动重试。
-- 在「设置 → 备份与更新」使用本地文件夹、WebDAV 或 Nextcloud，手动创建完整或增量备份，也可按小时间隔自动备份。手动创建加密备份时可选择携带供应商 AI 配置和密钥，供换机恢复。[备份与恢复说明](docs/specs/desktop-backup-restore.md)
+- 在「设置 → 备份与更新」使用本地文件夹、WebDAV 或 Nextcloud，手动创建完整或增量备份，也可按小时间隔自动备份。手动备份和自动备份计划均可在启用密码加密后勾选携带 AI 配置和密钥，供换机恢复。[备份与恢复说明](docs/specs/desktop-backup-restore.md)
 - 使用本地教师档案、班级及学期配置，无需旧版账号注册和管理员分班。
 - 在工作台或设置中打开问题反馈，查看本机提交的反馈、管理员答复和处理状态。[在线反馈说明](docs/specs/desktop-webdav-and-online-feedback.md)
 - 在「个人待办」输入标题后按回车即可创建，默认隐藏已完成项。连接自己的 Nextcloud 清单后，可设置自动同步间隔或手动同步。[待办同步](docs/adr/0006-optional-nextcloud-tasks.md)
 
 - 记录一对一倾听、整理游戏观察文字和照片，或编写课程审议。已有记录可从对应模块继续编辑。[倾听规格](docs/specs/desktop-one-to-one-listening.md) · [课程审议规格](docs/specs/desktop-curriculum-deliberation.md) · [五模块复验](docs/bootstrap/desktop-feedback-20261202-review.md)
 
-首发面向 Windows 11。当前采用 Vue 3、TypeScript、Element Plus，Python/FastAPI、SQLAlchemy/Alembic、SQLite，以及 pywebview/WebView2。系统架构见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+当前桌面正式版面向 Windows 10 / 11 x64。当前采用 Vue 3、TypeScript、Element Plus，Python/FastAPI、SQLAlchemy/Alembic、SQLite，以及 pywebview/WebView2。系统架构见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
 ## 开发状态
 

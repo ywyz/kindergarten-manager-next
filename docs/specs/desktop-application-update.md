@@ -12,7 +12,7 @@
 
 Windows 11 首个完整稳定版本为 `1.0.0`。五个教学模块首次一起进入正式版，以此作为首个完整稳定版本的起点。已在 Windows 11 验证正式渠道从 `0.1.0` 直接升级并读回原档案。[发行复验](../bootstrap/desktop-feedback-20261202-review.md)
 
-## Windows 10 x64 安装兼容修复（1.0.1 候选）
+## Windows 10 x64 安装兼容修复（正式版 1.0.1）
 
 Windows 10 兼容修复先通过预览渠道提供。预览安装程序为 `KGNext-Windows-x64-Preview-Setup.exe`，正式安装程序为 `KGNext-Windows-x64-Setup.exe`，两者面向 Windows 10 / 11 x64。完整安装器检查系统和当前用户的 WebView2 登记。已有运行时可直接继续，缺失时由用户确认联网，随包的微软 Evergreen Bootstrapper 下载匹配架构的运行时，完成后向导复查登记。用户拒绝、下载或安装失败时可联网后重试；静默安装遇到缺失则返回失败。完整安装器提供一个默认不勾选的 Nextcloud 组件，涵盖文件备份恢复和待办同步。应用内更新 ZIP 适用于已能打开的应用，沿用现有安装的组件选择。教师已确认 Windows 10 22H2（19045.3803）轻量安装流程通过实机验收。[上轮离线预览复验](../bootstrap/desktop-windows10-installer-review.md)
 
