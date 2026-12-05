@@ -24,7 +24,9 @@ const props = withDefaults(defineProps<{
   profileId: string
   disabled?: boolean
   store?: TodoStore | null
-}>(), { disabled: false, store: null })
+  /** Optional Nextcloud component; sync status/probe stays hidden when false. */
+  nextcloudInstalled?: boolean
+}>(), { disabled: false, store: null, nextcloudInstalled: false })
 const emit = defineEmits<{
   (e: 'busy', value: boolean): void
 }>()
@@ -33,7 +35,8 @@ const activeStore = props.store ?? todoStore
 const state = activeStore.state
 const syncStore = createTodoSyncStore()
 const syncState = syncStore.state
-const syncLabel = computed(() => workbenchSyncLabel())
+const syncLabel = computed(() =>
+  props.nextcloudInstalled ? workbenchSyncLabel() : '')
 const writeDisabled = computed(
   () =>
     props.disabled
@@ -218,6 +221,8 @@ let syncPollTimer: ReturnType<typeof setTimeout> | null = null
 let alive = true
 
 async function loadSyncStatus(): Promise<void> {
+  // A deselected optional component must not probe the Nextcloud-only API.
+  if (!props.nextcloudInstalled) return
   await syncStore.loadStatus()
   if (syncState.status) {
     rememberWorkbenchSyncStatus(syncState.status)
@@ -246,7 +251,7 @@ function refreshSyncStatusSoon(attempts = 4): void {
 }
 
 async function syncNow(): Promise<void> {
-  if (props.disabled || syncState.syncing) return
+  if (!props.nextcloudInstalled || props.disabled || syncState.syncing) return
   const ok = await syncStore.syncNow()
   if (ok && syncState.status) {
     rememberWorkbenchSyncStatus(syncState.status)

@@ -6,7 +6,7 @@
 
 Windows 11 x64 正式版 1.0.0 已发布。已有正式版 0.1.0 可在工作台「检查更新」直接升级。首次安装请下载 `KGNext-Win11-x64-Setup.exe`。[正式版安装包](https://github.com/ywyz/kindergarten-manager-next/releases/download/v1.0.0/KGNext-Win11-x64-Setup.exe) · [正式版发行说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.0)
 
-Windows 10 x64 测试请下载完整安装程序 `KGNext-Windows-x64-Preview-Setup.exe`。签名预览 `1.0.1-listening-test.20261205` 内含微软 WebView2 x64 离线安装程序。若首次启动提示缺少运行时，使用原 Windows 账号重新运行完整安装包，并在向导中确认安装。已有可用运行时的电脑会直接继续。待 Windows 10 实机完成首启、建档和重开后发布 1.0.1 正式版。[下载签名预览安装包](https://github.com/ywyz/kindergarten-manager-next/releases/download/v1.0.1-listening-test.20261205/KGNext-Windows-x64-Preview-Setup.exe) · [预览发行说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.1-listening-test.20261205) · [验收记录](docs/bootstrap/desktop-windows10-installer-review.md)
+Windows 10 / 11 x64 可使用轻量签名预览。安装器会检查 WebView2，缺少时提示联网，由微软引导程序下载适合本机的运行时。需要 Nextcloud 的教师可在安装时勾选「Nextcloud 文件备份与待办同步」。Windows 10 新安装流程通过实机验证后发布正式版 1.0.1。[下载签名预览安装程序](https://github.com/ywyz/kindergarten-manager-next/releases/download/v1.0.1-listening-test.20261206/KGNext-Windows-x64-Preview-Setup.exe) · [发行说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.1-listening-test.20261206)
 
 The Windows 11 x64 stable edition includes daily and weekly planning, game observation, one-to-one listening and curriculum discussion. Personal records stay on the teacher’s computer. Original code and documentation are MIT licensed. [Maintainer](https://github.com/ywyz)
 
@@ -15,7 +15,7 @@ The Windows 11 x64 stable edition includes daily and weekly planning, game obser
 - 从工作台日期打开日计划，拆分原教案、调整活动过程或编辑其它栏目。当天活动各栏填好后，在「今日活动状况」写一句观察或下一步设想即可生成反思。生成后自动保存并定位到「一日反思」。[日计划说明](docs/modules/daily-plans.md)
 - 使用本人的日计划和手填内容制作周计划，一次带入周游戏与重点区域。缺少领域的集体活动可由 AI 判断。游戏、栏目和材料可以分别生成，结果直接进入相应草稿。选定确认版本后可导出 Word。[周计划规格](docs/specs/desktop-weekly-plan.md)
 - 在日计划和周计划编辑页右下方查看 AI 进度。成功结果带入教师发起生成时选定的内容。教师在等待期间改写的文字得以保留。首次确认失败后自动再试一次，第二次失败可手动重试。
-- 在「设置 → 备份与更新」使用本地文件夹、WebDAV 或 Nextcloud，手动创建完整或增量备份，也可按小时间隔自动备份。创建加密备份时可选择携带供应商 AI 配置和密钥，供换机恢复。[备份与恢复说明](docs/specs/desktop-backup-restore.md)
+- 在「设置 → 备份与更新」可选择本地文件夹、WebDAV 或已安装的 Nextcloud 组件，创建完整或增量备份。换机时要沿用 AI 密钥，请在自动备份计划中选择密码加密并勾选「同时备份 AI 配置和密钥」。恢复时输入创建该版本时的备份密码。[备份与恢复说明](docs/specs/desktop-backup-restore.md)
 - 使用本地教师档案、班级及学期配置，无需旧版账号注册和管理员分班。
 - 在工作台或设置中打开问题反馈，查看本机提交的反馈、管理员答复和处理状态。[在线反馈说明](docs/specs/desktop-webdav-and-online-feedback.md)
 - 在「个人待办」输入标题后按回车即可创建，默认隐藏已完成项。连接自己的 Nextcloud 清单后，可设置自动同步间隔或手动同步。[待办同步](docs/adr/0006-optional-nextcloud-tasks.md)

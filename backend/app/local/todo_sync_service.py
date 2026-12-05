@@ -121,6 +121,18 @@ def _safe_rollback(session: Session) -> None:
 # ---------------------------------------------------------------------------
 
 
+def component_installed(runtime) -> bool:
+    """True only when the optional Nextcloud component is installed.
+
+    Every entry point (status, background worker, engine) consults this,
+    so a deselected component leaves no endpoint, probe or synchronized
+    work behind.  Local todos, schedule and data are unaffected.
+    """
+    from app.local import optional_components
+
+    return optional_components.nextcloud_installed(runtime)
+
+
 def _store(runtime) -> NextcloudCredentialStore:
     return NextcloudCredentialStore(runtime.credential_root)
 
@@ -199,6 +211,19 @@ def _setting_matches_machine(row, runtime) -> bool:
     )
 
 
+def _uninstalled_status() -> dict[str, Any]:
+    """Status for a fresh setup that did not select the optional component."""
+    return {
+        "setting": {
+            "configured": False,
+            "enabled": False,
+            "setting_version": 0,
+        },
+        "credential": {"configured": False},
+        "component": {"installed": False},
+    }
+
+
 def get_status(session: Session, runtime) -> dict[str, Any]:
     """Display-safe linkage state: settings plus credential availability.
 
@@ -207,6 +232,8 @@ def get_status(session: Session, runtime) -> dict[str, Any]:
     never mix: on a mismatch the credential is reported unusable for this
     setting until the teacher reconnects explicitly.
     """
+    if not component_installed(runtime):
+        return _uninstalled_status()
     with read_scope(session):
         row = _setting_row(session, _profile_id(session))
         credential_status = _store(runtime).status()
@@ -231,6 +258,7 @@ def get_status(session: Session, runtime) -> dict[str, Any]:
     return {
         "setting": _public_setting(row),
         "credential": credential_status,
+        "component": {"installed": True},
     }
 
 
@@ -715,6 +743,8 @@ def _clean_remote_title(raw: object) -> str:
 
 def _run_engine(session: Session, runtime) -> dict[str, Any]:
     """One bounded two-way sync run (no receipt; the caller wraps it)."""
+    if not component_installed(runtime):
+        return {"state": "disabled"}
     profile_id = _profile_id(session)
     with read_scope(session):
         setting = _setting_row(session, profile_id)
@@ -1291,7 +1321,7 @@ def schedule_background_sync(runtime) -> None:
     disabled run can never lock out a later re-enable.
     """
     global _sync_in_flight, _sync_pending
-    if runtime is None:
+    if runtime is None or not component_installed(runtime):
         return
     with _sync_gate:
         if _sync_in_flight:

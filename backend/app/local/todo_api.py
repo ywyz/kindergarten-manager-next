@@ -20,14 +20,14 @@ from app.local import todo_repository, todo_service
 from app.local.desktop_preferences_api import desktop_preferences_router
 from app.local.api import get_session
 from app.local.profile_service import require_context
-from app.local.todo_sync_api import nextcloud_router
 from app.local.tx import read_scope, storage_errors
 
 todos_router = APIRouter(prefix="/api/local/todos", tags=["todos"])
-# Optional Nextcloud Tasks (CalDAV) linkage, mounted inside this router so
-# the local API entry module stays untouched.  The sub-router keeps its own
-# ``/nextcloud`` prefix; every endpoint is idempotent by request id.
-todos_router.include_router(nextcloud_router)
+# Optional Nextcloud Tasks (CalDAV) linkage lives at
+# ``/api/local/todos/nextcloud/...``.  The app factory mounts that sub-router
+# with the same ``/api/local/todos`` prefix only when the optional Windows
+# component is installed, so a fresh deselected setup exposes no
+# Nextcloud-only route and this shared router is never mutated globally.
 # Per-profile desktop UI preferences (guide/autosave/share/sync interval).
 todos_router.include_router(desktop_preferences_router)
 

@@ -310,6 +310,11 @@ class BackupSchedule:
     # legacy ``interval_days`` name stays as a read/write compatibility view.
     interval_hours: int = DEFAULT_INTERVAL_HOURS
     encrypted: bool = True
+    # Opt-in: carry the AI configuration and its provider key inside every
+    # encrypted automatic point.  Only meaningful for an encrypted schedule;
+    # the key is sealed with the schedule's own backup password, never the
+    # WebDAV login and never in a plaintext package.
+    include_ai_config: bool = False
     last_success_at: str | None = None
     last_success_name: str | None = None
     last_success_destination: str | None = None
@@ -355,6 +360,7 @@ class BackupSchedule:
             "interval_days": int(self.interval_hours) // 24 or 1,
             "folder_display": self.folder_display,
             "encrypted": bool(self.encrypted),
+            "include_ai_config": bool(self.include_ai_config and self.encrypted),
             "last_success": self.last_success_at,
             "last_error": self.last_error,
         }
@@ -371,6 +377,7 @@ class BackupSchedule:
             "interval_hours": int(self.interval_hours),
             "interval_days": int(self.interval_hours) // 24 or 1,
             "encrypted": bool(self.encrypted),
+            "include_ai_config": bool(self.include_ai_config and self.encrypted),
             "last_success_at": self.last_success_at,
             "last_success_name": self.last_success_name,
             "last_success_destination": self.last_success_destination,
@@ -430,6 +437,11 @@ class BackupSchedule:
             default=DEFAULT_FULL_INTERVAL_DAYS,
         )
         schedule.encrypted = data.get("encrypted") is not False
+        # A legacy record simply has no field and stays off; a stale record
+        # that asked for the key while plaintext is normalized to off.
+        schedule.include_ai_config = (
+            data.get("include_ai_config") is True and schedule.encrypted
+        )
         schedule.last_success_at = (
             str(data["last_success_at"])
             if isinstance(data.get("last_success_at"), str)
@@ -490,6 +502,7 @@ class BackupSchedule:
         interval_hours: int | None = None,
         interval_days: int | None = None,
         encrypted: bool = True,
+        include_ai_config: bool = False,
         last_success_at: str | None = None,
         last_success_name: str | None = None,
         last_success_destination: str | None = None,
@@ -529,6 +542,7 @@ class BackupSchedule:
         else:
             self.interval_hours = DEFAULT_INTERVAL_HOURS
         self.encrypted = bool(encrypted)
+        self.include_ai_config = bool(include_ai_config) and self.encrypted
         self.last_success_at = last_success_at
         self.last_success_name = last_success_name
         self.last_success_destination = last_success_destination

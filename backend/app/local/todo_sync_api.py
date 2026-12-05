@@ -75,6 +75,16 @@ def _runtime(request: Request):
         raise TodoSyncServiceError(
             "SYNC_RUNTIME_UNAVAILABLE", "本地服务尚未就绪", status_code=503
         )
+    # Defense in depth: the router is normally not mounted at all when the
+    # optional component is not installed, and every endpoint refuses too.
+    from app.local import optional_components
+
+    if not optional_components.nextcloud_installed(runtime):
+        raise TodoSyncServiceError(
+            "SYNC_COMPONENT_NOT_INSTALLED",
+            "本机未安装可选组件「Nextcloud 文件备份与待办同步」",
+            status_code=404,
+        )
     return runtime
 
 

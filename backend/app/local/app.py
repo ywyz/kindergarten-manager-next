@@ -335,6 +335,15 @@ def create_local_app(
     app.include_router(curriculum_router)
     app.include_router(directional_revision_router)
     app.include_router(todos_router)
+    # Optional Nextcloud Tasks (CalDAV) linkage: mounted with the SAME
+    # ``/api/local/todos`` prefix as the todos router, so the public URLs
+    # stay exactly ``/api/local/todos/nextcloud/...`` and no unprefixed
+    # ``/nextcloud`` route exists.  Only a selected install gets it.
+    from app.local import optional_components
+    from app.local.todo_sync_api import nextcloud_router
+
+    if optional_components.nextcloud_installed(runtime):
+        app.include_router(nextcloud_router, prefix=todos_router.prefix)
     app.include_router(plans_router)
     app.include_router(exports_router)
     app.include_router(observations_router)

@@ -807,7 +807,17 @@ class MaintenanceHost:
             encrypted_choice: bool | None = encrypted
         else:
             encrypted_choice = None
+        include_raw = body.get("include_ai_config")
+        include_choice: bool | None = (
+            include_raw if isinstance(include_raw, bool) else None
+        )
         password = body.get("password")
+        if encrypted_choice is False and include_choice is True:
+            # Refuse before clearing a stored password or writing anything.
+            raise MaintenanceHostError(
+                "BACKUP_SCHEDULE_INVALID",
+                "明文备份计划不能包含 AI 密钥；请改用密码加密或取消该选项",
+            )
         if enabled and encrypted_choice is False:
             # An explicit plaintext schedule is allowed only with the same
             # acknowledgement the manual path requires; the stored password
@@ -872,6 +882,31 @@ class MaintenanceHost:
         )
         if encrypted_choice is not None:
             updated.encrypted = encrypted_choice
+        # Portable AI opt-in (2026-12-05).  It is only valid for an encrypted
+        # schedule and the key is sealed with the schedule's own backup
+        # password, never with the WebDAV login.  An omitted field preserves
+        # the teacher's previous choice so ordinary edits and restarts do not
+        # silently drop it; switching to plaintext always clears it.
+        if not updated.encrypted:
+            if include_choice is True:
+                raise MaintenanceHostError(
+                    "BACKUP_SCHEDULE_INVALID",
+                    "明文备份计划不能包含 AI 密钥；请改用密码加密或取消该选项",
+                )
+            updated.include_ai_config = False
+        elif include_choice is not None:
+            updated.include_ai_config = include_choice
+        if enabled and updated.include_ai_config:
+            status = (
+                self.schedule_secret_store.status()
+                if self.schedule_secret_store is not None
+                else {"available": False}
+            )
+            if not status.get("available"):
+                raise MaintenanceHostError(
+                    "BACKUP_SCHEDULE_PASSWORD_REQUIRED",
+                    "加密计划要包含 AI 密钥，请先设置并保存备份密码",
+                )
         # Any changed encryption policy (plaintext <-> encrypted, or a newly
         # saved password) invalidates the previous point as an incremental
         # parent, so the timer must rebase with a fresh FULL point.  The token
@@ -970,6 +1005,13 @@ class MaintenanceHost:
             schedule = store.load()
         except Exception:  # noqa: BLE001 - unreadable schedule is not a run
             return None
+        if schedule.destination == "nextcloud" and self.nextcloud_store is None:
+            # The optional Nextcloud component is absent.  Keep the persisted
+            # plan and its protected password untouched, but do not decrypt the
+            # password, start a worker, or record a failure/backoff on every
+            # tick.  The teacher can explicitly choose local/WebDAV in the
+            # panel; that saved plan replaces this destination normally.
+            return None
         plan = schedule.plan_next(now=now)
         if plan is None:
             return None
@@ -1053,12 +1095,19 @@ class MaintenanceHost:
             # missing/cleared secret can never surface here as an error.
             explicit_plaintext = True
         revision = int(getattr(schedule, "revision", 0) or 0)
+        # Opt-in portable AI configuration is built fresh for every automatic
+        # point (so a rotated provider key is never stale) and only for an
+        # encrypted schedule.  A plaintext schedule can never carry the key.
+        include_ai_config = bool(
+            getattr(schedule, "include_ai_config", False) and schedule.encrypted
+        )
         if schedule.destination == "webdav":
             ref = self.start_webdav_backup(
                 request_id=request_id,
                 password=password,
                 explicit_plaintext=explicit_plaintext,
                 backup_mode=mode,
+                include_ai_config=include_ai_config,
             )
             self._mark_scheduled(ref, plan, revision=revision)
             return ref
@@ -1068,6 +1117,7 @@ class MaintenanceHost:
                 password=password,
                 explicit_plaintext=explicit_plaintext,
                 backup_mode=mode,
+                include_ai_config=include_ai_config,
             )
             self._mark_scheduled(ref, plan, revision=revision)
             return ref
@@ -1091,6 +1141,7 @@ class MaintenanceHost:
             password=password,
             explicit_plaintext=explicit_plaintext,
             backup_mode=mode,
+            include_ai_config=include_ai_config,
         )
         self._mark_scheduled(ref, plan, revision=revision)
         return ref
@@ -1428,8 +1479,10 @@ class MaintenanceHost:
                     else None
                 ),
             }
-            if op is not None and op.get("_ai_portable") is not None:
-                snapshot_kwargs["ai_portable"] = op["_ai_portable"]
+            if op is not None:
+                ai_portable = self._snapshot_ai_portable(op, password)
+                if ai_portable is not None:
+                    snapshot_kwargs["ai_portable"] = ai_portable
             snapshot = self.backup_service.create(current_path, **snapshot_kwargs)
             created = self.incremental_module.create_incremental(
                 self.backup_service,
@@ -2316,6 +2369,19 @@ class MaintenanceHost:
         }
 
     # -- opt-in portable AI configuration (with key) -------------------------
+    def _snapshot_ai_portable(
+        self, op: dict[str, Any], password: str | None
+    ) -> dict[str, Any] | None:
+        """Seal the opt-in key *now*, immediately before this snapshot.
+
+        Building it in the worker (after any incremental baseline download)
+        means each new full or incremental point carries the provider key as it
+        exists at creation time, not one captured when the operation started.
+        """
+        if not op.get("_include_ai_config"):
+            return None
+        return self._prepare_ai_portable(include=True, password=password)
+
     def _prepare_ai_portable(
         self, *, include: bool, password: str | None
     ) -> dict[str, Any] | None:
@@ -2395,9 +2461,11 @@ class MaintenanceHost:
         include_ai_config: bool = False,
     ) -> dict[str, Any]:
         mode = _backup_mode(backup_mode)
-        ai_portable = self._prepare_ai_portable(
-            include=include_ai_config, password=password
-        )
+        if include_ai_config and (not isinstance(password, str) or not password):
+            raise MaintenanceHostError(
+                "AI_PORTABLE_PASSWORD_REQUIRED",
+                "包含 AI 密钥的备份必须设置备份密码",
+            )
         with self._lock:
             fingerprint = self._fingerprint(
                 "backup",
@@ -2445,7 +2513,9 @@ class MaintenanceHost:
                 )
                 raise
             op = self._new_op(request_id, "backup", "creating", fingerprint)
-            op["_ai_portable"] = ai_portable
+            # The sealed section is built by the worker immediately before
+            # each snapshot, so a rotated provider key can never be stale.
+            op["_include_ai_config"] = bool(include_ai_config)
             self._sweep_managed_staging()
             owner = f"host:{op['operation_id']}:backup"
             try:
@@ -2487,8 +2557,9 @@ class MaintenanceHost:
                     "cancel": op["_cancel"],
                     "progress": lambda value: self._progress(op, value),
                 }
-                if op.get("_ai_portable") is not None:
-                    create_kwargs["ai_portable"] = op["_ai_portable"]
+                ai_portable = self._snapshot_ai_portable(op, password)
+                if ai_portable is not None:
+                    create_kwargs["ai_portable"] = ai_portable
                 result = self.backup_service.create(target, **create_kwargs)
                 created = _backup_created(result, target)
                 # The package is already published at this point, so a chain
@@ -2542,9 +2613,15 @@ class MaintenanceHost:
                     outcome = ("canceled", None)
                 else:
                     op["phase"] = "error"
-                    op["error"] = self._error(
-                        code or "BACKUP_FAILED", "备份失败，当前档案未更改"
-                    )
+                    # AI opt-in refusals carry their own actionable Chinese
+                    # text; every other engine failure stays the fixed generic
+                    # line so no internal detail leaks into the page.
+                    message = "备份失败，当前档案未更改"
+                    if code.startswith("AI_PORTABLE_"):
+                        candidate = getattr(exc, "message", "")
+                        if isinstance(candidate, str) and candidate:
+                            message = candidate
+                    op["error"] = self._error(code or "BACKUP_FAILED", message)
                     outcome = ("failed", code or "BACKUP_FAILED")
             if outcome is not None:
                 if op.get("_scheduled") and outcome[0] == "failed":
@@ -2630,9 +2707,11 @@ class MaintenanceHost:
         are identical.
         """
         mode = _backup_mode(backup_mode)
-        ai_portable = self._prepare_ai_portable(
-            include=include_ai_config, password=password
-        )
+        if include_ai_config and (not isinstance(password, str) or not password):
+            raise MaintenanceHostError(
+                "AI_PORTABLE_PASSWORD_REQUIRED",
+                "包含 AI 密钥的备份必须设置备份密码",
+            )
         with self._lock:
             payload = {
                 "password": password,
@@ -2689,9 +2768,9 @@ class MaintenanceHost:
             op = self._new_op(request_id, "backup", "creating", fingerprint)
             op["category"] = category
             op["_backup_mode"] = mode
-            # The sealed AI section is ciphertext only; it is read by the worker
-            # and never exposed in any status DTO.
-            op["_ai_portable"] = ai_portable
+            # The sealed AI section is built by the worker immediately before
+            # each snapshot (fresh key at creation time), never in a DTO.
+            op["_include_ai_config"] = bool(include_ai_config)
             # The immutable endpoint (with its credentials) lives only in this
             # start method and the worker arguments, never in the long-lived
             # operation registry that the status DTOs expose.
@@ -2766,8 +2845,9 @@ class MaintenanceHost:
                     "cancel": op["_cancel"],
                     "progress": lambda value: self._progress(op, value),
                 }
-                if op.get("_ai_portable") is not None:
-                    snapshot_kwargs["ai_portable"] = op["_ai_portable"]
+                ai_portable = self._snapshot_ai_portable(op, password)
+                if ai_portable is not None:
+                    snapshot_kwargs["ai_portable"] = ai_portable
                 snapshot = self.backup_service.create(current_path, **snapshot_kwargs)
                 created = self.incremental_module.create_incremental(
                     self.backup_service,
@@ -2789,8 +2869,9 @@ class MaintenanceHost:
                     "cancel": op["_cancel"],
                     "progress": lambda value: self._progress(op, value),
                 }
-                if op.get("_ai_portable") is not None:
-                    snapshot_kwargs["ai_portable"] = op["_ai_portable"]
+                ai_portable = self._snapshot_ai_portable(op, password)
+                if ai_portable is not None:
+                    snapshot_kwargs["ai_portable"] = ai_portable
                 snapshot = self.backup_service.create(package_path, **snapshot_kwargs)
             # Always publish the package this operation wrote: for an
             # incremental run that is the delta, never the intermediate full

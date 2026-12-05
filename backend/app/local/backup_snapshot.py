@@ -134,6 +134,13 @@ class SnapshotService:
             raise backup_format.BackupFormatError(
                 "BACKUP_PASSWORD_REQUIRED", "加密备份必须提供非空密码"
             )
+        if ai_portable is not None and password is None:
+            # The section is sealed under the backup password; a plaintext
+            # package must never carry the provider key, even if a caller asks.
+            raise backup_format.BackupFormatError(
+                "AI_PORTABLE_PASSWORD_REQUIRED",
+                "包含 AI 密钥的备份必须设置备份密码",
+            )
         raw_output = str(output)
         upper_output = raw_output.upper()
         if raw_output.startswith("\\\\.\\") or upper_output.startswith(

@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import hashlib
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -21,9 +22,11 @@ from sqlalchemy import select, text
 
 from app.local import (
     ai_config_service,
+    ai_portable_backup,
     backup_fs,
     config_service,
     config_tokens,
+    credentials,
     observation_service,
     restore_group,
     weekly_plan_service,
@@ -68,19 +71,51 @@ class RestoreCoreCase(LocalTestCase):
         validate_fixture(source, evidence)
         return source, evidence
 
-    def _package(self, runtime, name: str) -> Path:
+    def _package(
+        self,
+        runtime,
+        name: str,
+        *,
+        password: str | None = None,
+        ai_portable: dict | None = None,
+    ) -> Path:
         target = self.tmp_root / f"{name}.kgmbackup"
         service = SnapshotService(
             runtime,
             app_version="restore-test",
             source_identity={"app_version": "restore-test"},
         )
+        kwargs = {}
+        if ai_portable is not None:
+            kwargs["ai_portable"] = ai_portable
         service.create(
             target,
-            password=None,
+            password=password,
             cancel=threading.Event(),
+            **kwargs,
         )
         return target
+
+    def _portable_section(self, runtime, password: str) -> dict:
+        connection = sqlite3.connect(
+            f"{runtime.db_path.as_uri()}?mode=ro", uri=True
+        )
+        try:
+            state = connection.execute(
+                "SELECT profile_id, database_uuid FROM local_ai_state LIMIT 1"
+            ).fetchone()
+        finally:
+            connection.close()
+        assert state is not None
+        section = ai_portable_backup.build_section(
+            db_path=runtime.db_path,
+            profile_id=str(state[0]),
+            database_uuid=str(state[1]),
+            credential_root=runtime.credential_root,
+            password=password,
+        )
+        assert section is not None
+        return section
 
     def test_refreshed_weekly_basis_survives_full_restore(self):
         source, _evidence = self._source()
@@ -498,10 +533,13 @@ class RestoreCoreCase(LocalTestCase):
         )
         assert preview.credential_configured is True
         assert preview.credential_ready is False
+        assert "credential_unavailable" in preview.warnings
         prepared = core.prepare(preview, cancel=threading.Event())
-        assert core.install(prepared, hooks=_Hooks(), cancel=threading.Event()).state == (
-            "installed_retired"
-        )
+        result = core.install(prepared, hooks=_Hooks(), cancel=threading.Event())
+        assert result.state == "installed_retired"
+        # The legacy package carried no portable key, so completion must say
+        # the key still needs re-entry instead of reporting a full recovery.
+        assert "credential_unavailable" in result.warnings
         assert core.reopen().state == "reopened"
         session = target.session()
         try:
@@ -513,6 +551,120 @@ class RestoreCoreCase(LocalTestCase):
             assert session.execute(
                 text("SELECT COUNT(*) FROM local_profile")
             ).scalar_one() == 1
+        finally:
+            session.close()
+
+    def test_same_machine_portable_restore_keeps_the_existing_dpapi_key(self):
+        source, _ = self._source()
+        password = "synthetic-same-machine-password"
+        section = self._portable_section(source, password)
+        package = self._package(
+            source,
+            "portable-same-machine",
+            password=password,
+            ai_portable=section,
+        )
+        before = {
+            str(path.relative_to(source.credential_root))
+            for path in source.credential_root.rglob("*.dpapi")
+        }
+        assert before
+        target = self.make_runtime(
+            data_dir=self.tmp_root / "portable-same-machine-target",
+            credential_root=source.credential_root,
+        )
+        core = RestoreCore(target, app_version="restore-test")
+        preview = core.preview(
+            package,
+            password,
+            operation_id=uuid.uuid4().hex,
+            cancel=threading.Event(),
+        )
+        assert preview.credential_portable is True
+        assert preview.credential_ready is True
+        prepared = core.prepare(preview, cancel=threading.Event())
+        result = core.install(prepared, hooks=_Hooks(), cancel=threading.Event())
+        assert result.state == "installed_retired", result
+        # The same-machine key already opens the same secret: it is kept, not
+        # rotated, and no other credential/master key is touched.
+        after = {
+            str(path.relative_to(source.credential_root))
+            for path in source.credential_root.rglob("*.dpapi")
+        }
+        assert after == before
+        assert "ai_key_reseal_failed" not in result.warnings
+        assert core.reopen().state == "reopened"
+
+    def test_opted_in_portable_ai_key_is_resealed_for_the_target_machine(self):
+        source, _ = self._source()
+        password = "synthetic-portable-password"
+        section = self._portable_section(source, password)
+        expected_secret = ai_portable_backup.open_section(
+            section, password=password
+        )
+        package = self._package(
+            source,
+            "portable-ai",
+            password=password,
+            ai_portable=section,
+        )
+        target = self.make_runtime(
+            data_dir=self.tmp_root / "portable-ai-target",
+            credential_root=self.tmp_root / "portable-ai-credentials",
+        )
+        core = RestoreCore(target, app_version="restore-test")
+        preview = core.preview(
+            package,
+            password,
+            operation_id=uuid.uuid4().hex,
+            cancel=threading.Event(),
+        )
+        assert preview.credential_portable is True
+        # A portable package must not be presented as a legacy package that
+        # requires re-entry before the restore has even run.
+        assert "credential_unavailable" not in preview.warnings
+        prepared = core.prepare(preview, cancel=threading.Event())
+        result = core.install(prepared, hooks=_Hooks(), cancel=threading.Event())
+        assert result.state == "installed_retired", result
+        assert "credential_unavailable" not in result.warnings, result.warnings
+        assert "ai_key_reseal_failed" not in result.warnings, result.warnings
+        assert core.reopen().state == "reopened"
+        session = target.session()
+        try:
+            state = session.execute(
+                text(
+                    "SELECT profile_id, database_uuid, current_config_version "
+                    "FROM local_ai_state LIMIT 1"
+                )
+            ).mappings().one()
+            credential = session.execute(
+                text(
+                    "SELECT c.id, c.key_id, c.nonce, c.ciphertext "
+                    "FROM local_ai_credentials c "
+                    "JOIN local_ai_config_versions v "
+                    "  ON v.profile_id = c.profile_id AND v.credential_id = c.id "
+                    "WHERE v.profile_id = :profile AND v.version = :version"
+                ),
+                {
+                    "profile": state["profile_id"],
+                    "version": state["current_config_version"],
+                },
+            ).mappings().one()
+            store = credentials.CredentialStore(
+                target.credential_root, state["database_uuid"]
+            )
+            master = store.load_master_key(credential["key_id"])
+            restored = store.decrypt_secret(
+                master,
+                credentials.SavedSecret(
+                    key_id=credential["key_id"],
+                    nonce=bytes(credential["nonce"]),
+                    ciphertext=bytes(credential["ciphertext"]),
+                ),
+                state["profile_id"],
+                credential["id"],
+            )
+            assert restored == expected_secret
         finally:
             session.close()
 

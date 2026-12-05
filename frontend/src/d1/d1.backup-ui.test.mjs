@@ -273,6 +273,103 @@ function lastStart(calls, name) {
   return calls.filter((call) => call.name === name).at(-1)?.input
 }
 
+function nextcloudOverrides(calls) {
+  const ncCalls = []
+  return {
+    ncCalls,
+    getNextcloudConfig: async () => {
+      ncCalls.push('get')
+      return {
+        available: true,
+        config: {
+          configured: true,
+          url: 'https://nextcloud.example/remote.php/dav/files/teacher/',
+          username: 'teacher',
+          passwordAvailable: true,
+        },
+      }
+    },
+    saveNextcloudConfig: async (input) => {
+      ncCalls.push('save')
+      return {
+        ok: true,
+        config: {
+          configured: true,
+          url: input.url,
+          username: input.username,
+          passwordAvailable: true,
+        },
+      }
+    },
+    listNextcloudVersions: async () => {
+      ncCalls.push('list')
+      return {
+        versions: [
+          {
+            name: 'kgm-backup-20261119T120000Z-' + 'c'.repeat(32) + '.kgmbackup',
+            size: 4096,
+            modifiedAt: 'Wed, 19 Nov 2026 12:00:00 GMT',
+          },
+        ],
+        endpointFingerprint: 'nextcloud-fingerprint',
+      }
+    },
+    startNextcloudBackup: async (input) => {
+      ncCalls.push('backup')
+      return {
+        requestId: input.requestId,
+        operationId: 'nextcloud-backup-op',
+        generation: 1,
+      }
+    },
+    startNextcloudDownload: async (input) => {
+      ncCalls.push('download')
+      return {
+        requestId: input.requestId,
+        operationId: 'nextcloud-download-op',
+        generation: 1,
+      }
+    },
+  }
+}
+
+function scheduleOverrides(calls, destination = 'local') {
+  return {
+    getBackupSchedule: async () => ({
+      enabled: false,
+      destination,
+      local_time: '02:00',
+      interval_hours: 24,
+      interval_days: 1,
+      folder_display: destination === 'local' ? '合成备份文件夹' : undefined,
+      encrypted: true,
+      include_ai_config: false,
+      last_success: '2026-11-28T02:00:00Z',
+      last_error: null,
+    }),
+    setBackupSchedule: async (input) => {
+      calls.push({ name: 'setBackupSchedule', input })
+      return {
+        enabled: input.enabled,
+        destination: input.destination,
+        local_time: input.local_time,
+        interval_hours: input.interval_hours,
+        interval_days: Math.max(1, Math.floor(input.interval_hours / 24) || 1),
+        folder_display: '合成备份文件夹',
+        encrypted: input.explicit_plaintext !== true,
+        include_ai_config:
+          input.explicit_plaintext !== true && input.include_ai_config === true,
+        last_success: null,
+        last_error: null,
+      }
+    },
+    chooseBackupScheduleFolder: async () => ({
+      folderId: 'folder-nextcloud-test',
+      displayName: '合成备份文件夹',
+    }),
+  }
+}
+
 async function mountPanel(options = {}) {
   const harness = new Harness()
   const mounted = harness.mount(options)
@@ -1336,6 +1433,7 @@ async function testBackupModeAndAutomaticScheduleBridge() {
       interval_hours: 24,
       interval_days: 1,
       encrypted: true,
+      include_ai_config: true,
       last_success: null,
       last_error: null,
     }),
@@ -1349,6 +1447,8 @@ async function testBackupModeAndAutomaticScheduleBridge() {
         interval_days: Math.max(1, Math.floor(input.interval_hours / 24) || 1),
         folder_display: 'D:\\合成的备份文件夹',
         encrypted: input.explicit_plaintext !== true,
+        include_ai_config:
+          input.explicit_plaintext !== true && input.include_ai_config === true,
         last_success: '2026-11-28T02:00:00Z',
         last_error: null,
       }
@@ -1361,6 +1461,11 @@ async function testBackupModeAndAutomaticScheduleBridge() {
   const { state, unmount } = await mountPanel({ host: fake.host })
   assert.equal(state.scheduleAvailable.value, true)
   assert.equal(state.scheduleEnabled.value, false, 'the plan defaults to disabled')
+  assert.equal(
+    state.scheduleIncludeAiConfig.value,
+    true,
+    'editing/restart preserves the stored AI key opt-in',
+  )
   await state.chooseScheduleFolder()
   state.scheduleEnabled.value = true
   state.scheduleTime.value = '03:30'
@@ -1376,7 +1481,20 @@ async function testBackupModeAndAutomaticScheduleBridge() {
   assert.equal('full_interval_days' in saved, false, 'the UI never sends an automatic full cycle')
   assert.equal(saved.password, 'schedule-pw')
   assert.equal(saved.explicit_plaintext, false)
+  assert.equal(saved.include_ai_config, true, 'the opt-in is sent on save')
+  assert.equal(state.scheduleIncludeAiConfig.value, true)
   assert.match(state.schedule?.value?.last_success ?? '', /2026-11-28/)
+  assert.doesNotMatch(
+    state.formatBackupDisplayDate(state.schedule?.value?.last_success),
+    /GMT|UTC/,
+    'the displayed success time is Chinese local time, not a raw remote value',
+  )
+  state.onScheduleMode('plaintext')
+  assert.equal(
+    state.scheduleIncludeAiConfig.value,
+    false,
+    'a plaintext plan never keeps the key opt-in',
+  )
 
   // Manual backup mode reaches both native starts without changing old fields.
   state.backupMode.value = 'incremental'
@@ -1403,6 +1521,253 @@ async function testUnmountClearsWebdavPasswordAndReleasesSelection() {
     .at(-1)
   assert.equal(released.selectionId, 'webdav-sel-9')
   ok('unmount clears the WebDAV password and releases delivered staging')
+}
+
+async function testNextcloudInstalledDefaultKeepsExistingBehaviour() {
+  const calls = []
+  const scheduleCalls = []
+  const nextcloud = nextcloudOverrides(calls)
+  const fake = makeHost({
+    ...nextcloud,
+    ...scheduleOverrides(scheduleCalls),
+  })
+  const { state, unmount } = await mountPanel({ host: fake.host })
+  await flush()
+  assert.equal(
+    state.nextcloudAvailable.value,
+    true,
+    'omitting the new prop keeps the historical Nextcloud target',
+  )
+  assert.ok(nextcloud.ncCalls.includes('get'), 'default mount probes Nextcloud config')
+  await state.openNextcloudVersions()
+  assert.ok(nextcloud.ncCalls.includes('list'))
+  assert.equal(state.nextcloudVersions.value.length, 1)
+  assert.equal(state.nextcloudConfigured.value, true)
+  // The schedule keeps the Nextcloud target when the component is installed.
+  state.scheduleEnabled.value = true
+  state.scheduleDestination.value = 'nextcloud'
+  state.schedulePassword.value = 'schedule-pw'
+  await state.saveSchedule()
+  const saved = scheduleCalls.filter((call) => call.name === 'setBackupSchedule').at(-1)
+  assert.equal(saved?.input.destination, 'nextcloud')
+  unmount()
+  ok('Nextcloud target defaults on and keeps list/config/schedule behaviour')
+}
+
+async function testNextcloudInstalledFalseHidesAndPreventsAllCalls() {
+  for (const embedded of [false, true]) {
+    const calls = []
+    const scheduleCalls = []
+    const nextcloud = nextcloudOverrides(calls)
+    const fake = makeHost({
+      ...nextcloud,
+      ...scheduleOverrides(scheduleCalls),
+    })
+    const { state, props, unmount } = await mountPanel({
+      host: fake.host,
+      nextcloudInstalled: false,
+      embedded,
+    })
+    await flush()
+    assert.equal(
+      state.nextcloudAvailable.value,
+      false,
+      `no Nextcloud target when disabled (embedded=${embedded})`,
+    )
+    assert.equal(
+      nextcloud.ncCalls.includes('get'),
+      false,
+      `no Nextcloud config probe when disabled (embedded=${embedded})`,
+    )
+
+    // Preserve already configured settings in memory, but drop the transient
+    // password as soon as the component disappears.
+    state.nextcloudUrl.value = 'https://kept.example/remote.php/dav/files/teacher/'
+    state.nextcloudUsername.value = 'kept-user'
+    state.nextcloudPassword.value = 'kept-secret'
+    props.nextcloudInstalled = true
+    await flush()
+    props.nextcloudInstalled = false
+    await flush()
+    assert.equal(state.nextcloudUrl.value, 'https://kept.example/remote.php/dav/files/teacher/')
+    assert.equal(state.nextcloudUsername.value, 'kept-user')
+    assert.equal(state.nextcloudPassword.value, '')
+
+    // Calling a handler directly must never reach the host while disabled.
+    await state.saveNextcloudConfigAction()
+    await state.openNextcloudVersions()
+    await state.downloadNextcloudVersion({ name: 'x.kgmbackup', size: 1 })
+    await state.openNextcloudBackupChoice()
+    await state.startNextcloudBackup()
+    assert.deepEqual(nextcloud.ncCalls, [], `no Nextcloud host calls (embedded=${embedded})`)
+
+    // A hidden Nextcloud schedule target is preserved locally but never
+    // written back from the panel; local/WebDAV plans remain usable.
+    state.scheduleDestination.value = 'nextcloud'
+    state.scheduleEnabled.value = true
+    state.scheduleEncrypted.value = true
+    state.schedulePassword.value = 'schedule-pw'
+    await state.saveSchedule()
+    assert.equal(
+      scheduleCalls.filter((call) => call.name === 'setBackupSchedule').length,
+      0,
+      'disabled Nextcloud schedule target is never saved',
+    )
+
+    // Generic WebDAV stays fully usable.
+    await state.openWebdavVersions()
+    assert.equal(state.webdavView.value, 'versions')
+    assert.ok(fake.webdavCalls.some((call) => call.name === 'listWebdavVersions'))
+    unmount()
+  }
+  ok('nextcloudInstalled=false hides Nextcloud and keeps WebDAV working in modal/embedded mounts')
+}
+
+async function testPersistedNextcloudScheduleCanSwitchWithoutComponent() {
+  for (const target of ['webdav', 'local']) {
+    const calls = []
+    const scheduleCalls = []
+    const nextcloud = nextcloudOverrides(calls)
+    const fake = makeHost({
+      ...nextcloud,
+      ...scheduleOverrides(scheduleCalls, 'nextcloud'),
+    })
+    const { state, unmount } = await mountPanel({
+      host: fake.host,
+      nextcloudInstalled: false,
+    })
+    await flush()
+    // The editor stays usable for ordinary destinations, but the missing
+    // Nextcloud target is not selectable or auto-persisted on open.
+    assert.equal(state.scheduleDestination.value, '')
+    assert.equal(state.scheduleTargetUnavailable.value, true)
+    assert.equal(
+      scheduleCalls.filter((call) => call.name === 'setBackupSchedule').length,
+      0,
+      'opening the panel never rewrites the stored schedule',
+    )
+    assert.deepEqual(calls, [], 'opening the panel never probes Nextcloud')
+
+    state.scheduleEnabled.value = true
+    state.scheduleDestination.value = target
+    if (target === 'local') {
+      state.scheduleFolderDisplay.value = '合成备份文件夹'
+    }
+    await state.saveSchedule()
+    const saved = scheduleCalls
+      .filter((call) => call.name === 'setBackupSchedule')
+      .at(-1)?.input
+    assert.equal(saved?.destination, target)
+    assert.equal(state.scheduleDestination.value, target)
+    assert.equal(state.scheduleTargetUnavailable.value, false)
+    assert.deepEqual(calls, [], 'saving local/WebDAV never probes Nextcloud')
+    unmount()
+  }
+  const source = fs.readFileSync(panelFile, 'utf8')
+  assert.match(source, /backup-schedule-unavailable-target/)
+  assert.doesNotMatch(source, /v-else-if="scheduleTargetUnavailable"/)
+  assert.match(source, /v-if="nextcloudAvailable" value="nextcloud"/)
+  assert.match(source, /v-if="nextcloudAvailable"[\s\S]*?backup-nextcloud-summary/)
+  ok('persisted Nextcloud schedule can be explicitly switched to WebDAV or local')
+}
+
+async function testPanelMountsReceiveNextcloudInstalledProp() {
+  const appSource = fs.readFileSync(path.join(d1Dir, 'App.vue'), 'utf8')
+  const panelTags = appSource.match(/<BackupRestorePanel[\s\S]*?\/>/g) ?? []
+  assert.equal(panelTags.length, 2, 'embedded and standalone panel mounts')
+  for (const tag of panelTags) {
+    assert.match(tag, /:nextcloud-installed="nextcloudInstalled"/)
+  }
+  ok('both panel mounts are wired through the optional Nextcloud prop')
+}
+
+async function testBackupVersionDatesUseChineseFormatter() {
+  const source = fs.readFileSync(panelFile, 'utf8')
+  const matches = source.match(/formatBackupDisplayDate\(version\.modifiedAt\)/g) ?? []
+  assert.equal(
+    matches.length,
+    2,
+    'both WebDAV and Nextcloud version rows format their date',
+  )
+  assert.doesNotMatch(source, /\{\{\s*version\.modifiedAt\s*\}\}/)
+  assert.match(source, /formatBackupDisplayDate\(preview\.createdAt\)/)
+  assert.match(source, /formatBackupDisplayDate\(schedule\.last_success\)/)
+  const { formatBackupDisplayDate } = await import('./backupMaintenance.ts')
+  const rendered = formatBackupDisplayDate('Wed, 19 Nov 2026 12:00:00 GMT')
+  assert.match(rendered, /月/)
+  assert.match(rendered, /星期[一二三四五六日]/)
+  assert.match(rendered, /^\d{4}年\d{1,2}月\d{1,2}日星期[一二三四五六日] \d{2}:\d{2}$/)
+  ok('backup version and first-run preview dates keep Chinese month and weekday')
+}
+
+async function testSetupPreviewDatesAndPortableAiWarningAreHonest() {
+  const fake = makeHost()
+  const { state, emitted, unmount } = await mountPanel({
+    mode: 'setup',
+    host: fake.host,
+  })
+  fake.host.chooseRestoreSource = async () => ({
+    ok: true,
+    selection: {
+      selectionId: 'selection-portable',
+      displayName: 'kgm-backup-20261119T120000Z-' + 'b'.repeat(32) + '.kgmbackup',
+      encrypted: true,
+    },
+  })
+  await state.chooseRestoreSource()
+  assert.equal(state.phase.value, 'password')
+  state.password.value = 'portable-pw'
+  await state.submitCredentials()
+  const verify = lastStart(fake.calls, 'startRestoreVerify')
+  fake.setStatus(
+    status({
+      requestId: verify.requestId,
+      phase: 'preview',
+      preview: {
+        displayName: 'kgm-backup-20261119T120000Z-' + 'b'.repeat(32) + '.kgmbackup',
+        createdAt: 'Wed, 19 Nov 2026 12:00:00 GMT',
+        appVersion: '1.0.1',
+        formatVersion: 1,
+        dbRevision: 'rev',
+        confirmationToken: 'confirm-portable',
+        counts: { plans: 1, observations: 2, photos: 3 },
+        credentialAvailability: 'needs_reentry',
+        credentialPortable: true,
+      },
+    }),
+  )
+  await state.refreshStatus()
+  assert.equal(state.phase.value, 'preview')
+  // The first-run preview must not tell the teacher to re-enter a key that the
+  // encrypted package will re-seal after the switch.
+  assert.match(state.credentialLabel.value, /备份包含 AI 密钥/)
+  assert.doesNotMatch(
+    state.formatBackupDisplayDate(state.preview.value?.createdAt),
+    /Wed|Nov/,
+  )
+  state.confirmChecked.value = true
+  await state.confirmRestoreAction()
+  const confirm = fake.calls.find((c) => c.name === 'confirmRestore')?.input
+  fake.setStatus(
+    status({
+      requestId: confirm.requestId,
+      generation: 2,
+      phase: 'completed',
+      reopened: true,
+      warnings: ['ai_key_reseal_failed'],
+    }),
+  )
+  await state.refreshStatus()
+  assert.equal(state.phase.value, 'completed')
+  assert.match(
+    state.completionWarning.value,
+    /AI 密钥无法在本机重新保存/,
+    'a partial AI recovery is visible on the completion screen',
+  )
+  const completed = emitted.filter(([event]) => event === 'completed').at(-1)?.[1]
+  assert.deepEqual(completed.warnings, ['ai_key_reseal_failed'])
+  unmount()
+  ok('first-run preview formats dates and reports partial AI recovery honestly')
 }
 
 async function main() {
@@ -1437,6 +1802,12 @@ async function main() {
     testWebdavTemplateAlertsVisibleOutsideBranches,
     testUnmountClearsWebdavPasswordAndReleasesSelection,
     testBackupModeAndAutomaticScheduleBridge,
+    testNextcloudInstalledDefaultKeepsExistingBehaviour,
+    testNextcloudInstalledFalseHidesAndPreventsAllCalls,
+    testPersistedNextcloudScheduleCanSwitchWithoutComponent,
+    testPanelMountsReceiveNextcloudInstalledProp,
+    testBackupVersionDatesUseChineseFormatter,
+    testSetupPreviewDatesAndPortableAiWarningAreHonest,
   ]
   for (const test of tests) {
     await test()

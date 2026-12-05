@@ -1,9 +1,12 @@
 ; Signed per-user Windows x64 installer.
 ; Stable and preview both admit Windows 10 and 11 x64. The desktop runtime
-; requires WebView2; the wrapper supplies the genuine Microsoft offline x64
-; Evergreen installer via /DWebView2RuntimeInstaller=<absolute exe path>. The
-; payload is embedded dontcopy and is extracted/run only after explicit
-; consent when the runtime is missing. Silent setup never installs it implicitly.
+; requires WebView2; the wrapper supplies the genuine Microsoft-signed x64
+; Evergreen online bootstrapper (MicrosoftEdgeWebview2Setup.exe) via
+; /DWebView2RuntimeInstaller=<absolute exe path>. The bootstrapper is embedded
+; dontcopy, extracted and run only after explicit consent when the runtime is
+; missing; it then downloads the matching x64 runtime from Microsoft, so the
+; teacher device needs Internet. An already installed runtime is detected and
+; skipped. Silent setup never installs it implicitly.
 ; AppSource/UpdaterSource/OutputDir/AppVersion/NumericVersion/BuildId are
 ; injected with /D... by build-windows11-signed-preview-installer.ps1.
 ; Signed build: pass /Scertum="<SignTool command containing $f>"; the signed
@@ -34,7 +37,7 @@
   #error BuildId is required (pass /DBuildId=<opaque build id>)
 #endif
 #ifndef WebView2RuntimeInstaller
-  #error WebView2RuntimeInstaller is required (pass /DWebView2RuntimeInstaller=<absolute offline WebView2 x64 installer>)
+  #error WebView2RuntimeInstaller is required (pass /DWebView2RuntimeInstaller=<absolute WebView2 x64 bootstrapper>)
 #endif
 #ifdef Stable
   #define MyAppId "{{D3E6F1A2-7B4C-4D8E-A1F9-5C2B8E6D4A70}"
@@ -120,17 +123,37 @@ SignedUninstaller=yes
 
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加任务："; Flags: unchecked
+; The single optional component. It is unchecked on a fresh install and its
+; choice is kept by the ordinary uninstall registry entry, so an overwrite
+; setup (and an in-app ZIP update, which replaces only {app}\app) restores the
+; previous choice and can re-enable or deselect it. Selecting it installs no
+; external Nextcloud client or server: it writes one registration file outside
+; the app tree that enables the built-in Nextcloud file backup target and the
+; Nextcloud Tasks (CalDAV) two-way todo sync. Nothing is deleted when it is
+; deselected; existing credentials and data stay untouched.
+Name: "nextcloud"; Description: "Nextcloud 文件备份与待办同步（可选；需在设置中另行连接账户）"; GroupDescription: "可选组件："; Flags: unchecked
+; Backstop for overwrite installs: when the teacher deselects the task on
+; this run, remove ONLY the provider descriptor.  Credentials and business
+; data are never touched; a separate neutral choice record is written by
+; CurStepChanged so a legacy install can still be distinguished.
 
 [Files]
-; Genuine Microsoft signed offline x64 Evergreen payload. It is embedded as-is
-; (nocompression), never copied into app/ or updater/, and extracted to {tmp}
-; only after the missing-runtime confirmation below. Keep this entry first so
+; Genuine Microsoft-signed x64 Edge WebView2 Evergreen bootstrapper. It is
+; embedded as-is (nocompression), never copied into app/ or updater/, and
+; extracted to {tmp} only after the missing-runtime confirmation below; it then
+; downloads the matching x64 runtime from Microsoft. Keep this entry first so
 ; solid compression never has to decompress prior application files to extract it.
-Source: "{#WebView2RuntimeInstaller}"; DestDir: "{tmp}"; DestName: "MicrosoftEdgeWebView2RuntimeInstallerX64.exe"; Flags: dontcopy noencryption nocompression
+Source: "{#WebView2RuntimeInstaller}"; DestDir: "{tmp}"; DestName: "MicrosoftEdgeWebview2Setup.exe"; Flags: dontcopy noencryption nocompression
 ; Two explicitly verified inputs: application payload and updater payload
 ; (including the release-prepared trust JSON). No private key is accepted.
 Source: "{#AppSource}\*"; DestDir: "{app}\app"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#UpdaterSource}\*"; DestDir: "{app}\updater"; Flags: ignoreversion recursesubdirs createallsubdirs
+; Selected-only optional component registration. This real provider descriptor
+; lives at {app}\optional-components\nextcloud-component.json, OUTSIDE
+; {app}\app, so an ordinary ZIP update (which replaces only the app tree)
+; keeps it. It is never installed for a fresh or explicitly deselected setup;
+; the runtime reads it to enable both Nextcloud integrations.
+Source: "nextcloud-component.json"; DestDir: "{app}\optional-components"; DestName: "nextcloud-component.json"; Flags: ignoreversion; Tasks: nextcloud
 
 [Icons]
 ; New shortcuts point at the canonical payload and preserve signed-preview
@@ -148,6 +171,9 @@ Name: "{userdesktop}\{#MyShortcutName}"; Filename: "{app}\app\{#AppExeName}"; Ic
 #ifndef Stable
 Type: files; Name: "{userprograms}\KindergartenManager Signed Preview\KindergartenManager Signed Preview.lnk"
 #endif
+; The provider descriptor exists only while the component is selected.
+; Deselecting it on an overwrite install removes just this one file.
+Type: files; Name: "{app}\optional-components\nextcloud-component.json"; Tasks: not nextcloud
 
 [Run]
 ; Refresh (never create) an existing desktop shortcut during an overwrite
@@ -271,6 +297,41 @@ begin
     Result := True;
 end;
 
+{ Optional component choice record, kept in the optional-components directory
+  outside the application payload, so an ordinary ZIP update (which replaces
+  only the app payload) preserves the choice.  The provider descriptor is
+  installed separately by the [Files] entry with the nextcloud task; this
+  neutral record only distinguishes an explicit deselection from a setup that
+  never asked.  Neither file contains credentials or business data. }
+function OptionalComponentChoicePath(): String;
+begin
+  Result := ExpandConstant('{app}\optional-components\nextcloud-choice.json');
+end;
+
+function SerializeOptionalComponentChoice(Enabled: Boolean): String;
+var
+  Value: String;
+begin
+  if Enabled then
+    Value := 'true'
+  else
+    Value := 'false';
+  Result := '{"version":1,"component":"nextcloud","enabled":' + Value + '}';
+end;
+
+function WriteOptionalComponentChoice(Enabled: Boolean): Boolean;
+var
+  ChoicePath, ChoiceDir: String;
+begin
+  ChoicePath := OptionalComponentChoicePath();
+  ChoiceDir := ExtractFileDir(ChoicePath);
+  Result := ForceDirectories(ChoiceDir);
+  if not Result then
+    Exit;
+  Result := SaveStringToFile(
+    ChoicePath, SerializeOptionalComponentChoice(Enabled), False);
+end;
+
 function EnsureWebView2Runtime(): String;
 var
   InstallerPath: String;
@@ -285,19 +346,20 @@ begin
     Exit;
   end;
   if MsgBox('未检测到 Microsoft Edge WebView2 Runtime，程序需要它才能打开界面。' + #13#10 + #13#10
-    + '是否现在安装随安装包提供的 Microsoft WebView2 Runtime？安装过程无需联网下载运行时，也不会更改教师档案。',
+    + '是否现在安装 Microsoft WebView2 Runtime？安装器会运行微软官方小程序，从网上下载与 x64 设备匹配的运行时；此过程需要 Internet 连接，但不会更改教师档案。' + #13#10 + #13#10
+    + '若设备当前未联网，请先联网再继续；也可以稍后手动安装 WebView2 Runtime 后重新运行本安装器。',
     mbConfirmation, MB_YESNO or MB_DEFBUTTON1) <> IDYES then
   begin
     Result := '安装已取消：程序需要 Microsoft Edge WebView2 Runtime 才能启动。请手动安装后再运行本安装器。';
     Exit;
   end;
   try
-    ExtractTemporaryFile('MicrosoftEdgeWebView2RuntimeInstallerX64.exe');
+    ExtractTemporaryFile('MicrosoftEdgeWebview2Setup.exe');
   except
     Result := '无法从安装包中解压 Microsoft WebView2 Runtime 安装程序。请重新下载完整的安装包后重试；程序文件尚未写入。';
     Exit;
   end;
-  InstallerPath := ExpandConstant('{tmp}\MicrosoftEdgeWebView2RuntimeInstallerX64.exe');
+  InstallerPath := ExpandConstant('{tmp}\MicrosoftEdgeWebview2Setup.exe');
   if not FileExists(InstallerPath) then
   begin
     Result := '无法从安装包中解压 Microsoft Edge WebView2 Runtime 安装程序。';
@@ -307,12 +369,12 @@ begin
   if not Exec(InstallerPath, '/silent /install', '', SW_SHOW,
     ewWaitUntilTerminated, ResultCode) then
   begin
-    Result := '无法启动 Microsoft Edge WebView2 Runtime 安装程序。';
+    Result := '无法启动 Microsoft Edge WebView2 Runtime 安装程序。请确认设备已联网后重试，或手动安装 WebView2 Runtime。';
     Exit;
   end;
   if not WebView2RuntimeInstalled() then
   begin
-    Result := Format('Microsoft Edge WebView2 Runtime 安装未完成（退出代码 %d）。请手动安装运行时后重新运行本安装器。', [ResultCode]);
+    Result := Format('Microsoft Edge WebView2 Runtime 安装未完成（退出代码 %d）。该运行时需要联网下载：请检查设备网络连接后重试；也可以手动安装 WebView2 Runtime 后重新运行本安装器。', [ResultCode]);
     Exit;
   end;
 end;
@@ -340,6 +402,24 @@ begin
     Exit;
   end;
   Result := EnsureWebView2Runtime();
+end;
+
+{ Record the optional-component choice AFTER the payload is installed.
+  The provider descriptor is installed by [Files] with the nextcloud task;
+  this neutral record distinguishes an explicit deselection from a setup that
+  never asked.  It contains no credentials or business data.  A write failure
+  is surfaced: the app is installed, but the component choice was not saved. }
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Selected: Boolean;
+begin
+  if CurStep = ssPostInstall then
+  begin
+    Selected := IsTaskSelected('nextcloud');
+    if not WriteOptionalComponentChoice(Selected) then
+      MsgBox('无法写入可选组件选择记录。程序本身已安装；如需使用或停用 Nextcloud 文件备份与待办同步，请重新运行安装器并重新选择该组件。现有凭据和数据未被更改。',
+        mbInformation, MB_OK);
+  end;
 end;
 
 function InitializeSetup(): Boolean;

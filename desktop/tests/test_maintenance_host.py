@@ -10,9 +10,12 @@ from __future__ import annotations
 
 import dataclasses
 import os
+import sqlite3
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -1392,6 +1395,45 @@ class FakeWebdavBackup(FakeBackup):
         )
 
 
+class AiAwareWebdavBackup(FakeWebdavBackup):
+    """Records the optional sealed AI section actually passed to the snapshot."""
+
+    def __init__(self):
+        super().__init__()
+        self.ai_sections: list[dict | None] = []
+
+    def create(self, target, *, password, cancel, progress, ai_portable=None):
+        self.ai_sections.append(ai_portable)
+        return super().create(
+            target,
+            password=password,
+            cancel=cancel,
+            progress=progress,
+        )
+
+
+def _portable_runtime(tmp_path: Path):
+    """A synthetic archive identity for the host's portable-AI preparation."""
+    db_path = tmp_path / "kindergarten.db"
+    connection = sqlite3.connect(str(db_path))
+    try:
+        connection.execute("CREATE TABLE local_profile (id TEXT)")
+        connection.execute(
+            "CREATE TABLE local_ai_state (profile_id TEXT, database_uuid TEXT)"
+        )
+        connection.execute("INSERT INTO local_profile VALUES (?)", ("p" * 32,))
+        connection.execute(
+            "INSERT INTO local_ai_state VALUES (?, ?)",
+            ("p" * 32, "00000000-0000-0000-0000-000000000001"),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    return SimpleNamespace(
+        db_path=db_path, credential_root=tmp_path / "credentials"
+    )
+
+
 class FakeWebdavClient:
     instances: list["FakeWebdavClient"] = []
 
@@ -1499,6 +1541,54 @@ def test_webdav_config_connect_failure_is_not_saved(tmp_path):
         )
     assert caught.value.code == "WEBDAV_AUTH_FAILED"
     assert store.saved is None
+
+
+def test_manual_webdav_backup_forwards_only_an_explicit_ai_opt_in(tmp_path):
+    backup = AiAwareWebdavBackup()
+    backup.runtime = _portable_runtime(tmp_path)
+    host, _backup, _core, _store, _client = webdav_host(
+        tmp_path, backup=backup
+    )
+    first_marker = {"kind": "ai-config-v1", "format_version": 1}
+    rotated_marker = {"kind": "ai-config-v1", "format_version": 1, "rotated": True}
+
+    with patch(
+        "app.local.ai_portable_backup.build_section",
+        side_effect=[first_marker, rotated_marker],
+    ) as build:
+        host.start_webdav_backup(
+            request_id="wd-ai-on",
+            password="backup-pw",
+            include_ai_config=True,
+        )
+        status = wait_phase(host, "wd-ai-on", {"completed", "error"})
+        assert status["phase"] == "completed", status
+        # The teacher rotates the provider key, then starts another point.
+        host.start_webdav_backup(
+            request_id="wd-ai-rotated",
+            password="backup-pw",
+            include_ai_config=True,
+        )
+        status = wait_phase(host, "wd-ai-rotated", {"completed", "error"})
+    assert status["phase"] == "completed", status
+    # Each snapshot gets the key as it existed at creation time, never the
+    # section captured by the previous operation.
+    assert backup.ai_sections == [first_marker, rotated_marker]
+    assert build.call_count == 2
+    assert build.call_args.kwargs["password"] == "backup-pw"
+    assert build.call_args.kwargs["profile_id"] == "p" * 32
+
+    # Without the opt-in the key is never read, even though it exists locally.
+    with patch("app.local.ai_portable_backup.build_section") as build_off:
+        host.start_webdav_backup(
+            request_id="wd-ai-off",
+            password="backup-pw",
+            include_ai_config=False,
+        )
+        status = wait_phase(host, "wd-ai-off", {"completed", "error"})
+    assert status["phase"] == "completed", status
+    assert backup.ai_sections == [first_marker, rotated_marker, None]
+    build_off.assert_not_called()
 
 
 def test_webdav_list_versions_maps_display_dto(tmp_path):

@@ -47,3 +47,7 @@ OpenCode 修正安装脚本后，两套渠道配置均通过 Inno Setup 6.7.3 �
 最终安装器为 342,507,328 字节。从其 Inno 数据中读回了正确的预览登记、x64 架构、Windows 10 门槛、内嵌文件名与摘要，并与微软原件逐字节核对。应用更新 ZIP 为 46,834,653 字节，未包含离线运行时安装程序。Windows 11 实际打开了新签名安装向导，旧预览 `.20261204` 自带的更新器成功升级，桌面、服务和工作台就绪，合成档案及既有快捷方式保留。新版实际打开了五个教学模块。
 
 GitHub 以 Pre-release 发布。草稿四项资产与本地文件相符。匿名回下载的安装程序 SHA-256 为 `9e458f12d4e454868184243a2c0437de87f46cc74676bd1a0acdebffb0ab3e43`，证书签名和时间戳有效。上一预览的工作台识别到了此次版本。Latest 仍为 `v1.0.0`。[下载签名预览安装包](https://github.com/ywyz/kindergarten-manager-next/releases/download/v1.0.1-listening-test.20261205/KGNext-Windows-x64-Preview-Setup.exe) · [预览发行说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.1-listening-test.20261205)
+
+## Windows 10 实机反馈（2026-12-05）
+
+教师在此前报告的 Windows 10 22H2（19045.3803）上反馈离线预览测试成功，随后因安装包较大，选择改用微软在线引导程序。新一轮轻量预览需单独验证联网补装流程。

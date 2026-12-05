@@ -1980,12 +1980,19 @@ def test_signed_installer_shared_windows_floor_and_output_names():
         assert f'#define MyOutputBase "{base}"' in iss
         assert f"'{base}.exe'" in ps1
 
-# --- Signed installer WebView2 offline runtime contract -----------------------
+# --- Signed installer WebView2 online bootstrapper contract -------------------
 
 WEBVIEW2_OFFICIAL_SHA256 = (
-    "e5b687c6ac28691e4d367f2f697e702f387cac7d41c3eacb28a81af1661ad81b"
+    "10fd2720374297d03886c70bb3ef26dcdf985d55b30ef885da05233037fa0375"
 )
 WEBVIEW2_VENDOR_ENV = "KGM_WEBVIEW2_RUNTIME_INSTALLER_X64"
+WEBVIEW2_OFFICIAL_SOURCE_URL = "https://go.microsoft.com/fwlink/p/?LinkId=2124703"
+WEBVIEW2_BOOTSTRAPPER_FILENAME = "MicrosoftEdgeWebview2Setup.exe"
+# Superseded offline Standalone contract; must not stay embedded or pinned.
+WEBVIEW2_STALE_OFFLINE_SHA256 = (
+    "e5b687c6ac28691e4d367f2f697e702f387cac7d41c3eacb28a81af1661ad81b"
+)
+WEBVIEW2_STALE_OFFLINE_FILENAME = "MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
 
 
 def _signed_wrapper_source() -> str:
@@ -2047,6 +2054,10 @@ def test_signed_wrapper_pins_official_webview2_runtime_digest():
     assert "[Parameter(Mandatory = $true)][string]$WebView2RuntimeInstaller" in source
     assert "[string]$WebView2RuntimeInstallerSha256 = ''" in source
     assert f"$webView2OfficialSha256 = '{WEBVIEW2_OFFICIAL_SHA256}'" in source
+    assert f"$webView2OfficialSourceUrl = '{WEBVIEW2_OFFICIAL_SOURCE_URL}'" in source
+    assert WEBVIEW2_STALE_OFFLINE_SHA256 not in source
+    assert "2124701" not in source
+    assert WEBVIEW2_STALE_OFFLINE_FILENAME not in source
     assert '"/DWebView2RuntimeInstaller=$webView2Path"' in source
     assert "$Label must not contain parent traversal" in source
     assert "$Label contains a visible reparse point" in source
@@ -2062,6 +2073,60 @@ def test_signed_wrapper_pins_official_webview2_runtime_digest():
     # Bytes are bound by a held read handle, not only by a pre-compile hash.
     assert "[IO.FileShare]::Read" in source
     assert "$webView2Handle.Dispose()" in source
+
+def test_signed_installer_embeds_online_bootstrapper_with_consent_and_retry():
+    repo = Path(__file__).resolve().parents[2]
+    scripts = repo / ".github" / "scripts"
+    iss = (scripts / "windows11-signed-preview-installer.iss").read_text(
+        encoding="utf-8-sig"
+    )
+    wrapper = _signed_wrapper_source()
+
+    # The small signed online bootstrapper replaces the old offline payload.
+    assert WEBVIEW2_STALE_OFFLINE_FILENAME not in iss
+    assert 'DestName: "{0}"'.format(WEBVIEW2_BOOTSTRAPPER_FILENAME) in iss
+    assert "ExtractTemporaryFile('{0}')".format(
+        WEBVIEW2_BOOTSTRAPPER_FILENAME
+    ) in iss
+    assert "{tmp}\\" + WEBVIEW2_BOOTSTRAPPER_FILENAME in iss
+
+    # Installed detection still short-circuits before consent or download.
+    assert "function WebView2RuntimeInstalled(): Boolean;" in iss
+    assert "if WebView2RuntimeInstalled() then" in iss
+    assert "function IsNonZeroWebView2Version(Value: String): Boolean;" in iss
+    assert "HKCU32" in iss and "HKLM32" in iss
+
+    # Missing runtime: explicit Chinese consent that names the Internet need.
+    assert "if WizardSilent then" in iss
+    assert "需要 Internet" in iss
+    assert "请先联网再继续" in iss
+    assert "mbConfirmation" in iss
+    assert "MB_DEFBUTTON1" in iss
+    assert "安装已取消" in iss
+
+    # Failure paths give network/retry advice and never claim silent install.
+    assert "请确认设备已联网后重试" in iss
+    # The installer keeps one accurate Internet note and a plain
+    # connectivity/retry instruction; it never asks teachers to disable
+    # proxy or firewall protection.
+    assert "需要联网下载" in iss
+    assert "关闭代理" not in iss and "防火墙" not in iss
+    assert "请检查设备网络连接后重试" in iss
+    assert "静默安装不会在未确认的情况下安装运行时" in iss
+    assert "offline" not in iss.lower()
+
+    # The wrapper still pins the genuine bytes, wrapper args and signer.
+    assert "$webView2OfficialSha256 = '{0}'".format(
+        WEBVIEW2_OFFICIAL_SHA256
+    ) in wrapper
+    assert "webview2_runtime_installer_kind = 'online-evergreen-bootstrapper'" in wrapper
+    assert "webview2_runtime_installer_downloads_runtime = $true" in wrapper
+    assert "webview2_runtime_installer_file_product_version" not in wrapper
+    assert "webview2_runtime_installer_version_source" not in wrapper
+    assert "offline WebView2" not in wrapper
+    assert "/DWebView2RuntimeInstaller=$webView2Path" in wrapper
+
+
 
 def test_signed_wrapper_rejects_unrelated_file_with_matching_caller_sha(tmp_path):
     fake = tmp_path / "renamed-runtime.exe"
@@ -2081,7 +2146,7 @@ def test_signed_wrapper_rejects_invalid_runtime_paths(tmp_path):
     inside_app.write_bytes(b"MZ")
     inside_repo = Path(__file__).resolve().parents[2] / "desktop" / "build_e14.py"
     cases = [
-        ("relative", "vendor/MicrosoftEdgeWebView2RuntimeInstallerX64.exe", "absolute"),
+        ("relative", "vendor/MicrosoftEdgeWebview2Setup.exe", "absolute"),
         ("parent-traversal", str(tmp_path / "inputs" / ".." / "runtime.exe"),
          "parent traversal"),
         ("missing", str(tmp_path / "absent.exe"), "not a file"),

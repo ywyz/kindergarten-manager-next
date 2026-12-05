@@ -3,31 +3,32 @@
     Compiles the signed Windows x64 KindergartenManager installer.
 
 .DESCRIPTION
-    Validates the packaged app/updater payload and the offline WebView2 runtime
-    installer, compiles windows11-signed-preview-installer.iss with the verified
-    Inno Setup compiler, and verifies the resulting Setup signature.
+    Validates the packaged app/updater payload and the WebView2 runtime
+    bootstrapper, compiles windows11-signed-preview-installer.iss with the
+    verified Inno Setup compiler, and verifies the resulting Setup signature.
 
     Signed builds require signed app/updater inputs, a Certum SignTool command
-    and a genuine Microsoft x64 Evergreen Standalone WebView2 runtime
-    installer. -SyntaxCheck compiles an unsigned placeholder instead; that
-    output is not a distributable installer.
+    and the genuine Microsoft-signed x64 Evergreen online WebView2 bootstrapper.
+    -SyntaxCheck compiles an unsigned placeholder instead; that output is not a
+    distributable installer.
 
 .PARAMETER WebView2RuntimeInstaller
-    Absolute path to the official Microsoft x64 Evergreen Standalone WebView2
-    Runtime installer (MicrosoftEdgeWebView2RuntimeInstallerX64.exe). The file
-    must exist outside the repository and outside AppSource, UpdaterSource and
-    OutputDir. Parent traversal, control characters, alternate data streams and
-    reparse points are rejected.
+    Absolute path to the official Microsoft-signed x64 Evergreen online
+    WebView2 bootstrapper (MicrosoftEdgeWebview2Setup.exe). The file must exist
+    outside the repository and outside AppSource, UpdaterSource and OutputDir.
+    Parent traversal, control characters, alternate data streams and reparse
+    points are rejected.
 
     Signed builds identify the package by its pinned official SHA-256 plus a
     valid Microsoft Corporation Authenticode signer with an RFC3161 timestamp.
-    The genuine package is an Edge Update Setup outer binary, so its outer PE
-    type, names and product version do not identify the runtime and are not
-    used as gates; the digest pin rejects the online bootstrapper and unrelated
-    Microsoft binaries. Refresh the pin from the vendor download when Microsoft
-    publishes a new Evergreen Standalone installer, and never accept a caller
-    digest in place of the pin. The path is passed to Inno as
-    /DWebView2RuntimeInstaller.
+    The bootstrapper downloads the matching x64 runtime from Microsoft at
+    install time, so the target device needs Internet only when the runtime is
+    missing. The genuine file is an Edge Update Setup outer binary, so its outer
+    PE type, names and product version do not identify the runtime and are not
+    used as gates; the digest pin rejects unrelated Microsoft binaries. Refresh
+    the pin from the vendor download when Microsoft publishes a new
+    bootstrapper, and never accept a caller digest in place of the pin. The
+    path is passed to Inno as /DWebView2RuntimeInstaller.
 
 .PARAMETER WebView2RuntimeInstallerSha256
     Optional additional expected SHA-256 of the WebView2 runtime installer as
@@ -43,8 +44,8 @@
 
 .PARAMETER SyntaxCheck
     Compiles an unsigned placeholder for syntax only. The WebView2 runtime
-    installer must still exist at a bounded path, but Microsoft signature and
-    installer metadata are not asserted. Do not distribute the result.
+    bootstrapper must still exist at a bounded path, but the Microsoft
+    signature is not asserted. Do not distribute the result.
 #>
 [CmdletBinding()]
 param(
@@ -72,16 +73,17 @@ $appExe = Join-Path $AppSource 'KindergartenManager.exe'
 $updaterExe = Join-Path $UpdaterSource 'KindergartenManagerUpdater.exe'
 $publicCaRelativePath = '_internal/certifi/cacert.pem'
 $publicCaSha256 = '2ef52ad56b4803e264045c915e55c236cbfa045b84b81efefc218a19eb44bd2b'
-# Official Microsoft x64 Evergreen Standalone WebView2 Runtime installer, as
-# offered by the Microsoft x64 forwarding link
-# https://go.microsoft.com/fwlink/?linkid=2124701 (MicrosoftEdgeWebView2RuntimeInstallerX64.exe).
-# The genuine package is an Edge Update Setup outer binary (PE machine 0x14c,
+# Official Microsoft x64 Evergreen online WebView2 bootstrapper, as offered by
+# the Microsoft Evergreen bootstrapper link
+# https://go.microsoft.com/fwlink/p/?LinkId=2124703 (MicrosoftEdgeWebview2Setup.exe).
+# The genuine file is an Edge Update Setup outer binary (PE machine 0x14c,
 # MicrosoftEdgeUpdateSetup.exe, version 1.3.323.19); its outer PE type and
 # names do not identify the runtime, so the exact official bytes are pinned.
+# It downloads the matching x64 runtime from Microsoft on the target device.
 # Refresh this pin from the vendor download when Microsoft publishes a new
-# Evergreen Standalone installer; never accept a caller digest instead.
-$webView2OfficialSha256 = 'e5b687c6ac28691e4d367f2f697e702f387cac7d41c3eacb28a81af1661ad81b'
-$webView2OfficialSourceUrl = 'https://go.microsoft.com/fwlink/?linkid=2124701'
+# bootstrapper; never accept a caller digest instead.
+$webView2OfficialSha256 = '10fd2720374297d03886c70bb3ef26dcdf985d55b30ef885da05233037fa0375'
+$webView2OfficialSourceUrl = 'https://go.microsoft.com/fwlink/p/?LinkId=2124703'
 
 function Assert-NoVisibleReparse([string]$Path, [string]$Label) {
     $current = [IO.Path]::GetFullPath($Path)
@@ -235,7 +237,7 @@ if ($WebView2RuntimeInstallerSha256 -and
     throw "WebView2RuntimeInstaller SHA-256 mismatch: got $webView2Sha256"
 }
 if (-not $SyntaxCheck -and $webView2Sha256 -ne $webView2OfficialSha256) {
-    throw "WebView2RuntimeInstaller is not the pinned official Microsoft x64 Evergreen Standalone installer: got $webView2Sha256"
+    throw "WebView2RuntimeInstaller is not the pinned official Microsoft-signed x64 WebView2 bootstrapper: got $webView2Sha256"
 }
 # @@WEBVIEW2_VALIDATION_END
 
@@ -387,7 +389,6 @@ $signedInputsOnly = $false
 $appSignature = $null
 $updaterSignature = $null
 $webView2Signature = $null
-$webView2FileProductVersion = [string]$webView2Item.VersionInfo.ProductVersion
 if ($SyntaxCheck) {
     if ($CertumSignCommand) {
         throw 'Do not combine -SyntaxCheck with -CertumSignCommand.'
@@ -498,8 +499,8 @@ $summary = [ordered]@{
     webview2_runtime_installer_expected_sha256 = if ($WebView2RuntimeInstallerSha256) { $WebView2RuntimeInstallerSha256.ToLowerInvariant() } else { $null }
     webview2_runtime_installer_official_sha256 = $webView2OfficialSha256
     webview2_runtime_installer_official_source = $webView2OfficialSourceUrl
-    webview2_runtime_installer_file_product_version = $webView2FileProductVersion
-    webview2_runtime_installer_version_source = 'pinned digest identifies the package; the outer file is the Edge Update Setup and does not expose the runtime version'
+    webview2_runtime_installer_kind = 'online-evergreen-bootstrapper'
+    webview2_runtime_installer_downloads_runtime = $true
     webview2_runtime_installer_signature_status = if ($webView2Signature) { [string]$webView2Signature.Status } else { $null }
     webview2_runtime_installer_signer_subject = if ($webView2Signature -and $webView2Signature.SignerCertificate) { $webView2Signature.SignerCertificate.Subject } else { $null }
     webview2_runtime_installer_timestamp_subject = if ($webView2Signature -and $webView2Signature.TimeStamperCertificate) { $webView2Signature.TimeStamperCertificate.Subject } else { $null }

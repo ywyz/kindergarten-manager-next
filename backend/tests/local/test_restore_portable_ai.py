@@ -35,6 +35,9 @@ class _FakeStore:
     def __init__(self, root, database_uuid):
         self.root = Path(root)
 
+    def load_master_key(self, key_id: str) -> bytes:
+        raise RuntimeError("no local master key")
+
     def save_master_key(self, key_id: str) -> bytes:
         return b"m" * 32
 
@@ -47,6 +50,45 @@ class _FakeStore:
 
     def decrypt_secret(self, master, saved, profile_id, credential_id):
         return saved.ciphertext.decode("utf-8")
+
+    def clear_master_key(self, key_id: str) -> None:
+        return None
+
+
+class _KeepLocalStore(_FakeStore):
+    """The target already holds the same secret under a local master key."""
+
+    def __init__(self, root, database_uuid, secret: str):
+        super().__init__(root, database_uuid)
+        self.secret = secret
+
+    def load_master_key(self, key_id: str) -> bytes:
+        return b"m" * 32
+
+    def decrypt_secret(self, master, saved, profile_id, credential_id):
+        return self.secret
+
+    def save_master_key(self, key_id: str) -> bytes:
+        raise AssertionError("an existing same-secret key must not be rotated")
+
+
+class _FailingStore(_FakeStore):
+    """Records exactly which master keys a failed restore creates/removes."""
+
+    def __init__(self, root, database_uuid):
+        super().__init__(root, database_uuid)
+        self.created: list[str] = []
+        self.cleared: list[str] = []
+
+    def save_master_key(self, key_id: str) -> bytes:
+        self.created.append(key_id)
+        return b"m" * 32
+
+    def encrypt_secret(self, master, secret, profile_id, credential_id, key_id):
+        raise RuntimeError("synthetic encryption refusal")
+
+    def clear_master_key(self, key_id: str) -> None:
+        self.cleared.append(key_id)
 
 
 def _build_db(path: Path, *, with_row: bool = True, state: bool = True) -> None:
@@ -210,6 +252,138 @@ class RestoreResealPortableAiTests(unittest.TestCase):
         with TemporaryDirectory() as root:
             service = _service(Path(root) / "k.db", Path(root) / "c")
             self.assertIsNone(service._reseal_portable_ai("unknown"))
+
+    def test_restore_section_keeps_an_existing_locally_decryptable_key(self):
+        with TemporaryDirectory() as root:
+            root = Path(root)
+            db_path = root / "kindergarten.db"
+            _build_db(db_path)
+            with patch.object(
+                credentials,
+                "CredentialStore",
+                lambda _root, uuid: _KeepLocalStore(_root, uuid, "sk-existing"),
+            ):
+                restored = ai_portable_backup.restore_section(
+                    db_path=db_path,
+                    profile_id=PROFILE_ID,
+                    database_uuid="db-uuid-1",
+                    credential_root=root / "credentials",
+                    section=_section("pw", "sk-existing"),
+                    password="pw",
+                )
+            self.assertTrue(restored)
+            connection = sqlite3.connect(str(db_path))
+            try:
+                key_id = connection.execute(
+                    "SELECT key_id FROM local_ai_credentials WHERE id = 'cred-1'"
+                ).fetchone()[0]
+            finally:
+                connection.close()
+            self.assertEqual(key_id, "source-key")
+
+    def test_restore_section_refuses_a_different_target_store(self):
+        with TemporaryDirectory() as root:
+            root = Path(root)
+            db_path = root / "kindergarten.db"
+            _build_db(db_path)
+            with self.assertRaises(
+                ai_portable_backup.PortableAiConfigError
+            ) as caught:
+                ai_portable_backup.restore_section(
+                    db_path=db_path,
+                    profile_id=PROFILE_ID,
+                    database_uuid="another-database",
+                    credential_root=root / "credentials",
+                    section=_section("pw", "sk-synthetic"),
+                    password="pw",
+                )
+            self.assertEqual(caught.exception.code, "AI_PORTABLE_TARGET_MISMATCH")
+            self.assertFalse((root / "credentials").exists())
+            connection = sqlite3.connect(str(db_path))
+            try:
+                key_id = connection.execute(
+                    "SELECT key_id FROM local_ai_credentials WHERE id = 'cred-1'"
+                ).fetchone()[0]
+            finally:
+                connection.close()
+            self.assertEqual(key_id, "source-key")
+
+    def test_a_wrong_password_writes_no_master_key_on_retry(self):
+        with TemporaryDirectory() as root:
+            root = Path(root)
+            db_path = root / "kindergarten.db"
+            _build_db(db_path)
+            with self.assertRaises(
+                ai_portable_backup.PortableAiConfigError
+            ) as caught:
+                ai_portable_backup.restore_section(
+                    db_path=db_path,
+                    profile_id=PROFILE_ID,
+                    database_uuid="db-uuid-1",
+                    credential_root=root / "credentials",
+                    section=_section("correct", "sk-synthetic"),
+                    password="wrong",
+                )
+            self.assertEqual(caught.exception.code, "AI_PORTABLE_PASSWORD_INVALID")
+            self.assertFalse((root / "credentials").exists())
+
+    def test_a_failed_reseal_cleans_only_the_new_master_key(self):
+        with TemporaryDirectory() as root:
+            root = Path(root)
+            db_path = root / "kindergarten.db"
+            _build_db(db_path)
+            store = _FailingStore(root / "credentials", "db-uuid-1")
+            with patch.object(
+                credentials, "CredentialStore", lambda *_args: store
+            ):
+                with self.assertRaises(
+                    ai_portable_backup.PortableAiConfigError
+                ) as caught:
+                    ai_portable_backup.restore_section(
+                        db_path=db_path,
+                        profile_id=PROFILE_ID,
+                        database_uuid="db-uuid-1",
+                        credential_root=root / "credentials",
+                        section=_section("pw", "sk-synthetic"),
+                        password="pw",
+                    )
+            self.assertEqual(caught.exception.code, "AI_PORTABLE_WRITE_FAILED")
+            self.assertEqual(len(store.created), 1)
+            self.assertTrue(store.created[0].startswith("portable-"))
+            # Only the key created by this failed attempt may be removed; no
+            # other credential/master key is ever touched.
+            self.assertEqual(store.cleared, store.created)
+
+    def test_build_section_refuses_a_source_identity_mismatch(self):
+        with TemporaryDirectory() as root:
+            root = Path(root)
+            db_path = root / "kindergarten.db"
+            _build_db(db_path)
+            with self.assertRaises(
+                ai_portable_backup.PortableAiConfigError
+            ) as caught:
+                ai_portable_backup.build_section(
+                    db_path=db_path,
+                    profile_id="q" * 32,
+                    database_uuid="db-uuid-1",
+                    credential_root=root / "credentials",
+                    password="pw",
+                )
+            self.assertEqual(caught.exception.code, "AI_PORTABLE_SOURCE_MISMATCH")
+
+    def test_build_section_without_ai_state_has_nothing_to_include(self):
+        with TemporaryDirectory() as root:
+            root = Path(root)
+            db_path = root / "kindergarten.db"
+            _build_db(db_path, with_row=False, state=False)
+            section = ai_portable_backup.build_section(
+                db_path=db_path,
+                profile_id=PROFILE_ID,
+                database_uuid="db-uuid-1",
+                credential_root=root / "credentials",
+                password="pw",
+            )
+            self.assertIsNone(section)
 
 
 if __name__ == "__main__":

@@ -54,12 +54,22 @@ class IncrementalBackupCase(LocalTestCase):
             source_identity={"commit": "test", "tree": "incremental-tree"},
         )
 
-    def full(self, name: str, password: str | None = None) -> Path:
+    def full(
+        self,
+        name: str,
+        password: str | None = None,
+        *,
+        ai_portable: dict | None = None,
+    ) -> Path:
         path = self.tmp_root / name
+        kwargs = {}
+        if ai_portable is not None:
+            kwargs["ai_portable"] = ai_portable
         self.service().create(
             path,
             password=password,
             cancel=threading.Event(),
+            **kwargs,
         )
         return path
 
@@ -120,6 +130,22 @@ def _delta_zip(path: Path) -> zipfile.ZipFile:
     return zipfile.ZipFile(io.BytesIO(data))
 
 
+def _ai_section(marker: str) -> dict:
+    """A structurally valid sealed section whose payload is not decrypted here."""
+    import base64
+
+    raw = marker.encode("utf-8")
+    return {
+        "kind": "ai-config-v1",
+        "format_version": 1,
+        "kdf": "pbkdf2-hmac-sha256",
+        "iterations": 100_000,
+        "salt": base64.b64encode(b"s" * 16).decode("ascii"),
+        "nonce": base64.b64encode(b"n" * 12).decode("ascii"),
+        "ciphertext": base64.b64encode(raw).decode("ascii"),
+    }
+
+
 class IncrementalBackupTests(IncrementalBackupCase):
     def test_plain_delta_only_carries_changed_photo_and_materialises(self):
         observation_id = self.observation()
@@ -174,6 +200,64 @@ class IncrementalBackupTests(IncrementalBackupCase):
         self.assertTrue(
             (verified.resources_root / unchanged_rel).is_file()
         )
+
+    def test_portable_ai_section_is_refused_in_a_plaintext_package(self):
+        with self.assertRaises(backup_format.BackupFormatError) as caught:
+            self.full(
+                "plaintext-portable.kgmbackup",
+                None,
+                ai_portable=_ai_section("must-not-leak"),
+            )
+        self.assertEqual(
+            caught.exception.code, "AI_PORTABLE_PASSWORD_REQUIRED"
+        )
+
+    def test_encrypted_incremental_keeps_the_current_portable_ai_section(self):
+        """A scheduled WebDAV chain must not drop the opted-in AI key.
+
+        The delta stores the *new* full manifest, so materialising the head
+        must reproduce the key section sealed for this point, never the
+        predecessor's stale section.
+        """
+        password = "synthetic-chain-password"
+        first_section = _ai_section("first-key")
+        second_section = _ai_section("second-key")
+        first = self.full(
+            "portable-full-1.kgmbackup",
+            password,
+            ai_portable=first_section,
+        )
+        self.observation("2026-09-16")
+        second = self.full(
+            "portable-full-2.kgmbackup",
+            password,
+            ai_portable=second_section,
+        )
+        delta = self.tmp_root / "portable-delta.kgmbackup"
+        result = backup_incremental.create_incremental(
+            self.service(),
+            first,
+            second,
+            delta,
+            parent_name=first.name,
+            password=password,
+            cancel=threading.Event(),
+        )
+        rebuilt = self.tmp_root / "portable-rebuilt.kgmbackup"
+        backup_incremental.materialize_incremental(
+            self.service(),
+            first,
+            delta,
+            rebuilt,
+            password=password,
+            cancel=threading.Event(),
+        )
+        verified = self.verify(rebuilt, password)
+        self.assertEqual(
+            backup_incremental._identity(verified.manifest),
+            result["current_identity"],
+        )
+        self.assertEqual(verified.manifest["ai_portable"], second_section)
 
     def test_identical_database_is_not_repeated(self):
         observation_id = self.observation()

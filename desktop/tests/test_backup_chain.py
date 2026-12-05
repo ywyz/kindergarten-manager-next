@@ -399,6 +399,52 @@ def test_schedule_store_roundtrip_keeps_choice_but_never_a_password(tmp_path):
     assert "secret" not in raw.lower()
 
 
+def test_schedule_include_ai_config_roundtrip_defaults_off(tmp_path):
+    store = bc.ScheduleStore(tmp_path / "cred")
+    schedule = bc.BackupSchedule(
+        enabled=True,
+        destination="webdav",
+        interval_hours=24,
+        encrypted=True,
+        include_ai_config=True,
+    )
+    store.save(schedule)
+    reloaded = store.load()
+    assert reloaded.include_ai_config is True
+    assert reloaded.as_public()["include_ai_config"] is True
+    raw = store.config_path.read_bytes().decode("utf-8")
+    assert "sk-" not in raw
+    assert "api_key" not in raw.lower()
+
+    # An older record without the field is off, and a plaintext record never
+    # reports a key opt-in even if a hand-edited file asks for one.
+    store.config_path.write_bytes(
+        json.dumps(
+            {
+                "version": bc.SCHEDULE_VERSION,
+                "enabled": True,
+                "destination": "local",
+                "encrypted": True,
+            }
+        ).encode("utf-8")
+    )
+    assert store.load().include_ai_config is False
+    store.config_path.write_bytes(
+        json.dumps(
+            {
+                "version": bc.SCHEDULE_VERSION,
+                "enabled": True,
+                "destination": "local",
+                "encrypted": False,
+                "include_ai_config": True,
+            }
+        ).encode("utf-8")
+    )
+    legacy_plaintext = store.load()
+    assert legacy_plaintext.include_ai_config is False
+    assert legacy_plaintext.as_public()["include_ai_config"] is False
+
+
 class FakeSnapshot:
     def __init__(self, path: Path):
         self.path = path
@@ -1646,6 +1692,181 @@ def test_scheduled_tick_starts_one_full_point_then_records_success(tmp_path):
     assert head["kind"] == "full"
     # The next tick on the same day has nothing to do.
     assert host._run_schedule_tick(now=STAMP + timedelta(minutes=10)) is None
+
+
+def test_scheduled_webdav_opt_in_survives_edits_and_rebuilds_after_rotate(tmp_path):
+    host = build_host(tmp_path)
+    host.webdav_store = object()  # endpoint presence only; no request is made
+    calls: list[dict] = []
+
+    def fake_start_webdav(**kwargs):
+        calls.append(kwargs)
+        return {
+            "request_id": kwargs["request_id"],
+            "operation_id": f"webdav-op-{len(calls)}",
+            "generation": len(calls),
+        }
+
+    host.start_webdav_backup = fake_start_webdav  # type: ignore[method-assign]
+    host.set_backup_schedule(
+        {
+            "enabled": True,
+            "destination": "webdav",
+            "local_time": "18:00",
+            "interval_hours": 6,
+            "encrypted": True,
+            "password": "schedule-pw-1",
+            "include_ai_config": True,
+        }
+    )
+    public = host.get_backup_schedule()["schedule"]
+    assert public["include_ai_config"] is True
+    assert public["encrypted"] is True
+
+    # First automatic point: a full package that opts in to the AI key, sealed
+    # with the schedule's own backup password (never the WebDAV login).
+    assert host._run_schedule_tick(now=STAMP) == {"mode": "full", "reason": "first"}
+    assert calls[-1]["include_ai_config"] is True
+    assert calls[-1]["password"] == "schedule-pw-1"
+
+    # Record the successful full point exactly as the worker does, then the
+    # next slot is an incremental that still carries a freshly sealed key.
+    store = bc.ScheduleStore(tmp_path / "cred")
+    schedule = store.load()
+    schedule.record_success(
+        name=bc.stamp_name(bc.SCHEDULE_PREFIX, snapshot_id(70), now=STAMP),
+        destination="webdav",
+        full=True,
+        now=STAMP,
+    )
+    store.save(schedule)
+    later = STAMP + timedelta(hours=7)
+    assert host._run_schedule_tick(now=later)["mode"] == "incremental"
+    assert calls[-1]["include_ai_config"] is True
+    assert calls[-1]["backup_mode"] == "incremental"
+
+    # Editing the interval (omitting the opt-in field) must preserve consent,
+    # because the page only sends what the teacher currently sees.
+    host.set_backup_schedule(
+        {
+            "enabled": True,
+            "destination": "webdav",
+            "local_time": "18:00",
+            "interval_hours": 12,
+            "encrypted": True,
+        }
+    )
+    assert host.get_backup_schedule()["schedule"]["include_ai_config"] is True
+
+    # Rotating the backup password keeps the opt-in but starts a fresh full
+    # point, so no incremental can pair a new key with an old-password parent.
+    host.set_backup_schedule(
+        {
+            "enabled": True,
+            "destination": "webdav",
+            "local_time": "18:00",
+            "interval_hours": 12,
+            "encrypted": True,
+            "password": "schedule-pw-2",
+        }
+    )
+    rotated = store.load()
+    assert rotated.include_ai_config is True
+    plan = host._run_schedule_tick(now=later + timedelta(hours=13))
+    assert plan == {"mode": "full", "reason": "policy_rebase"}
+    assert calls[-1]["include_ai_config"] is True
+    assert calls[-1]["password"] == "schedule-pw-2"
+
+    # A restart reads the same persisted opt-in.
+    assert bc.ScheduleStore(tmp_path / "cred").load().include_ai_config is True
+    # A plaintext plan may never opt in.
+    with pytest.raises(mh.MaintenanceHostError) as refused:
+        host.set_backup_schedule(
+            {
+                "enabled": True,
+                "destination": "webdav",
+                "local_time": "18:00",
+                "interval_hours": 12,
+                "encrypted": False,
+                "explicit_plaintext": True,
+                "include_ai_config": True,
+            }
+        )
+    assert refused.value.code == "BACKUP_SCHEDULE_INVALID"
+    # An encrypted opt-in with no stored password is refused before a run can
+    # seal anything; it never falls back to the WebDAV login password.
+    host.schedule_secret_store.clear()
+    with pytest.raises(mh.MaintenanceHostError) as no_password:
+        host.set_backup_schedule(
+            {
+                "enabled": True,
+                "destination": "webdav",
+                "local_time": "18:00",
+                "interval_hours": 12,
+                "encrypted": True,
+                "include_ai_config": True,
+            }
+        )
+    assert no_password.value.code == "BACKUP_SCHEDULE_PASSWORD_REQUIRED"
+
+
+def test_absent_optional_nextcloud_schedule_is_skipped_without_password_or_failure(tmp_path):
+    import backup_schedule_secret
+
+    host = build_host(tmp_path)
+    store = bc.ScheduleStore(tmp_path / "cred")
+    schedule = store.load()
+    schedule.enabled = True
+    schedule.destination = "nextcloud"
+    schedule.interval_hours = 24
+    schedule.encrypted = True
+    schedule.policy_generation = "policy-nextcloud"
+    store.save(schedule)
+    secret_store = backup_schedule_secret.ScheduleSecretStore(tmp_path / "cred")
+    secret_store.save("synthetic-schedule-pw")
+    loads: list[int] = []
+    original_load = secret_store.load
+
+    def tracking_load():
+        loads.append(1)
+        return original_load()
+
+    secret_store.load = tracking_load  # type: ignore[method-assign]
+    host.schedule_secret_store = secret_store
+    assert host.nextcloud_store is None
+    schedule_before = store.config_path.read_bytes()
+    secret_before = secret_store.secret_path.read_bytes()
+
+    # Absent component: skip before reading the protected password, starting a
+    # worker, or writing a failure/backoff into the persisted schedule.
+    assert host._run_schedule_tick(now=STAMP) is None
+    assert loads == []
+    assert host._ops == {}
+    assert store.config_path.read_bytes() == schedule_before
+    assert secret_store.secret_path.read_bytes() == secret_before
+    reloaded = store.load()
+    assert reloaded.destination == "nextcloud"
+    assert reloaded.enabled is True
+    assert reloaded.failure_count == 0
+    assert reloaded.last_error is None
+    assert reloaded.retry_after_at is None
+    assert original_load() == "synthetic-schedule-pw"
+
+    # Once the component exists again the same stored plan is still eligible.
+    host.nextcloud_store = object()
+    calls: list[dict] = []
+
+    def fake_start_nextcloud(**kwargs):
+        calls.append(kwargs)
+        return {
+            "request_id": kwargs["request_id"],
+            "operation_id": "nextcloud-scheduled-op",
+            "generation": 1,
+        }
+
+    host.start_nextcloud_backup = fake_start_nextcloud  # type: ignore[method-assign]
+    assert host._run_schedule_tick(now=STAMP) == {"mode": "full", "reason": "first"}
+    assert calls and calls[-1]["password"] == "synthetic-schedule-pw"
 
 
 def test_schedule_worker_thread_stops_on_retire(tmp_path):

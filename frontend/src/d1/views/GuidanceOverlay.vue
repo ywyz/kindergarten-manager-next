@@ -26,6 +26,8 @@ const props = defineProps<{
   /** One automatic display for this archive/profile; false keeps manual replay. */
   autoShow?: boolean
   autoReady?: boolean
+  /** Optional Nextcloud component; its guidance is hidden when absent. */
+  nextcloudInstalled?: boolean
 }>()
 const emit = defineEmits<{
   (e: 'auto-seen'): void
@@ -147,7 +149,20 @@ let interactionUntil = 0
 const pageKey = computed(() => props.view === 'workbench'
   ? `workbench-${props.subview ?? 'home'}`
   : props.view)
-const pageSteps = computed(() => stepsByPage[pageKey.value] ?? [])
+/**
+ * A step may carry a closing sentence that only applies when the optional
+ * Nextcloud component is installed; local guidance always stays.
+ */
+function withOptionalBody(step: GuidanceStep): GuidanceStep {
+  if (step.id !== 'home-todos' || props.nextcloudInstalled === true) return step
+  return {
+    ...step,
+    body: '快速记录待办；新建、编辑和完成都只写入本机个人待办。',
+  }
+}
+const pageSteps = computed(() =>
+  (stepsByPage[pageKey.value] ?? []).map(withOptionalBody))
+
 const current = computed(() => activeSteps.value[index.value] ?? null)
 const canReplay = computed(() => pageSteps.value.length > 0)
 

@@ -38,6 +38,9 @@ class PreviewDTO:
     term_names: tuple[str, ...]
     credential_configured: bool
     credential_ready: bool
+    # A password-encrypted, teacher-opted-in AI key travelled inside this
+    # package and will be re-sealed under the target machine after install.
+    credential_portable: bool = False
     warnings: tuple[str, ...] = ()
 
 

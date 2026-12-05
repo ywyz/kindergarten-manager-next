@@ -105,6 +105,83 @@ def _remove_empty_sidecars(db_path: Path) -> None:
             pass
 
 
+def _credential_state_from_connection(
+    connection: sqlite3.Connection, credential_root: Path
+) -> tuple[bool, bool]:
+    """Return (configured, locally decryptable) for this archive's active AI row."""
+    configured = False
+    ready = False
+    try:
+        state = connection.execute(
+            "SELECT profile_id, database_uuid, current_config_version "
+            "FROM local_ai_state LIMIT 1"
+        ).fetchone()
+    except sqlite3.Error:
+        return configured, ready
+    if state is not None and state["current_config_version"]:
+        profile_id = str(state["profile_id"])
+        database_uuid = str(state["database_uuid"])
+        try:
+            version = connection.execute(
+                "SELECT credential_id, base_url, model "
+                "FROM local_ai_config_versions WHERE profile_id = ? AND version = ?",
+                (profile_id, int(state["current_config_version"])),
+            ).fetchone()
+        except sqlite3.Error:
+            return configured, ready
+        if version is not None and version["credential_id"]:
+            configured = bool(version["base_url"] and version["model"])
+            try:
+                credential = connection.execute(
+                    "SELECT key_id, nonce, ciphertext, state "
+                    "FROM local_ai_credentials WHERE id = ? AND profile_id = ?",
+                    (str(version["credential_id"]), profile_id),
+                ).fetchone()
+            except sqlite3.Error:
+                return configured, ready
+            if (
+                credential is not None
+                and credential["key_id"]
+                and credential["state"] == "active"
+                and credential["nonce"] is not None
+                and credential["ciphertext"] is not None
+            ):
+                try:
+                    store = credentials.CredentialStore(
+                        credential_root, database_uuid
+                    )
+                    master = store.load_master_key(str(credential["key_id"]))
+                    saved = credentials.SavedSecret(
+                        key_id=str(credential["key_id"]),
+                        nonce=bytes(credential["nonce"]),
+                        ciphertext=bytes(credential["ciphertext"]),
+                    )
+                    store.decrypt_secret(
+                        master, saved, profile_id, str(version["credential_id"])
+                    )
+                    ready = True
+                except Exception:  # noqa: BLE001 - preview is advisory
+                    ready = False
+    return configured, ready
+
+
+def _credential_state(
+    db_path: Path, credential_root: Path
+) -> tuple[bool, bool]:
+    """Read the installed archive's credential state after the switch."""
+    try:
+        connection = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return False, False
+    connection.row_factory = sqlite3.Row
+    try:
+        return _credential_state_from_connection(connection, credential_root)
+    except sqlite3.Error:
+        return False, False
+    finally:
+        connection.close()
+
+
 def _read_preview_meta(db_path: Path, credential_root: Path) -> dict[str, Any]:
     connection = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
     connection.row_factory = sqlite3.Row
@@ -134,50 +211,9 @@ def _read_preview_meta(db_path: Path, credential_root: Path) -> dict[str, Any]:
             except sqlite3.Error:
                 value = 0
             counts[key] = int(value)
-        configured = False
-        ready = False
-        state = connection.execute(
-            "SELECT profile_id, database_uuid, current_config_version "
-            "FROM local_ai_state LIMIT 1"
-        ).fetchone()
-        if state is not None and state["current_config_version"]:
-            profile_id = str(state["profile_id"])
-            database_uuid = str(state["database_uuid"])
-            version = connection.execute(
-                "SELECT credential_id, base_url, model "
-                "FROM local_ai_config_versions WHERE profile_id = ? AND version = ?",
-                (profile_id, int(state["current_config_version"])),
-            ).fetchone()
-            if version is not None and version["credential_id"]:
-                configured = bool(version["base_url"] and version["model"])
-                credential = connection.execute(
-                    "SELECT key_id, nonce, ciphertext, state "
-                    "FROM local_ai_credentials WHERE id = ? AND profile_id = ?",
-                    (str(version["credential_id"]), profile_id),
-                ).fetchone()
-                if (
-                    credential is not None
-                    and credential["key_id"]
-                    and credential["state"] == "active"
-                    and credential["nonce"] is not None
-                    and credential["ciphertext"] is not None
-                ):
-                    try:
-                        store = credentials.CredentialStore(
-                            credential_root, database_uuid
-                        )
-                        master = store.load_master_key(str(credential["key_id"]))
-                        saved = credentials.SavedSecret(
-                            key_id=str(credential["key_id"]),
-                            nonce=bytes(credential["nonce"]),
-                            ciphertext=bytes(credential["ciphertext"]),
-                        )
-                        store.decrypt_secret(
-                            master, saved, profile_id, str(version["credential_id"])
-                        )
-                        ready = True
-                    except Exception:  # noqa: BLE001 - preview is advisory
-                        ready = False
+        configured, ready = _credential_state_from_connection(
+            connection, credential_root
+        )
         return {
             "profile_present": profile is not None,
             "profile_name": str(profile["display_name"]) if profile else None,
@@ -572,8 +608,18 @@ class RestoreCore:
             warnings.append("legacy_schema_migrated")
         if not meta["profile_present"]:
             warnings.append("empty_profile")
-        if meta["credential_configured"] and not meta["credential_ready"]:
+        # A package that carries the opted-in portable section will have its
+        # key re-sealed after the switch; it is not a \"re-enter it\" legacy
+        # package.  Only a package without that section is honestly reported.
+        credential_portable = isinstance(manifest.get("ai_portable"), dict)
+        if (
+            meta["credential_configured"]
+            and not meta["credential_ready"]
+            and not credential_portable
+        ):
             warnings.append("credential_unavailable")
+        if credential_portable and not password:
+            warnings.append("ai_key_needs_password")
         dto = PreviewDTO(
             operation_id=operation_id,
             preview_id=secrets.token_urlsafe(24),
@@ -592,6 +638,7 @@ class RestoreCore:
             term_names=tuple(meta["term_names"]),
             credential_configured=bool(meta["credential_configured"]),
             credential_ready=bool(meta["credential_ready"]),
+            credential_portable=credential_portable,
             warnings=tuple(warnings),
         )
         with self._lock:
@@ -1130,6 +1177,15 @@ class RestoreCore:
             reseal = self._reseal_portable_ai(prepared.operation_id)
             if reseal is not None:
                 warnings.append(reseal)
+            elif record.ai_portable is None:
+                # Legacy/non-opted-in package: if the restored archive has an
+                # AI configuration whose local credential this machine cannot
+                # open, say so at completion instead of only in the preview.
+                configured, ready = _credential_state(
+                    Path(self.runtime.db_path), Path(self.runtime.credential_root)
+                )
+                if configured and not ready:
+                    warnings.append("credential_unavailable")
             try:
                 restore_journal.write_receipt(paths, journal)
                 restore_journal.archive_terminal(paths, journal)
@@ -1379,6 +1435,8 @@ class RestoreCore:
                 return "ai_key_password_mismatch"
             if code == "AI_PORTABLE_NO_TARGET":
                 return "ai_key_no_target_profile"
+            if code == "AI_PORTABLE_TARGET_MISMATCH":
+                return "ai_key_target_mismatch"
             return "ai_key_reseal_failed"
         return None
 

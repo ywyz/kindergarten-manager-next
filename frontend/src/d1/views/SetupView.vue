@@ -33,6 +33,8 @@ const props = defineProps<{
   context: LocalContext | null
   /** The service wizard was actually shown before; start at the teacher form. */
   setupServicesSeen?: boolean
+  /** Optional Nextcloud component registration; hidden when not installed. */
+  nextcloudInstalled?: boolean
 }>()
 const emit = defineEmits<{
   (e: 'initialized', context: LocalContext): void
@@ -427,6 +429,7 @@ async function submit(): Promise<void> {
         mode="first-run"
         :initial="serviceResult"
         :frozen="submitting"
+        :nextcloud-installed="props.nextcloudInstalled === true"
         @collected="onServicesCollected"
       />
       <div class="setup-restore-row">

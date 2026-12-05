@@ -1,10 +1,14 @@
 # 当前任务
 
+## 2026-12-05 轻量安装与跨机恢复
+
+在 `fix/desktop-feedback-20261205` 修复 WebView2 联网补装、Nextcloud 可选安装、WebDAV 加密自动备份携带 AI 密钥，以及恢复版本列表中文日期。先发布签名预览，待 Windows 10 实机验收新流程后再转正式版。[下载签名预览安装程序](https://github.com/ywyz/kindergarten-manager-next/releases/download/v1.0.1-listening-test.20261206/KGNext-Windows-x64-Preview-Setup.exe) · [发行说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.1-listening-test.20261206)
+
 ## 2026-12-04 Windows 10 安装问题
 
 已从 `fix/windows-10-installer@0acee3c` 构建并发布签名预览 `1.0.1-listening-test.20261205`。完整安装程序内含微软签名的 WebView2 x64 离线安装程序，缺少时征得同意后补装。Codex 已核对公开下载文件、签名、内嵌原件、Windows 11 安装向导和上一版实际升级。[下载签名预览安装包](https://github.com/ywyz/kindergarten-manager-next/releases/download/v1.0.1-listening-test.20261205/KGNext-Windows-x64-Preview-Setup.exe) · [复验记录](../bootstrap/desktop-windows10-installer-review.md#webview2-离线安装复验)
 
-上一预览在 Windows 10 22H2 内部版本 19045.3803 已完成安装，用户确认安装包证书正常，首启提示缺少 WebView2。下一步在这台电脑验证新预览离线补装、进入工作台、建立测试档案及重开读回。通过后再发布正式版 1.0.1。
+上一预览在 Windows 10 22H2 内部版本 19045.3803 已完成安装，用户确认安装包证书正常，首启提示缺少 WebView2。12 月 5 日教师反馈离线预览测试成功，随后要求提供更小的联网安装包。
 
 ## 2026-12-03 已发布 Windows 11 正式版 1.0.0
 

@@ -41,10 +41,18 @@ const props = withDefaults(defineProps<{
   profileId?: string
   /** First-run return to edit a failed draft without losing memory-only input. */
   initial?: SetupServicesResult | null
+  /**
+   * Optional Nextcloud component.  Defaults to available so source/legacy
+   * callers keep working; the shell passes the real install-time
+   * registration, and a fresh deselected setup never probes or mentions
+   * Nextcloud.
+   */
+  nextcloudInstalled?: boolean
 }>(), {
   mode: 'first-run',
   frozen: false,
   initial: null,
+  nextcloudInstalled: true,
 })
 
 const emit = defineEmits<{
@@ -126,6 +134,9 @@ let replayBackupAppliedSignature = ''
 let disposed = false
 
 const isReplay = computed(() => props.mode === 'replay')
+// An omitted prop means a source/legacy caller that predates the optional
+// component; only an explicit false (fresh deselected install) disables it.
+const nextcloudAvailable = computed(() => props.nextcloudInstalled !== false)
 const localBackupManagedElsewhere = computed(() =>
   localBackupExisting.value?.enabled === true
   && localBackupExisting.value.destination !== 'local',
@@ -170,7 +181,7 @@ const cloudTargetLabels = computed(() => {
 // local-backup recommendation.  Errors or an unavailable host stay unknown.
 const noCloudBackupTargets = computed(() =>
   webdavConfigStatus.value === 'ready'
-  && nextcloudConfigStatus.value === 'ready'
+  && (!nextcloudAvailable.value || nextcloudConfigStatus.value === 'ready')
   && !webdavConfigured.value
   && !nextcloudConfigured.value
   && !webdavDraftTarget.value,
@@ -428,6 +439,14 @@ async function loadReplay(): Promise<void> {
 }
 
 async function loadNextcloudConfig(): Promise<void> {
+  // A fresh deselected setup has no Nextcloud target: skip the probe entirely
+  // instead of showing a configuration/status hint for a missing component.
+  if (!nextcloudAvailable.value) {
+    nextcloudExisting.value = null
+    nextcloudConfigStatus.value = 'unavailable'
+    nextcloudConfigError.value = ''
+    return
+  }
   nextcloudConfigStatus.value = 'loading'
   nextcloudConfigError.value = ''
   try {
@@ -825,7 +844,13 @@ onBeforeUnmount(() => {
           自定义间隔或你已关闭的计划。
         </p>
         <p v-else class="muted">
-          自动保存只写本机档案，可随时在设置中修改。未配置 WebDAV 或 Nextcloud 时，
+          自动保存只写本机档案，可随时在设置中修改。
+          <template v-if="nextcloudAvailable">
+            未配置 WebDAV 或 Nextcloud 时，
+          </template>
+          <template v-else>
+            未配置 WebDAV 时，
+          </template>
           也可把完整和增量备份保存到本地文件夹；开启后第一次创建完整基线，以后按计划增量，
           错过的时段下次只补一次。
         </p>
@@ -885,7 +910,7 @@ onBeforeUnmount(() => {
             title="未读取到 WebDAV 账户状态：可能尚未配置或本机未启用，不会据此建议新建本地计划。"
           />
           <el-alert
-            v-if="nextcloudConfigStatus === 'unavailable'"
+            v-if="nextcloudAvailable && nextcloudConfigStatus === 'unavailable'"
             type="info"
             :closable="false"
             data-d1="setup-nextcloud-config-unavailable"
@@ -910,7 +935,9 @@ onBeforeUnmount(() => {
             type="info"
             :closable="false"
             data-d1="setup-local-no-cloud-recommendation"
-            title="尚未配置 WebDAV 或 Nextcloud，建议开启本地自动保存和每小时增量备份"
+            :title="nextcloudAvailable
+              ? '尚未配置 WebDAV 或 Nextcloud，建议开启本地自动保存和每小时增量备份'
+              : '尚未配置 WebDAV，建议开启本地自动保存和每小时增量备份'"
           />
           <el-alert
             v-else-if="cloudTargetLabels.length && !localBackupManagedElsewhere"

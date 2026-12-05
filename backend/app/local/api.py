@@ -169,6 +169,28 @@ def _reject_ownership_fields(**fields) -> None:
         raise LocalValidationError("请求不得包含归属或权限字段")
 
 
+@local_router.get("/components")
+def get_components(request: Request):
+    """Display-safe optional-component state for the UI.
+
+    The Windows setup offers one optional component.  Its registration is
+    read outside the app tree, so an in-app ZIP update keeps it.  A fresh
+    deselected setup reports installed=false; the feature is then hidden
+    everywhere and no Nextcloud-only endpoint is mounted.
+    """
+    from app.local import optional_components
+
+    runtime = getattr(request.app.state, "runtime", None)
+    state = optional_components.nextcloud_component(runtime)
+    return {
+        "components": [state],
+        "nextcloud_installed": bool(state["installed"]),
+        # Public booleans only: no paths, URLs, account names or credentials.
+        "nextcloud_file_backup": bool(state["installed"]),
+        "nextcloud_todo_sync": bool(state["installed"]),
+    }
+
+
 @local_router.get("/context", response_model=LocalContextOut)
 def get_context(
     date_: date | None = Query(default=None, alias="date"),

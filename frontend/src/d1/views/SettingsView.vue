@@ -42,6 +42,8 @@ const props = defineProps<{
   reloadContext?: () => Promise<LocalContext>
   updateStatus?: UpdateStatus | null
   navigationTarget?: string
+  /** Optional Nextcloud component; hides its config block when not installed. */
+  nextcloudInstalled?: boolean
 }>()
 const emit = defineEmits<{
   (e: 'draft-targets', targets: SettingsDraftTarget[]): void
@@ -2399,7 +2401,11 @@ defineExpose({
             </section>
 
             <section v-show="activeSettingsPage === 'backup'" data-d1="settings-page-backup-content">
-              <div class="kgm-sheet" data-d1="settings-todo-sync-group">
+              <div
+                v-if="props.nextcloudInstalled === true"
+                class="kgm-sheet"
+                data-d1="settings-todo-sync-group"
+              >
                 <div class="kgm-sheet-header">Nextcloud 待办同步</div>
                 <div class="kgm-sheet-row">
                   <div class="kgm-sheet-label">自动同步间隔</div>

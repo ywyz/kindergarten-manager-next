@@ -789,6 +789,8 @@ function baseStatus(overrides = {}) {
           interval_days: Math.max(1, Math.floor(payload.interval_hours / 24) || 1),
           folder_display: '合成备份',
           encrypted: payload.encrypted,
+          include_ai_config:
+            payload.encrypted === true && payload.include_ai_config === true,
           last_success: null,
           last_error: null,
         },
@@ -805,9 +807,15 @@ function baseStatus(overrides = {}) {
     folder_id: 'folder-1',
     password: null,
     explicit_plaintext: true,
+    include_ai_config: true,
   })
   assert.equal(calls[0].encrypted, false, 'plaintext is an explicit host mode')
   assert.equal(calls[0].explicit_plaintext, true)
+  assert.equal(
+    calls[0].include_ai_config,
+    false,
+    'a plaintext plan never asks for the AI key',
+  )
   assert.equal(plain.encrypted, false, 'the read-back reflects the plaintext mode')
   const encrypted = await schedule.setBackupSchedule({
     enabled: true,
@@ -817,11 +825,41 @@ function baseStatus(overrides = {}) {
     folder_id: 'folder-1',
     password: 'synthetic',
     explicit_plaintext: false,
+    include_ai_config: true,
   })
   assert.equal(calls[1].encrypted, true, 'password mode is explicit too')
   assert.equal(calls[1].explicit_plaintext, false)
+  assert.equal(calls[1].include_ai_config, true, 'encrypted opt-in is forwarded')
   assert.equal(encrypted.encrypted, true)
-  ok('automatic schedule carries and reads back the explicit encrypted/plaintext mode')
+  assert.equal(encrypted.include_ai_config, true)
+  ok('automatic schedule carries encryption and the portable AI opt-in')
+}
+
+{
+  const { formatBackupDisplayDate } = await import('./backupMaintenance.ts')
+  const rfc = 'Wed, 19 Nov 2026 12:00:00 GMT'
+  const formatted = formatBackupDisplayDate(rfc)
+  assert.doesNotMatch(formatted, /Wed|Nov/, 'no English weekday/month')
+  assert.match(formatted, /月/, 'Chinese month marker is present')
+  assert.match(formatted, /星期[一二三四五六日]/, 'full Chinese weekday is present')
+  assert.match(formatted, /^\d{4}年\d{1,2}月\d{1,2}日星期[一二三四五六日] \d{2}:\d{2}$/)
+  // Exact local-time string, including the requested Chinese weekday, built
+  // from the same instant so the assertion is timezone-independent.
+  const instant = new Date('2026-11-19T12:00:00Z')
+  const weekdays = ['日', '一', '二', '三', '四', '五', '六']
+  const pad = (value) => String(value).padStart(2, '0')
+  const expected =
+    `${instant.getFullYear()}年${instant.getMonth() + 1}月${instant.getDate()}日` +
+    `星期${weekdays[instant.getDay()]} ${pad(instant.getHours())}:${pad(instant.getMinutes())}`
+  assert.equal(formatted, expected)
+  // The same instant as an ISO value and as the schedule store's naive UTC
+  // text must display identically (never as a different local clock time).
+  assert.equal(formatBackupDisplayDate('2026-11-19T12:00:00Z'), formatted)
+  assert.equal(formatBackupDisplayDate('2026-11-19 12:00:00'), formatted)
+  assert.equal(formatBackupDisplayDate(''), '')
+  assert.equal(formatBackupDisplayDate(null), '')
+  assert.equal(formatBackupDisplayDate('not-a-date'), 'not-a-date')
+  ok('backup version/preview dates use zh-CN month, weekday and local time')
 }
 
 console.log(`OK B2 backup host adapter (${passed} groups)`)

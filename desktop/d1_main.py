@@ -7891,15 +7891,21 @@ def _build_maintenance_host(args, runtime, lifecycle, bundle):
             webdav_work_root = None
         # The Nextcloud target is a second, independent remote store under the
         # same credential root and transport protections; its failure only
-        # closes the Nextcloud entry, never the generic WebDAV one.
-        try:
-            from webdav_credentials import NextcloudCredentialStore
+        # closes the Nextcloud entry, never the generic WebDAV one.  It is
+        # created only when the optional Windows component is installed:
+        # a fresh setup that did not select it creates no Nextcloud store
+        # and therefore leaves no orphaned state or background work.
+        from app.local import optional_components
 
-            nextcloud_store = NextcloudCredentialStore(credential_root)
-            if webdav_work_root is None:
-                webdav_work_root = Path(credential_root).parent / "webdav-work"
-        except Exception:  # noqa: BLE001 - Nextcloud degrades to unavailable
-            nextcloud_store = None
+        if optional_components.nextcloud_installed(runtime):
+            try:
+                from webdav_credentials import NextcloudCredentialStore
+
+                nextcloud_store = NextcloudCredentialStore(credential_root)
+                if webdav_work_root is None:
+                    webdav_work_root = Path(credential_root).parent / "webdav-work"
+            except Exception:  # noqa: BLE001 - Nextcloud degrades to unavailable
+                nextcloud_store = None
         # The automatic-backup schedule and its DPAPI-protected password live
         # beside (never inside) the WebDAV/credential files.  Each store is
         # independent: a failure keeps that one feature unavailable instead of

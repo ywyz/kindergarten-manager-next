@@ -99,6 +99,15 @@ const bootError = ref('')
 /** The one host instance captured by this page realm; never a later global. */
 const pageHost = ref<HostApi | null>(null)
 const context = ref<LocalContext | null>(null)
+/**
+ * The Windows setup offers one optional component ("Nextcloud 文件备份与待办同步",
+ * unchecked on a fresh install).  Its registration is read from the install
+ * root, so an ordinary ZIP update keeps the teacher's choice.  When it is not
+ * installed, every Nextcloud surface (file backup target, CalDAV todo sync,
+ * status/probes and the background runner) is hidden and left unstarted; local
+ * todos, schedule and data keep working normally.
+ */
+const nextcloudInstalled = ref(false)
 const view = ref<View>({ name: 'workbench', panel: 'home' })
 const guidanceView = computed(() => {
   if (bootState.value === 'connecting' || bootState.value === 'error') return ''
@@ -1057,10 +1066,48 @@ function updateContext(next: LocalContext): void {
   }
 }
 
+/**
+ * Start the optional Nextcloud background todo sync exactly once, and only when
+ * the component is installed.  A deselected component leaves no timer and no
+ * status probe running; local todos work normally without it.
+ */
+function startNextcloudRunnerIfInstalled(): void {
+  if (!nextcloudInstalled.value || todoSyncRunner !== null) return
+  todoSyncRunner = createTodoSyncRunner({
+    store: todoSyncRunnerStore,
+    intervalMinutes: () => desktopPreferences.state.todoSyncMinutes,
+    onSynced: async () => {
+      if (todoSyncRunnerStore.state.status) {
+        rememberWorkbenchSyncStatus(todoSyncRunnerStore.state.status)
+      }
+      if (context.value?.profile?.id) await todoStore.load(context.value.profile.id)
+    },
+  })
+  todoSyncRunner.start()
+}
+
 async function reloadContext(): Promise<LocalContext> {
   const next = await apiGet<LocalContext>('/api/local/context')
+  await loadOptionalComponents()
   updateContext(next)
   return next
+}
+
+interface OptionalComponentsPayload {
+  components?: Array<{ component?: string; installed?: boolean }>
+  nextcloud_installed?: boolean
+}
+
+/** Read the install-time optional-component registration (display-safe). */
+async function loadOptionalComponents(): Promise<void> {
+  try {
+    const payload = await apiGet<OptionalComponentsPayload>('/api/local/components')
+    nextcloudInstalled.value = payload.nextcloud_installed === true
+    startNextcloudRunnerIfInstalled()
+  } catch {
+    // A missing/failed probe keeps the component hidden; it never invents use.
+    nextcloudInstalled.value = false
+  }
 }
 
 async function onMaintenanceRecovered(): Promise<void> {
@@ -2486,17 +2533,7 @@ onMounted(() => {
         || currentBlockingDraft() !== null,
     })
     autoSaveRunner.start()
-    todoSyncRunner = createTodoSyncRunner({
-      store: todoSyncRunnerStore,
-      intervalMinutes: () => desktopPreferences.state.todoSyncMinutes,
-      onSynced: async () => {
-        if (todoSyncRunnerStore.state.status) {
-          rememberWorkbenchSyncStatus(todoSyncRunnerStore.state.status)
-        }
-        if (context.value?.profile?.id) await todoStore.load(context.value.profile.id)
-      },
-    })
-    todoSyncRunner.start()
+    void startNextcloudRunnerIfInstalled()
   }
   // Verification hooks for the packaged selftest driver: state and view
   // introspection only (no bypass of any validation or save path).
@@ -2592,6 +2629,7 @@ onMounted(() => {
       v-else-if="bootState === 'uninitialized'"
       :context="context"
       :setup-services-seen="setupServicesSeen"
+      :nextcloud-installed="nextcloudInstalled"
       @initialized="updateContext"
       @open-maintenance="openMaintenance"
       @services-seen="() => void markSetupServicesSeen()"
@@ -2752,6 +2790,7 @@ onMounted(() => {
         v-if="view.name === 'workbench'"
         ref="workbenchRef"
         :context="context!"
+        :nextcloud-installed="nextcloudInstalled"
         :panel="view.panel ?? 'home'"
         :frozen="closeLocked"
         :todo-store="todoStore"
@@ -2896,6 +2935,7 @@ onMounted(() => {
         :reload-context="reloadContext"
         :update-status="updateStatus"
         :navigation-target="PAGE_NAVIGATION_TARGET"
+        :nextcloud-installed="nextcloudInstalled"
         @draft-active="(active) => settingsDraftActive = active"
         @draft-targets="(targets) => settingsDraftTargets = targets"
         @section="onSettingsSection"
@@ -2909,6 +2949,7 @@ onMounted(() => {
             :open="true"
             :mode="maintenanceMode"
             :host="maintenanceHost"
+            :nextcloud-installed="nextcloudInstalled"
             :frozen="closeLocked"
             @update:open="maintenanceOpen = $event"
             @busy="maintenanceBusy = $event"
@@ -2951,6 +2992,7 @@ onMounted(() => {
       :open="maintenanceOpen"
       :mode="maintenanceMode"
       :host="maintenanceHost"
+      :nextcloud-installed="nextcloudInstalled"
       :frozen="closeLocked"
       @update:open="maintenanceOpen = $event"
       @busy="maintenanceBusy = $event"
@@ -2962,6 +3004,7 @@ onMounted(() => {
     <GuidanceOverlay
       :view="guidanceView"
       :subview="guidanceSubview"
+      :nextcloud-installed="nextcloudInstalled"
       :auto-show="guideAutoShow"
       :auto-ready="guideAutoReady"
       @auto-seen="() => void markGuideSeen()"

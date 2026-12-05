@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "component": "nextcloud",
+  "label": "Nextcloud 文件备份与待办同步",
+  "kind": "optional-provider",
+  "integrations": [
+    "nextcloud-file-backup",
+    "nextcloud-tasks-caldav"
+  ],
+  "external_client_installed": false,
+  "external_server_installed": false
+}

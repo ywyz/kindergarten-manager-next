@@ -105,6 +105,32 @@ class _CredentialRow:
     ciphertext: bytes
 
 
+def _read_state(db_path: Path) -> tuple[str, str] | None:
+    """The one AI state owner of this archive (profile id + database uuid).
+
+    A profile without an AI state row has nothing portable to include, and an
+    empty/malformed state is the same "no portable key" outcome.  Both ids are
+    required so the caller can prove the credential root belongs to this exact
+    archive instead of a same-named file or another profile.
+    """
+    connection = sqlite3.connect(f"{Path(db_path).as_uri()}?mode=ro", uri=True)
+    try:
+        row = connection.execute(
+            "SELECT profile_id, database_uuid FROM local_ai_state LIMIT 1"
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    finally:
+        connection.close()
+    if row is None:
+        return None
+    profile_id = str(row[0] or "")
+    database_uuid = str(row[1] or "")
+    if not profile_id or not database_uuid:
+        return None
+    return profile_id, database_uuid
+
+
 def _read_credential(db_path: Path, profile_id: str) -> _CredentialRow | None:
     connection = sqlite3.connect(f"{Path(db_path).as_uri()}?mode=ro", uri=True)
     try:
@@ -149,11 +175,24 @@ def build_section(
     immediately re-sealed with the backup-password-derived key.  It is never
     written to disk in plaintext and never returned to any caller beyond this
     sealed section.
+
+    The caller-supplied profile/database identity is checked against the
+    archive's own ``local_ai_state`` before the key is read, so a package can
+    never be sealed with a credential from a different profile or database.
     """
-    row = _read_credential(db_path, profile_id)
+    state = _read_state(db_path)
+    if state is None:
+        return None
+    state_profile, state_uuid = state
+    if profile_id != state_profile or database_uuid != state_uuid:
+        raise PortableAiConfigError(
+            "AI_PORTABLE_SOURCE_MISMATCH",
+            "AI 配置与当前档案不一致，未包含密钥",
+        )
+    row = _read_credential(db_path, state_profile)
     if row is None:
         return None
-    store = credentials.CredentialStore(credential_root, database_uuid)
+    store = credentials.CredentialStore(credential_root, state_uuid)
     try:
         master = store.load_master_key(row.key_id)
         saved = credentials.SavedSecret(
@@ -284,45 +323,101 @@ def restore_section(
     row is only updated after the new ciphertext decrypts back to the same
     secret, so a failed write never leaves the profile pointing at a key this
     machine cannot open.
+
+    Two additional safety rules:
+
+    * the target archive's own ``local_ai_state`` must match the profile and
+      database uuid the caller read, so a key can never be written into a
+      different profile/store;
+    * if the row already points at a key this machine can decrypt to the same
+      secret, it is left untouched (same-machine restore).  Only the newly
+      generated master key is ever removed on a failed attempt; every other
+      key and credential row stays as it was.
     """
     secret = open_section(section, password=password)
+    state = _read_state(db_path)
+    if state is None or state[0] != profile_id or state[1] != database_uuid:
+        raise PortableAiConfigError(
+            "AI_PORTABLE_TARGET_MISMATCH",
+            "恢复后的 AI 配置与密钥来源不一致，未写入密钥",
+        )
     row = _read_credential(db_path, profile_id)
     if row is None:
         raise PortableAiConfigError(
             "AI_PORTABLE_NO_TARGET", "该档案没有可写入的 AI 配置，未恢复密钥"
         )
     store = credentials.CredentialStore(credential_root, database_uuid)
+    try:
+        # Same-machine restore: the existing key already decrypts to the same
+        # secret, so keeping it preserves the current credential chain and
+        # avoids an unnecessary master-key rotation.
+        master = store.load_master_key(row.key_id)
+        current = credentials.SavedSecret(
+            key_id=row.key_id, nonce=row.nonce, ciphertext=row.ciphertext
+        )
+        if store.decrypt_secret(master, current, profile_id, row.id) == secret:
+            return True
+    except Exception:  # noqa: BLE001 - an unreadable old key is replaced below
+        pass
     key_id = f"portable-{secrets.token_hex(12)}"
+    created_key = False
     try:
         # A fresh DPAPI master key is generated for *this* machine; its
         # plaintext exists only in this local variable and is never persisted.
         master = store.save_master_key(key_id)
+        created_key = True
         saved = store.encrypt_secret(master, secret, profile_id, row.id, key_id)
         if store.decrypt_secret(master, saved, profile_id, row.id) != secret:
             raise PortableAiConfigError(
                 "AI_PORTABLE_WRITE_FAILED", "AI 密钥写入校验失败"
             )
     except PortableAiConfigError:
+        if created_key:
+            _discard_master_key(store, key_id)
         raise
     except Exception as exc:  # noqa: BLE001 - credential boundary
+        if created_key:
+            _discard_master_key(store, key_id)
         raise PortableAiConfigError(
             "AI_PORTABLE_WRITE_FAILED", "无法在本机保存恢复的 AI 密钥"
         ) from exc
-    connection = sqlite3.connect(str(db_path))
     try:
-        connection.execute(
-            "UPDATE local_ai_credentials SET key_id = ?, nonce = ?, "
-            "ciphertext = ?, state = 'active', updated_at = CURRENT_TIMESTAMP "
-            "WHERE profile_id = ? AND id = ?",
-            (
-                key_id,
-                saved.nonce,
-                saved.ciphertext,
-                profile_id,
-                row.id,
-            ),
-        )
-        connection.commit()
-    finally:
-        connection.close()
+        connection = sqlite3.connect(str(db_path))
+        try:
+            cursor = connection.execute(
+                "UPDATE local_ai_credentials SET key_id = ?, nonce = ?, "
+                "ciphertext = ?, state = 'active', updated_at = CURRENT_TIMESTAMP "
+                "WHERE profile_id = ? AND id = ?",
+                (
+                    key_id,
+                    saved.nonce,
+                    saved.ciphertext,
+                    profile_id,
+                    row.id,
+                ),
+            )
+            if cursor.rowcount != 1:
+                connection.rollback()
+                raise PortableAiConfigError(
+                    "AI_PORTABLE_WRITE_FAILED", "AI 密钥写入目标档案失败"
+                )
+            connection.commit()
+        finally:
+            connection.close()
+    except PortableAiConfigError:
+        _discard_master_key(store, key_id)
+        raise
+    except Exception as exc:  # noqa: BLE001 - database boundary
+        _discard_master_key(store, key_id)
+        raise PortableAiConfigError(
+            "AI_PORTABLE_WRITE_FAILED", "无法写入恢复后的 AI 密钥"
+        ) from exc
     return True
+
+
+def _discard_master_key(store, key_id: str) -> None:
+    """Best-effort removal of only the master key this attempt just created."""
+    try:
+        store.clear_master_key(key_id)
+    except Exception:  # noqa: BLE001 - cleanup never masks the real result
+        pass

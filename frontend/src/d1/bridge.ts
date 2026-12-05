@@ -561,6 +561,7 @@ function toPreview(raw: Record<string, unknown>): RestorePreviewView {
       : configured
         ? 'needs_reentry'
         : 'unknown',
+    credentialPortable: raw.credential_portable === true,
   }
 }
 

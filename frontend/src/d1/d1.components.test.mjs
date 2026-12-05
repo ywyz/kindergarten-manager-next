@@ -4585,7 +4585,7 @@ async function testReplayNeverRewritesCloudOrDisabledPlansWhenUntouched() {
 }
 
 async function testCloudTargetStatusDrivesLocalBackupRecommendation() {
-  async function runScenario({ webdav, nextcloud }) {
+  async function runScenario({ webdav, nextcloud, nextcloudInstalled = true }) {
     const harness = new Harness({ fetchImpl: async () => apiResponse(404, {}) })
     harness.window.pywebview = {
       api: {
@@ -4621,6 +4621,7 @@ async function testCloudTargetStatusDrivesLocalBackupRecommendation() {
     }
     const { state } = harness.setup('views/SetupServicesStep.vue', {
       mode: 'first-run',
+      nextcloudInstalled,
     })
     harness.runMounted()
     await settle()
@@ -4687,7 +4688,24 @@ async function testCloudTargetStatusDrivesLocalBackupRecommendation() {
   assert.equal(invalid.webdavCredentialsUnavailable.value, true)
   assert.deepEqual([...invalid.cloudTargetLabels.value], ['WebDAV'])
   assert.equal(invalid.noCloudBackupTargets.value, false)
-  ok('cloud target detection separates none, WebDAV, Nextcloud, drafts, read failure and invalid credentials')
+
+  const off = await runScenario({
+    webdav: { configured: false, passwordAvailable: false },
+    nextcloud: { configured: true, passwordAvailable: true },
+    nextcloudInstalled: false,
+  })
+  // A fresh deselected install never probes Nextcloud: the mock above would
+  // report a configured account, but the OFF component keeps it unknown and
+  // never advertises it. Generic WebDAV/local backup stays available.
+  assert.equal(off.nextcloudConfigStatus.value, 'unavailable')
+  assert.deepEqual([...off.cloudTargetLabels.value], [])
+  assert.equal(off.noCloudBackupTargets.value, true)
+  const setupSfc = fs.readFileSync(
+    path.join(d1Dir, 'views/SetupServicesStep.vue'), 'utf8')
+  assert.match(setupSfc, /未配置 WebDAV 时/)
+  assert.match(setupSfc, /尚未配置 WebDAV，建议开启本地自动保存和每小时增量备份/)
+  assert.doesNotMatch(setupSfc, /尚未配置 WebDAV 或 Nextcloud，建议开启本地自动保存和每小时增量备份'\s*"\s*\/>/)
+  ok('cloud target detection separates none, WebDAV, Nextcloud, drafts, read failure, invalid credentials and OFF component')
 }
 
 async function testFirstRunWizardCollectsLocalAutosaveAndBackup() {

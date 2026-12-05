@@ -34,6 +34,8 @@ const props = defineProps<{
   panel?: 'home' | 'todos' | 'daily'
   frozen?: boolean
   todoStore?: TodoStore | null
+  /** Optional Nextcloud component registration; hidden and inert when false. */
+  nextcloudInstalled?: boolean
 }>()
 const emit = defineEmits<{
   (
@@ -695,6 +697,7 @@ defineExpose({ reload, blockingDraft, dailyView, captureDailyCalendarState, rest
         :profile-id="props.context.profile?.id ?? ''"
         :disabled="frozen"
         :store="props.todoStore ?? null"
+        :nextcloud-installed="props.nextcloudInstalled === true"
         @busy="onTodoBusy"
       />
     </div>

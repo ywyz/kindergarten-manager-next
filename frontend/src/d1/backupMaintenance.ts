@@ -11,6 +11,51 @@
 export type MaintenanceKind = 'backup' | 'restore'
 export type BackupMode = 'full' | 'incremental'
 
+/**
+ * Display-only Chinese local time for a backup timestamp.  The host keeps the
+ * raw value for identity/requests (remote modified time, manifest created_at,
+ * schedule last_success); this only formats what the page shows.  A naive
+ * "YYYY-MM-DD HH:MM:SS" value from the schedule store is UTC, so it is parsed
+ * as UTC instead of being mistaken for local wall-clock time.
+ */
+const BACKUP_DATE_FORMATTER = new Intl.DateTimeFormat('zh-CN', {
+  year: 'numeric',
+  month: 'numeric',
+  day: 'numeric',
+  weekday: 'long',
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23',
+})
+
+export function formatBackupDisplayDate(value?: string | null): string {
+  if (typeof value !== 'string') return ''
+  const text = value.trim()
+  if (!text) return ''
+  const instant = parseBackupInstant(text)
+  return instant === null ? text : BACKUP_DATE_FORMATTER.format(instant)
+}
+
+function parseBackupInstant(text: string): Date | null {
+  const naive = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?$/.exec(
+    text,
+  )
+  if (naive !== null) {
+    const [, year, month, day, hour, minute, second] = naive
+    const utc = Date.UTC(
+      Number(year),
+      Number(month) - 1,
+      Number(day),
+      Number(hour),
+      Number(minute),
+      Number(second ?? 0),
+    )
+    return Number.isFinite(utc) ? new Date(utc) : null
+  }
+  const parsed = Date.parse(text)
+  return Number.isNaN(parsed) ? null : new Date(parsed)
+}
+
 export interface BackupScheduleView {
   enabled: boolean
   destination: 'local' | 'webdav' | 'nextcloud'
@@ -21,6 +66,8 @@ export interface BackupScheduleView {
   interval_days: number
   folder_display?: string
   encrypted: boolean
+  /** Opt-in: every encrypted automatic point carries AI config + provider key. */
+  include_ai_config: boolean
   last_success?: string | null
   last_error?: string | null
 }
@@ -33,6 +80,7 @@ export interface BackupScheduleSaveInput {
   folder_id?: string | null
   password?: string | null
   explicit_plaintext?: boolean
+  include_ai_config?: boolean
 }
 
 export interface BackupScheduleFolder {
@@ -140,6 +188,8 @@ export interface RestorePreviewView {
     others?: number
   }
   credentialAvailability: 'available' | 'needs_reentry' | 'unknown'
+  /** The encrypted package carries an opted-in AI key that will be re-sealed. */
+  credentialPortable: boolean
 }
 
 export interface MaintenanceErrorView {
@@ -819,6 +869,8 @@ function scheduleView(raw: unknown): BackupScheduleView {
     folder_display:
       typeof value.folder_display === 'string' ? value.folder_display : undefined,
     encrypted: value.encrypted === true,
+    include_ai_config:
+      value.encrypted === true && value.include_ai_config === true,
     last_success:
       typeof value.last_success === 'string' ? value.last_success : null,
     last_error: typeof value.last_error === 'string' ? value.last_error : null,
@@ -874,6 +926,9 @@ export function createBackupScheduleHost(): BackupScheduleHost {
           // instead of silently retaining the previous mode.
           encrypted: input.explicit_plaintext !== true,
           explicit_plaintext: input.explicit_plaintext === true,
+          include_ai_config:
+            input.explicit_plaintext !== true &&
+            input.include_ai_config === true,
         })) ?? {}
       return scheduleResult(raw)
     },
