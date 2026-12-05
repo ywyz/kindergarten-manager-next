@@ -112,7 +112,21 @@ VersionInfoTextVersion={#AppVersion} ({#BuildId})
 VersionInfoProductName={#MyDisplayName}
 VersionInfoDescription={#MyDisplayName} {#BuildId}
 VersionInfoOriginalFileName={#MyOutputBase}.exe
+; Approved Windows VERSIONINFO notices. Inno 6.7.3 has no
+; VersionInfoComments directive and never writes Comments, so the outer
+; Setup EXE would inherit the compiler loader default. The wrapper starts
+; from the pinned genuine 6.7.3 loader, rewrites only its RT_VERSION
+; (Comments and LegalCopyright) and passes the derived digest below; the
+; digest re-check fails the compile for anything else. The genuine vendor
+; toolset is never written.
+#ifdef DerivedSetupLdrSha256
+  #if GetSHA256OfFile(CompilerPath + "SetupLdr.e32") != DerivedSetupLdrSha256
+    #error SetupLdr.e32 does not match the derived loader digest
+  #endif
+  DisablePrecompiledFileVerifications=setupldr
+#endif
 VersionInfoCompany=Kindergarten Manager
+VersionInfoCopyright=Copyright © 2026 ywyz
 ; The signed branch must declare SignTool before SignedUninstaller.
 #ifdef UnsignedSyntaxCheck
 SignedUninstaller=no

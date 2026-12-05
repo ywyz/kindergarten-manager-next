@@ -41,6 +41,7 @@ from pathlib import Path
 import d0_paths
 import update_identity
 from build_d0 import resolve_node_tool
+from build_version_info import VersionInfoError, write_version_info_file
 from verify_e14_package import (
     discover_migration_chain,
     resolve_release_identity,
@@ -50,6 +51,7 @@ from verify_e14_package import (
 BUILD_ROOT = d0_paths.REPO_ROOT / "build" / "desktop-e14-win11-r01"
 PRODUCT_NAME = "KGNext-E14"
 APP_NAME = PRODUCT_NAME  # compatibility with the existing builder/tests
+MAIN_ORIGINAL_FILENAME = "KindergartenManager.exe"
 PORTABLE_DIR_NAME = "dist"
 ARCHIVE_NAME = "KGNext-E14-win11-r01.zip"
 README_NAME = "README-KGNext-E14-win11-r01.txt"
@@ -185,10 +187,15 @@ SOURCE_GROUPS: dict[str, tuple[str, ...]] = {
         "frontend/package-lock.json",
     ),
     "build": (
+        "LICENSE",
+        "THIRD_PARTY_NOTICES.md",
         "desktop/build_e14.py",
         ".github/scripts/windows11-signed-preview-installer.iss",
+        ".github/scripts/build-windows11-signed-preview-installer.ps1",
         "desktop/e14_online_integration_test_hook.py",
         "desktop/build_d0.py",
+        "desktop/build_update_helper.py",
+        "desktop/build_version_info.py",
         "desktop/verify_e14_package.py",
         "desktop/release_license_layout.py",
         "desktop/requirements-d1.in",
@@ -203,6 +210,7 @@ SOURCE_GROUPS: dict[str, tuple[str, ...]] = {
         "desktop/verify_renderer_recovery_window.py",
         "desktop/tests/test_renderer_recovery_verifier.py",
         "desktop/tests/test_e14_build_guard.py",
+        "desktop/tests/test_app_updater_version_info.py",
         "desktop/tests/test_windows11_portable_static.py",
         "desktop/check_windows11_target.ps1",
     ),
@@ -747,6 +755,40 @@ def require_no_sqlalchemy_cyextension(package_root: Path) -> None:
         )
 
 
+def _package_version_info_path(spec_dir: Path) -> Path:
+    base = spec_dir / f"{APP_NAME}.version-info.txt"
+    if not base.exists():
+        return base
+    # build_package() may run more than once with the same caller-provided
+    # spec directory; never overwrite or reuse an earlier build's resource.
+    return spec_dir / f"{APP_NAME}.{uuid.uuid4().hex}.version-info.txt"
+
+
+def write_package_version_info(
+    spec_dir: Path,
+    *,
+    release_version: str | None = None,
+    release_channel: str | None = None,
+) -> Path:
+    """Write the PyInstaller version resource for the shipped main EXE.
+
+    The E14 staging name remains ``KGNext-E14.exe``; file properties identify
+    the canonical shipped filename and the normal build identity.
+    """
+    try:
+        version, _channel = resolve_release_identity(
+            release_version, release_channel
+        )
+        return write_version_info_file(
+            _package_version_info_path(spec_dir),
+            product_name=update_identity.APP_NAME,
+            original_filename=MAIN_ORIGINAL_FILENAME,
+            version=version,
+        )
+    except (VersionInfoError, ValueError, OSError) as exc:
+        raise SystemExit(f"拒绝构建：无法生成主程序版本资源：{exc}") from exc
+
+
 def build_package(
     dist_root: Path,
     frontend_dir: Path,
@@ -754,8 +796,15 @@ def build_package(
     spec_dir: Path,
     *,
     runtime_hook: Path | None = None,
+    release_version: str | None = None,
+    release_channel: str | None = None,
 ) -> Path:
     print("== E14 PyInstaller onedir windowed package ==")
+    version_file = write_package_version_info(
+        spec_dir,
+        release_version=release_version,
+        release_channel=release_channel,
+    )
     separator = os_sep()
     command = [
         sys.executable,
@@ -765,6 +814,8 @@ def build_package(
         "--clean",
         "--onedir",
         "--windowed",
+        "--version-file",
+        str(version_file),
         "--icon",
         str(APP_ICON),
         "--name",
@@ -1719,6 +1770,8 @@ def main() -> int:
             if args.online_integration_test
             else None
         ),
+        release_version=release_version,
+        release_channel=release_channel,
     )
     pruned = prune_package_caches(package_root)
     build_id = str(uuid.uuid4())

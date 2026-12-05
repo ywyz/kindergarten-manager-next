@@ -412,6 +412,132 @@ if ($SyntaxCheck) {
     Assert-MicrosoftSigner $webView2Signature 'WebView2RuntimeInstaller'
     $signedInputsOnly = $true
 }
+
+# Approved Windows VERSIONINFO notices. Inno Setup 6.7.3 has no
+# VersionInfoComments directive and never writes Comments, so the outer Setup
+# EXE would otherwise inherit the compiler loader placeholder. The genuine
+# vendor toolset is strictly READ-ONLY here: nothing is ever written to the
+# directory that supplies ISCC.exe.
+$approvedCopyright = 'Copyright ' + [char]0x00A9 + ' 2026 ywyz'
+$approvedComments = '本软件按现状提供。项目原创代码和文档采用 MIT 许可证。完整许可与免责声明见程序内「设置 → 关于本软件」。'
+$loaderPin = '5475964893adbb33ccc420ad4d88bbdff27dfaaca7580cd6058ea2798893490d'
+$versionInfoModule = [IO.Path]::GetFullPath(
+    (Join-Path $PSScriptRoot '..\..\desktop\build_version_info.py'))
+if (-not (Test-Path -LiteralPath $versionInfoModule -PathType Leaf)) {
+    throw "VERSIONINFO build module not found: $versionInfoModule"
+}
+$derivePython = Get-Command 'python.exe' -ErrorAction SilentlyContinue
+if ($null -eq $derivePython) {
+    $derivePython = Get-Command 'python' -ErrorAction SilentlyContinue
+}
+if ($null -eq $derivePython) {
+    throw 'Python is required to derive the approved installer VERSIONINFO loader.'
+}
+$vendorCompilerDir = Split-Path -Parent $IsccPath
+$genuineLoader = Join-Path $vendorCompilerDir 'SetupLdr.e32'
+if (-not (Test-Path -LiteralPath $genuineLoader -PathType Leaf)) {
+    throw "Genuine Inno Setup loader not found: $genuineLoader"
+}
+if ((Get-FileHash -LiteralPath $genuineLoader -Algorithm SHA256).Hash.ToLowerInvariant() -ne $loaderPin) {
+    throw "Vendor Inno Setup loader is not the pinned 6.7.3 original: $genuineLoader"
+}
+# Every write below happens inside a brand-new, owned build directory under
+# OutputDir. It must not overlap the vendor compiler directory, the app or the
+# updater inputs; fail closed instead of writing anywhere near them.
+$privateToolchainNonce = [guid]::NewGuid().ToString('N')
+$buildWorkDir = [IO.Path]::GetFullPath((Join-Path $OutputDir ("inno-build-" + $privateToolchainNonce)))
+function Test-Overlaps([string]$Left, [string]$Right) {
+    $l = [IO.Path]::GetFullPath($Left).TrimEnd('\') + '\'
+    $r = [IO.Path]::GetFullPath($Right).TrimEnd('\') + '\'
+    return $l.StartsWith($r, [StringComparison]::OrdinalIgnoreCase) -or
+        $r.StartsWith($l, [StringComparison]::OrdinalIgnoreCase)
+}
+# OutputDir itself must never sit inside (or contain) the vendor toolset, or
+# the summary and build-work writes would touch genuine vendor files.
+if (Test-Overlaps $OutputDir $vendorCompilerDir) {
+    throw "OutputDir overlaps the vendor compiler directory: $OutputDir / $vendorCompilerDir"
+}
+foreach ($guarded in @($vendorCompilerDir, $AppSource, $UpdaterSource, $webView2Path)) {
+    if (Test-Overlaps $buildWorkDir $guarded) {
+        throw "Private build directory overlaps a protected input: $buildWorkDir / $guarded"
+    }
+}
+if (Test-Path -LiteralPath $buildWorkDir) {
+    throw "Private build directory already exists: $buildWorkDir"
+}
+$privateCompilerDir = Join-Path $buildWorkDir 'compiler'
+New-Item -ItemType Directory -Path $privateCompilerDir | Out-Null
+# Copy the vendor toolset as ordinary files, deliberately EXCLUDING the genuine
+# SetupLdr.e32. Copies are made with -Force inside a directory that is proven
+# fresh above, so no genuine path is overwritten. Support modules, ISL assets
+# and ISCC/ISCmplr plus their original .issig sidecars are copied verbatim so
+# every built-in verification other than the derived loader stays intact.
+Get-ChildItem -LiteralPath $vendorCompilerDir -File -Force |
+    Where-Object { $_.Name -ne 'SetupLdr.e32' } |
+    ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $privateCompilerDir $_.Name)
+    }
+Get-ChildItem -LiteralPath $vendorCompilerDir -Directory -Force |
+    Where-Object { $_.Name -in @('Languages') } |
+    ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $privateCompilerDir $_.Name) -Recurse
+    }
+$privateIscc = Join-Path $privateCompilerDir (Split-Path -Leaf $IsccPath)
+$privateCompilerDll = Join-Path $privateCompilerDir 'ISCmplr.dll'
+$privateCompilerSig = Join-Path $privateCompilerDir 'ISCmplr.dll.issig'
+foreach ($required in @($privateIscc, $privateCompilerDll, $privateCompilerSig)) {
+    if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
+        throw "Private compiler copy is incomplete: $required"
+    }
+}
+$vendorIsccSha = (Get-FileHash -LiteralPath $IsccPath -Algorithm SHA256).Hash.ToLowerInvariant()
+$privateIsccSha = (Get-FileHash -LiteralPath $privateIscc -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($privateIsccSha -ne $vendorIsccSha) {
+    throw 'Private ISCC.exe copy does not match the vendor executable.'
+}
+$vendorDllSha = (Get-FileHash -LiteralPath (Join-Path $vendorCompilerDir 'ISCmplr.dll') -Algorithm SHA256).Hash.ToLowerInvariant()
+$privateDllSha = (Get-FileHash -LiteralPath $privateCompilerDll -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($privateDllSha -ne $vendorDllSha) {
+    throw 'Private ISCmplr.dll copy does not match the vendor module.'
+}
+# Derive the metadata-only loader directly at its final path inside the private
+# compiler copy. The genuine loader is only ever read.
+$deriveRecord = Join-Path $buildWorkDir 'derived-loader.json'
+$derivedLoaderPath = Join-Path $privateCompilerDir 'SetupLdr.e32'
+if (Test-Path -LiteralPath $derivedLoaderPath) {
+    throw "Derived loader target already exists: $derivedLoaderPath"
+}
+& $derivePython.Source $versionInfoModule patch-loader `
+    --source $genuineLoader `
+    --target $derivedLoaderPath `
+    --json-out $deriveRecord
+if ($LASTEXITCODE -ne 0) {
+    throw "Derived VERSIONINFO loader failed (exit $LASTEXITCODE)"
+}
+$derive = Get-Content -LiteralPath $deriveRecord -Raw -Encoding utf8 | ConvertFrom-Json
+if ([string]$derive.original_sha256 -ne $loaderPin) {
+    throw "Derived loader came from an unexpected original: $($derive.original_sha256)"
+}
+if ([int]$derive.changed_outside_version_info -ne 0) {
+    throw 'Derived loader changed bytes outside VERSIONINFO.'
+}
+if ([string]$derive.comments -ne $approvedComments) {
+    throw 'Derived loader Comments does not match the approved notice.'
+}
+if ([string]$derive.legal_copyright -ne $approvedCopyright) {
+    throw 'Derived loader LegalCopyright does not match the approved notice.'
+}
+$derivedLoaderSha256 = (Get-FileHash -LiteralPath $derivedLoaderPath -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($derivedLoaderSha256 -ne [string]$derive.patched_sha256) {
+    throw 'Derived loader digest changed while staging the private compiler.'
+}
+# Prove the vendor toolset is still byte-identical to what was validated.
+if ((Get-FileHash -LiteralPath (Join-Path $vendorCompilerDir 'SetupLdr.e32') -Algorithm SHA256).Hash.ToLowerInvariant() -ne $loaderPin) {
+    throw 'Vendor Inno Setup loader changed during this build.'
+}
+if ((Get-FileHash -LiteralPath $IsccPath -Algorithm SHA256).Hash.ToLowerInvariant() -ne $vendorIsccSha) {
+    throw 'Vendor ISCC.exe changed during this build.'
+}
 # Hold a read handle (FileShare.Read: no writer, delete or rename) from the
 # final digest verification through ISCC so the bytes compiled are exactly the
 # bytes verified. The handle is always released, including on failure.
@@ -432,7 +558,9 @@ try {
         "/DNumericVersion=$NumericVersion",
         "/DBuildId=$BuildId",
         "/DChannel=$Channel",
-        "/DWebView2RuntimeInstaller=$webView2Path"
+        "/DWebView2RuntimeInstaller=$webView2Path",
+        "/DDerivedSetupLdrSha256=$derivedLoaderSha256"
+
     )
     if ($Channel -eq 'stable') {
         $isccArgs += '/DStable=1'
@@ -444,7 +572,7 @@ try {
     }
     $isccArgs += $issPath
     $compileLog = Join-Path $OutputDir 'installer-compile.log'
-    & $IsccPath @isccArgs 2>&1 | Tee-Object -FilePath $compileLog
+    & $privateIscc @isccArgs 2>&1 | Tee-Object -FilePath $compileLog
     if ($LASTEXITCODE -ne 0) {
         throw "ISCC failed with exit code $LASTEXITCODE; see $compileLog"
     }
@@ -468,6 +596,24 @@ $installerName = if ($Channel -eq 'stable') {
 $installer = Join-Path $OutputDir $installerName
 if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) {
     throw "Compiler did not produce $installer"
+}
+# The approved notices must read back exactly (ordinal, no padding) from the
+# finished outer setup EXE through the real Windows version-information API.
+$installerInfo = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($installer)
+if (-not [string]::Equals($installerInfo.LegalCopyright, $approvedCopyright, [StringComparison]::Ordinal)) {
+    throw "Installer LegalCopyright is not the approved notice: [$($installerInfo.LegalCopyright)]"
+}
+if (-not [string]::Equals($installerInfo.Comments, $approvedComments, [StringComparison]::Ordinal)) {
+    throw "Installer Comments is not the approved notice: [$($installerInfo.Comments)]"
+}
+$summaryLoader = [ordered]@{
+    module = $versionInfoModule
+    pinned_original_sha256 = $loaderPin
+    derived_sha256 = $derivedLoaderSha256
+    derived_bytes = [long](Get-Item -LiteralPath $derivedLoaderPath).Length
+    changed_outside_version_info = [int]$derive.changed_outside_version_info
+    comments_exact = [bool]($installerInfo.Comments -ceq $approvedComments)
+    legal_copyright_exact = [bool]($installerInfo.LegalCopyright -ceq $approvedCopyright)
 }
 $signature = Get-AuthenticodeSignature -LiteralPath $installer
 if ($SyntaxCheck) {
@@ -520,11 +666,17 @@ $summary = [ordered]@{
     release_config_sha256 = if ($appConfig) { $appConfig.sha256 } else { $null }
     release_configs_identical = if ($appConfig -and $updaterConfig) { $appConfig.sha256 -eq $updaterConfig.sha256 } else { $null }
     iscc = $IsccPath
+    private_compiler = $privateCompilerDir
+    private_build_dir = $buildWorkDir
+    vendor_compiler = $vendorCompilerDir
+    vendor_toolset_read_only = $true
+    installed_loader_untouched = $true
     iscc_file_version_metadata = $isccInfo.FileVersion
     iscc_engine_version = $isccEngineVersion
     iscc_signature_status = [string]$isccSignature.Status
     iscc_signer_subject = if ($isccSignature.SignerCertificate) { $isccSignature.SignerCertificate.Subject } else { $null }
     installer = $installer
+    version_info = $summaryLoader
     installer_bytes = (Get-Item -LiteralPath $installer).Length
     installer_sha256 = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
     signature_status = [string]$signature.Status
@@ -535,3 +687,4 @@ $summary = [ordered]@{
 }
 $summary | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $OutputDir 'build-summary.json') -Encoding utf8
 $summary | ConvertTo-Json -Depth 4
+

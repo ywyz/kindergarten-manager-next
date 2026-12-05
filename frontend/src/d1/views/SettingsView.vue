@@ -24,6 +24,7 @@ import TodoSyncPanel from './TodoSyncPanel.vue'
 import GameConfigPanel from './GameConfigPanel.vue'
 import CollaborationPanel from './CollaborationPanel.vue'
 import FeedbackPanel from './FeedbackPanel.vue'
+import AboutLegalNotices from './AboutLegalNotices.vue'
 import { createCollaborationApi } from '../collaboration'
 import {
   AUTO_SAVE_OPTIONS,
@@ -56,7 +57,7 @@ const emit = defineEmits<{
 
 type SettingsSection = 'main' | 'collaboration'
 type SettingsGroup = 'backup' | 'terms' | 'calendar' | 'games'
-type SettingsPage = 'identity' | 'terms' | 'ai' | 'games' | 'backup' | 'feedback' | 'about'
+type SettingsPage = 'identity' | 'terms' | 'ai' | 'games' | 'backup' | 'feedback' | 'about' | 'software'
 type SettingsEditor = 'profile' | 'class' | 'term' | 'new-term' | 'override'
 
 const prefs = desktopPreferences.state
@@ -2271,6 +2272,16 @@ defineExpose({
           >
             个人数据安全
           </el-button>
+          <el-button
+            size="small"
+            data-d1="settings-page-software"
+            :type="activeSettingsPage === 'software' ? 'primary' : ''"
+            :class="{ 'kgm-page-nav-active': activeSettingsPage === 'software' }"
+            :aria-current="activeSettingsPage === 'software' ? 'page' : undefined"
+            @click="setSettingsPage('software')"
+          >
+            关于本软件
+          </el-button>
           </div>
         </Teleport>
 
@@ -2595,6 +2606,13 @@ defineExpose({
                   </div>
                 </div>
               </div>
+            </section>
+
+            <section v-show="activeSettingsPage === 'software'" data-d1="settings-page-software-content">
+              <el-card class="section" shadow="never" data-d1="settings-software-legal">
+                <template #header>关于本软件</template>
+                <AboutLegalNotices />
+              </el-card>
             </section>
           </div>
 

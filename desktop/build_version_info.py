@@ -1,0 +1,531 @@
+"""Windows VERSIONINFO for the frozen app, updater and installer loader.
+
+The approved notices are embedded as real PE version resources:
+LegalCopyright is exactly "Copyright (c) 2026 ywyz" (with the real symbol) and
+Comments is exactly the on-disk disclaimer pointing at the About page.
+
+PyInstaller embeds the application/updater resource from the --version-file
+text this module renders. Inno Setup 6.7.3 has no VersionInfoComments
+directive and its UpdateVersionInfo never writes Comments, while the outer
+setup EXE is a byte copy of the compiler's own SetupLdr.e32. The installer
+therefore starts from the genuine, digest-pinned loader shipped with the
+verified 6.7.3 toolchain and rewrites only the RT_VERSION data. Every other
+byte of the loader is preserved, so the Authenticode signature Inno applies to
+the finished setup EXE still covers the final bytes. Nothing here signs,
+strips or re-signs a finished executable, and no installed tool is modified:
+the caller copies the toolchain and patches the copy.
+
+Inno copies min(len(new), lstrlenW(slot)) characters in place, so the loader
+LegalCopyright placeholder is replaced by exactly the approved copyright and
+the final value is exact instead of trailing padded.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import struct
+import sys
+from pathlib import Path
+LEGAL_COPYRIGHT = "Copyright \u00a9 2026 ywyz"
+# Exact approved disclaimer; kept as explicit escapes so the source file itself
+# needs no locale-specific encoding decisions.
+COMMENTS = (
+    "\u672c\u8f6f\u4ef6\u6309\u73b0\u72b6\u63d0\u4f9b\u3002"
+    "\u9879\u76ee\u539f\u521b\u4ee3\u7801\u548c\u6587\u6863\u91c7\u7528 MIT \u8bb8\u53ef\u8bc1\u3002"
+    "\u5b8c\u6574\u8bb8\u53ef\u4e0e\u514d\u8d23\u58f0\u660e\u89c1\u7a0b\u5e8f\u5185"
+    "\u300c\u8bbe\u7f6e \u2192 \u5173\u4e8e\u672c\u8f6f\u4ef6\u300d\u3002"
+)
+COMPANY_NAME = "Kindergarten Manager"
+
+# Genuine SetupLdr.e32 shipped with the verified Inno Setup 6.7.3 toolchain.
+# A producer build must never start from an unknown loader; refresh this pin
+# only together with a reviewed toolchain change.
+INNO_LOADER_SHA256 = (
+    "5475964893adbb33ccc420ad4d88bbdff27dfaaca7580cd6058ea2798893490d"
+)
+INNO_LOADER_NAME = "SetupLdr.e32"
+INNO_LOADER_SIGNATURE_NAME = "SetupLdr.e32.issig"
+
+RT_VERSION = 16
+_RESOURCE_DIRECTORY = 2
+
+_SEMVER = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+_PREVIEW = re.compile(
+    r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+    r"-listening-test\.(0|[1-9][0-9]*)"
+)
+
+
+class VersionInfoError(ValueError):
+    """A version, PE resource or loader is not acceptable."""
+
+
+def numeric_version(value: str) -> tuple[int, int, int, int]:
+    """Return the PE fixed version for a stable or preview release string."""
+    match = _SEMVER.fullmatch(value) or _PREVIEW.fullmatch(value)
+    if match is None:
+        raise VersionInfoError(f"version shape rejected: {value!r}")
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3)), 0)
+
+def _fixed_file_info(version):
+    major, minor, patch, build = version
+    return (
+        "FixedFileInfo(\n"
+        "  # filevers and prodvers should be always a tuple with four items "
+        "(1, 2, 3, 4)\n"
+        "  # Set not needed items to zero 0.\n"
+        f"  filevers=({major}, {minor}, {patch}, {build}),\n"
+        f"  prodvers=({major}, {minor}, {patch}, {build}),\n"
+        "  # Bitmask of valid bits in the flags field.\n"
+        "  mask=0x3f,\n"
+        "  flags=0x0,\n"
+        "  # 0x4 - NT.\n"
+        "  OS=0x40004,\n"
+        "  # 0x1 - application.\n"
+        "  fileType=0x1,\n"
+        "  subtype=0x0,\n"
+        "  date=(0, 0)\n"
+        "  )"
+    )
+
+def render_version_info_text(
+    *,
+    product_name,
+    original_filename,
+    version,
+    file_description=None,
+):
+    """Render a PyInstaller --version-file document.
+
+    The layout is PyInstaller's own VSVersionInfo text form, which its loader
+    evaluates back into a structure. Product, filename and version stay caller
+    supplied so the existing identity sourcing is preserved; only the approved
+    copyright and comments are fixed here.
+    """
+    numeric = numeric_version(version)
+    if not product_name or not original_filename:
+        raise VersionInfoError("product name and original filename are required")
+    description = file_description or product_name
+    values = (
+        ("Comments", COMMENTS),
+        ("CompanyName", COMPANY_NAME),
+        ("FileDescription", description),
+        ("FileVersion", version),
+        ("InternalName", Path(original_filename).stem),
+        ("LegalCopyright", LEGAL_COPYRIGHT),
+        ("OriginalFilename", original_filename),
+        ("ProductName", product_name),
+        ("ProductVersion", version),
+    )
+    strings = ",\n            ".join(
+        f"StringStruct({name!r}, {value!r})" for name, value in values
+    )
+    return (
+        "# UTF-8\n"
+        "#\n"
+        "# Version resource generated by desktop/build_version_info.py.\n"
+        "VSVersionInfo(\n"
+        f"  ffi={_fixed_file_info(numeric)},\n"
+        "  kids=[\n"
+        "    StringFileInfo(\n"
+        "      [\n"
+        "        StringTable(\n"
+        "          '040904b0',\n"
+        f"          [{strings}]\n"
+        "        )\n"
+        "      ]\n"
+        "    ),\n"
+        "    VarFileInfo([VarStruct('Translation', [1033, 1200])])\n"
+        "  ]\n"
+        ")"
+    )
+
+def write_version_info_file(
+    path,
+    *,
+    product_name,
+    original_filename,
+    version,
+    file_description=None,
+):
+    """Write the rendered version text as UTF-8 with LF newlines."""
+    path = Path(path)
+    if path.exists():
+        raise VersionInfoError(f"version file already exists: {path}")
+    text = render_version_info_text(
+        product_name=product_name,
+        original_filename=original_filename,
+        version=version,
+        file_description=file_description,
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text + "\n", encoding="utf-8", newline="\n")
+    return path
+
+
+def _sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _pe_layout(data):
+    if len(data) < 0x40 or data[:2] != b"MZ":
+        raise VersionInfoError("not a PE executable")
+    e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
+    if data[e_lfanew : e_lfanew + 4] != b"PE\0\0":
+        raise VersionInfoError("missing PE signature")
+    coff = e_lfanew + 4
+    count = struct.unpack_from("<H", data, coff + 2)[0]
+    optional_size = struct.unpack_from("<H", data, coff + 16)[0]
+    optional = coff + 20
+    magic = struct.unpack_from("<H", data, optional)[0]
+    if magic == 0x10B:
+        directory = optional + 96
+    elif magic == 0x20B:
+        directory = optional + 112
+    else:
+        raise VersionInfoError(f"unknown PE optional header: {magic:#x}")
+    sections = []
+    table = optional + optional_size
+    for index in range(count):
+        entry = table + index * 40
+        virtual_size, virtual_address, raw_size, raw_pointer = struct.unpack_from(
+            "<IIII", data, entry + 8
+        )
+        sections.append((virtual_address, virtual_size, raw_size, raw_pointer))
+    return sections, directory
+
+def _rva_to_offset(sections, rva):
+    for virtual_address, virtual_size, raw_size, raw_pointer in sections:
+        if virtual_address <= rva < virtual_address + max(virtual_size, raw_size):
+            delta = rva - virtual_address
+            if delta >= raw_size:
+                break
+            return raw_pointer + delta
+    raise VersionInfoError(f"RVA is not mapped: {rva:#x}")
+
+
+def _directory_entries(data, offset):
+    named, ids = struct.unpack_from("<HH", data, offset + 12)
+    entries = []
+    for index in range(named + ids):
+        name, target = struct.unpack_from("<II", data, offset + 16 + index * 8)
+        entries.append(
+            (
+                name if index >= named else -1,
+                target & 0x7FFFFFFF,
+                bool(target & 0x80000000),
+            )
+        )
+    return entries
+
+
+def find_version_resource(data):
+    """Return the (file offset, size) of the first RT_VERSION data entry."""
+    sections, directory = _pe_layout(data)
+    resource_rva = struct.unpack_from(
+        "<I", data, directory + _RESOURCE_DIRECTORY * 8
+    )[0]
+    if not resource_rva:
+        raise VersionInfoError("PE has no resource directory")
+    root = _rva_to_offset(sections, resource_rva)
+    for type_id, type_target, type_is_dir in _directory_entries(data, root):
+        if not type_is_dir or type_id != RT_VERSION:
+            continue
+        for _name, name_target, name_is_dir in _directory_entries(
+            data, root + type_target
+        ):
+            if not name_is_dir:
+                continue
+            languages = _directory_entries(data, root + name_target)
+            for index, (_language, lang_target, lang_is_dir) in enumerate(languages):
+                if lang_is_dir:
+                    continue
+                entry = root + lang_target + index * 8
+                rva, size = struct.unpack_from("<II", data, entry)
+                return _rva_to_offset(sections, rva), size
+    raise VersionInfoError("PE has no RT_VERSION resource")
+
+
+def _align4(value):
+    return (value + 3) & ~3
+
+
+def _parse_node(data, offset):
+    length, value_length, value_type = struct.unpack_from("<HHH", data, offset)
+    if length < 6 or offset + length > len(data):
+        raise VersionInfoError("VERSIONINFO node length is invalid")
+    key_start = offset + 6
+    key_end = key_start
+    while key_end + 1 < offset + length:
+        if data[key_end : key_end + 2] == b"\0\0":
+            break
+        key_end += 2
+    else:
+        raise VersionInfoError("VERSIONINFO node has no key terminator")
+    key = data[key_start:key_end].decode("utf-16-le")
+    value_offset = _align4(key_end + 2)
+    value_size = value_length * 2 if value_type == 1 else value_length
+    node = {
+        "key": key,
+        "value_type": value_type,
+        "value": data[value_offset : value_offset + value_size],
+        "children": [],
+    }
+    cursor = _align4(value_offset + value_size)
+    end = offset + length
+    while cursor < end:
+        child = _parse_node(data, cursor)
+        node["children"].append(child)
+        cursor = _align4(cursor + struct.unpack_from("<H", data, cursor)[0])
+    return node
+
+
+def _compose_node(node):
+    key_bytes = node["key"].encode("utf-16-le") + b"\0\0"
+    value = node["value"]
+    value_length = len(value) // 2 if node["value_type"] == 1 else len(value)
+    prefix = struct.pack("<HHH", 0, value_length, node["value_type"]) + key_bytes
+    if len(prefix) % 4:
+        prefix += b"\0\0"
+    body = bytearray(prefix + value)
+    for child in node["children"]:
+        if len(body) % 4:
+            body += b"\0\0"
+        body += _compose_node(child)
+    struct.pack_into("<H", body, 0, len(body))
+    return bytes(body)
+
+def _text_value(value):
+    return value.encode("utf-16-le") + b"\0\0"
+
+
+def _replace_strings(node, replacements, seen):
+    if node["key"] in replacements and node["value_type"] == 1:
+        seen.add(node["key"])
+        node["value"] = _text_value(replacements[node["key"]])
+    for child in node["children"]:
+        _replace_strings(child, replacements, seen)
+
+
+def _decode_string(node):
+    raw = node["value"]
+    if raw.endswith(b"\0\0"):
+        raw = raw[:-2]
+    return raw.decode("utf-16-le")
+
+
+def parse_version_blob(blob):
+    """Parse RT_VERSION data into a plain dictionary."""
+    root = _parse_node(blob, 0)
+    if root["key"] != "VS_VERSION_INFO" or len(root["value"]) != 52:
+        raise VersionInfoError("RT_VERSION root node is invalid")
+    strings = {}
+    for child in root["children"]:
+        if child["key"] != "StringFileInfo":
+            continue
+        for table in child["children"]:
+            for item in table["children"]:
+                if item["value_type"] == 1:
+                    strings.setdefault(item["key"], _decode_string(item))
+    file_ms, file_ls, product_ms, product_ls = struct.unpack(
+        "<IIII", root["value"][8:24]
+    )
+    return {
+        "strings": strings,
+        "file_version": (
+            file_ms >> 16,
+            file_ms & 0xFFFF,
+            file_ls >> 16,
+            file_ls & 0xFFFF,
+        ),
+        "product_version": (
+            product_ms >> 16,
+            product_ms & 0xFFFF,
+            product_ls >> 16,
+            product_ls & 0xFFFF,
+        ),
+    }
+
+
+def read_version_info(path):
+    """Read the first StringFileInfo table of an executable."""
+    data = Path(path).read_bytes()
+    offset, size = find_version_resource(data)
+    return parse_version_blob(data[offset : offset + size])
+
+def patch_setup_loader(
+    source,
+    target,
+    *,
+    comments=COMMENTS,
+    legal_copyright=LEGAL_COPYRIGHT,
+    expected_sha256=INNO_LOADER_SHA256,
+):
+    """Copy the genuine loader and rewrite only its RT_VERSION strings.
+    source must match the pinned genuine 6.7.3 loader digest. Returns the
+    provenance record after proving that every changed byte lies inside the
+    original VERSIONINFO data. The clone keeps the original length, resource
+    data-entry size and file layout, so the resource directory is untouched.
+    """
+    source = Path(source)
+    target = Path(target)
+    if not source.is_file():
+        raise VersionInfoError(f"Inno Setup loader is missing: {source}")
+    if target.exists():
+        raise VersionInfoError(f"loader clone target already exists: {target}")
+    original = source.read_bytes()
+    original_sha = _sha256(original)
+    if original_sha != expected_sha256:
+        raise VersionInfoError(
+            "Inno Setup loader does not match the pinned 6.7.3 digest: "
+            + original_sha
+        )
+    data_offset, data_size = find_version_resource(original)
+    root = _parse_node(original[data_offset : data_offset + data_size], 0)
+    seen = set()
+    _replace_strings(
+        root,
+        {"Comments": comments, "LegalCopyright": legal_copyright},
+        seen,
+    )
+    missing = sorted({"Comments", "LegalCopyright"} - seen)
+    if missing:
+        raise VersionInfoError(f"VERSIONINFO string nodes are missing: {missing}")
+    patched_blob = _compose_node(root)
+    if len(patched_blob) > data_size:
+        raise VersionInfoError(
+            "patched VERSIONINFO exceeds the original resource space: "
+            f"{len(patched_blob)} > {data_size}"
+        )
+    patched = bytearray(original)
+    patched[data_offset : data_offset + len(patched_blob)] = patched_blob
+    patched[data_offset + len(patched_blob) : data_offset + data_size] = bytes(
+        data_size - len(patched_blob)
+    )
+    patched_bytes = bytes(patched)
+    outside = [
+        index
+        for index, (before, after) in enumerate(zip(original, patched_bytes))
+        if before != after and not data_offset <= index < data_offset + data_size
+    ]
+    if outside:
+        raise VersionInfoError(
+            f"loader clone changed bytes outside VERSIONINFO: {outside[:8]}"
+        )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(patched_bytes)
+    verified = read_version_info(target)["strings"]
+    if verified.get("Comments") != comments:
+        raise VersionInfoError("loader clone Comments check failed")
+    if verified.get("LegalCopyright") != legal_copyright:
+        raise VersionInfoError("loader clone LegalCopyright check failed")
+    return {
+        "source": str(source),
+        "target": str(target),
+        "original_sha256": original_sha,
+        "patched_sha256": _sha256(patched_bytes),
+        "original_bytes": len(original),
+        "patched_bytes": len(patched_bytes),
+        "version_info_offset": data_offset,
+        "version_info_size": data_size,
+        "version_info_patched_size": len(patched_blob),
+        "changed_bytes": sum(
+            1 for before, after in zip(original, patched_bytes) if before != after
+        ),
+        "changed_outside_version_info": 0,
+        "comments": verified["Comments"],
+        "legal_copyright": verified["LegalCopyright"],
+    }
+
+def verify_version_info(
+    path,
+    *,
+    comments=COMMENTS,
+    legal_copyright=LEGAL_COPYRIGHT,
+):
+    """Return exact ordinal comparisons for the approved notices."""
+    strings = read_version_info(path)["strings"]
+    return {
+        "path": str(path),
+        "comments": strings.get("Comments"),
+        "legal_copyright": strings.get("LegalCopyright"),
+        "comments_exact": strings.get("Comments") == comments,
+        "legal_copyright_exact": strings.get("LegalCopyright") == legal_copyright,
+    }
+
+
+def _emit(payload, json_out):
+    text = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True)
+    if json_out is not None:
+        json_out.parent.mkdir(parents=True, exist_ok=True)
+        json_out.write_text(text + "\n", encoding="utf-8", newline="\n")
+    else:
+        sys.stdout.write(text + "\n")
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Windows VERSIONINFO build support")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    render = subparsers.add_parser("render", help="render a PyInstaller version file")
+    render.add_argument("--product-name", required=True)
+    render.add_argument("--filename", required=True)
+    render.add_argument("--version", required=True)
+    render.add_argument("--description")
+    render.add_argument("--out", required=True)
+    render.add_argument("--json-out")
+
+    loader = subparsers.add_parser("patch-loader", help="clone and patch SetupLdr.e32")
+    loader.add_argument("--source", required=True)
+    loader.add_argument("--target", required=True)
+    loader.add_argument("--expected-sha256", default=INNO_LOADER_SHA256)
+    loader.add_argument("--json-out")
+
+    verify = subparsers.add_parser("verify", help="check the approved notices")
+    verify.add_argument("--path", required=True)
+    verify.add_argument("--json-out")
+
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "render":
+            target = write_version_info_file(
+                Path(args.out),
+                product_name=args.product_name,
+                original_filename=args.filename,
+                version=args.version,
+                file_description=args.description,
+            )
+            _emit(
+                {
+                    "path": str(target),
+                    "version": args.version,
+                    "numeric_version": list(numeric_version(args.version)),
+                    "legal_copyright": LEGAL_COPYRIGHT,
+                    "comments": COMMENTS,
+                },
+                Path(args.json_out) if args.json_out else None,
+            )
+        elif args.command == "patch-loader":
+            _emit(
+                patch_setup_loader(
+                    Path(args.source),
+                    Path(args.target),
+                    expected_sha256=args.expected_sha256,
+                ),
+                Path(args.json_out) if args.json_out else None,
+            )
+        else:
+            result = verify_version_info(Path(args.path))
+            _emit(result, Path(args.json_out) if args.json_out else None)
+            if not (result["comments_exact"] and result["legal_copyright_exact"]):
+                return 1
+    except (VersionInfoError, OSError) as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

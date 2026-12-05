@@ -512,7 +512,11 @@ def test_online_integration_test_passes_fixed_runtime_hook(
         "freeze_after",
     ]
     assert package_kwargs == [
-        {"runtime_hook": build_e14.ONLINE_INTEGRATION_TEST_HOOK}
+        {
+            "runtime_hook": build_e14.ONLINE_INTEGRATION_TEST_HOOK,
+            "release_version": version,
+            "release_channel": "preview",
+        }
     ]
     freeze = json.loads(
         (tmp_path / "out" / "freeze.json").read_text(encoding="utf-8")
@@ -541,7 +545,13 @@ def test_normal_build_passes_no_runtime_hook(monkeypatch, tmp_path):
         ],
     )
     assert rc == 0
-    assert package_kwargs == [{"runtime_hook": None}]
+    assert package_kwargs == [
+        {
+            "runtime_hook": None,
+            "release_version": update_identity.APP_VERSION,
+            "release_channel": update_identity.CHANNEL,
+        }
+    ]
     assert calls == [
         "freeze_before",
         "frontend",
@@ -549,6 +559,11 @@ def test_normal_build_passes_no_runtime_hook(monkeypatch, tmp_path):
         "metadata",
         "freeze_after",
     ]
+    freeze = json.loads(
+        (tmp_path / "out" / "freeze.json").read_text(encoding="utf-8")
+    )
+    assert freeze["version"] == update_identity.APP_VERSION
+    assert freeze["channel"] == update_identity.CHANNEL
 
 
 def test_collaboration_origin_is_normalized_and_passed_to_metadata(

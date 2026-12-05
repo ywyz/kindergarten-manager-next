@@ -15,6 +15,7 @@ Python 表记录 2026-10-30 桌面验证环境的 47 个分发包及包内许可
 - 仓库中的历史界面截图是合成验证资料，不包含真实儿童照片；其中展示的 Microsoft 等产品界面、名称和商标仍归原权利人。
 - Windows、Microsoft Word、WebView2、.NET 以及系统字体不因项目采用 MIT 而取得额外分发授权；本源码仓库不提供这些产品的安装包或嵌入字体文件。
 - Windows x64 轻量安装器内含 Microsoft Corporation 签名的 Evergreen Bootstrapper。构建时从微软取得并校验引导程序，缺少 WebView2 的设备在用户确认后联网下载相应架构的运行时。WebView2 适用微软随附条款。应用更新 ZIP 只分发应用。[微软在线分发说明](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution#online-only-deployment)
+- Windows 安装程序使用 Inno Setup 6.7.3。自 1.0.1 起，本项目在构建副本中调整了安装器加载程序的 Windows 版本资源，写入应用版权和备注。Inno Setup 的版权归 Jordan Russell（1997–2026）和 Martijn Laan（部分代码，2000–2026）所有。[Inno Setup 与许可证](https://jrsoftware.org/isinfo.php)
 - CPython 及其运行时组件遵守 Python Software Foundation 及所附许可。后续冻结包需保留实际随包组件的许可文件。
 
 [PyInstaller 官方说明](https://pyinstaller.org/en/stable/license.html)包含打包例外，允许在符合依赖许可的前提下选择所打包应用的许可证；不能仅因构建工具使用 GPL 就改变本项目许可，也不能据此忽略其他依赖条件。

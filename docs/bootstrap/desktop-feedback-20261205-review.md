@@ -42,4 +42,4 @@ Codex 使用实际安装脚本编译了正式与预览两种配置，并读回 x
 
 Codex 在 Windows 11 的最终签名安装向导中逐次查看「准备安装」摘要。初始未选 Nextcloud，勾选后摘要列出该组件，返回取消后摘要移除该组件。随后在签名应用中验证了新档案和已有合成档案的组件入口，并打开五个教学模块。
 
-上一版预览自带的更新器完成升级，GitHub 草稿四项资产和本地摘要一致，从公开链接重新下载的安装器与本地制品逐字节一致，数字签名和时间戳有效。上一预览可以发现此版本，GitHub Latest 仍为 `v1.0.0`。Windows 10 22H2（19045.3803）上缺少 WebView2 时的联网补装流程，等待教师实机验收。[下载签名安装程序](https://github.com/ywyz/kindergarten-manager-next/releases/download/v1.0.1-listening-test.20261206/KGNext-Windows-x64-Preview-Setup.exe) · [预览发行说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.1-listening-test.20261206)
+上一版预览自带的更新器完成升级，GitHub 草稿四项资产和本地摘要一致，从公开链接重新下载的安装器与本地制品逐字节一致，数字签名和时间戳有效。上一预览可以发现此版本，GitHub Latest 仍为 `v1.0.0`。本轮发布后，教师确认 Windows 10 22H2（19045.3803）实机测试成功。[下载签名安装程序](https://github.com/ywyz/kindergarten-manager-next/releases/download/v1.0.1-listening-test.20261206/KGNext-Windows-x64-Preview-Setup.exe) · [预览发行说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.1-listening-test.20261206)

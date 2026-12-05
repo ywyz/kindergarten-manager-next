@@ -1,8 +1,12 @@
 # 当前任务
 
+## 版权信息与 Windows 1.0.1 发行
+
+教师已确认 Windows 10 22H2（19045.3803）通过轻量安装程序的实机验收，并确认使用 `Copyright © 2026 ywyz`。预览版和正式版均在「设置 → 关于本软件」提供版权与许可、免责声明以及可离线查看的 MIT 许可全文和第三方说明。主程序、更新器和安装包的 Windows 文件属性保留相同署名。
+
 ## 2026-12-05 轻量安装与跨机恢复
 
-在 `fix/desktop-feedback-20261205` 修复 WebView2 联网补装、Nextcloud 可选安装、WebDAV 加密自动备份携带 AI 密钥，以及恢复版本列表中文日期。签名预览已发布。待 Windows 10 实机验收新流程后再转正式版。[本轮复验](../bootstrap/desktop-feedback-20261205-review.md) · [下载签名预览安装程序](https://github.com/ywyz/kindergarten-manager-next/releases/download/v1.0.1-listening-test.20261206/KGNext-Windows-x64-Preview-Setup.exe) · [发行说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.1-listening-test.20261206)
+在 `fix/desktop-feedback-20261205` 修复 WebView2 联网补装、Nextcloud 可选安装、WebDAV 加密自动备份携带 AI 密钥，以及恢复版本列表中文日期。签名预览已发布，教师随后确认 Windows 10 实机测试成功。[本轮复验](../bootstrap/desktop-feedback-20261205-review.md) · [下载签名预览安装程序](https://github.com/ywyz/kindergarten-manager-next/releases/download/v1.0.1-listening-test.20261206/KGNext-Windows-x64-Preview-Setup.exe) · [发行说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.1-listening-test.20261206)
 
 ## 2026-12-04 Windows 10 安装问题
 
