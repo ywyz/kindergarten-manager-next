@@ -2433,7 +2433,7 @@ defineExpose({
               <div class="kgm-sheet" data-d1="settings-backup-embedded">
                 <div class="kgm-sheet-header">完整备份与恢复</div>
                 <p class="muted">
-                  直接在本页创建、查看和恢复备份；WebDAV/Nextcloud 版本链、恢复预览、保护副本和重开均沿用现有维护能力。
+                  在这里创建备份或选择要恢复的版本。确认恢复前可预览，当前档案会保留保护副本。
                 </p>
                 <slot name="backup-panel" />
               </div>

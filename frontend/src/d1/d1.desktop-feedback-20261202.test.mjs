@@ -105,4 +105,15 @@ assert.match(rail, /data-d1="confirm-class"/)
 assert.match(rail, /data-d1="cancel-draft"/)
 ok('identity edit buttons live in the content column; the rail keeps confirm/cancel only')
 
+// The embedded backup/restore explanation must stay provider-neutral so a
+// fresh Nextcloud-OFF install never advertises a component it lacks.
+const backupBlock = settings.slice(
+  settings.indexOf('data-d1="settings-backup-embedded"'),
+  settings.indexOf('data-d1="settings-update"'),
+)
+assert.ok(backupBlock.length > 0)
+assert.match(backupBlock, /在这里创建备份或选择要恢复的版本/)
+assert.doesNotMatch(backupBlock, /Nextcloud/)
+ok('embedded backup explanation stays provider-neutral without Nextcloud')
+
 console.log(`desktop-feedback-20261202: ${passed} checks passed`)
