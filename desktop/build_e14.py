@@ -1424,7 +1424,7 @@ def write_portable_readme(
     text = f"""KGNext-E14 Windows 11 内部测试候选
 
 身份
-- 版本：{package_info.get("version", "1.0.1")}
+- 版本：{package_info.get("version", "1.0.2")}
 - 渠道：{package_info.get("channel", "stable")}
 - build_id：{package_info.get("build_id", "")}
 - 数据库 revision：{package_info.get("database_revision", "")}

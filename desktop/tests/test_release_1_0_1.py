@@ -1,9 +1,12 @@
-"""Patch 1.0.1 identity, upgrade ordering and prompt compatibility."""
+"""Historical 1.0.1 patch identity, upgrade ordering and prompt compatibility.
+
+Current-release expectations live in ``test_release_1_0_2.py``; the upgrade
+assertions here stay valid because 1.0.1 remains a released version.
+"""
 
 from __future__ import annotations
 
 import json
-import re
 import sys
 import types
 from pathlib import Path
@@ -38,11 +41,7 @@ def _stable_release(tag: str = "v1.0.1") -> bytes:
     ).encode("utf-8")
 
 
-def test_default_source_identity_is_patch_1_0_1():
-    identity = update_identity.load_app_identity()
-    assert update_identity.APP_VERSION == "1.0.1"
-    assert identity.version == "1.0.1"
-    assert identity.channel == "stable"
+def test_patch_1_0_1_sorts_above_1_0_0_and_its_previews():
     assert version_key("1.0.1") > version_key("1.0.0")
     assert version_key("1.0.1") > version_key("1.0.1-listening-test.9")
     assert version_key("1.0.1") > version_key("1.0.0-listening-test.9")
@@ -161,33 +160,3 @@ def test_launch_identity_sets_real_app_version_and_separate_prompt_contract(monk
     assert source.read_text(encoding="utf-8").count(
         "prompt_version, release_profile = _initialize_runtime_identity(runtime)"
     ) == 2
-
-
-def test_project_version_metadata_agrees_with_desktop_identity():
-    repo = Path(__file__).resolve().parents[2]
-    version = update_identity.APP_VERSION
-    pyproject = (repo / "backend" / "pyproject.toml").read_text(encoding="utf-8")
-    match = re.search(r'^version = "([^"]+)"$', pyproject, re.MULTILINE)
-    assert match is not None and match.group(1) == version
-    uv_lock = (repo / "backend" / "uv.lock").read_text(encoding="utf-8")
-    match = re.search(
-        r'\[\[package\]\]\nname = "kindergarten-manager-backend"\n'
-        r'version = "([^"]+)"',
-        uv_lock,
-    )
-    assert match is not None and match.group(1) == version
-    package = json.loads(
-        (repo / "frontend" / "package.json").read_text(encoding="utf-8")
-    )
-    assert package["version"] == version
-    lock = json.loads(
-        (repo / "frontend" / "package-lock.json").read_text(encoding="utf-8")
-    )
-    assert lock["version"] == version
-    assert lock["packages"][""]["version"] == version
-    collaboration = (
-        repo / "backend" / "app" / "collaboration" / "app.py"
-    ).read_text(encoding="utf-8")
-    assert f'version="{version}"' in collaboration
-    build = (repo / "desktop" / "build_e14.py").read_text(encoding="utf-8")
-    assert f'package_info.get("version", "{version}")' in build

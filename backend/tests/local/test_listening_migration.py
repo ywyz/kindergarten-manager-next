@@ -65,9 +65,15 @@ def test_new_database_has_six_listening_tables_and_constraints(tmp_path) -> None
                     "AND name NOT LIKE 'sqlite_%'"
                 ).fetchall()
             }
-            assert tables - {"local_alembic_version"} == set(
-                LocalBase.metadata.tables
-            )
+            non_orm_tables = {
+                "local_alembic_version",
+                "local_collaboration_hint",
+                "local_reset_pending",
+                "local_reset_receipts",
+                "local_desktop_preferences",
+            }
+            assert tables == set(LocalBase.metadata.tables) | non_orm_tables
+            assert non_orm_tables.isdisjoint(LocalBase.metadata.tables)
             assert {
                 "local_listening_records",
                 "local_listening_domains",

@@ -386,9 +386,27 @@ class ObservationMigrationTests(LocalTestCase):
         ]
         self.assertEqual(len(reflection_versions), 1)
         self.assertEqual(reflection_versions[0]["revision"], 1)
-        self.assertIn("100", reflection_versions[0]["guidance_json"])
-        self.assertIn("200", reflection_versions[0]["guidance_json"])
-        self.assertIn("Markdown", reflection_versions[0]["guidance_json"])
+        reflection_bundle = max(
+            (
+                bundle
+                for bundle in prompt_bundles.PROMPT_BUNDLE_MANIFEST
+                if bundle["task_type"] == "daily_reflection_generate"
+            ),
+            key=lambda bundle: bundle["default_revision"],
+        )
+        self.assertEqual(reflection_bundle["default_revision"], 3)
+        reflection_guidance = json.loads(
+            reflection_versions[0]["guidance_json"]
+        )
+        self.assertEqual(
+            reflection_guidance,
+            dict(reflection_bundle["guidance_defaults_json"]),
+        )
+        reflection_text = reflection_guidance["reflection"]
+        self.assertIn("100～200", reflection_text)
+        self.assertIn("50～150", reflection_text)
+        self.assertIn("自然段落", reflection_text)
+        self.assertIn("不单列标题或编号", reflection_text)
         heads = {
             row["task_type"]
             for row in query_rows(

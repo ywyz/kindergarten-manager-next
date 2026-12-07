@@ -191,7 +191,9 @@ def test_release_identity_resolvers_accept_all_preview_spellings():
         verify_e14_package.DEFAULT_APP_VERSION,
         verify_e14_package.DEFAULT_CHANNEL,
     )
-    assert verify_e14_package.DEFAULT_APP_VERSION == STABLE
+    # STABLE is the historical 1.0.1 fixture identity used by the ordering
+    # checks above; the current build default has advanced to 1.0.2.
+    assert verify_e14_package.DEFAULT_APP_VERSION == "1.0.2"
     assert verify_e14_package.DEFAULT_CHANNEL == "stable"
 
 

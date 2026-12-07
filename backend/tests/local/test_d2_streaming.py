@@ -23,6 +23,7 @@ from tempfile import TemporaryDirectory
 from app.local import ai_progress, ai_transport
 from app.local.ai_executor import AiExecutor
 from tests.local import w3_tls
+from tests.local.support import query_rows
 from tests.local.test_d2_w3_executor import SPLIT_CANDIDATE, ExecutorCase
 from tests.local.w3_tls import TEST_HOST
 
@@ -673,12 +674,13 @@ class StreamParserTests(unittest.TestCase):
 class _StreamingServer:
     """A controlled TLS server that emits an SSE stream with a pause."""
 
-    def __init__(self, *, cert: Path, key: Path, first: bytes, second: bytes, delay: float = 0.5, close_after_first: bool = False):
+    def __init__(self, *, cert: Path, key: Path, first: bytes, second: bytes, delay: float = 0.5, close_after_first: bool = False, incomplete_after_first: bool = False):
         self.requests: list[bytes] = []
         self._first = first
         self._second = second
         self._delay = delay
         self._close_after_first = close_after_first
+        self._incomplete_after_first = incomplete_after_first
         self._stop = threading.Event()
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(certfile=str(cert), keyfile=str(key))
@@ -730,6 +732,18 @@ class _StreamingServer:
                     break
                 rest += chunk
             self.requests.append(head + b"\r\n\r\n" + rest)
+            if self._incomplete_after_first:
+                # A real transport cut: send one reasoning frame and then
+                # close before the declared HTTP body is complete.  There is
+                # no chunked zero terminator and no SSE terminal event.
+                declared = len(self._first) + 4096
+                tls.sendall(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                    b"Content-Length: " + str(declared).encode() + b"\r\n\r\n"
+                )
+                tls.sendall(self._first)
+                time.sleep(0.1)
+                return
             tls.sendall(
                 b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
                 b"Transfer-Encoding: chunked\r\n\r\n"
@@ -834,7 +848,47 @@ class StreamingExecutorTests(ExecutorCase):
         self.assertEqual(self.candidate_count(task["id"]), 1)
         self.assertEqual(len(server.requests), 1)
 
-    def test_broken_stream_is_not_retried(self):
+    def test_broken_transport_cut_after_reasoning_is_unknown_without_retry(self):
+        first = _event({"choices": [{"delta": {"reasoning_content": "只有思考"}}]})
+        server = _StreamingServer(
+            cert=self._leaf[0],
+            key=self._leaf[1],
+            first=first,
+            second=b"",
+            incomplete_after_first=True,
+        ).start()
+        self.addCleanup(server.stop)
+        self.configure_ai(model="real-model")
+        executor = self._executor(server)
+        plan = self.make_plan()
+        task = self.submit(plan["id"], executor=executor)
+        self.assertEqual(
+            self.wait_status(task["id"], {"outcome_unknown"}, timeout=40),
+            "outcome_unknown",
+        )
+        row = self.task_row(task["id"])
+        self.assertEqual(row["reason"], "incomplete_transfer")
+        self.assertEqual(
+            json.loads(row["runtime_meta_json"])["processing_certainty"],
+            "unknown",
+        )
+        self.assertEqual(self.candidate_count(task["id"]), 0)
+        self.assertEqual(len(server.requests), 1)
+        attempts = query_rows(
+            self.db,
+            "SELECT attempt_no, state, evidence_code FROM local_ai_attempts "
+            "WHERE execution_id = ? ORDER BY attempt_no",
+            (row["current_execution_id"],),
+        )
+        self.assertEqual(
+            [
+                (item["attempt_no"], item["state"], item["evidence_code"])
+                for item in attempts
+            ],
+            [(1, "outcome_unknown", "incomplete_transfer")],
+        )
+
+    def test_clean_terminal_reasoning_only_is_retried_once_then_failed(self):
         first = _event({"choices": [{"delta": {"reasoning_content": "只有思考"}}]})
         server = _StreamingServer(
             cert=self._leaf[0],
@@ -849,9 +903,30 @@ class StreamingExecutorTests(ExecutorCase):
         plan = self.make_plan()
         task = self.submit(plan["id"], executor=executor)
         self.assertEqual(self.wait_status(task["id"], {"failed"}, timeout=40), "failed")
-        self.assertEqual(self.task_row(task["id"])["reason"], "reasoning_only")
+        row = self.task_row(task["id"])
+        self.assertEqual(row["reason"], "reasoning_only")
+        self.assertEqual(
+            json.loads(row["runtime_meta_json"])["processing_certainty"],
+            "response_received",
+        )
         self.assertEqual(self.candidate_count(task["id"]), 0)
-        self.assertEqual(len(server.requests), 1)
+        self.assertEqual(len(server.requests), 2)
+        attempts = query_rows(
+            self.db,
+            "SELECT attempt_no, state, evidence_code FROM local_ai_attempts "
+            "WHERE execution_id = ? ORDER BY attempt_no",
+            (row["current_execution_id"],),
+        )
+        self.assertEqual(
+            [
+                (item["attempt_no"], item["state"], item["evidence_code"])
+                for item in attempts
+            ],
+            [
+                (1, "retry_wait", "reasoning_only"),
+                (2, "failed", "reasoning_only"),
+            ],
+        )
 
     def test_cancel_after_stream_send_is_unknown_without_retry(self):
         from app.local import ai_task_service

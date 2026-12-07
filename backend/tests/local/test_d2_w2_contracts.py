@@ -367,14 +367,15 @@ class BundleSeedTests(LocalTestCase):
             ("daily_process_adapt", 1, 3),
             ("daily_other_activities", 1, 2),
         }
-        # Three later daily identities are additive: reflection r1/r2 and the
+        # Four later daily identities are additive: reflection r1/r2/r3 and the
         # other-activities r3 wording revision. No baseline row is replaced.
         new_daily_keys = {
             ("daily_other_activities", 1, 3),
             ("daily_reflection_generate", 1, 1),
             ("daily_reflection_generate", 1, 2),
+            ("daily_reflection_generate", 1, 3),
         }
-        self.assertEqual(len(rows), 10)
+        self.assertEqual(len(rows), 11)
         daily_by_key = {
             (row["task_type"], row["contract_version"], row["default_revision"]): row[
                 "bundle_hash"
@@ -402,7 +403,7 @@ class BundleSeedTests(LocalTestCase):
                 "daily_lesson_split": (1, 2),
                 "daily_process_adapt": (1, 3),
                 "daily_other_activities": (1, 3),
-                "daily_reflection_generate": (1, 2),
+                "daily_reflection_generate": (1, 3),
             },
         )
 

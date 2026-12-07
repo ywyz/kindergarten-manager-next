@@ -45,7 +45,7 @@ def create_collaboration_app(
     )
     app = FastAPI(
         title="Kindergarten Manager Collaboration",
-        version="1.0.1",
+        version="1.0.2",
         docs_url=None,
         redoc_url=None,
     )

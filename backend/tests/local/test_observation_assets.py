@@ -962,7 +962,11 @@ class ObservationAssetTests(LocalTestCase):
             side_effect=OSError(errno.ENOSPC, "synthetic no space"),
         ):
             with self.assertRaises(observation_assets.ObservationAssetStorage):
-                self._import(self._jpeg(color="blue"), name="staging.jpg")
+                self._import(
+                    self._jpeg(color="blue"),
+                    name="staging.jpg",
+                    expected=before[0],
+                )
         unchanged()
 
         calls = {"n": 0}
@@ -975,7 +979,11 @@ class ObservationAssetTests(LocalTestCase):
 
         with mock.patch("app.local.observation_assets.os.fsync", side_effect=derivative_fsync):
             with self.assertRaises(observation_assets.ObservationAssetStorage):
-                self._import(self._jpeg(color="green"), name="derivative.jpg")
+                self._import(
+                    self._jpeg(color="green"),
+                    name="derivative.jpg",
+                    expected=before[0],
+                )
         unchanged()
 
         with mock.patch(
@@ -983,15 +991,30 @@ class ObservationAssetTests(LocalTestCase):
             side_effect=OSError(errno.ENOSPC, "synthetic no space"),
         ):
             with self.assertRaises(observation_assets.ObservationAssetStorage):
-                self._import(self._jpeg(color="yellow"), name="move.jpg")
+                self._import(
+                    self._jpeg(color="yellow"),
+                    name="move.jpg",
+                    expected=before[0],
+                )
         unchanged()
 
+        makedirs_calls = {"n": 0}
+
+        def makedirs_enospc(path, *args, **kwargs):
+            makedirs_calls["n"] += 1
+            raise OSError(errno.ENOSPC, "synthetic no space")
+
         with mock.patch(
-            "pathlib.Path.mkdir",
-            side_effect=OSError(errno.ENOSPC, "synthetic no space"),
+            "app.local.observation_assets.os.makedirs",
+            side_effect=makedirs_enospc,
         ):
             with self.assertRaises(observation_assets.ObservationAssetStorage):
-                self._import(self._jpeg(color="purple"), name="mkdir.jpg")
+                self._import(
+                    self._jpeg(color="purple"),
+                    name="mkdir.jpg",
+                    expected=before[0],
+                )
+        self.assertGreater(makedirs_calls["n"], 0)
         unchanged()
 
     def test_enospc_at_staging_derivative_and_move_preserves_previous_state(self):
@@ -1065,7 +1088,7 @@ class ObservationAssetTests(LocalTestCase):
                 side_effect=OSError(errno.ENOSPC, "synthetic ENOSPC"),
             )),
             ("mkdir", mock.patch(
-                "pathlib.Path.mkdir",
+                "app.local.observation_assets.os.makedirs",
                 side_effect=OSError(errno.ENOSPC, "synthetic ENOSPC"),
             )),
         ]
