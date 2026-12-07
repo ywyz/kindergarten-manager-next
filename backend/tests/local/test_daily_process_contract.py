@@ -779,6 +779,237 @@ class DefaultWebAndBoundsTests(unittest.TestCase):
             require_adapt_baseline({"process_source": SAVED})
 
 
+class WordSplitTemplateTests(unittest.TestCase):
+    """Synthetic plain Word lesson template (2026-12-07 report).
+
+    The pasted lesson has the name on its own first line, one grade/domain
+    metadata line, the plain headings 活动目标 / 活动重难点 / 活动准备 /
+    活动过程, and formatting-only Word bullets U+F06C and U+F0D8 followed by a
+    tab.  Nothing here reproduces a teacher's real lesson text.
+    """
+
+    B = "\uf06c\t"
+    D = "\uf0d8\t"
+
+    def build(self, *, newline="\n", metadata="中班 科学&语言", theme="树叶的形状"):
+        b, d = self.B, self.D
+        lines = [
+            theme,
+            metadata,
+            "",
+            "活动目标",
+            f"{b}辨认叶片。",
+            f"{b}愿意观察。",
+            f"{b}与同伴交流。",
+            "",
+            "活动重难点",
+            f"{b}重点：比较叶片。",
+            f"{b}难点：说出不同。",
+            "",
+            "活动准备",
+            f"{b}课件准备：《叶片》PPT。",
+            "",
+            "活动过程",
+            "一、展示：看一看。",
+            "1.展示2张图。",
+            "——猜猜看。",
+            f"{d}活动建议：每次邀请2—3组。",
+            "小结：有的叶片细长。",
+            "二、分组找不同。",
+            f"{d}活动建议：每人拿1片。",
+            "小结：分享发现。",
+        ]
+        return newline.join(lines) + newline
+
+    def expected(self, *, newline="\n"):
+        process = newline.join(
+            [
+                "一、展示：看一看。",
+                "1.展示2张图。",
+                "——猜猜看。",
+                "活动建议：每次邀请2—3组。",
+                "小结：有的叶片细长。",
+                "二、分组找不同。",
+                "活动建议：每人拿1片。",
+                "小结：分享发现。",
+            ]
+        )
+        return {
+            "theme": "树叶的形状",
+            "objectives": newline.join(["辨认叶片。", "愿意观察。", "与同伴交流。"]),
+            "preparation": newline.join(["课件准备：《叶片》PPT。"]),
+            "key_points": "比较叶片。",
+            "difficult_points": "说出不同。",
+            "process": process,
+        }
+
+    def test_word_template_extracts_six_fields_and_passes_cleanup(self):
+        for newline in ("\n", "\r\n"):
+            with self.subTest(newline=repr(newline)):
+                raw = self.build(newline=newline)
+                self.assertEqual(
+                    extract_labeled_split_fields(raw), self.expected(newline=newline)
+                )
+                validate_split_cleanup(raw, list(self.expected(newline=newline).values()))
+
+    def test_four_major_steps_with_nested_items_keep_every_line(self):
+        b, d = self.B, self.D
+        raw = (
+            "树叶的形状\n中班 科学&语言\n\n"
+            "活动目标\n"
+            f"{b}辨认叶片。\n{b}愿意观察。\n{b}与同伴交流。\n\n"
+            "活动重难点\n"
+            f"{b}重点：比较叶片。\n{b}难点：说出不同。\n\n"
+            "活动准备\n"
+            f"{b}课件准备：《叶片》PPT。\n\n"
+            "活动过程\n"
+            "一、展示：看一看。\n"
+            "1.展示2张图。\n"
+            "——猜猜看。\n"
+            f"{d}活动建议：每次邀请2—3组。\n"
+            "小结：有的叶片细长。\n"
+            "二、分组找不同。\n"
+            "1.每人拿1片。\n"
+            f"{b}活动建议：先摸一摸。\n"
+            "2.和同伴比一比。\n"
+            "小结：分享发现。\n"
+            "三、集体交流。\n"
+            "1.说说自己的叶片。\n"
+            f"{d}活动建议：教师重复幼儿的回答。\n"
+            "小结：叶片各有不同。\n"
+            "四、整理材料。\n"
+            f"{d}活动建议：每组请1名幼儿收放。\n"
+            "小结：材料回到原处。\n"
+        )
+        fields = extract_labeled_split_fields(raw)
+        expected_process = (
+            "一、展示：看一看。\n1.展示2张图。\n——猜猜看。\n"
+            "活动建议：每次邀请2—3组。\n小结：有的叶片细长。\n"
+            "二、分组找不同。\n1.每人拿1片。\n活动建议：先摸一摸。\n"
+            "2.和同伴比一比。\n小结：分享发现。\n"
+            "三、集体交流。\n1.说说自己的叶片。\n"
+            "活动建议：教师重复幼儿的回答。\n小结：叶片各有不同。\n"
+            "四、整理材料。\n活动建议：每组请1名幼儿收放。\n"
+            "小结：材料回到原处。"
+        )
+        self.assertIsNotNone(fields)
+        self.assertEqual(fields["process"], expected_process)
+        self.assertEqual(fields["preparation"], "课件准备：《叶片》PPT。")
+        validate_split_cleanup(raw, list(fields.values()))
+
+    def test_private_use_bullet_before_chinese_step_passes_both_directions(self):
+        # U+F0D8 + tab directly before a 一、 step must be dropped as
+        # formatting only; extraction and the fidelity gate both accept it.
+        raw = self.build().replace("一、展示：看一看。", f"{self.D}一、展示：看一看。")
+        fields = extract_labeled_split_fields(raw)
+        self.assertIsNotNone(fields)
+        self.assertTrue(fields["process"].startswith("一、展示：看一看。"))
+        validate_split_cleanup(raw, list(fields.values()))
+
+    def test_leading_bullet_before_nested_suggestion_is_dropped_as_decoration(self):
+        # U+F0D8+tab decorates a nested item here; extraction and the fidelity
+        # gate must accept the cleaned text, not reject the glyph.
+        raw = self.build()
+        fields = extract_labeled_split_fields(raw)
+        self.assertIsNotNone(fields)
+        self.assertNotIn(self.D, fields["process"])
+        self.assertNotIn(self.B, fields["objectives"])
+        self.assertIn("活动建议：每人拿1片。", fields["process"])
+        validate_split_cleanup(raw, list(fields.values()))
+
+    def test_cleanup_accepts_bullet_cleaned_fields_even_without_extraction(self):
+        raw = self.build()
+        expected = self.expected()
+        # This is the fallback path's shape: the provider returns the same text
+        # without the formatting bullets.  It must pass the fidelity gate.
+        validate_split_cleanup(raw, list(expected.values()))
+
+    def test_fact_number_unit_and_letter_changes_are_rejected(self):
+        raw = self.build()
+        expected = self.expected()
+        for name, changed in {
+            "key_fact": dict(expected, key_points="比较叶片的颜色。"),
+            "unit": dict(expected, process=expected["process"].replace("1片", "2片")),
+            "number": dict(
+                expected, objectives=expected["objectives"].replace("辨认", "区分")
+            ),
+            "letter": dict(expected, preparation="课件准备：《树叶》PPT。"),
+        }.items():
+            with self.subTest(name=name):
+                with self.assertRaises(DailyProcessContractError):
+                    validate_split_cleanup(raw, list(changed.values()))
+
+    def test_step_reorder_is_rejected(self):
+        raw = self.build()
+        expected = self.expected()
+        lines = expected["process"].split("\n")
+        reordered = "\n".join(lines[5:] + lines[:5])
+        with self.assertRaises(DailyProcessContractError):
+            validate_split_cleanup(
+                raw, list(dict(expected, process=reordered).values())
+            )
+
+    def test_extra_or_ambiguous_headings_abstain(self):
+        raw = self.build()
+        cases = {
+            "trailing_next_lesson": raw + "活动目标：另一课\n",
+            "parenthesized_nested_process": raw + "（一）活动过程：另一篇教案。\n",
+            "numbered_bracketed_reflection": raw + "七、【活动反思】：其他。\n",
+            "bracketed_reflection": raw + "【活动反思】\n",
+            "extension_label": raw + "延伸安排：另做活动。\n",
+            "repeated_heading": (
+                raw.replace("活动准备\n", "活动准备：\n", 1)
+                + "活动准备：\n"
+                + f"{self.B}备用材料。\n"
+            ),
+        }
+        for name, source in cases.items():
+            with self.subTest(name=name):
+                self.assertIsNone(extract_labeled_split_fields(source))
+
+    def test_non_grade_factual_preamble_line_abstains(self):
+        raw = self.build(metadata="切记 需要3张图")
+        self.assertIsNone(extract_labeled_split_fields(raw))
+
+    def test_missing_metadata_line_still_extracts(self):
+        raw = self.build().replace("中班 科学&语言\n", "")
+        self.assertEqual(extract_labeled_split_fields(raw), self.expected())
+
+    def test_theme_stays_a_single_first_line(self):
+        fields = extract_labeled_split_fields(self.build())
+        self.assertIsNotNone(fields)
+        self.assertEqual(fields["theme"], "树叶的形状")
+        self.assertNotIn("中班", fields["theme"])
+        self.assertNotIn("活动目标", fields["theme"])
+
+    def test_long_synthetic_suggestions_and_summaries_are_preserved(self):
+        b = self.B
+        suggestion = (
+            "活动建议：" + "请教师按小组轮流邀请，关注动作较慢的幼儿，" * 8 + "不催促。"
+        )
+        summary = (
+            "小结：" + "叶片的颜色、形状和大小都不一样，" * 8 + "可以用完整的话说。"
+        )
+        raw = (
+            "树叶的形状\n中班 科学&语言\n活动目标\n"
+            f"{b}辨认叶片。\n{b}愿意观察。\n"
+            "活动重难点\n"
+            f"{b}重点：比较叶片。\n{b}难点：说出不同。\n"
+            "活动准备\n"
+            f"{b}课件准备：《叶片》PPT。\n"
+            "活动过程\n"
+            "一、展示：看一看。\n"
+            "1.展示2张图。\n"
+            f"{b}{suggestion}\n"
+            f"{b}{summary}\n"
+        )
+        fields = extract_labeled_split_fields(raw)
+        self.assertIsNotNone(fields)
+        self.assertIn(suggestion, fields["process"])
+        self.assertIn(summary, fields["process"])
+        validate_split_cleanup(raw, list(fields.values()))
+
+
 class ModelRuleTests(unittest.TestCase):
     def test_task_rules_contain_23_constraints(self):
         import json

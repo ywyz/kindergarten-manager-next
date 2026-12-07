@@ -26,7 +26,7 @@ _TEST_ONLY_FIELDS = frozenset(
 )
 _GITHUB_TAG_RE = re.compile(
     r"v?(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
-    r"(?:-listening-test\.(?:0|[1-9][0-9]*))?"
+    r"(?:-(?:listening-)?test\.(?:0|[1-9][0-9]*))?"
 )
 
 
@@ -97,7 +97,7 @@ class ReleaseSource:
                     or not _GITHUB_TAG_RE.fullmatch(self.github_tag)
                 ):
                     raise ReleaseConfigError("GitHub Release tag 不合法")
-                tag_is_preview = "-listening-test." in self.github_tag
+                tag_is_preview = "-test." in self.github_tag
                 if (self.channel == "preview") != tag_is_preview:
                     raise ReleaseConfigError("GitHub Release tag 与渠道不匹配")
                 if tuple(self.allowed_redirect_hosts) != ("release-assets.githubusercontent.com",):

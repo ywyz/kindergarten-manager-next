@@ -1604,7 +1604,10 @@ def main() -> int:
     parser.add_argument("--source-freeze-out", help="source freeze JSON")
     parser.add_argument(
         "--version",
-        help="explicit full release version (stable X.Y.Z or preview X.Y.Z-listening-test.N)",
+        help=(
+            "explicit full release version (stable X.Y.Z or preview "
+            "X.Y.Z-test.N / historical X.Y.Z-listening-test.N)"
+        ),
     )
     parser.add_argument(
         "--channel",

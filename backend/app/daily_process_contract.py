@@ -57,11 +57,60 @@ _EXTRA_SPLIT_SECTION_RE = re.compile(
     r"延伸活动|设计意图|效果分析|注意事项|附录|附件)[ \t\u3000\r]*$",
     re.MULTILINE,
 )
-# Numeric/unit/letter characters are fact-bearing.  A typo-only cleanup may
+# The Word lesson template uses exactly these two private-use glyphs as
+# formatting-only bullets, always at a line start and normally followed by a
+# tab.  Only this decoration is removed for split comparison; private-use
+# characters anywhere else stay part of the teaching text.
+_WORD_BULLET_RE = re.compile(
+    r"^[ \t\u3000]*(?:[\uf06c\uf0d8][ \t\u3000]*)+",
+    re.MULTILINE,
+)
+_WORD_SPLIT_HEADINGS = (
+    "活动目标",
+    "活动重难点",
+    "活动准备",
+    "活动过程",
+)
+_WORD_KNOWN_HEADINGS = (
+    "活动主题",
+    "活动目标",
+    "活动重难点",
+    "活动重点",
+    "活动难点",
+    "活动准备",
+    "活动过程",
+)
+_WORD_HEADING_RE = re.compile(
+    r"^[ \t\u3000]*(" + "|".join(_WORD_KNOWN_HEADINGS) + r")"
+    r"[ \t\u3000]*[:：]?[ \t\u3000]*$"
+)
+_WORD_HEADING_PREFIX_RE = re.compile(
+    r"^[ \t\u3000]*(?:" + "|".join(_WORD_KNOWN_HEADINGS) + r")"
+    r"[ \t\u3000]*[:：]"
+)
+_WORD_EXTRA_SECTION_LABEL_RE = re.compile(
+    r"^[ \t\u3000]*(?:活动|教学|课后|课外)?"
+    r"(?:反思|延伸|评价|总结|安排|设计|效果|注意|附录|附件)"
+    r"[^:：]{0,12}[:：]"
+)
+# Only a confidently recognizable grade/domain line is treated as metadata.
+# This keeps an extra factual preamble line from being silently dropped.
+_WORD_GRADE_TOKENS = ("托班", "小班", "中班", "大班", "混龄", "学前", "幼小衔接")
+_WORD_DOMAIN_TOKENS = ("健康", "语言", "社会", "科学", "艺术")
+_WORD_METADATA_SEPARATOR_RE = re.compile(
+    r"[ \t\u3000&＆、,，/／+＋（）()]+"
+)
+_WORD_KEY_LABEL_RE = re.compile(r"^重点[ \t\u3000]*[:：][ \t\u3000]*")
+_WORD_DIFFICULT_LABEL_RE = re.compile(r"^难点[ \t\u3000]*[:：][ \t\u3000]*")
+_WORD_ROLE_LABEL_RE = re.compile(r"^(?:师|幼|教师|幼儿|师幼)[ \t\u3000]*[:：]")
+_WORD_LINE_LABEL_RE = re.compile(r"^([^:：\n]{1,24})[ \t\u3000]*[:：]")
+# Numeric/unit/letter characters and private-use symbols are fact-bearing.
+# The two known line-start Word bullets are removed before this check; any
+# private-use character that survives is body content.  A typo-only cleanup may
 # change other characters, but these must stay in the same order and count.
 _SENSITIVE_RE = re.compile(
     r"[0-9０-９A-Za-z一二三四五六七八九十百千万两"
-    r"厘米毫米分秒时岁个张把块条只片次遍组人]"
+    r"厘米毫米分秒时岁个张把块条只片次遍组人\ue000-\uf8ff]"
 )
 
 
@@ -802,20 +851,181 @@ def expand_adapt_patch(
     return {"process": final}
 
 
+def _strip_known_word_bullets(text: str) -> str:
+    """Remove only the known Word bullet glyphs when they decorate a line start."""
+    return _WORD_BULLET_RE.sub("", text)
+
+
+def _word_section_text(lines: list[str]) -> str:
+    return _strip_known_word_bullets("".join(lines)).strip()
+
+
+def _word_is_metadata(line: str) -> bool:
+    text = line.strip()
+    if not text or re.search(r"[0-9０-９:：。！？!?；;]", text):
+        return False
+    parts = [part for part in _WORD_METADATA_SEPARATOR_RE.split(text) if part]
+    if not parts:
+        return False
+    grades = 0
+    domains = 0
+    for part in parts:
+        if part in _WORD_GRADE_TOKENS:
+            grades += 1
+        elif part in _WORD_DOMAIN_TOKENS:
+            domains += 1
+        else:
+            return False
+    return grades == 1 or (grades == 0 and domains >= 2)
+
+
+def _word_key_difficult(text: str) -> tuple[str, str] | None:
+    """Split one 活动重难点 block into key/difficult values without labels."""
+    key_points: str | None = None
+    difficult_points: str | None = None
+    for line in text.splitlines():
+        content = _strip_known_word_bullets(line).strip()
+        if not content:
+            continue
+        key_match = _WORD_KEY_LABEL_RE.match(content)
+        if key_match is not None:
+            if key_points is not None:
+                return None
+            key_points = content[key_match.end():].strip()
+            continue
+        difficult_match = _WORD_DIFFICULT_LABEL_RE.match(content)
+        if difficult_match is not None:
+            if difficult_points is not None:
+                return None
+            difficult_points = content[difficult_match.end():].strip()
+            continue
+        # An unlabeled item or a second heading makes this block ambiguous.
+        return None
+    if key_points is None or difficult_points is None:
+        return None
+    return key_points, difficult_points
+
+
+def _word_labels_allowed(text: str, heading: str) -> bool:
+    """Keep unknown labeled sections from being folded into a known field."""
+    for line in text.splitlines():
+        content = _strip_known_word_bullets(line).strip()
+        if not content or _NUMBER_RE.match(content) is not None:
+            continue
+        if _WORD_ROLE_LABEL_RE.match(content) is not None:
+            continue
+        label_match = _WORD_LINE_LABEL_RE.match(content)
+        if label_match is None:
+            continue
+        label = label_match[1].strip()
+        if heading == "活动重难点" and label in ("重点", "难点"):
+            continue
+        if heading == "活动准备" and label.endswith("准备"):
+            continue
+        if heading == "活动过程" and (
+            label.endswith("建议") or label.endswith("小结")
+        ):
+            continue
+        return False
+    return True
+
+
+def _word_split_headings(lines: list[str]) -> list[tuple[int, str]] | None:
+    headings: list[tuple[int, str]] = []
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        heading = _WORD_HEADING_RE.match(stripped)
+        if heading is not None:
+            if heading[1] not in _WORD_SPLIT_HEADINGS:
+                return None
+            headings.append((index, heading[1]))
+            continue
+        if _WORD_HEADING_PREFIX_RE.match(stripped) is not None:
+            return None
+        without_bullets = _strip_known_word_bullets(line).strip()
+        unnumbered = _NUMBER_RE.sub("", without_bullets).strip()
+        # A heading hidden after a bullet/number or written as Markdown is not
+        # the unambiguous plain Word template this extractor accepts.
+        if _WORD_HEADING_RE.match(unnumbered) is not None:
+            return None
+        if _WORD_HEADING_PREFIX_RE.match(unnumbered) is not None:
+            return None
+        if _EXTRA_SPLIT_SECTION_RE.match(unnumbered) is not None:
+            return None
+        section_title = re.sub(
+            r"[【】\[\]*_'\"“”‘’《》（）()]", "", unnumbered
+        ).strip()
+        if _WORD_HEADING_RE.match(section_title) is not None:
+            return None
+        if _EXTRA_SPLIT_SECTION_RE.fullmatch(section_title) is not None:
+            return None
+        if _WORD_EXTRA_SECTION_LABEL_RE.match(section_title) is not None:
+            return None
+        if unnumbered.startswith(("#", "```", "**", "__")):
+            return None
+    return headings
+
+
+def _extract_word_split_fields(raw_lesson: str) -> dict[str, str] | None:
+    """Extract the plain Word lesson template with four unique headings.
+
+    The template has the lesson name on the first line, an optional grade/domain
+    metadata line, then 活动目标 / 活动重难点 / 活动准备 / 活动过程.  Values
+    keep every line (including suggestions and summaries); only the known Word
+    bullet decoration is removed and 重点/难点 labels are split into fields.
+    """
+    lines = raw_lesson.splitlines(keepends=True)
+    headings = _word_split_headings(lines)
+    if headings is None or len(headings) != 4:
+        return None
+    labels = [label for _index, label in headings]
+    if set(labels) != set(_WORD_SPLIT_HEADINGS):
+        return None
+    preamble = [line.strip() for line in lines[: headings[0][0]] if line.strip()]
+    if not preamble or len(preamble) > 2:
+        return None
+    theme = _strip_known_word_bullets(preamble[0]).lstrip("\ufeff").strip()
+    if not theme or len(theme.encode("utf-8")) > 256:
+        return None
+    if len(preamble) == 2 and not _word_is_metadata(preamble[1]):
+        return None
+    contents: dict[str, str] = {}
+    for position, (index, label) in enumerate(headings):
+        end = headings[position + 1][0] if position + 1 < len(headings) else len(lines)
+        contents[label] = _word_section_text(lines[index + 1 : end])
+    for label in _WORD_SPLIT_HEADINGS:
+        if not _word_labels_allowed(contents[label], label):
+            return None
+    key_difficult = _word_key_difficult(contents["活动重难点"])
+    if key_difficult is None:
+        return None
+    key_points, difficult_points = key_difficult
+    return {
+        "theme": theme,
+        "objectives": contents["活动目标"],
+        "preparation": contents["活动准备"],
+        "key_points": key_points,
+        "difficult_points": difficult_points,
+        "process": contents["活动过程"],
+    }
+
+
 def extract_labeled_split_fields(raw_lesson: str) -> dict[str, str] | None:
     """Extract an unambiguous six-section lesson without rewriting its body.
 
     Only new split generation uses this; historical candidates and teacher
-    edits never pass through it. Missing/repeated/nested/unknown headings fall
-    back to the existing model extraction and fidelity checks.
+    edits never pass through it.  The colon-labeled legacy form is tried first;
+    the plain Word template with 活动重难点 is a narrow second form.
+    Missing/repeated/nested/unknown headings fall back to the existing model
+    extraction and fidelity checks.
     """
     if not isinstance(raw_lesson, str):
         return None
     matches = list(_LABELED_SPLIT_RE.finditer(raw_lesson))
     if len(matches) != 6 or {m[1] for m in matches} != set(_LABELED_SPLIT_FIELDS):
-        return None
+        return _extract_word_split_fields(raw_lesson)
     if raw_lesson[:matches[0].start()].strip() or _EXTRA_SPLIT_SECTION_RE.search(raw_lesson):
-        return None
+        return _extract_word_split_fields(raw_lesson)
     for line in raw_lesson.splitlines():
         if _LABELED_SPLIT_RE.match(line):
             continue
@@ -850,8 +1060,9 @@ def validate_split_cleanup(raw_lesson: str, fields: list[str]) -> None:
 
     Structural numbering at the start of a line may be normalized between
     Chinese and Arabic forms (and between full-width/half-width parentheses) as
-    long as the level and order are preserved.  Body digits, units, letters,
-    facts and step order still have to match.
+    long as the level and order are preserved.  Known formatting-only Word
+    bullets are ignored on both sides at line starts.  Body digits, units,
+    letters, facts and step order still have to match.
     """
     if not isinstance(raw_lesson, str) or not raw_lesson.strip():
         raise DailyProcessContractError("原始教案为空，无法校验拆分清理")
@@ -859,16 +1070,18 @@ def validate_split_cleanup(raw_lesson: str, fields: list[str]) -> None:
     # in the source and “1. …” at the start of an extracted field.  This is a
     # comparison view only; neither the teacher's source nor candidate changes.
     raw_for_runs = _normalize_structural_numbers(
-        _SPLIT_HEADING_RE.sub(r"\1\n", raw_lesson)
+        _strip_known_word_bullets(_SPLIT_HEADING_RE.sub(r"\1\n", raw_lesson))
     )
     raw_norm = _CLEANUP_DROP.sub("", raw_for_runs)
     for value in fields:
         if not isinstance(value, str) or not value.strip():
             continue
-        norm = _content(value)
+        value_for_runs = _normalize_structural_numbers(
+            _strip_known_word_bullets(value)
+        )
+        norm = _CLEANUP_DROP.sub("", value_for_runs)
         if not norm:
             continue
-        value_for_runs = _normalize_structural_numbers(value)
         for run in re.findall(r"[A-Za-z0-9]+", value_for_runs):
             if run not in raw_for_runs:
                 raise DailyProcessContractError(

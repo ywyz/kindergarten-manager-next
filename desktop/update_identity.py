@@ -37,7 +37,7 @@ _SEMVER_RE = re.compile(
 )
 _PREVIEW_RE = re.compile(
     r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
-    r"-listening-test\.(0|[1-9][0-9]*)"
+    r"-(?:listening-)?test\.(0|[1-9][0-9]*)"
 )
 
 
@@ -59,15 +59,16 @@ class AppIdentity:
 
 
 def is_preview_version(value: object) -> bool:
-    """True only for the first-segment ``X.Y.Z-listening-test.N`` shape."""
+    """True for ``X.Y.Z-test.N`` and historical ``X.Y.Z-listening-test.N``."""
     return isinstance(value, str) and _PREVIEW_RE.fullmatch(value) is not None
 
 
 def version_key(value: object) -> tuple[tuple[int, int, int], int, int]:
     """Sortable stable/preview key without changing SemVer precedence.
 
-    A stable ``X.Y.Z`` sorts above every ``X.Y.Z-listening-test.N`` and below
-    the next base version.  Preview numbers compare numerically.
+    A stable ``X.Y.Z`` sorts above every ``X.Y.Z-test.N`` (including the
+    historical ``X.Y.Z-listening-test.N`` spelling) and below the next base
+    version.  Preview numbers compare numerically across both spellings.
     """
     if not isinstance(value, str):
         raise ValueError("版本必须是字符串")

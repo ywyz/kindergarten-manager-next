@@ -151,12 +151,13 @@ _TOP_LEVEL_KEYS = frozenset(
 _BUNDLE_KEYS = frozenset(
     {"task_type", "contract_version", "default_revision", "guidance"}
 )
-# Stable X.Y.Z and the application's preview X.Y.Z-listening-test.N identity
-# are both accepted.  Range compatibility compares the X.Y.Z base triple;
-# preview sequence does not make the same code-base build incompatible.
+# Stable X.Y.Z and the application's preview X.Y.Z-test.N identity (historical
+# X.Y.Z-listening-test.N remains accepted) are both allowed.  Range
+# compatibility compares the X.Y.Z base triple; preview sequence does not make
+# the same code-base build incompatible.
 _VERSION_RE = re.compile(
     r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
-    r"(?:-listening-test\.(0|[1-9][0-9]*))?"
+    r"(?:-(?:listening-)?test\.(0|[1-9][0-9]*))?"
 )
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 

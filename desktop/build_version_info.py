@@ -55,7 +55,7 @@ _RESOURCE_DIRECTORY = 2
 _SEMVER = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 _PREVIEW = re.compile(
     r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
-    r"-listening-test\.(0|[1-9][0-9]*)"
+    r"-(?:listening-)?test\.(0|[1-9][0-9]*)"
 )
 
 

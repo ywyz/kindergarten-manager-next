@@ -3,7 +3,8 @@
 The public product source is the official GitHub REST endpoint for the fixed
 repository. The formal channel uses ``/releases/latest``; the preview channel
 uses a bounded ``/releases`` list and only admits non-draft, explicitly
-prerelease ``X.Y.Z-listening-test.N`` tags. The API response is discovery only:
+prerelease ``X.Y.Z-test.N`` tags (historical ``X.Y.Z-listening-test.N`` tags
+remain accepted). The API response is discovery only:
 a release is not installable until the signed manifest asset verifies with the
 embedded Ed25519 keys and its package URL is bound to the same release
 tag/asset. Preview manifest/download verification remains a later reviewed
@@ -58,7 +59,7 @@ MAX_CDN_QUERY = 2048
 _TAG_RE = re.compile(r"v?([0-9]+)\.([0-9]+)\.([0-9]+)")
 _PREVIEW_TAG_RE = re.compile(
     r"v?((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))"
-    r"-listening-test\.(0|[1-9][0-9]*)"
+    r"-(?:listening-)?test\.(0|[1-9][0-9]*)"
 )
 _RELEASES_QUERY_RE = re.compile(r"per_page=100&page=(?:[1-9][0-9]*)")
 # GitHub release assets redirect to a fixed host. The observed production
