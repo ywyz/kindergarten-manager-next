@@ -352,19 +352,43 @@ def read_version_info(path):
     offset, size = find_version_resource(data)
     return parse_version_blob(data[offset : offset + size])
 
+def _compose_patched_version_blob(
+    blob,
+    replacements,
+    required,
+):
+    """Rewrite selected RT_VERSION strings and recompose the node tree."""
+    root = _parse_node(blob, 0)
+    if root["key"] != "VS_VERSION_INFO":
+        raise VersionInfoError("RT_VERSION root node is invalid")
+    seen = set()
+    _replace_strings(root, replacements, seen)
+    missing = sorted(set(required) - seen)
+    if missing:
+        raise VersionInfoError(f"VERSIONINFO string nodes are missing: {missing}")
+    return _compose_node(root)
+
+
 def patch_setup_loader(
     source,
     target,
     *,
     comments=COMMENTS,
     legal_copyright=LEGAL_COPYRIGHT,
+    file_version=None,
     expected_sha256=INNO_LOADER_SHA256,
 ):
     """Copy the genuine loader and rewrite only its RT_VERSION strings.
+
     source must match the pinned genuine 6.7.3 loader digest. Returns the
     provenance record after proving that every changed byte lies inside the
     original VERSIONINFO data. The clone keeps the original length, resource
     data-entry size and file layout, so the resource directory is untouched.
+
+    Inno Setup copies a new display version into the loader's existing
+    ``FileVersion`` string slot, limited by that slot's current length.  A
+    ``file_version`` text therefore first grows the slot inside the original
+    RT_VERSION room so the compiled outer Setup.exe keeps the full version.
     """
     source = Path(source)
     target = Path(target)
@@ -379,18 +403,21 @@ def patch_setup_loader(
             "Inno Setup loader does not match the pinned 6.7.3 digest: "
             + original_sha
         )
+    replacements = {
+        "Comments": comments,
+        "LegalCopyright": legal_copyright,
+    }
+    required = {"Comments", "LegalCopyright"}
+    if file_version is not None:
+        numeric_version(file_version)
+        replacements["FileVersion"] = file_version
+        required.add("FileVersion")
     data_offset, data_size = find_version_resource(original)
-    root = _parse_node(original[data_offset : data_offset + data_size], 0)
-    seen = set()
-    _replace_strings(
-        root,
-        {"Comments": comments, "LegalCopyright": legal_copyright},
-        seen,
+    patched_blob = _compose_patched_version_blob(
+        original[data_offset : data_offset + data_size],
+        replacements,
+        required,
     )
-    missing = sorted({"Comments", "LegalCopyright"} - seen)
-    if missing:
-        raise VersionInfoError(f"VERSIONINFO string nodes are missing: {missing}")
-    patched_blob = _compose_node(root)
     if len(patched_blob) > data_size:
         raise VersionInfoError(
             "patched VERSIONINFO exceeds the original resource space: "
@@ -418,6 +445,8 @@ def patch_setup_loader(
         raise VersionInfoError("loader clone Comments check failed")
     if verified.get("LegalCopyright") != legal_copyright:
         raise VersionInfoError("loader clone LegalCopyright check failed")
+    if file_version is not None and verified.get("FileVersion") != file_version:
+        raise VersionInfoError("loader clone FileVersion check failed")
     return {
         "source": str(source),
         "target": str(target),
@@ -434,6 +463,7 @@ def patch_setup_loader(
         "changed_outside_version_info": 0,
         "comments": verified["Comments"],
         "legal_copyright": verified["LegalCopyright"],
+        "file_version": verified.get("FileVersion"),
     }
 
 def verify_version_info(
@@ -476,6 +506,13 @@ def main(argv=None):
     loader = subparsers.add_parser("patch-loader", help="clone and patch SetupLdr.e32")
     loader.add_argument("--source", required=True)
     loader.add_argument("--target", required=True)
+    loader.add_argument(
+        "--file-version",
+        help=(
+            "full display version to reserve in the loader FileVersion slot "
+            "before Inno Setup copies it into the outer setup EXE"
+        ),
+    )
     loader.add_argument("--expected-sha256", default=INNO_LOADER_SHA256)
     loader.add_argument("--json-out")
 
@@ -508,6 +545,7 @@ def main(argv=None):
                 patch_setup_loader(
                     Path(args.source),
                     Path(args.target),
+                    file_version=args.file_version,
                     expected_sha256=args.expected_sha256,
                 ),
                 Path(args.json_out) if args.json_out else None,

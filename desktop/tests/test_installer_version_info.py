@@ -172,13 +172,72 @@ def test_patch_refuses_existing_target(tmp_path):
         version_info.patch_setup_loader(source, target)
     assert target.read_bytes() == b"keep"
 
+FULL_PREVIEW_VERSION = "1.0.2-test.20261207v1"
+
+
+def _synthetic_version_blob(file_version):
+    def text_node(name, value):
+        return {
+            "key": name,
+            "value_type": 1,
+            "value": version_info._text_value(value),
+            "children": [],
+        }
+
+    table = {
+        "key": "040904b0",
+        "value_type": 1,
+        "value": b"",
+        "children": [
+            text_node("Comments", "synthetic"),
+            text_node("LegalCopyright", "synthetic"),
+            text_node("FileVersion", file_version),
+        ],
+    }
+    root = {
+        "key": "VS_VERSION_INFO",
+        "value_type": 0,
+        "value": b"\0" * 52,
+        "children": [
+            {
+                "key": "StringFileInfo",
+                "value_type": 1,
+                "value": b"",
+                "children": [table],
+            }
+        ],
+    }
+    return version_info._compose_node(root)
+
+
+def test_loader_file_version_slot_grows_inside_rt_version():
+    truncated = "1.0.2-test.20261207v"
+    original = _synthetic_version_blob(truncated)
+    assert version_info.parse_version_blob(original)["strings"]["FileVersion"] == truncated
+    patched = version_info._compose_patched_version_blob(
+        original,
+        {"FileVersion": FULL_PREVIEW_VERSION},
+        {"FileVersion"},
+    )
+    assert version_info.parse_version_blob(patched)["strings"]["FileVersion"] == (
+        FULL_PREVIEW_VERSION
+    )
+    assert len(patched) > len(original)
+    with pytest.raises(version_info.VersionInfoError, match="string nodes are missing"):
+        version_info._compose_patched_version_blob(
+            original, {}, {"FileVersion"}
+        )
+
+
 @requires_toolchain
 def test_derived_loader_changes_only_version_info(tmp_path):
     genuine = _genuine_loader(_iscc())
     original = genuine.read_bytes()
     assert version_info._sha256(original) == version_info.INNO_LOADER_SHA256
     target = tmp_path / "SetupLdr.e32"
-    record = version_info.patch_setup_loader(genuine, target)
+    record = version_info.patch_setup_loader(
+        genuine, target, file_version=FULL_PREVIEW_VERSION
+    )
     assert record["original_sha256"] == version_info.INNO_LOADER_SHA256
     assert record["changed_outside_version_info"] == 0
     clone = target.read_bytes()
@@ -191,6 +250,7 @@ def test_derived_loader_changes_only_version_info(tmp_path):
     parsed = version_info.read_version_info(target)
     assert parsed["strings"]["Comments"] == COMMENTS
     assert parsed["strings"]["LegalCopyright"] == COPYRIGHT
+    assert parsed["strings"]["FileVersion"] == FULL_PREVIEW_VERSION
 
 def test_inno_script_declares_approved_directives_and_bound_loader():
     # UTF-8 with or without a BOM is fine: the verified 6.7.3 compiler
@@ -205,6 +265,8 @@ def test_inno_script_declares_approved_directives_and_bound_loader():
     directives = set(re.findall(r"^([A-Za-z][A-Za-z0-9]*)\s*=", text, re.M))
     assert "VersionInfoComments" not in directives
     assert "VersionInfoCopyright" in directives
+    assert "VersionInfoTextVersion={#AppVersion}" in text
+    assert "VersionInfoTextVersion={#AppVersion} ({#BuildId})" not in text
     assert "#ifdef DerivedSetupLdrSha256" in text
     assert 'GetSHA256OfFile(CompilerPath + "SetupLdr.e32") != DerivedSetupLdrSha256' in text
     assert "DisablePrecompiledFileVerifications=setupldr" in text
@@ -226,6 +288,10 @@ def test_wrapper_derives_a_private_verified_loader_for_both_paths():
     assert "-Destination $genuineLoader" not in source
     assert "-Destination $genuineCopied" not in source
     assert "$derivedLoaderPath = Join-Path $privateCompilerDir 'SetupLdr.e32'" in source
+    assert "--file-version $AppVersion" in source
+    assert "Derived loader FileVersion slot does not hold the full AppVersion" in source
+    assert "$installerInfo.FileVersion" in source
+    assert "Installer FileVersion is not the full AppVersion" in source
     assert "changed_outside_version_info" in source
     assert '"/DDerivedSetupLdrSha256=$derivedLoaderSha256"' in source
     assert "private_compiler = $privateCompilerDir" in source

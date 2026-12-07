@@ -510,6 +510,7 @@ if (Test-Path -LiteralPath $derivedLoaderPath) {
 & $derivePython.Source $versionInfoModule patch-loader `
     --source $genuineLoader `
     --target $derivedLoaderPath `
+    --file-version $AppVersion `
     --json-out $deriveRecord
 if ($LASTEXITCODE -ne 0) {
     throw "Derived VERSIONINFO loader failed (exit $LASTEXITCODE)"
@@ -526,6 +527,9 @@ if ([string]$derive.comments -ne $approvedComments) {
 }
 if ([string]$derive.legal_copyright -ne $approvedCopyright) {
     throw 'Derived loader LegalCopyright does not match the approved notice.'
+}
+if (-not [string]::Equals([string]$derive.file_version, $AppVersion, [StringComparison]::Ordinal)) {
+    throw "Derived loader FileVersion slot does not hold the full AppVersion: [$($derive.file_version)] != [$AppVersion]"
 }
 $derivedLoaderSha256 = (Get-FileHash -LiteralPath $derivedLoaderPath -Algorithm SHA256).Hash.ToLowerInvariant()
 if ($derivedLoaderSha256 -ne [string]$derive.patched_sha256) {
@@ -600,6 +604,9 @@ if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) {
 # The approved notices must read back exactly (ordinal, no padding) from the
 # finished outer setup EXE through the real Windows version-information API.
 $installerInfo = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($installer)
+if (-not [string]::Equals($installerInfo.FileVersion, $AppVersion, [StringComparison]::Ordinal)) {
+    throw "Installer FileVersion is not the full AppVersion: [$($installerInfo.FileVersion)] != [$AppVersion]"
+}
 if (-not [string]::Equals($installerInfo.LegalCopyright, $approvedCopyright, [StringComparison]::Ordinal)) {
     throw "Installer LegalCopyright is not the approved notice: [$($installerInfo.LegalCopyright)]"
 }
@@ -612,6 +619,8 @@ $summaryLoader = [ordered]@{
     derived_sha256 = $derivedLoaderSha256
     derived_bytes = [long](Get-Item -LiteralPath $derivedLoaderPath).Length
     changed_outside_version_info = [int]$derive.changed_outside_version_info
+    file_version = [string]$installerInfo.FileVersion
+    file_version_exact = [bool]($installerInfo.FileVersion -ceq $AppVersion)
     comments_exact = [bool]($installerInfo.Comments -ceq $approvedComments)
     legal_copyright_exact = [bool]($installerInfo.LegalCopyright -ceq $approvedCopyright)
 }

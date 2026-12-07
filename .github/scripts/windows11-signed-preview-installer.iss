@@ -108,7 +108,7 @@ Uninstallable=yes
 CreateUninstallRegKey=yes
 VersionInfoVersion={#NumericVersion}
 VersionInfoProductVersion={#NumericVersion}
-VersionInfoTextVersion={#AppVersion} ({#BuildId})
+VersionInfoTextVersion={#AppVersion}
 VersionInfoProductName={#MyDisplayName}
 VersionInfoDescription={#MyDisplayName} {#BuildId}
 VersionInfoOriginalFileName={#MyOutputBase}.exe
@@ -116,9 +116,9 @@ VersionInfoOriginalFileName={#MyOutputBase}.exe
 ; VersionInfoComments directive and never writes Comments, so the outer
 ; Setup EXE would inherit the compiler loader default. The wrapper starts
 ; from the pinned genuine 6.7.3 loader, rewrites only its RT_VERSION
-; (Comments and LegalCopyright) and passes the derived digest below; the
-; digest re-check fails the compile for anything else. The genuine vendor
-; toolset is never written.
+; (Comments, LegalCopyright and the FileVersion slot that Inno overwrites)
+; and passes the derived digest below; the digest re-check fails the compile
+; for anything else. The genuine vendor toolset is never written.
 #ifdef DerivedSetupLdrSha256
   #if GetSHA256OfFile(CompilerPath + "SetupLdr.e32") != DerivedSetupLdrSha256
     #error SetupLdr.e32 does not match the derived loader digest
