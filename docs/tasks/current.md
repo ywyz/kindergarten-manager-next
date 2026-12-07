@@ -2,7 +2,7 @@
 
 ## 2026-12-07 五模块任务、日计划过程与更新提示
 
-本轮预览编号为 `1.0.2-test.20261207v1`。正式版维持 1.0.1。范围和核查情况见[复验记录](../bootstrap/desktop-preview-20261207-review.md)。旧更新器无法识别带 v 序号的日期版本，首次升级需先备份再使用完整安装程序。
+[签名预览版 1.0.2-test.20261207v1](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.2-test.20261207v1) 已发布。五个模块的 AI 任务与进度直接展示可用的供应商思考内容。日计划只显示一份过程并标红修改。检查正式版时按北京时间比较发布日期。首次切换到带 v 序号的版本，请先备份再运行[完整安装程序](https://github.com/ywyz/kindergarten-manager-next/releases/download/v1.0.2-test.20261207v1/KGNext-Windows-x64-Preview-Setup.exe)。正式版维持 1.0.1。[复验与限制](../bootstrap/desktop-preview-20261207-review.md)
 
 ## 2026-12-07 上一轮日计划拆分与预览编号
 
