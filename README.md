@@ -1,6 +1,6 @@
 # kindergarten-manager-next
 
-面向幼儿园教师的本地教育工作支持应用。Windows 10 / 11 x64 正式版 1.0.1 支持日计划、周计划、游戏观察、一对一倾听和课程审议。项目由个人维护，原创内容采用 MIT 许可，暂无商业发行计划。
+面向幼儿园教师的本地教育工作支持应用。Windows 10 / 11 x64 正式版 1.0.2 支持日计划、周计划、游戏观察、一对一倾听和课程审议。项目由个人维护，原创内容采用 MIT 许可，暂无商业发行计划。
 
 默认分支 `main` 保存稳定源码，`dev/0.1` 用于开发集成，`docs` 用于文档维护。
 
@@ -8,10 +8,10 @@
 
 | 渠道 | 完整安装程序 | 发行说明 |
 | --- | --- | --- |
-| 正式版 1.0.1 | [下载正式版](https://github.com/ywyz/kindergarten-manager-next/releases/download/v1.0.1/KGNext-Windows-x64-Setup.exe) | [查看正式版说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.1) |
+| 正式版 1.0.2 | [下载正式版](https://github.com/ywyz/kindergarten-manager-next/releases/download/v1.0.2/KGNext-Windows-x64-Setup.exe) | [查看正式版说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.2) |
 | 签名预览版 1.0.2-test.20261207v1 | [下载预览版](https://github.com/ywyz/kindergarten-manager-next/releases/download/v1.0.2-test.20261207v1/KGNext-Windows-x64-Preview-Setup.exe) | [查看预览版说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.2-test.20261207v1) |
 
-在「设置 → 关于本软件」可查看版权署名、免责声明及两份离线许可材料。[版权与许可复验](docs/bootstrap/desktop-copyright-release-1.0.1.md) · [任务进度、过程标红与预览版复验](docs/bootstrap/desktop-preview-20261207-review.md) · [当前任务](docs/tasks/current.md)
+在「设置 → 关于本软件」可查看版权署名、免责声明及两份离线许可材料。[1.0.2 正式版复验](docs/bootstrap/desktop-release-1.0.2.md) · [版权与许可复验](docs/bootstrap/desktop-copyright-release-1.0.1.md) · [任务进度、过程标红与预览版复验](docs/bootstrap/desktop-preview-20261207-review.md) · [当前任务](docs/tasks/current.md)
 
 两个渠道均支持通过 WebDAV 自动备份迁移 AI 密钥。在「设置 → 备份与更新 → 自动备份计划」选择密码加密，勾选「同时备份 AI 配置和密钥」后保存。换机时，使用该备份密码恢复新生成的完整或增量版本。旧备份缺少可迁移密钥时，需要在新电脑填写一次。[备份与恢复说明](docs/specs/desktop-backup-restore.md)
 
@@ -19,9 +19,9 @@ The Windows 10 and 11 x64 stable edition includes daily and weekly planning, gam
 
 ## 正式版功能
 
-- 从工作台日期打开日计划，拆分原教案、调整活动过程或编辑其它栏目。当天活动各栏填好后，在「今日活动状况」写一句观察或下一步设想即可生成反思。生成后自动保存并定位到「一日反思」。[日计划说明](docs/modules/daily-plans.md)
+- 从工作台日期打开日计划，拆分原教案、调整活动过程或编辑其它栏目。只显示一份过程，改动的内容标红。当天活动各栏填好后，在「今日活动状况」写一句观察或下一步设想即可生成反思。生成后自动保存并定位到「一日反思」。[日计划说明](docs/modules/daily-plans.md)
 - 使用本人的日计划和手填内容制作周计划，一次带入周游戏与重点区域。缺少领域的集体活动可由 AI 判断。游戏、栏目和材料可以分别生成，结果直接进入相应草稿。选定确认版本后可导出 Word。[周计划规格](docs/specs/desktop-weekly-plan.md)
-- 在日计划和周计划编辑页右下方查看 AI 进度。成功结果带入教师发起生成时选定的内容。教师在等待期间改写的文字得以保留。首次确认失败后自动再试一次，第二次失败可手动重试。
+- 五个模块均可在编辑页查看 AI 进度和供应商返回的思考内容。成功结果带入教师发起生成时选定的内容。教师在等待期间改写的文字得以保留。遇到可重试的生成失败时自动再试一次。发送后断流会标记结果未知，请先核对回执。
 - 在「设置 → 备份与更新」使用本地文件夹、WebDAV 或 Nextcloud，手动创建完整或增量备份，也可按小时间隔自动备份。手动备份和自动备份计划均可在启用密码加密后勾选携带 AI 配置和密钥，供换机恢复。[备份与恢复说明](docs/specs/desktop-backup-restore.md)
 - 使用本地教师档案、班级及学期配置，无需旧版账号注册和管理员分班。
 - 在工作台或设置中打开问题反馈，查看本机提交的反馈、管理员答复和处理状态。[在线反馈说明](docs/specs/desktop-webdav-and-online-feedback.md)
