@@ -68,6 +68,26 @@ def test_e14_main_package_version_info_uses_shipped_identity(monkeypatch, tmp_pa
     assert "'Comments', '" in text
 
 
+def test_e14_main_package_accepts_indexed_date_preview(monkeypatch, tmp_path):
+    commands = _capture_pyinstaller(monkeypatch, build_e14)
+    build_e14.build_package(
+        tmp_path / "dist",
+        tmp_path / "frontend",
+        tmp_path / "work",
+        tmp_path / "spec",
+        release_version="1.0.2-test.20261207v1",
+        release_channel="preview",
+    )
+
+    pairs = _pairs(commands[0])
+    text = _version_text(pairs["--version-file"])
+    assert "'FileVersion', '1.0.2-test.20261207v1'" in text
+    assert "'ProductVersion', '1.0.2-test.20261207v1'" in text
+    assert build_version_info.numeric_version(
+        "1.0.2-test.20261207v1"
+    ) == (1, 0, 2, 0)
+
+
 def test_e14_package_defaults_to_current_source_identity(monkeypatch, tmp_path):
     commands = _capture_pyinstaller(monkeypatch, build_e14)
     build_e14.build_package(

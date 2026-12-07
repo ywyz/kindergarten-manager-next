@@ -36,7 +36,7 @@ import sys
 from urllib.parse import urlsplit
 import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Iterable, Mapping
 
 from cryptography.exceptions import InvalidSignature
@@ -151,13 +151,18 @@ _TOP_LEVEL_KEYS = frozenset(
 _BUNDLE_KEYS = frozenset(
     {"task_type", "contract_version", "default_revision", "guidance"}
 )
-# Stable X.Y.Z and the application's preview X.Y.Z-test.N identity (historical
-# X.Y.Z-listening-test.N remains accepted) are both allowed.  Range
-# compatibility compares the X.Y.Z base triple; preview sequence does not make
-# the same code-base build incompatible.
+# Stable X.Y.Z is allowed, together with the application's preview identities:
+# date-bearing X.Y.Z-test.YYYYMMDD[vK], legacy X.Y.Z-test.N and historical
+# X.Y.Z-listening-test.N (the listing spelling never takes the vK suffix).
+# Range compatibility compares the X.Y.Z base triple; preview sequence does
+# not make the same code-base build incompatible.
 _VERSION_RE = re.compile(
     r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
-    r"(?:-(?:listening-)?test\.(0|[1-9][0-9]*))?"
+    r"(?:-(?:"
+    r"test\.(?P<date>[0-9]{8})(?:v(?P<date_index>[1-9][0-9]*))?"
+    r"|test\.(?P<serial>0|[1-9][0-9]*)"
+    r"|listening-test\.(?P<listening>0|[1-9][0-9]*)"
+    r"))?"
 )
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
@@ -474,6 +479,12 @@ def _semver(value: Any, code: str, message: str) -> tuple[int, int, int]:
     match = _VERSION_RE.fullmatch(value)
     if match is None:
         raise PromptPackageError(code, message)
+    day = match.group("date")
+    if day is not None and match.group("date_index") is not None:
+        try:
+            date(int(day[:4]), int(day[4:6]), int(day[6:]))
+        except ValueError as exc:
+            raise PromptPackageError(code, message) from exc
     return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
 
 

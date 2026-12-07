@@ -2071,18 +2071,95 @@ const morningExerciseLabel = computed(
   () => form.value.morning_exercise_label || MORNING_EXERCISE_LABEL,
 )
 
-const splitBaselineProcess = computed(() => {
-  const baseline = plan.value?.content.split_baseline?.group_activity_process
-  return typeof baseline === 'string' ? baseline : ''
+/**
+ * The one reading-process baseline: the frozen split process. A live split
+ * flow that still owns the current group wins because its candidate has the
+ * exact original process even before any adoption/save; otherwise the actual
+ * saved split_baseline is authoritative. A stale flow from another plan or a
+ * previously replaced split never supplies this baseline.
+ */
+const splitProcessBaseline = computed(() => {
+  const currentPlan = plan.value
+  if (!currentPlan) return ''
+  const flow = splitFlow.value
+  const stored = currentPlan.content.split_baseline?.group_activity_process
+  const saved = typeof stored === 'string' && stored.trim() !== '' ? stored : ''
+  if (
+    flow
+    && flow.autoFilled
+    && !flow.historical
+    && flow.planId === currentPlan.id
+    && currentPlan.current_content_version >= flow.contentVersion
+    && (
+      flow.sourceRawLesson === undefined
+      || (currentPlan.content.raw_lesson_plan ?? '') === flow.sourceRawLesson
+    )
+    && typeof flow.originalProcess === 'string'
+    && flow.originalProcess.trim() !== ''
+  ) {
+    const source = flow.sourceGroup
+    const group = form.value.group_activity
+    // The live flow still owns the current group when its five non-process
+    // fields match; a process edit/adaptation is exactly what the diff shows.
+    const flowOwnsGroup = !!source
+      && group.theme === source.theme
+      && group.objectives === source.objectives
+      && group.preparation === source.preparation
+      && group.key_points === source.key_points
+      && group.difficult_points === source.difficult_points
+    const liveUnsaved = currentPlan.current_content_version === flow.contentVersion
+    if (saved === '') {
+      // A fresh split has no stored baseline yet. Use its exact source only
+      // while it is still current; a stale/raw-changed flow must not become an
+      // unrelated red baseline.
+      return liveUnsaved || flowOwnsGroup ? flow.originalProcess : ''
+    }
+    // An actual adoption writes the server baseline; it stays authoritative
+    // even if an older live flow is still in memory.
+    if (flow.applied || flow.originalProcess === saved) return saved
+    if (liveUnsaved || flowOwnsGroup) return flow.originalProcess
+  }
+  return saved
 })
 
-const splitAdaptDiff = computed(() => {
+/**
+ * Only the CURRENT process is rendered; changed/inserted current segments are
+ * red against the frozen split baseline. Deleted baseline text is never shown
+ * inline, and a missing/equal baseline stays ordinary read-only text.
+ */
+const splitProcessSegments = computed(() => {
+  const current = form.value.group_activity.process
+  if (!current.trim()) return []
+  const baseline = splitProcessBaseline.value
+  if (!baseline || baseline === current) return [{ text: current, changed: false }]
+  return inlineDiff(baseline, current).after
+})
+
+const splitProcessHasChanges = computed(
+  () => splitProcessSegments.value.some((segment) => segment.changed),
+)
+
+/** Keep compact progress/actions only while the split result still needs them. */
+const splitProcessStatusVisible = computed(() => {
   const flow = splitFlow.value
-  if (!flow || flow.status !== 'ready' || flow.cancelled) return null
-  const before = flow.originalProcess ?? ''
-  const after = flow.process ?? ''
-  if (!before && !after) return null
-  return inlineDiff(before, after)
+  const currentPlan = plan.value
+  if (
+    !flow
+    || !currentPlan
+    || !flow.autoFilled
+    || flow.historical
+    || flow.cancelled
+    || flow.applied
+    || flow.planId !== currentPlan.id
+    || (
+      flow.sourceRawLesson !== undefined
+      && (currentPlan.content.raw_lesson_plan ?? '') !== flow.sourceRawLesson
+    )
+  ) return false
+  if (flow.status === 'pending' || flow.status === 'failed' || flow.status === 'unknown') {
+    return true
+  }
+  return flow.status === 'ready' && !flow.applied
 })
 
 const SPLIT_GROUP_KEYS = [
@@ -3332,7 +3409,7 @@ async function autoFillSplitCandidate(
         autoFilled: true,
         originalProcess: split.process,
         sourceGroup,
-        message: '拆分结果已自动填入集体活动草稿；正在生成适龄修改对照…',
+        message: '拆分结果已自动填入集体活动草稿；正在按拆分原过程生成适龄修改…',
       }
     }
     await nextTick()
@@ -3388,7 +3465,7 @@ async function onSplitGenerated(task: AiTask): Promise<void> {
   if (!autoFilled) {
     splitFlow.value = {
       ...splitFlow.value,
-      message: '拆分结果已生成；当前已有新编辑或页面状态变化，未自动覆盖，可在候选预览中核对。',
+      message: '拆分结果已生成；当前已有新编辑或页面状态变化，未自动覆盖当前草稿。',
     }
     focusLayoutSection('group')
   }
@@ -3846,7 +3923,7 @@ async function reviseSplitAdaptInline(instruction: string): Promise<void> {
     || plan.value.id !== flow.planId
     || plan.value.current_content_version !== flow.contentVersion
   ) {
-    ElMessage.warning('当前拆分适龄对照不可修改：请等待原任务或先采用/取消本次对照')
+    ElMessage.warning('当前拆分适龄结果不可修改：请等待原任务或先采用/取消本次适龄修改')
     return
   }
   if (!instruction.trim()) {
@@ -5432,100 +5509,111 @@ onBeforeUnmount(() => {
             </div>
             <div class="read-field">
               <span class="read-label">过程</span>
-              <pre v-if="form.group_activity.process.trim()" class="read-pre" data-d1="read-group-process">{{ form.group_activity.process }}</pre>
+              <pre v-if="form.group_activity.process.trim()" class="read-pre" data-d1="read-group-process"><span
+                v-for="(segment, index) in splitProcessSegments"
+                :key="`gp-${index}`"
+                :class="{ 'diff-changed': segment.changed }"
+              >{{ segment.text }}</span></pre>
               <p v-else class="read-value">（未填写）</p>
-            </div>
-            </div>
-            <div v-if="splitBaselineProcess.trim()" class="read-field" data-d1="read-split-baseline">
-              <span class="read-label">拆分基准过程（Word 标红对照，只读）</span>
-              <pre class="read-pre">{{ splitBaselineProcess }}</pre>
-            </div>
-            <div
-              v-if="splitFlow?.autoFilled && !splitFlow.cancelled && (splitFlow.status === 'pending' || splitFlow.status === 'ready')"
-              class="split-adapt-inline"
-              data-d1="split-adapt-inline"
-            >
-              <h4>适龄修改对照</h4>
-              <p v-if="splitFlow.status === 'pending'" class="muted" data-d1="split-adapt-pending">
-                {{ splitFlow.message || '正在生成适龄修改…' }}
-              </p>
-              <el-alert
-                v-if="splitReviewStale"
-                type="warning"
-                :closable="false"
-                class="section"
-                data-d1="split-adapt-stale"
-                title="当前集体活动已在拆分自动填入后修改，或原教案／计划内容已变化：此次适龄对照仅供只读查看，同意不会覆盖你的文字。"
-              />
-              <el-alert
-                v-if="splitAdoptError"
-                type="error"
-                :closable="false"
-                class="section"
-                data-d1="split-adapt-adopt-error"
-                :title="splitAdoptError"
+              <p
+                v-if="splitProcessHasChanges"
+                class="muted split-process-legend"
+                data-d1="split-process-legend"
               >
-                <el-button
-                  v-if="splitAdoptPending"
-                  size="small"
-                  :loading="splitAdoptBusy"
-                  data-d1="split-adapt-query-adopt"
-                  @click="querySplitAdoptPending"
+                红色为相对拆分原过程的变化
+              </p>
+              <div
+                v-if="splitProcessStatusVisible"
+                class="split-process-status"
+                data-d1="split-process-status"
+              >
+                <p
+                  v-if="splitFlow?.status === 'pending'"
+                  class="muted"
+                  data-d1="split-adapt-pending"
                 >
-                  查询原采用回执
-                </el-button>
-              </el-alert>
-              <template v-else-if="splitAdaptDiff">
-                <div class="split-adapt-columns">
-                  <div data-d1="split-adapt-original">
-                    <span class="read-label">拆分原过程（保留原样）</span>
-                    <pre class="read-pre"><span
-                      v-for="(segment, index) in splitAdaptDiff.before"
-                      :key="`sb-${index}`"
-                      :class="{ 'diff-changed': segment.changed }"
-                    >{{ segment.text }}</span></pre>
-                  </div>
-                  <div data-d1="split-adapt-modified">
-                    <span class="read-label">适龄后过程（红色为变化）</span>
-                    <pre class="read-pre"><span
-                      v-for="(segment, index) in splitAdaptDiff.after"
-                      :key="`sa-${index}`"
-                      :class="{ 'diff-changed': segment.changed }"
-                    >{{ segment.text }}</span></pre>
-                    <div class="row split-adapt-actions">
-                      <el-button
-                        type="primary"
-                        size="small"
-                        :loading="splitAdoptBusy"
-                        :disabled="editDisabled || splitFlow.applied || splitReviewStale || splitAdoptBusy || !!splitAdoptPending"
-                        data-d1="split-adapt-accept"
-                        @click="adoptSplitAdaptInline"
-                      >
-                        同意修改
-                      </el-button>
-                      <el-button
-                        size="small"
-                        :disabled="editDisabled"
-                        data-d1="split-adapt-modify"
-                        @click="modifySplitAdaptInline"
-                      >
-                        修改指定内容
-                      </el-button>
-                      <el-button
-                        size="small"
-                        :disabled="editDisabled || splitFlow.applied || splitCancelStale"
-                        data-d1="split-adapt-cancel"
-                        @click="cancelSplitAdaptInline"
-                      >
-                        取消修改
-                      </el-button>
-                    </div>
-                    <p v-if="splitFlow.applied" class="muted" data-d1="split-adapt-applied">
-                      已采用并保存为内容版本 v{{ splitFlow.appliedVersion }}；拆分来源已记录，后续手动保存会继续保留。
-                    </p>
-                  </div>
+                  {{ splitFlow?.message || '正在生成适龄修改…' }}
+                </p>
+                <p
+                  v-else-if="splitFlow?.message"
+                  class="muted"
+                  data-d1="split-process-status-text"
+                >
+                  {{ splitFlow.message }}
+                </p>
+                <el-alert
+                  v-if="splitReviewStale"
+                  type="warning"
+                  :closable="false"
+                  class="section"
+                  data-d1="split-adapt-stale"
+                  title="当前集体活动已在拆分自动填入后修改，或原教案／计划内容已变化：此次适龄结果仅供只读查看，同意不会覆盖你的文字。"
+                />
+                <el-alert
+                  v-if="splitAdoptError"
+                  type="error"
+                  :closable="false"
+                  class="section"
+                  data-d1="split-adapt-adopt-error"
+                  :title="splitAdoptError"
+                >
+                  <el-button
+                    v-if="splitAdoptPending"
+                    size="small"
+                    :loading="splitAdoptBusy"
+                    data-d1="split-adapt-query-adopt"
+                    @click="querySplitAdoptPending"
+                  >
+                    查询原采用回执
+                  </el-button>
+                </el-alert>
+                <div
+                  v-if="splitFlow?.status === 'ready'"
+                  class="row split-process-actions"
+                >
+                  <el-button
+                    type="primary"
+                    size="small"
+                    :loading="splitAdoptBusy"
+                    :disabled="editDisabled || splitFlow?.applied || splitReviewStale || splitAdoptBusy || !!splitAdoptPending"
+                    data-d1="split-adapt-accept"
+                    @click="adoptSplitAdaptInline"
+                  >
+                    同意修改
+                  </el-button>
+                  <el-button
+                    size="small"
+                    :disabled="editDisabled"
+                    data-d1="split-adapt-modify"
+                    @click="modifySplitAdaptInline"
+                  >
+                    修改指定内容
+                  </el-button>
+                  <el-button
+                    size="small"
+                    :disabled="editDisabled || splitFlow?.applied || splitCancelStale"
+                    data-d1="split-adapt-cancel"
+                    @click="cancelSplitAdaptInline"
+                  >
+                    取消修改
+                  </el-button>
                 </div>
-              </template>
+                <div
+                  v-else-if="splitFlow?.status === 'failed' || splitFlow?.status === 'unknown'"
+                  class="row split-process-actions"
+                >
+                  <el-button
+                    size="small"
+                    type="warning"
+                    :disabled="editDisabled"
+                    data-d1="split-process-retry"
+                    @click="retrySplitAdapt"
+                  >
+                    {{ splitFlow?.status === 'unknown' ? '查询适龄结果' : '重新生成适龄过程' }}
+                  </el-button>
+                </div>
+              </div>
+            </div>
             </div>
           </section>
 
@@ -5949,24 +6037,6 @@ onBeforeUnmount(() => {
           @click="openLibraryShare"
         >
           园本分享与撤回
-        </el-button>
-        <el-button
-          v-if="splitFlow?.autoFilled && !splitFlow.cancelled"
-          :disabled="props.frozen"
-          data-d1="rail-focus-split-adapt"
-          @click="focusLayoutSection('group')"
-        >
-          适龄修改对照
-        </el-button>
-        <el-button
-          v-if="splitFlow?.autoFilled && !splitFlow.cancelled && splitFlow.status === 'ready' && !splitFlow.applied"
-          type="primary"
-          plain
-          :disabled="editDisabled || splitReviewStale || splitAdoptBusy || !!splitAdoptPending"
-          data-d1="rail-accept-split-adapt"
-          @click="adoptSplitAdaptInline"
-        >
-          同意适龄修改
         </el-button>
         <el-button :disabled="props.frozen" data-d1="back-calendar" @click="backToCalendar">
           日历与已保存计划
@@ -6552,33 +6622,22 @@ onBeforeUnmount(() => {
   width: 100%;
   margin-left: 0;
 }
-.split-adapt-inline {
-  margin-top: 14px;
-  padding: 12px;
-  border: 1px solid var(--kgm-border);
-  border-radius: 8px;
-  background: var(--kgm-bg);
-}
-.split-adapt-inline h4 {
-  margin: 0 0 8px;
-}
-.split-adapt-columns {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-  gap: 12px;
-}
-.split-adapt-columns pre {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-/* Scoped owner for the inline split/adapt review (CandidatePreview's scoped
-   rule cannot reach this component). Uses the theme token so dark mode keeps
-   readable contrast instead of inheriting the ordinary body colour. */
+/* The single read-only process keeps the scoped red token for changed or
+   inserted current segments; no separate baseline/comparison copy exists. */
 .diff-changed {
   color: var(--kgm-danger);
   font-weight: 600;
 }
-.split-adapt-actions {
+.split-process-legend {
+  margin: 6px 0 0;
+}
+.split-process-status {
+  margin-top: 10px;
+}
+.split-process-status .el-alert {
+  margin-top: 8px;
+}
+.split-process-actions {
   margin-top: 8px;
 }
 .reflection-entry-button {

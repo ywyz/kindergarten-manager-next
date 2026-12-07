@@ -360,12 +360,14 @@ class PackageVerificationTests(unittest.TestCase):
 
     def test_preview_client_identity_is_explicitly_compatible(self) -> None:
         raw = _package(self.private, min_client="0.1.0", max_client="0.2.0")
-        preview = verify_package(
-            raw,
-            self.trust,
-            client_version="0.1.0-listening-test.20261107",
-        )
-        self.assertEqual(preview.release_sequence, 1)
+        for client in (
+            "0.1.0-listening-test.20261107",
+            "0.1.0-test.20261207",
+            "0.1.0-test.20261207v1",
+            "0.1.0-test.20261207v10",
+        ):
+            preview = verify_package(raw, self.trust, client_version=client)
+            self.assertEqual(preview.release_sequence, 1)
         with self.assertRaises(PromptPackageError) as raised:
             verify_package(
                 raw,
@@ -373,6 +375,15 @@ class PackageVerificationTests(unittest.TestCase):
                 client_version="0.3.0-listening-test.20261108",
             )
         self.assertEqual(raised.exception.code, "PACKAGE_INCOMPATIBLE")
+        for client in (
+            "0.1.0-test.20261207v0",
+            "0.1.0-test.20261207v01",
+            "0.1.0-test.20260230v1",
+            "0.1.0-listening-test.20261207v1",
+        ):
+            with self.assertRaises(PromptPackageError) as raised:
+                verify_package(raw, self.trust, client_version=client)
+            self.assertEqual(raised.exception.code, "PACKAGE_MANIFEST_INVALID")
 
     def test_lone_surrogate_has_stable_encoding_error(self) -> None:
         raw = _package(self.private)

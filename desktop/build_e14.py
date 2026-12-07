@@ -1606,7 +1606,8 @@ def main() -> int:
         "--version",
         help=(
             "explicit full release version (stable X.Y.Z or preview "
-            "X.Y.Z-test.N / historical X.Y.Z-listening-test.N)"
+            "X.Y.Z-test.YYYYMMDD[vK] / X.Y.Z-test.N / historical "
+            "X.Y.Z-listening-test.N)"
         ),
     )
     parser.add_argument(

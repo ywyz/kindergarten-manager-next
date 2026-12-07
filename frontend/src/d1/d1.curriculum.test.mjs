@@ -207,6 +207,8 @@ function loadSfc(relativePath, requireMap, props) {
     decodeURIComponent,
     setTimeout,
     clearTimeout,
+    setInterval,
+    clearInterval,
     crypto: { randomUUID: uuid },
   })
   const emitted = []
@@ -1666,6 +1668,125 @@ const exportPreview = {
   assert.equal(d.state.stage.value, 'config')
   ok('late task status after reset cannot apply a candidate')
 }
+// Inline progress shows only the matching provider-returned displayable
+// reasoning, marks absent/truncated states and never requires 查看候选.
+{
+  const { client } = makeClient()
+  const curriculum = loadCurriculum(client)
+  client.getHandler = async () => {
+    throw new Error('no progress fetch is expected in this check')
+  }
+  const d = await mountAiDialog({ curriculum, client })
+  d.state.lastTaskId.value = 'task-r'
+  d.state.lastKind.value = 'review'
+  d.state.task.value = {
+    id: 'task-r',
+    status: 'failed',
+    reason: 'provider_error',
+    execution: { id: 'exec-r', generation: 1, attempt_no: 2 },
+  }
+  d.state.progress.value = {
+    available: true,
+    task_id: 'task-r',
+    execution_id: 'exec-r',
+    attempt_id: 'attempt-r',
+    attempt_no: 2,
+    seq: 4,
+    phase: 'failed',
+    elapsed_ms: 1200,
+    last_data_age_ms: null,
+    reasoning: '实际返回的思考过程',
+    content_chars: 0,
+    truncated: true,
+  }
+  let item = d.state.inlineItems.value[0]
+  assert.equal(d.state.progressVisible.value, true)
+  assert.equal(item.reasoning, '实际返回的思考过程')
+  assert.equal(item.reasoningTruncated, true)
+  assert.equal(item.reasoningUnavailable, undefined)
+  assert.equal(
+    item.actions.some((action) => action.label.includes('查看候选')),
+    false,
+  )
+
+  d.state.progress.value = {
+    ...d.state.progress.value,
+    reasoning: '',
+    truncated: false,
+  }
+  item = d.state.inlineItems.value[0]
+  assert.equal(item.reasoning, undefined)
+  assert.equal(item.reasoningUnavailable, true)
+
+  // The backend's explicit unavailable projection omits reasoning entirely.
+  d.state.progress.value = {
+    available: false,
+    task_id: 'task-r',
+    execution_id: 'exec-r',
+    attempt_no: 2,
+    seq: 0,
+    phase: 'unavailable',
+  }
+  item = d.state.inlineItems.value[0]
+  assert.equal(item.reasoning, undefined)
+  assert.equal(item.reasoningUnavailable, true)
+
+  // A new execution/attempt clears the old text before any new GET resolves.
+  d.state.progress.value = {
+    ...d.state.progress.value,
+    reasoning: '旧尝试文字',
+    available: true,
+  }
+  d.state.handleTask(
+    {
+      id: 'task-r',
+      status: 'failed',
+      reason: 'provider_error',
+      execution: { id: 'exec-r2', generation: 2, attempt_no: 3 },
+    },
+    'review',
+    0,
+  )
+  assert.equal(d.state.progress.value, null)
+  assert.equal(d.state.inlineItems.value[0].reasoning, undefined)
+
+  // A same-execution retry wait is still pre-attempt: old text never shows.
+  d.state.task.value = {
+    id: 'task-r',
+    status: 'failed',
+    reason: 'provider_error',
+    execution: { id: 'exec-r2', generation: 2, attempt_no: 3 },
+  }
+  d.state.progress.value = {
+    available: true,
+    task_id: 'task-r',
+    execution_id: 'exec-r2',
+    attempt_id: 'attempt-r2',
+    attempt_no: 3,
+    seq: 5,
+    phase: 'failed',
+    elapsed_ms: 900,
+    last_data_age_ms: null,
+    reasoning: '旧的重试前文字',
+    content_chars: 0,
+    truncated: false,
+  }
+  d.state.handleTask(
+    {
+      id: 'task-r',
+      status: 'retry_wait',
+      reason: null,
+      execution: { id: 'exec-r2', generation: 2, attempt_no: 3 },
+    },
+    'review',
+    0,
+  )
+  assert.equal(d.state.progress.value.reasoning, '')
+  assert.equal(d.state.progress.value.available, false)
+  assert.equal(d.state.inlineItems.value[0].reasoning, undefined)
+  d.state.reset()
+  ok('curriculum inline progress carries actual reasoning, absent state and no stale attempt text')
+}
 // Editor adoption applies patch+document locally, rejects header changes,
 // keeps reason separate, and writes document only on explicit save.
 {
@@ -1954,6 +2075,38 @@ const exportPreview = {
         next_cursor: null,
       }
     }
+    if (url.endsWith('/ai/tasks/ct-1/progress')) {
+      return {
+        available: true,
+        task_id: 'ct-1',
+        execution_id: 'exec-ct-1',
+        attempt_id: 'attempt-ct-1',
+        attempt_no: 1,
+        seq: 4,
+        phase: 'completed',
+        elapsed_ms: 1200,
+        last_data_age_ms: null,
+        reasoning: '实际返回的历史思考过程',
+        content_chars: 0,
+        truncated: true,
+      }
+    }
+    if (url.endsWith('/ai/tasks/ct-2/progress')) {
+      return {
+        available: false,
+        task_id: 'ct-2',
+        execution_id: 'exec-ct-2',
+        attempt_id: null,
+        attempt_no: 1,
+        seq: 0,
+        phase: 'unavailable',
+        elapsed_ms: 0,
+        last_data_age_ms: null,
+        reasoning: '',
+        content_chars: 0,
+        truncated: false,
+      }
+    }
     if (url === '/api/local/curriculum-deliberations/rec-1/versions') {
       return {
         items: [
@@ -2033,6 +2186,13 @@ const exportPreview = {
   assert.equal(state.taskRows.value[0].key, 'ct-1')
   assert.equal(state.taskRows.value[0].typeLabel, '类型:curriculum_review')
   assert.equal(state.taskRows.value[0].statusLabel, '状态:succeeded')
+  assert.equal(
+    state.taskRows.value[0].reasoning,
+    '实际返回的历史思考过程',
+  )
+  assert.equal(state.taskRows.value[0].reasoningTruncated, true)
+  assert.equal(state.taskRows.value[1].reasoning, undefined)
+  assert.equal(state.taskRows.value[1].reasoningUnavailable, true)
   assert.equal(state.versionsLoading.value, false)
   assert.equal(state.versionsError.value, '')
   assert.equal(state.versionRows.value.length, 2)

@@ -96,11 +96,11 @@ const stepsByPage: Record<string, GuidanceStep[]> = {
     { id: 'daily-modify', target: '[data-d1="open-modify"]', title: '修改指定内容', body: '选一栏并填写要求即可发起；候选可原位编辑后采用或取消，不会强制另开对照。' },
     { id: 'daily-inline', target: '[data-d1="inline-edit-group"]', title: '活动卡直接编辑', body: '每张活动卡点“直接编辑”后可在卡内修改，停止输入会自动保存为新版本。' },
     { id: 'daily-candidate', target: '[data-d1="candidate-inline"]', title: '候选就在活动卡旁', body: '直接改候选文字，再“采用并保存”或“取消本次编辑”；取消不会污染原稿。', when: '[data-d1="candidate-inline"]' },
-    { id: 'daily-adapt', target: '[data-d1="split-adapt-inline"]', title: '适龄修改可对照', body: '拆分后的适龄结果可查看、修改或取消；右侧“同意适龄修改”也使用同一份结果。', when: '[data-d1="split-adapt-inline"]' },
+    { id: 'daily-adapt', target: '[data-d1="read-group-process"]', title: '过程中的修改', body: '当前过程里，相对原拆分过程新增或改动的文字会标红显示，便于对照。', when: '[data-d1="read-group-process"]' },
     { id: 'daily-share', target: '[data-d1="daily-share-toggle"]', title: '分享同意在辅助下', body: '开关随时可改；开启后保存成功会自动更新同一活动，关闭后不再上传。', when: '[data-d1="daily-share-toggle"]' },
     { id: 'daily-clear', target: '[data-d1="clear-current-plan"]', title: '清空仅当前这份', body: '需要确认；只清空当前日计划正文并保存新版本，其它日期和历史版本不删除。' },
     { id: 'daily-export', target: '[data-d1="open-export"]', title: '导出 Word', body: '导出使用已保存内容；保存失败会指出真实字段，修正后再导出。' },
-    { id: 'daily-tasks', target: '[data-d1="open-tasks"]', title: '任务与版本历史', body: 'AI 任务、候选和版本历史统一在“任务”里查看。' },
+    { id: 'daily-tasks', target: '[data-d1="open-tasks"]', title: '任务与版本历史', body: '在任务里查看生成进度、供应商返回的思考内容和版本历史。' },
   ],
   'weekly-editor': [
     { id: 'weekly-overview', target: '[data-d1="weekly-overview"]', title: '一周总览可直接填', body: '主题和每个教学日的晨谈、集体活动可直接修改；修改会保留为本周覆盖。' },

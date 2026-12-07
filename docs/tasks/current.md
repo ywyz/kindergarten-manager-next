@@ -1,6 +1,10 @@
 # 当前任务
 
-## 2026-12-07 日计划拆分与预览编号
+## 2026-12-07 五模块任务、日计划过程与更新提示
+
+本轮预览编号为 `1.0.2-test.20261207v1`。正式版维持 1.0.1。范围和核查情况见[复验记录](../bootstrap/desktop-preview-20261207-review.md)。旧更新器无法识别带 v 序号的日期版本，首次升级需先备份再使用完整安装程序。
+
+## 2026-12-07 上一轮日计划拆分与预览编号
 
 [签名预览版 1.0.1-test.20261208](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.1-test.20261208) 已发布。用真实 AI 复验了 Word 教案粘贴后的拆分、采用、保存和重开。旧预览版无法发现新编号，请先备份并运行[完整安装程序](https://github.com/ywyz/kindergarten-manager-next/releases/download/v1.0.1-test.20261208/KGNext-Windows-x64-Preview-Setup.exe)。正式版保持 1.0.1。[复验和基线差异](../bootstrap/desktop-daily-split-20261207-review.md)
 

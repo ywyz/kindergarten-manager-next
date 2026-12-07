@@ -115,6 +115,7 @@ assert.match(source, /data-d1="listening-ai-note-hint"/)
 assert.doesNotMatch(source, /不会把画面推断写成幼儿原话/)
 assert.match(source, /data-d1="listening-ai-adopt"/)
 assert.doesNotMatch(source, /v-html/)
+assert.doesNotMatch(source, /查看候选/, 'normal progress and task surfaces never ask to open the candidate')
 const { descriptor } = parse(source, { filename: file })
 assert.ok(descriptor.scriptSetup)
 const script = compileScript(descriptor, { id: 'listening-ai-panel' })
@@ -395,12 +396,70 @@ assert.equal(state.draft.value, false, 'viewing a candidate is not an edit')
 await state.loadProgress(task)
 assert.equal(state.progressForTask(task)?.task_id, 'task-1')
 assert.equal(state.progressForTask(task)?.phase, 'thinking')
-assert.doesNotMatch(JSON.stringify(state.inlineItems.value), /思考增量/, 'reasoning never enters the inline card')
+const progressItem = state.inlineItems.value.find((item) => item.key === 'task-1')
+assert.ok(progressItem, 'the live task stays on the inline card')
+assert.equal(
+  progressItem.reasoning,
+  '思考增量：先核对已保存材料',
+  'the provider-returned reasoning is shown as display text',
+)
+assert.equal(progressItem.reasoningTruncated, false)
+assert.equal(progressItem.reasoningUnavailable, false)
+assert.equal(
+  state.inlineActionsFor({ ...task, candidate_id: 'candidate-1' }).some(
+    (action) => action.key === 'reveal',
+  ),
+  false,
+  'a succeeded task no longer offers a candidate button',
+)
 assert.equal(
   state.progressForTask({ ...task, execution: { id: 'other-exec', attempt_no: 1 } }),
   null,
   'a progress snapshot from another execution is ignored',
 )
+state.tasks.value = [{ ...task, execution: { id: 'other-exec', attempt_no: 1 } }]
+const staleItem = state.inlineItems.value.find((item) => item.key === 'task-1')
+assert.equal(staleItem.reasoning, undefined, 'stale execution reasoning is not shown')
+assert.equal(staleItem.reasoningUnavailable, true, 'stale reasoning is explicitly unavailable')
+state.tasks.value = [task]
+state.progressById.value = {
+  'task-1': {
+    available: true,
+    task_id: 'task-1',
+    execution_id: 'exec-1',
+    attempt_id: 'attempt-1',
+    attempt_no: 1,
+    seq: 4,
+    phase: 'thinking',
+    elapsed_ms: 1300,
+    last_data_age_ms: 200,
+    reasoning: '',
+    content_chars: 0,
+    truncated: true,
+    receivedAt: Date.now(),
+  },
+}
+const emptyItem = state.inlineItems.value.find((item) => item.key === 'task-1')
+assert.equal(emptyItem.reasoning, undefined, 'empty provider reasoning adds no placeholder text')
+assert.equal(emptyItem.reasoningTruncated, false, 'an empty snapshot is not marked truncated')
+assert.equal(emptyItem.reasoningUnavailable, true, 'empty reasoning stays explicit')
+state.tasks.value = [{ ...task, status: 'failed' }]
+const failedItem = state.inlineItems.value.find((item) => item.key === 'task-1')
+assert.equal(failedItem.reasoning, undefined, 'failed state with empty snapshot keeps no stale text')
+state.progressById.value = {
+  ...state.progressById.value,
+  'task-1': {
+    ...state.progressById.value['task-1'],
+    phase: 'failed',
+    reasoning: '失败前的有效思考',
+    truncated: true,
+  },
+}
+const keptItem = state.inlineItems.value.find((item) => item.key === 'task-1')
+assert.equal(keptItem.reasoning, '失败前的有效思考', 'a terminal failure keeps the last valid matching text')
+assert.equal(keptItem.reasoningTruncated, true)
+state.tasks.value = [task]
+delete state.progressById.value['task-1']
 
 // Adopt support only, keep the same candidate and refresh target states.
 state.supportText.value = '支持策略建议'
@@ -1282,6 +1341,46 @@ async function mountCandidatePanel(groups) {
   assert.match(source, /listening-ai-group-note-provenance/)
   assert.match(source, /只说明本次输入没有正文/)
   assert.match(source, /不是已采集原话或事实/)
+}
+
+// A late progress GET from before a reset must not repopulate the new state.
+{
+  const lateTask = {
+    ...task,
+    task_id: 'late-task',
+    status: 'dispatching',
+    execution: { id: 'late-exec', attempt_no: 1 },
+  }
+  let resolveLate
+  const original = ai.getListeningAIProgress
+  ai.getListeningAIProgress = () =>
+    new Promise((resolve) => {
+      resolveLate = resolve
+    })
+  const pending = state.loadProgress(lateTask)
+  assert.equal(state.progressLoading.value['late-task'], true)
+  state.reset()
+  resolveLate({
+    available: true,
+    task_id: 'late-task',
+    execution_id: 'late-exec',
+    attempt_id: 'late-attempt',
+    attempt_no: 1,
+    seq: 1,
+    phase: 'thinking',
+    elapsed_ms: 100,
+    last_data_age_ms: 10,
+    reasoning: '迟到的旧思考',
+    content_chars: 6,
+    truncated: false,
+  })
+  await pending
+  assert.equal(
+    state.progressById.value['late-task'],
+    undefined,
+    'an out-of-order GET after a reset is discarded',
+  )
+  ai.getListeningAIProgress = original
 }
 
 console.log('listening-ai-ui: 45 checks passed')

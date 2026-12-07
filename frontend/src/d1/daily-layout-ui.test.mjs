@@ -712,10 +712,10 @@ async function testMountedContinuousDocument() {
     /1\. 猜一猜\n2\. 试一试\n3\. 说一说/,
     'the reading document preserves long-text newlines',
   )
-  assert.match(
-    nodeText(byD1(root, 'read-split-baseline')),
-    /1\. 猜一猜\n2\. 试一试\n3\. 说一说/,
-    'the stored split baseline stays readable next to the process',
+  assert.equal(
+    byD1(root, 'read-split-baseline'),
+    null,
+    'the stored split baseline is not repeated as a second read-only copy',
   )
   assert.match(nodeText(root), /圈圈乐/)
   assert.match(nodeText(root), /骑行接力小车队/, 'both morning game names stay visible')
@@ -1301,6 +1301,231 @@ async function testMountedCompositionAndFrozenConfirm() {
   ok('mounted guards: modal IME joins leave protection; frozen confirm is disabled and never fills the form')
 }
 
+async function testSplitProcessSingleCopyRedline() {
+  const baseline = '1. 猜一猜\n2. 试一试\n3. 说一说'
+  const adapted = '1. 猜一猜\n2. 试一试\n3. 说一说\n4. 记一记'
+  const patches = []
+  const harness = new Harness({ fetchImpl: router(saveRoutes(patches)), captureHooks: true })
+  const { state } = harness.setupComponent()
+  harness.runMounted()
+  await waitUntil(() => state.phase.value === 'ready', 'setup editor load')
+  await settle()
+
+  // The stored split baseline is used for comparison, but is never rendered as
+  // a second copy: only the current process exists; equal text stays normal.
+  const plan = state.plan.value
+  plan.content.split_baseline = { group_activity_process: baseline }
+  await settle()
+  assert.equal(state.splitProcessBaseline.value, baseline, 'the saved split baseline feeds the redline')
+  assert.deepEqual(
+    clone(state.splitProcessSegments.value),
+    [{ text: baseline, changed: false }],
+    'unchanged process stays one normal segment with no red span',
+  )
+  assert.equal(state.splitProcessHasChanges.value, false)
+
+  // Manual editing in read mode: only the current text is exposed, and the
+  // changed/inserted segment is red. The exact reconstructed text is identical
+  // to the live process (no deleted baseline text inline).
+  state.form.value.group_activity.process = adapted
+  await settle()
+  const segments = state.splitProcessSegments.value
+  assert.equal(
+    segments.map((segment) => segment.text).join(''),
+    adapted,
+    'the rendered segments reconstruct the current process exactly',
+  )
+  assert.ok(segments.some((segment) => segment.changed), 'the inserted step is marked changed')
+  assert.ok(
+    segments.filter((segment) => !segment.changed).map((segment) => segment.text).join('')
+      .includes('1. 猜一猜\n2. 试一试\n3. 说一说'),
+    'the unchanged steps stay ordinary text',
+  )
+  assert.equal(state.splitProcessHasChanges.value, true)
+  assert.equal(
+    String(state.form.value.group_activity.process).includes(baseline),
+    true,
+    'the live process keeps the original step text',
+  )
+
+  // Save/reopen: the adopted process becomes the stored value; the diff
+  // compares against the frozen split baseline and the same single process
+  // renders red for exactly the inserted part.
+  await state.saveCurrent()
+  await waitUntil(() => state.plan.value?.current_content_version === 4, 'process save')
+  await settle()
+  assert.equal(patches.length, 1)
+  assert.equal(patches[0].adopted_content.group_activity.process, adapted)
+  assert.deepEqual(
+    state.plan.value.content.split_baseline,
+    { group_activity_process: baseline },
+    'the split baseline survives the ordinary save',
+  )
+  const reopenedSegments = state.splitProcessSegments.value
+  assert.equal(reopenedSegments.map((segment) => segment.text).join(''), adapted)
+  assert.ok(reopenedSegments.some((segment) => segment.changed))
+
+  // A missing baseline is not invented: the process stays normal read-only.
+  state.plan.value.content.split_baseline = null
+  await settle()
+  assert.deepEqual(
+    clone(state.splitProcessSegments.value),
+    [{ text: adapted, changed: false }],
+    'no trustworthy baseline leaves the current process unchanged',
+  )
+  assert.equal(state.splitProcessHasChanges.value, false)
+
+  // A stale flow from another plan never supplies the baseline.
+  state.plan.value.content.split_baseline = { group_activity_process: baseline }
+  state.splitFlow.value = {
+    splitTaskId: 'task-stale',
+    splitCandidateId: 'cand-stale',
+    planId: 'p-other',
+    contentVersion: 3,
+    targetGrade: 'middle',
+    status: 'ready',
+    autoFilled: true,
+    originalProcess: '别的计划原过程',
+  }
+  await settle()
+  assert.equal(
+    state.splitProcessBaseline.value,
+    baseline,
+    'a stale flow from another plan/candidate never replaces the stored baseline',
+  )
+  const staleSegments = state.splitProcessSegments.value
+  assert.equal(staleSegments.map((segment) => segment.text).join(''), adapted)
+  assert.equal(
+    staleSegments.some((segment) => segment.changed),
+    true,
+    'the stored baseline still redlines the changed current text',
+  )
+  assert.equal(
+    staleSegments.map((segment) => segment.text).join('').includes('别的计划原过程'),
+    false,
+    'unrelated stale original text never appears',
+  )
+
+  // A pending adapt result is never previewed as if it were already applied:
+  // the read-only process still shows the live draft, not flow.process.
+  const sourceGroup = { ...state.form.value.group_activity }
+  state.splitFlow.value = {
+    splitTaskId: 'task-live',
+    splitCandidateId: 'cand-live',
+    planId: 'p1',
+    contentVersion: 4,
+    targetGrade: 'middle',
+    status: 'pending',
+    autoFilled: true,
+    originalProcess: baseline,
+    sourceGroup,
+    process: `${adapted}\n5. 尚未确认`,
+  }
+  await settle()
+  assert.equal(
+    state.splitProcessSegments.value.map((segment) => segment.text).join(''),
+    adapted,
+    'a pending adapt result is not shown as if already applied',
+  )
+  assert.equal(state.splitProcessStatusVisible.value, true, 'the pending status stays reachable')
+
+  // After adoption the saved process is the current text, but the frozen split
+  // baseline stays the comparison base: the changed part stays red and the
+  // status/actions retire.
+  state.splitFlow.value = {
+    ...state.splitFlow.value,
+    status: 'ready',
+    applied: true,
+    appliedVersion: 5,
+    process: adapted,
+  }
+  await settle()
+  const appliedSegments = state.splitProcessSegments.value
+  assert.equal(appliedSegments.map((segment) => segment.text).join(''), adapted)
+  assert.ok(
+    appliedSegments.some((segment) => segment.changed),
+    'the split baseline stays frozen after adoption, so the change stays red',
+  )
+  state.splitFlow.value = null
+  await settle()
+  const reopened = state.splitProcessSegments.value
+  assert.equal(reopened.map((segment) => segment.text).join(''), adapted)
+  assert.ok(
+    reopened.some((segment) => segment.changed),
+    'reopening after adoption keeps comparing against the stored split baseline',
+  )
+
+  harness.unmount()
+  ok('split process: one current copy only, red changed segments, exact text, saved baseline survives reopen, no invention')
+}
+
+async function testSplitProcessServedCandidateBaseline() {
+  const storedBaseline = '1. 猜一猜\n2. 试一试\n3. 说一说'
+  const storedCurrent = '1. 猜一猜\n2. 试一试\n3. 说一说\n4. 记一记'
+  const base = planFixture()
+  const plan = planFixture({
+    content: {
+      ...base.content,
+      split_baseline: { group_activity_process: storedBaseline },
+      adopted_content: {
+        ...base.content.adopted_content,
+        group_activity: {
+          ...base.content.adopted_content.group_activity,
+          process: storedCurrent,
+        },
+      },
+    },
+  })
+  const { root, hook, app } = await mountEditor({
+    'GET /api/daily-plans/by-date': () => jsonResponse(200, plan),
+  })
+  await settle()
+  const processNode = byD1(root, 'read-group-process')
+  assert.ok(processNode, 'the collective-activity process is rendered')
+  const segments = processNode.children.filter((node) => node.type === 'element')
+  assert.equal(
+    segments.map(nodeText).join(''),
+    storedCurrent,
+    'the one process shows the actual stored current text, unchanged',
+  )
+  const changed = segments.filter((node) => String(node.props.class ?? '').includes('diff-changed'))
+  assert.ok(changed.length > 0, 'the inserted step renders with the red .diff-changed class')
+  assert.match(changed.map(nodeText).join(''), /4\. 记一记/, 'only the inserted part is red')
+  assert.equal(
+    segments.filter((node) => !String(node.props.class ?? '').includes('diff-changed'))
+      .map(nodeText).join(''),
+    '1. 猜一猜\n2. 试一试\n3. 说一说',
+    'the unchanged original steps stay normal',
+  )
+  assert.equal(byD1(root, 'read-split-baseline'), null, 'no baseline copy is rendered')
+  assert.equal(byD1(root, 'split-adapt-inline'), null, 'no comparison panel is rendered')
+  assert.equal(byD1(root, 'split-adapt-original'), null, 'no baseline column is rendered')
+  assert.equal(byD1(root, 'split-adapt-modified'), null, 'no adapted column is rendered')
+
+  // Text is interpolated literally: even changed segments containing markup
+  // characters can never create elements.
+  hook.setSplitProcess('<script>alert(1)</script> 正常过程')
+  await settle()
+  const plain = byD1(root, 'read-group-process')
+  assert.ok(plain, 'the process still renders after a manual edit')
+  assert.equal(
+    nodeText(plain),
+    '<script>alert(1)</script> 正常过程',
+    'segment text is interpolated literally, never injected as HTML',
+  )
+  assert.equal(
+    walkElements(plain).some((node) => node.tag === 'script'),
+    false,
+    'the process text cannot create markup',
+  )
+  assert.ok(
+    walkElements(plain).some((node) => String(node.props.class ?? '').includes('diff-changed')),
+    'the marked change still uses the red class, not injected markup',
+  )
+  app.unmount()
+  ok('mounted stored split: one redlined current process, no baseline copy or comparison panel, no markup injection')
+}
+
 async function testStaleDialogCannotOverwriteNewVersion() {
   const harness = new Harness({
     fetchImpl: router(saveRoutes([])),
@@ -1755,7 +1980,7 @@ async function testMountedEmptyDraftDocument() {
   assert.match(nodeText(byD1(root, 'layout-section-post')), /暂无集体活动后游戏组/)
   assert.match(nodeText(byD1(root, 'layout-section-afternoon')), /（未填写区域名称）/)
   assert.match(nodeText(byD1(root, 'layout-section-reflection')), /（未填写反思）/)
-  assert.equal(byD1(root, 'read-split-baseline'), null, 'no split baseline is invented for an empty draft')
+  assert.equal(byD1(root, 'read-split-baseline'), null, 'no separate split baseline or comparison copy is rendered')
   // The four main actions exist for the draft; AI/export need a saved plan.
   assert.equal(byD1Button(root, 'open-modify').props.disabled, false, '修改指定内容 works on the draft')
   assert.equal(byD1Button(root, 'open-export').props.disabled, true, 'export waits for a saved plan')
@@ -1979,6 +2204,8 @@ await testRailSplitEmptyRawOpensOriginalInputFirst()
 await testMountedRailOrderAndModifyChooser()
 await testMountedInlineCardAutosave()
 await testInlineSaveFailureAndSwitchOrdering()
+await testSplitProcessSingleCopyRedline()
+await testSplitProcessServedCandidateBaseline()
 await testClearCurrentPlanWritesOnlyThisDocument()
 await testDailyUndoOutsideTextFields()
 await testMountedTasksEntryAndHistoryGuard()

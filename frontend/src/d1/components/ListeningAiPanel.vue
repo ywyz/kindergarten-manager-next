@@ -118,7 +118,6 @@ const progressById = ref<Record<string, AiProgressView>>({})
 const progressLoading = ref<Record<string, boolean>>({})
 const inlineTaskIds = ref<Record<string, boolean>>({})
 const inlineDismissed = ref<Record<string, boolean>>({})
-const rootEl = ref<HTMLElement | null>(null)
 const retryBusy = ref<Record<string, boolean>>({})
 const candidate = ref<ListeningAICandidateEnvelope | null>(null)
 const candidateDomain = ref<ListeningDomain>('health')
@@ -386,6 +385,58 @@ function inlineTitleFor(task: ListeningAITask): string {
   return `${DOMAIN_LABELS[task.listening_domain] ?? task.listening_domain} · ${taskTypeLabel(task.task_type)}`
 }
 
+interface InlineReasoningFields {
+  reasoning?: string
+  reasoningTruncated?: boolean
+  reasoningUnavailable?: boolean
+}
+
+const TERMINAL_TASK_STATUSES = new Set([
+  'succeeded',
+  'failed',
+  'outcome_unknown',
+  'cancelled',
+  'paused',
+])
+const PRE_REASONING_TASK_STATUSES = new Set([
+  'pending',
+  'claimed',
+  'retry_wait',
+])
+
+/**
+ * Only a matching, provider-returned snapshot may supply displayable reasoning.
+ * Pending/claim/retry states never keep the previous attempt's text, and an
+ * empty, failed or expired snapshot is explicit rather than silently omitted.
+ */
+function inlineReasoningFor(task: ListeningAITask): InlineReasoningFields {
+  if (PRE_REASONING_TASK_STATUSES.has(task.status)) {
+    return { reasoning: undefined, reasoningTruncated: false, reasoningUnavailable: false }
+  }
+  const progress = progressForTask(task)
+  if (!progress) {
+    return {
+      reasoning: undefined,
+      reasoningTruncated: false,
+      reasoningUnavailable: TERMINAL_TASK_STATUSES.has(task.status),
+    }
+  }
+  const text = typeof progress.reasoning === 'string' ? progress.reasoning : ''
+  if (!text) {
+    return {
+      reasoning: undefined,
+      reasoningTruncated: false,
+      reasoningUnavailable:
+        progress.available === true || TERMINAL_TASK_STATUSES.has(task.status),
+    }
+  }
+  return {
+    reasoning: text,
+    reasoningTruncated: progress.truncated === true,
+    reasoningUnavailable: false,
+  }
+}
+
 function inlineActionsFor(task: ListeningAITask): AiInlineItem['actions'] {
   const actions: NonNullable<AiInlineItem['actions']> = []
   if (
@@ -399,9 +450,6 @@ function inlineActionsFor(task: ListeningAITask): AiInlineItem['actions'] {
       kind: 'danger',
       disabled: !!retryBusy.value[task.task_id],
     })
-  }
-  if (task.status === 'succeeded' && task.candidate_id) {
-    actions.push({ key: 'reveal', label: '查看候选', kind: 'primary' })
   }
   return actions
 }
@@ -443,6 +491,7 @@ const inlineItems = computed<AiInlineItem[]>(() => {
       attemptNo: task.execution?.attempt_no ?? null,
       actions: inlineActionsFor(task),
       dismissible: !taskIsLive(task),
+      ...inlineReasoningFor(task),
     }
   })
   if (batchJobs.value.length > 0) {
@@ -463,7 +512,7 @@ const inlineItems = computed<AiInlineItem[]>(() => {
             ? 'failed'
             : 'succeeded',
       detail: `${batchDone.value} / ${batchJobs.value.length} 项已结束`,
-      summary: `${batchMessage.value || '按顺序发送；每项完成后继续下一项。'} 已完成项和候选保留，可逐项审核。`,
+      summary: `${batchMessage.value || '按顺序发送；每项完成后继续下一项。'} 已完成项和候选保留在对应领域；未采用的候选不会自动写入。`,
       dismissible: !batchRunning.value,
     })
   }
@@ -476,13 +525,12 @@ function dismissInline(taskId: string): void {
 
 /** Insert/update the real task returned by the batch path in the page card. */
 function seedInlineTask(task: ListeningAITask): void {
+  if (PRE_REASONING_TASK_STATUSES.has(task.status)) {
+    forgetTaskProgress(task.task_id)
+  }
   tasks.value = [task, ...tasks.value.filter((row) => row.task_id !== task.task_id)]
   inlineTaskIds.value = { ...inlineTaskIds.value, [task.task_id]: true }
   inlineDismissed.value = { ...inlineDismissed.value, [task.task_id]: false }
-}
-
-function revealCandidatePanel(): void {
-  rootEl.value?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
 }
 
 async function retryInlineTask(task: ListeningAITask): Promise<void> {
@@ -496,6 +544,7 @@ async function retryInlineTask(task: ListeningAITask): Promise<void> {
       ackDuplicateCost: task.retry_requires_ack === true,
     })
     tasks.value = [next, ...tasks.value.filter((row) => row.task_id !== next.task_id)]
+    forgetTaskProgress(next.task_id)
     activeTaskId.value = next.task_id
     inlineTaskIds.value = { ...inlineTaskIds.value, [next.task_id]: true }
     inlineDismissed.value = { ...inlineDismissed.value, [next.task_id]: false }
@@ -512,20 +561,31 @@ async function onInlineAction(taskId: string, action: string): Promise<void> {
   if (!task) return
   if (action === 'retry') {
     await retryInlineTask(task)
-    return
   }
-  if (action === 'reveal') revealCandidatePanel()
+}
+
+function forgetTaskProgress(taskId: string): void {
+  if (!progressById.value[taskId]) return
+  const next = { ...progressById.value }
+  delete next[taskId]
+  progressById.value = next
 }
 
 async function loadProgress(task: ListeningAITask): Promise<void> {
   if (progressLoading.value[task.task_id]) return
+  const epoch = generation
+  const recordId = props.recordId
   progressLoading.value = { ...progressLoading.value, [task.task_id]: true }
   try {
-    const data = await getListeningAIProgress(props.recordId, task.task_id)
+    const data = await getListeningAIProgress(recordId, task.task_id)
+    if (epoch !== generation || recordId !== props.recordId) return
+    const current = tasks.value.find((row) => row.task_id === task.task_id)
+    const owner = current ?? task
+    if (PRE_REASONING_TASK_STATUSES.has(owner.status)) return
     const accepted = acceptedProgress(
-      task.task_id,
-      task.execution?.id ?? null,
-      task.execution?.attempt_no ?? null,
+      owner.task_id,
+      owner.execution?.id ?? null,
+      owner.execution?.attempt_no ?? null,
       data,
     )
     if (!accepted) {
@@ -534,9 +594,13 @@ async function loadProgress(task: ListeningAITask): Promise<void> {
     }
     progressById.value = { ...progressById.value, [task.task_id]: accepted }
   } catch (exc) {
-    error.value = exc instanceof Error ? exc.message : String(exc)
+    if (epoch === generation && recordId === props.recordId) {
+      error.value = exc instanceof Error ? exc.message : String(exc)
+    }
   } finally {
-    progressLoading.value = { ...progressLoading.value, [task.task_id]: false }
+    if (epoch === generation) {
+      progressLoading.value = { ...progressLoading.value, [task.task_id]: false }
+    }
   }
 }
 
@@ -650,6 +714,8 @@ function reset(): void {
   clearTransient()
   pendingCreate.value = null
   tasks.value = []
+  progressById.value = {}
+  progressLoading.value = {}
   inlineTaskIds.value = {}
   inlineDismissed.value = {}
   selectedGroup.value =
@@ -666,6 +732,11 @@ async function loadTasks(): Promise<void> {
   try {
     const result = await listListeningAITasks(props.recordId, props.domain)
     if (epoch !== generation) return
+    for (const task of result.items) {
+      if (PRE_REASONING_TASK_STATUSES.has(task.status)) {
+        forgetTaskProgress(task.task_id)
+      }
+    }
     tasks.value = result.items
     const live = result.items.find(taskIsLive)
     if (live) {
@@ -707,6 +778,9 @@ async function pollTask(): Promise<void> {
   try {
     const task = await getListeningAITask(props.recordId, taskId)
     if (epoch !== generation) return
+    if (PRE_REASONING_TASK_STATUSES.has(task.status)) {
+      forgetTaskProgress(task.task_id)
+    }
     tasks.value = [task, ...tasks.value.filter((row) => row.task_id !== task.task_id)]
     inlineTaskIds.value = { ...inlineTaskIds.value, [task.task_id]: true }
     inlineDismissed.value = { ...inlineDismissed.value, [task.task_id]: false }
@@ -715,6 +789,9 @@ async function pollTask(): Promise<void> {
       schedulePoll()
       return
     }
+    // One final read freezes the last valid provider reasoning at the terminal
+    // transition, including failure; it is not polled again afterwards.
+    void loadProgress(task)
     if (task.status === 'succeeded') {
       await loadCandidate(taskId)
     }
@@ -1976,7 +2053,25 @@ function finishBatch(): void {
   batchCurrent.value = null
   batchWaitingTaskId.value = ''
   stopBatchPolling()
-  batchMessage.value = `AI 生成全部已完成：${batchDone.value} / ${batchJobs.value.length} 项结束；候选保留在下方，请逐项审核。`
+  batchMessage.value = `AI 生成全部已完成：${batchDone.value} / ${batchJobs.value.length} 项结束；已完成候选保留在对应领域，进入对应领域会自动打开最新候选，未采用前不会写入。`
+  openLatestBatchCandidate()
+}
+
+/**
+ * The normal batch card no longer asks the teacher to open the candidate.
+ * A succeeded result in this domain opens through the same read-only candidate
+ * path used by the individual task flow; other domains open when entered.
+ */
+function openLatestBatchCandidate(): void {
+  const latest = [...batchResults.value]
+    .reverse()
+    .find(
+      (item) =>
+        item.status === 'succeeded'
+        && item.taskId !== ''
+        && item.domain === props.domain,
+    )
+  if (latest) void reviewBatchResult(latest)
 }
 
 async function runBatchNext(): Promise<void> {
@@ -2094,6 +2189,9 @@ async function pollBatchTask(): Promise<void> {
   try {
     const task = await getListeningAITask(props.recordId, taskId)
     const result = batchResultFor(taskId)
+    if (PRE_REASONING_TASK_STATUSES.has(task.status)) {
+      forgetTaskProgress(task.task_id)
+    }
     if (result) {
       batchResults.value = batchResults.value.map((item) =>
         item.taskId === taskId ? { ...item, status: task.status } : item,
@@ -2108,6 +2206,7 @@ async function pollBatchTask(): Promise<void> {
       scheduleBatchPoll()
       return
     }
+    void loadProgress(task)
     batchMessage.value =
       task.status === 'succeeded'
         ? `AI 生成全部：${taskTypeLabel(task.task_type)}已完成，继续下一项。`
@@ -2147,8 +2246,8 @@ async function startAll(scope: 'record' | 'domain'): Promise<void> {
   batchResults.value = []
   batchMessage.value =
     scope === 'record'
-      ? `AI 生成全部（整册五领域）：共 ${jobs.length} 项，按顺序发送；每项完成后继续下一项，结果保留供逐项审核。`
-      : `AI 生成全部（${DOMAIN_LABELS[props.domain]}领域）：共 ${jobs.length} 项，按顺序发送；每项完成后继续下一项，结果保留供逐项审核。`
+      ? `AI 生成全部（整册五领域）：共 ${jobs.length} 项，按顺序发送；每项完成后继续下一项，结果按领域保留，进入对应领域会自动打开最新候选供核对。`
+      : `AI 生成全部（${DOMAIN_LABELS[props.domain]}领域）：共 ${jobs.length} 项，按顺序发送；每项完成后继续下一项，结果保留，完成后自动打开最新候选供核对。`
   batchRunning.value = true
   batchCurrent.value = null
   void runBatchNext()
@@ -2161,7 +2260,8 @@ function stopBatch(): void {
   batchCurrent.value = null
   stopBatchPolling()
   batchMessage.value =
-    '已停止发送后续项；已创建的任务和候选保留，可逐项审核。'
+    '已停止发送后续项；已创建的任务和候选保留在对应领域，进入对应领域会自动打开最新候选。'
+  openLatestBatchCandidate()
 }
 
 async function reviewBatchResult(result: ListeningAiBatchResult): Promise<void> {
@@ -2202,7 +2302,6 @@ defineExpose({
     @close="dismissInline"
   />
   <el-card
-    ref="rootEl"
     shadow="never"
     class="ai-panel"
     data-d1="listening-ai-panel"
@@ -2295,16 +2394,6 @@ defineExpose({
           {{ batchResultLabel(result) }} · {{ statusLabel(result.status) }}
           <span v-if="result.error" class="muted">（{{ result.error }}）</span>
         </span>
-        <el-button
-          v-if="result.taskId"
-          size="small"
-          text
-          :disabled="batchRunning || adopting"
-          :data-d1="`listening-ai-batch-review-${index}`"
-          @click="reviewBatchResult(result)"
-        >
-          查看候选
-        </el-button>
       </div>
       <el-button
         v-if="batchRunning"

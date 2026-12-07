@@ -1664,11 +1664,19 @@ def test_manifest_binding_rejects_non_ascii_or_trailing_newline_versions():
         assert helper.value.code == "UPDATE_METADATA_INVALID"
 
 
-def test_stable_release_comparison_allows_same_base_promotion_and_blocks_downgrade():
+def test_stable_release_comparison_allows_short_serial_promotion_and_blocks_downgrade():
     release = update_github.parse_latest_release(
-        json.dumps(_release("v0.1.0")).encode(), PREVIEW_CURRENT.version
+        json.dumps(_release("v0.1.0")).encode(), "0.1.0-listening-test.5"
     )
     assert release.version == "0.1.0"
+
+    # A date-bearing preview only accepts a stable published on a strictly
+    # later Shanghai calendar day; the fixture is stale (2026-10-30).
+    with pytest.raises(ManifestError) as stale:
+        update_github.parse_latest_release(
+            json.dumps(_release("v0.1.0")).encode(), PREVIEW_CURRENT.version
+        )
+    assert stale.value.code == "UPDATE_STABLE_BELOW_INSTALLED"
 
     higher_preview = AppIdentity(
         **{
@@ -1723,7 +1731,10 @@ def test_preview_manager_discovers_switches_to_stable_and_persists_preference(
 
     def fake_open(source, url, read_timeout=update_service.READ_TIMEOUT, *, deadline=None):
         if url == update_github.GITHUB_API_ORIGIN + update_github.GITHUB_API_PATH:
-            return None, _Response(200, json.dumps(_release("v0.1.0")).encode()), _Sock()
+            stable = dict(
+                _release("v0.1.0"), published_at="2026-11-08T00:00:00Z"
+            )
+            return None, _Response(200, json.dumps(stable).encode()), _Sock()
         if "?per_page=100&page=1" in url:
             return (
                 None,

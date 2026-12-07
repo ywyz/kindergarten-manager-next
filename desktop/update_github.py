@@ -3,8 +3,10 @@
 The public product source is the official GitHub REST endpoint for the fixed
 repository. The formal channel uses ``/releases/latest``; the preview channel
 uses a bounded ``/releases`` list and only admits non-draft, explicitly
-prerelease ``X.Y.Z-test.N`` tags (historical ``X.Y.Z-listening-test.N`` tags
-remain accepted). The API response is discovery only:
+prerelease preview tags: ``X.Y.Z-test.YYYYMMDD`` with optional ``vK``,
+``X.Y.Z-test.N`` and historical ``X.Y.Z-listening-test.N`` (the legacy
+listening spelling never takes the ``vK`` suffix). The API response is
+discovery only:
 a release is not installable until the signed manifest asset verifies with the
 embedded Ed25519 keys and its package URL is bound to the same release
 tag/asset. Preview manifest/download verification remains a later reviewed
@@ -25,6 +27,7 @@ import ipaddress
 import json
 import re
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
 from update_manifest import (
@@ -32,7 +35,11 @@ from update_manifest import (
     ManifestError,
     strict_json_loads,
 )
-from update_identity import is_preview_version, version_key
+from update_identity import (
+    is_preview_version,
+    preview_version_date,
+    version_key,
+)
 from update_trust import ReleaseConfigError, ReleaseSource
 
 GITHUB_REPO = "ywyz/kindergarten-manager-next"
@@ -57,10 +64,6 @@ MAX_CDN_QUERY = 2048
 # Full-match, ASCII-only forms.  ``$`` also matches before a trailing newline
 # and ``\d`` matches Unicode decimal digits; neither belongs in a release tag.
 _TAG_RE = re.compile(r"v?([0-9]+)\.([0-9]+)\.([0-9]+)")
-_PREVIEW_TAG_RE = re.compile(
-    r"v?((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))"
-    r"-(?:listening-)?test\.(0|[1-9][0-9]*)"
-)
 _RELEASES_QUERY_RE = re.compile(r"per_page=100&page=(?:[1-9][0-9]*)")
 # GitHub release assets redirect to a fixed host. The observed production
 # shape is ``/github-production-release-asset/<tenant>/<uuid>``; the older
@@ -90,6 +93,30 @@ def _release_notes(value: object) -> str:
     if len(raw) <= MAX_RELEASE_NOTES:
         return value
     return raw[:MAX_RELEASE_NOTES].decode("utf-8", "ignore")
+
+
+_SHANGHAI_TZ = timezone(timedelta(hours=8))
+
+
+def _shanghai_calendar_day(value: object):
+    """One GitHub ``published_at`` as a Shanghai local calendar day.
+
+    Missing, offset-less or malformed timestamps return ``None`` so a
+    date-bearing preview never receives a spurious stable offer.
+    """
+    if not isinstance(value, str) or not value or len(value) > 64:
+        return None
+    text = value[:-1] + "+00:00" if value.endswith("Z") else value
+    try:
+        parsed = datetime.fromisoformat(text)
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None:
+        return None
+    try:
+        return parsed.astimezone(_SHANGHAI_TZ).date()
+    except (OverflowError, ValueError):
+        return None
 
 
 def _release_assets(data: dict) -> tuple[dict[str, str], tuple[str, ...]]:
@@ -147,6 +174,18 @@ def parse_latest_release(raw: bytes, current_version: str) -> GitHubRelease:
                 "正式渠道暂无匹配或高于已安装预览版的正式版本",
             )
         raise ManifestError("UPDATE_NO_NEW_VERSION", "当前已是最新版本")
+    installed_preview_date = preview_version_date(current_version)
+    if installed_preview_date is not None:
+        # A date-bearing preview reports its own build day.  Only a stable
+        # release published on a strictly later Shanghai local day may
+        # replace it; a same-day or older stable is not an update even though
+        # the SemVer tie-break sorts stable above the same-base preview.
+        stable_day = _shanghai_calendar_day(data.get("published_at"))
+        if stable_day is None or stable_day <= installed_preview_date:
+            raise ManifestError(
+                "UPDATE_STABLE_BELOW_INSTALLED",
+                "正式版发布日期未晚于已安装的日期版预览，暂不提供更新",
+            )
     assets, missing = _release_assets(data)
     return GitHubRelease(
         tag=tag,
@@ -194,12 +233,11 @@ def parse_preview_release_page(
         tag = item.get("tag_name")
         if not isinstance(tag, str):
             raise ManifestError("UPDATE_METADATA_INVALID", "Release tag 不是字符串")
-        match = _PREVIEW_TAG_RE.fullmatch(tag)
-        if match is None:
+        version = tag[1:] if tag.startswith("v") else tag
+        if not is_preview_version(version):
             # A prerelease with a non-preview tag is not a candidate; it must
             # not be relabelled from a plain tag or an unrelated suffix.
             continue
-        version = tag[1:] if tag.startswith("v") else tag
         assets, missing = _release_assets(item)
         releases.append(
             GitHubRelease(

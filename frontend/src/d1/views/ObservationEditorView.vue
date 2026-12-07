@@ -30,8 +30,9 @@ import {
 } from '../client'
 import { isIndeterminate } from '../operations'
 import { taskStatusLabel, taskTypeLabel } from '../ai'
+import { progressPhaseLabel } from '../ai-progress'
 import AiInlineProgress, { type AiInlineItem } from '../ai-inline-progress.vue'
-import type { LocalContext } from '../types'
+import type { AiTaskProgress, LocalContext } from '../types'
 import type { BlockingDraft, SaveOutcome } from '../leave'
 import {
   EVALUATION_KEYS,
@@ -349,6 +350,11 @@ const aiTaskStatus = ref('')
 const aiTaskPhase = ref('')
 const aiTaskReason = ref('')
 const aiTaskElapsedMs = ref(0)
+// Provider-returned displayable reasoning for the bound task/execution/attempt.
+// It is diagnostic text only and never becomes draft content.
+const aiTaskReasoning = ref('')
+const aiTaskProgressAvailable = ref(false)
+const aiTaskProgressTruncated = ref(false)
 
 const aiTaskExecutionId = ref('')
 const aiTaskAttemptNo = ref<number | null>(null)
@@ -377,6 +383,7 @@ interface AiAutoAdoptOrigin {
 const aiAutoAdoptOrigin = ref<AiAutoAdoptOrigin | null>(null)
 const aiAutoAdoptBusy = ref(false)
 const aiAutoAdoptHandled = new Set<string>()
+const aiAutoAdoptResult = ref<'applied' | 'skipped' | 'none' | ''>('')
 const autoAdoptNotice = ref('')
 const candidates = ref<{ id: string; task_type: string; created_at: string }[]>([])
 const candidateCursor = ref<string | null>(null)
@@ -447,6 +454,14 @@ const aiTaskRows = ref<ObservationAiTask[]>([])
 const aiTaskListLoading = ref(false)
 const aiTaskListError = ref('')
 let aiTaskListSeq = 0
+interface AiTaskRowProgress {
+  progress: AiTaskProgress | null
+  error: string
+}
+// Task-history diagnostics are read once per explicit load for a bounded number
+// of newest rows. This is not a polling loop over all historical tasks.
+const AI_TASK_PROGRESS_ROW_LIMIT = 20
+const aiTaskRowProgress = ref<Record<string, AiTaskRowProgress>>({})
 const restorePreview = ref<RestorePreview | null>(null)
 const restoreTermDecision = ref<
   'keep_history' | 'keep_current' | 'assign_selected' | 'unassigned'
@@ -973,6 +988,35 @@ const aiRetryAlertType = computed(() =>
 )
 
 const aiInlineDismissed = ref(false)
+const aiInlineReasoning = computed(() =>
+  aiTaskReasoning.value.trim() === '' ? '' : aiTaskReasoning.value,
+)
+const aiInlineReasoningTruncated = computed(
+  () => aiInlineReasoning.value !== '' && aiTaskProgressTruncated.value,
+)
+const aiInlineReasoningUnavailable = computed(() => {
+  if (aiInlineReasoning.value !== '') return false
+  if (!aiTaskStatus.value) return false
+  if (['pending', 'claimed', 'dispatching', 'retry_wait'].includes(aiTaskStatus.value)) {
+    return false
+  }
+  return (
+    aiTaskProgressAvailable.value
+    || ['unavailable', 'completed', 'failed', 'unknown', 'cancelled', 'paused'].includes(aiTaskPhase.value)
+    || ['succeeded', 'failed', 'outcome_unknown', 'paused', 'cancelled'].includes(aiTaskStatus.value)
+  )
+})
+const aiSuccessSummary = computed(() => {
+  if (aiAutoAdoptResult.value === 'applied') {
+    return autoAdoptNotice.value
+      ? `生成完成：${autoAdoptNotice.value}`
+      : '生成成功已自动填入当前草稿；任务和来源提示保留，请核对后保存。'
+  }
+  if (aiAutoAdoptResult.value === 'skipped') {
+    return '生成已完成，但当前草稿或页面状态已变化：未自动覆盖；候选已保留在右侧候选列表。'
+  }
+  return '生成已完成；候选与任务记录已保留。'
+})
 const aiInlineItems = computed<AiInlineItem[]>(() => {
   if (!aiTaskStatus.value || aiInlineDismissed.value) return []
   const type = aiRetryState.value?.taskType
@@ -995,9 +1039,6 @@ const aiInlineItems = computed<AiInlineItem[]>(() => {
       disabled: aiBusy.value || aiRetryBusy.value,
     })
   }
-  if (aiTaskStatus.value === 'succeeded' && candidates.value.length) {
-    actions.push({ key: 'view-candidate', label: '查看候选', kind: 'primary' })
-  }
   if (aiTaskStatus.value === 'outcome_unknown' || aiTaskStatus.value === 'paused') {
     actions.push({ key: 'reveal', label: '核对任务' })
   }
@@ -1016,8 +1057,11 @@ const aiInlineItems = computed<AiInlineItem[]>(() => {
             : aiTaskStatus.value === 'outcome_unknown'
               ? '无法确认供应商是否已处理；不会自动重发，请先核对回执。'
               : aiTaskStatus.value === 'succeeded'
-                ? '生成成功已自动填入当前草稿；任务和来源提示保留，请核对后保存。'
+                ? aiSuccessSummary.value
                 : '',
+      reasoning: aiInlineReasoning.value || undefined,
+      reasoningTruncated: aiInlineReasoningTruncated.value || undefined,
+      reasoningUnavailable: aiInlineReasoningUnavailable.value || undefined,
       elapsedSeconds: aiTaskElapsedMs.value
         ? Math.max(0, Math.round(aiTaskElapsedMs.value / 1000))
         : undefined,
@@ -1034,11 +1078,6 @@ function onAiInlineAction(_key: string, action: string): void {
     // for one new request; unknown outcomes never expose this action.
     if (aiTaskStatus.value === 'failed') aiRetryAck.value = true
     void retryAiTask()
-    return
-  }
-  if (action === 'view-candidate') {
-    const first = candidates.value[0]
-    if (first) void openCandidate(first.id)
     return
   }
   if (action === 'reveal') {
@@ -2531,6 +2570,8 @@ async function createAiTask(
     if (instruction) body.revision_instruction = instruction
     aiBusy.value = true
     aiSubmitBusy.value = true
+    resetAiProgress()
+    aiAutoAdoptResult.value = ''
     aiTaskStatus.value = 'pending'
     aiTaskPhase.value = ''
     aiTaskReason.value = ''
@@ -2674,6 +2715,9 @@ function resetAiProgress(): void {
   aiTaskSeq.value = 0
   aiTaskPhase.value = ''
   aiTaskElapsedMs.value = 0
+  aiTaskReasoning.value = ''
+  aiTaskProgressAvailable.value = false
+  aiTaskProgressTruncated.value = false
 }
 
 function beginAwaitingNewExecution(previousExecutionId: string): void {
@@ -2748,7 +2792,7 @@ async function autoAdoptSucceededTask(task: ObservationAiTask): Promise<'applied
   if (!stillCurrent()) {
     aiAutoAdoptOrigin.value = null
     ElMessage.warning(
-      '生成已完成，但期间有新输入、记录或页面状态变化：未自动覆盖当前正文，可查看候选核对',
+      '生成已完成，但期间有新输入、记录或页面状态变化：未自动覆盖当前正文；候选已保留在右侧候选列表',
     )
     return 'skipped'
   }
@@ -2767,7 +2811,7 @@ async function autoAdoptSucceededTask(task: ObservationAiTask): Promise<'applied
         && detail.source.source_revision !== origin.revision)
     ) {
       aiAutoAdoptOrigin.value = null
-      ElMessage.warning('生成结果与本次任务或当前正文不一致：未自动填入，可查看候选核对')
+      ElMessage.warning('生成结果与本次任务或当前正文不一致：未自动填入；候选已保留在右侧候选列表')
       return 'skipped'
     }
     const targets = availableTargets(detail.task_type, detail.raw_candidate)
@@ -2788,7 +2832,7 @@ async function autoAdoptSucceededTask(task: ObservationAiTask): Promise<'applied
     )
     if (!edited) {
       aiAutoAdoptOrigin.value = null
-      ElMessage.warning('生成结果结构不完整：未自动填入，可查看候选核对')
+      ElMessage.warning('生成结果结构不完整：未自动填入；候选已保留在右侧候选列表')
       return 'skipped'
     }
     const expectedRevision = current.value.revision
@@ -2819,7 +2863,7 @@ async function autoAdoptSucceededTask(task: ObservationAiTask): Promise<'applied
     )
     if (adoptTargets.length !== targets.length) {
       aiAutoAdoptOrigin.value = null
-      ElMessage.warning('采用预览的目标与本次生成不一致：未自动填入，可查看候选核对')
+      ElMessage.warning('采用预览的目标与本次生成不一致：未自动填入；候选已保留在右侧候选列表')
       return 'skipped'
     }
     const result = await apiPost<{
@@ -2842,7 +2886,7 @@ async function autoAdoptSucceededTask(task: ObservationAiTask): Promise<'applied
       },
     )
     if (!adoptResultMatches(result, candidateIdAtStart, adoptTargets)) {
-      ElMessage.warning('采用回执与当前生成不一致：请查看候选核对，不会重复写入')
+      ElMessage.warning('采用回执与当前生成不一致：请核对保留的候选，不会重复写入')
       return 'skipped'
     }
     aiAutoAdoptOrigin.value = null
@@ -2859,8 +2903,8 @@ async function autoAdoptSucceededTask(task: ObservationAiTask): Promise<'applied
     if (!editorAlive) return 'skipped'
     ElMessage.warning(
       err instanceof ApiError
-        ? `自动采用未完成：${err.message}；生成结果已保留为候选`
-        : '自动采用未完成：生成结果已保留为候选',
+        ? `自动采用未完成：${err.message}；候选已保留在右侧候选列表`
+        : '自动采用未完成；候选已保留在右侧候选列表',
     )
     return 'skipped'
   } finally {
@@ -2900,18 +2944,33 @@ async function pollTask(taskId: string): Promise<void> {
         aiTaskSeq.value = 0
         aiTaskPhase.value = ''
         aiTaskElapsedMs.value = 0
+        aiTaskReasoning.value = ''
+        aiTaskProgressAvailable.value = false
+        aiTaskProgressTruncated.value = false
       }
       // Pending has no current activity even when the backend still exposes
-      // the previous execution id. Only a claimed/dispatching attempt may
-      // project progress, and it must match the bound execution exactly.
+      // the previous execution id. A live attempt or the final terminal status
+      // may project progress, and it must match the bound execution exactly.
       const canReadProgress =
         aiTaskExecutionId.value !== '' &&
-        ['claimed', 'dispatching', 'retry_wait'].includes(task.status)
+        [
+          'claimed',
+          'dispatching',
+          'retry_wait',
+          'succeeded',
+          'failed',
+          'outcome_unknown',
+          'paused',
+          'cancelled',
+        ].includes(task.status)
       if (canReadProgress) {
         try {
           const progress = await apiGet<{
+            available?: boolean
+            task_id?: string
             phase: string
-            reasoning: string
+            reasoning?: string
+            truncated?: boolean
             elapsed_ms?: number
             execution_id?: string | null
             attempt_no?: number | null
@@ -2921,6 +2980,7 @@ async function pollTask(taskId: string): Promise<void> {
           )
           if (taskId !== aiTaskId.value) return
           const staleProgress =
+            (progress.task_id != null && progress.task_id !== taskId) ||
             progress.execution_id !== aiTaskExecutionId.value ||
             (progress.attempt_no != null &&
               aiTaskAttemptNo.value != null &&
@@ -2930,6 +2990,14 @@ async function pollTask(taskId: string): Promise<void> {
             aiTaskSeq.value = progress.seq ?? 0
             aiTaskPhase.value = progress.phase
             aiTaskElapsedMs.value = progress.elapsed_ms ?? 0
+            const available =
+              progress.available === true ||
+              (progress.available === undefined && typeof progress.reasoning === 'string')
+            if (available) {
+              aiTaskReasoning.value = progress.reasoning ?? ''
+              aiTaskProgressAvailable.value = true
+              aiTaskProgressTruncated.value = progress.truncated === true
+            }
           }
         } catch {
           // Display progress is optional; the persistent task status governs.
@@ -2961,6 +3029,7 @@ async function pollTask(taskId: string): Promise<void> {
           return
         }
         const autoAdoption = await autoAdoptSucceededTask(task)
+        aiAutoAdoptResult.value = autoAdoption
         await loadCandidates(
           task.candidate_id,
           true,
@@ -3067,6 +3136,7 @@ async function retryAiTask(): Promise<void> {
       aiRetryState.value = null
       aiRetryAck.value = false
       aiRetryNotice.value = ''
+      aiAutoAdoptResult.value = ''
       aiTaskId.value = task.id
       aiTaskStatus.value = 'pending'
       aiTaskReason.value = ''
@@ -3147,6 +3217,7 @@ async function resubmitAiRetry(): Promise<void> {
     aiRetryState.value = null
     aiRetryAck.value = false
     aiRetryNotice.value = ''
+    aiAutoAdoptResult.value = ''
     aiTaskId.value = task.id
     aiTaskStatus.value = 'pending'
     aiTaskReason.value = ''
@@ -3770,10 +3841,121 @@ function closeHistory(done: () => void): void {
   done()
 }
 
+/**
+ * Read the existing record-scoped progress endpoint once per explicitly loaded
+ * task list. Only the newest bounded rows are queried; this is not a history
+ * poll and never starts an AI request.
+ */
+async function loadAiTaskRowProgress(
+  rows: ObservationAiTask[],
+  seq: number,
+): Promise<void> {
+  const selected = rows.slice(0, AI_TASK_PROGRESS_ROW_LIMIT)
+  const next: Record<string, AiTaskRowProgress> = {}
+  for (const task of selected) {
+    if (seq !== aiTaskListSeq || !editorAlive) return
+    if (task.status === 'pending') {
+      next[task.id] = { progress: null, error: '' }
+      continue
+    }
+    const sourceExecution = task.execution?.id ?? ''
+    const sourceAttempt = task.execution?.attempt_no ?? null
+    try {
+      const data = await apiGet<Partial<AiTaskProgress> & { task_id?: string }>(
+        `/api/observations/${pathSegment(props.observationId)}/ai-tasks/${pathSegment(task.id)}/progress`,
+      )
+      if (seq !== aiTaskListSeq || !editorAlive) return
+      const current = aiTaskRows.value.find((item) => item.id === task.id)
+      if (!current) continue
+      const currentExecution = current.execution?.id ?? ''
+      const currentAttempt = current.execution?.attempt_no ?? null
+      const progressExecution = data.execution_id ?? ''
+      const progressAttempt = data.attempt_no ?? null
+      // The list row may have changed while this read was in flight; an old
+      // execution/attempt response must never be shown as the current text.
+      const stale =
+        (sourceExecution && currentExecution && sourceExecution !== currentExecution) ||
+        (sourceAttempt != null && currentAttempt != null && sourceAttempt !== currentAttempt) ||
+        (data.task_id != null && data.task_id !== task.id) ||
+        (currentExecution && progressExecution && progressExecution !== currentExecution) ||
+        (currentAttempt != null && progressAttempt != null && progressAttempt !== currentAttempt)
+      if (stale) {
+        next[task.id] = { progress: null, error: 'progress_stale' }
+        continue
+      }
+      const available =
+        data.available === true ||
+        (data.available === undefined && typeof data.reasoning === 'string')
+      next[task.id] = {
+        progress: {
+          available,
+          task_id: data.task_id ?? task.id,
+          execution_id: data.execution_id ?? (currentExecution || null),
+          attempt_id: data.attempt_id ?? null,
+          attempt_no: data.attempt_no ?? currentAttempt,
+          seq: data.seq ?? 0,
+          phase: data.phase ?? 'unavailable',
+          elapsed_ms: data.elapsed_ms ?? 0,
+          last_data_age_ms: data.last_data_age_ms ?? null,
+          reasoning: available ? (data.reasoning ?? '') : '',
+          content_chars: data.content_chars ?? 0,
+          truncated: available && data.truncated === true,
+        },
+        error: '',
+      }
+    } catch {
+      if (seq !== aiTaskListSeq || !editorAlive) return
+      next[task.id] = { progress: null, error: 'progress_error' }
+    }
+  }
+  if (seq !== aiTaskListSeq || !editorAlive) return
+  aiTaskRowProgress.value = next
+}
+
+function taskRowProgress(taskId: string): AiTaskRowProgress | null {
+  return aiTaskRowProgress.value[taskId] ?? null
+}
+
+function taskRowProgressPhase(task: ObservationAiTask): string {
+  const progress = taskRowProgress(task.id)?.progress
+  if (!progress) return ''
+  return progress.phase ? progressPhaseLabel(progress.phase) : taskStatusLabel(task.status)
+}
+
+function taskRowProgressReasoning(taskId: string): string {
+  return taskRowProgress(taskId)?.progress?.reasoning ?? ''
+}
+
+function taskRowProgressEmptyText(task: ObservationAiTask): string {
+  const row = taskRowProgress(task.id)
+  if (!row) return '正在读取供应商思考过程…'
+  if (row.error === 'progress_stale') {
+    return '读取到旧任务执行的思考过程，已忽略。'
+  }
+  if (row.error) return '读取供应商思考过程失败，暂无可显示内容。'
+  const progress = row.progress
+  if (!progress) {
+    return task.status === 'pending'
+      ? '任务排队中，尚未开始本次尝试。'
+      : '正在读取供应商思考过程…'
+  }
+  if (progress.available) return '供应商本次未返回思考过程。'
+  if (['pending', 'claimed', 'dispatching', 'retry_wait'].includes(task.status)) {
+    return '供应商尚未返回思考过程。'
+  }
+  return '暂无可用思考过程：供应商未返回，或应用重启后内存缓存已过期。'
+}
+
+function taskRowProgressIsBoundedOut(taskId: string): boolean {
+  const index = aiTaskRows.value.findIndex((item) => item.id === taskId)
+  return index >= AI_TASK_PROGRESS_ROW_LIMIT
+}
+
 async function loadAiTaskList(): Promise<void> {
   const seq = ++aiTaskListSeq
   aiTaskListLoading.value = true
   aiTaskListError.value = ''
+  aiTaskRowProgress.value = {}
   try {
     const rows: ObservationAiTask[] = []
     let cursor: string | null = null
@@ -3800,6 +3982,7 @@ async function loadAiTaskList(): Promise<void> {
     } while (cursor && pages < 100)
     if (seq !== aiTaskListSeq || !editorAlive) return
     aiTaskRows.value = rows
+    await loadAiTaskRowProgress(rows, seq)
   } catch (err) {
     if (seq !== aiTaskListSeq || !editorAlive) return
     aiTaskListError.value =
@@ -4447,6 +4630,13 @@ onMounted(() => {
     aiTaskReasonLabel: () => aiTaskReasonLabel.value,
     aiTaskElapsedMs: () => aiTaskElapsedMs.value,
     aiTaskSeq: () => aiTaskSeq.value,
+    aiTaskExecutionId: () => aiTaskExecutionId.value,
+    aiTaskAttemptNo: () => aiTaskAttemptNo.value,
+    aiTaskReasoning: () => aiTaskReasoning.value,
+    aiTaskProgressAvailable: () => aiTaskProgressAvailable.value,
+    aiTaskProgressTruncated: () => aiTaskProgressTruncated.value,
+    aiAutoAdoptResult: () => aiAutoAdoptResult.value,
+    aiInlineItems: () => aiInlineItems.value,
     aiRetryState: () =>
       aiRetryState.value
         ? {
@@ -4540,6 +4730,7 @@ onMounted(() => {
     openHistory: () => openHistory(),
     historyItems: () => historyItems.value,
     aiTaskRows: () => aiTaskRows.value,
+    aiTaskRowProgress: () => aiTaskRowProgress.value,
     aiTaskListLoading: () => aiTaskListLoading.value,
     aiTaskListError: () => aiTaskListError.value,
     refreshAiTaskList: () => loadAiTaskList(),
@@ -5828,7 +6019,7 @@ onBeforeUnmount(() => {
             刷新
           </el-button>
         </header>
-        <p class="muted">当前记录的 AI 任务（只读）。生成、重试与候选核对仍在正文旁“生成与操作”。</p>
+        <p class="muted">当前记录的 AI 任务（只读），可查看阶段与供应商思考过程。正常成功按当前草稿状态自动填入；生成、重试和异常核对在正文旁“生成与操作”。</p>
         <el-alert
           v-if="aiTaskListError"
           type="error"
@@ -5838,16 +6029,70 @@ onBeforeUnmount(() => {
         />
         <p v-if="aiTaskListLoading" class="muted" data-d1="obs-tasks-loading">正在读取 AI 任务…</p>
         <div v-else-if="aiTaskRows.length" class="dialog-task-rows" data-d1="obs-task-rows">
-          <p
+          <div
             v-for="task in aiTaskRows"
             :key="task.id"
             class="dialog-task-row"
             :data-d1="`obs-task-${task.id}`"
           >
-            <strong>{{ taskTypeLabel(task.task_type) }}</strong>
-            <span :data-status="task.status">{{ taskStatusLabel(task.status) }}</span>
-            <span class="muted">{{ (task.created_at ?? '').replace('T', ' ').slice(0, 19) }}</span>
-          </p>
+            <div class="dialog-task-main">
+              <strong>{{ taskTypeLabel(task.task_type) }}</strong>
+              <span :data-status="task.status">{{ taskStatusLabel(task.status) }}</span>
+              <span class="muted">{{ (task.created_at ?? '').replace('T', ' ').slice(0, 19) }}</span>
+            </div>
+            <div
+              v-if="taskRowProgress(task.id)"
+              class="dialog-task-progress"
+              :data-d1="`obs-task-progress-${task.id}`"
+            >
+              <p class="muted" :data-d1="`obs-task-progress-phase-${task.id}`">
+                阶段：{{ taskRowProgressPhase(task) || taskStatusLabel(task.status) }}
+                <template v-if="taskRowProgress(task.id)?.progress?.attempt_no != null">
+                  · 第 {{ taskRowProgress(task.id)?.progress?.attempt_no }} 次尝试
+                </template>
+              </p>
+              <pre
+                v-if="taskRowProgressReasoning(task.id)"
+                class="dialog-task-reasoning"
+                :data-d1="`obs-task-reasoning-${task.id}`"
+              >{{ taskRowProgressReasoning(task.id) }}</pre>
+              <p
+                v-else
+                class="muted"
+                :data-d1="`obs-task-reasoning-empty-${task.id}`"
+              >
+                {{ taskRowProgressEmptyText(task) }}
+              </p>
+              <p
+                v-if="taskRowProgress(task.id)?.progress?.truncated"
+                class="muted dialog-task-reasoning-note"
+                :data-d1="`obs-task-reasoning-truncated-${task.id}`"
+              >
+                内容过长，已截断：仅显示供应商最近返回的部分。
+              </p>
+              <p
+                v-if="taskRowProgress(task.id)?.error === 'progress_error'"
+                class="muted dialog-task-reasoning-note"
+                :data-d1="`obs-task-reasoning-error-${task.id}`"
+              >
+                读取思考过程失败：{{ taskRowProgressReasoning(task.id) ? '显示上次已读取的内容。' : '暂无可显示内容。' }}
+              </p>
+            </div>
+            <p
+              v-else-if="taskRowProgressIsBoundedOut(task.id)"
+              class="muted dialog-task-progress"
+              :data-d1="`obs-task-progress-limited-${task.id}`"
+            >
+              历史任务较多：仅在打开任务时读取最近 {{ AI_TASK_PROGRESS_ROW_LIMIT }} 条任务的思考过程。
+            </p>
+            <p
+              v-else
+              class="muted dialog-task-progress"
+              :data-d1="`obs-task-progress-loading-${task.id}`"
+            >
+              正在读取供应商思考过程…
+            </p>
+          </div>
         </div>
         <p v-else-if="!aiTaskListError" class="muted" data-d1="obs-tasks-empty">暂无 AI 任务记录。</p>
       </section>
@@ -6405,12 +6650,38 @@ label.full {
   overflow: auto;
 }
 .dialog-task-row {
+  display: block;
+  margin: 0.35rem 0;
+  font-size: 0.85rem;
+}
+.dialog-task-main {
   display: flex;
   align-items: baseline;
   gap: 10px;
   flex-wrap: wrap;
-  margin: 0.25rem 0;
-  font-size: 0.85rem;
+}
+.dialog-task-progress {
+  margin: 2px 0 0 10px;
+}
+.dialog-task-progress p {
+  margin: 0.1rem 0;
+}
+.dialog-task-reasoning {
+  max-height: 96px;
+  margin: 4px 0 0;
+  padding: 6px 8px;
+  overflow: auto;
+  border: 1px solid var(--kgm-border);
+  border-radius: 4px;
+  background: var(--kgm-surface);
+  font-family: inherit;
+  font-size: 0.8rem;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.dialog-task-reasoning-note {
+  margin-top: 2px !important;
 }
 .dialog-task-row [data-status='succeeded'] {
   color: var(--kgm-success);

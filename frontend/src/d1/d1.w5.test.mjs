@@ -811,23 +811,23 @@ async function mountTaskPanelDom({ routes, props = {} }) {
   const component = harness._evaluate(compiled, file).default
   const { root, ops } = createMiniDom()
   const renderer = vue.createRenderer(ops)
+  const reactiveProps = vue.reactive({
+    planId: 'p1',
+    planGrade: 'middle',
+    contentVersion: 3,
+    hasRaw: true,
+    hasProcess: true,
+    frozen: false,
+    saveCurrent: async () => 'unchanged',
+    pollVisibleMs: 5,
+    pollHiddenMs: 5,
+    onOpenCandidate: () => {},
+    onOpenGuidance: () => {},
+    onDraftActive: () => {},
+    ...props,
+  })
   const app = renderer.createApp({
-    render: () =>
-      vue.h(component, {
-        planId: 'p1',
-        planGrade: 'middle',
-        contentVersion: 3,
-        hasRaw: true,
-        hasProcess: true,
-        frozen: false,
-        saveCurrent: async () => 'unchanged',
-        pollVisibleMs: 5,
-        pollHiddenMs: 5,
-        onOpenCandidate: () => {},
-        onOpenGuidance: () => {},
-        onDraftActive: () => {},
-        ...props,
-      }),
+    render: () => vue.h(component, reactiveProps),
   })
   app.component('el-card', DomCardStub)
   app.component('el-button', DomButtonStub)
@@ -838,7 +838,7 @@ async function mountTaskPanelDom({ routes, props = {} }) {
   app.mount(root)
   harness.runMounted()
   await settle()
-  return { harness, root, ops, app, calls: fetchImpl.calls }
+  return { harness, root, ops, app, calls: fetchImpl.calls, props: reactiveProps }
 }
 
 async function testTaskProgressVisibleCollapsibleAndKeptAfterTerminal() {
@@ -877,10 +877,23 @@ async function testTaskProgressVisibleCollapsibleAndKeptAfterTerminal() {
   assert.match(nodeText(byD1(root, 'ai-progress-task1')), /正在思考/)
   assert.match(nodeText(byD1(root, 'ai-progress-task1')), /已等待/)
   assert.ok(byD1(root, 'ai-inline-task1'), 'the fixed inline card mirrors the live task')
-  assert.doesNotMatch(
-    nodeText(byD1(root, 'ai-inline-task1')),
-    /<img src=x|思考中|reasoning/i,
-    'provider reasoning is never shown in the inline card',
+  await waitUntil(
+    () => byD1(root, 'ai-inline-reasoning-text-task1') !== null,
+    'inline diagnostic text',
+  )
+  assert.match(
+    nodeText(byD1(root, 'ai-inline-reasoning-text-task1')),
+    /<img src=x onerror=alert\(1\)>思考中/,
+    'provider reasoning is shown as escaped plain text in the inline card',
+  )
+  assert.ok(
+    byD1(root, 'ai-progress-text-task1'),
+    'the task history shows the read-only provider diagnostic text',
+  )
+  assert.match(
+    nodeText(byD1(root, 'ai-progress-text-task1')),
+    /<img src=x onerror=alert\(1\)>思考中/,
+    'the diagnostic text is the provider text, escaped as plain text',
   )
   assert.equal(
     walkElements(root).filter((node) => node.tag === 'img').length,
@@ -903,7 +916,11 @@ async function testTaskProgressVisibleCollapsibleAndKeptAfterTerminal() {
     /正在思考/,
     'a persisted terminal task must not keep the thinking phase',
   )
-  assert.equal(byD1(root, 'ai-progress-text-task1'), null, 'no reasoning text is kept')
+  assert.match(
+    nodeText(byD1(root, 'ai-progress-text-task1')),
+    /思考中/,
+    'in-memory diagnostic text stays readable after the terminal refresh',
+  )
   const frozen = nodeText(byD1(root, 'ai-progress-task1'))
   harness.window.__d1AiTasks.progressTick()
   await settle()
@@ -917,7 +934,7 @@ async function testTaskProgressVisibleCollapsibleAndKeptAfterTerminal() {
     0,
     'reading progress never creates a new task/provider request',
   )
-  ok('tasks streaming: progress is immediate and terminal state is kept without reasoning text')
+  ok('tasks streaming: progress is immediate, escaped and kept after terminal without another request')
 }
 
 async function testExternalReflectionUsesSharedProgressWithoutAnotherSubmit() {
@@ -949,14 +966,18 @@ async function testExternalReflectionUsesSharedProgressWithoutAnotherSubmit() {
   assert.ok(byD1(reflectionSlot, 'ai-progress-task1'), 'accepted task is immediately shown at the reflection section')
   assert.equal(byD1(root, 'ai-progress-task1'), null, 'one progress owner, no duplicated history rendering')
   await waitUntil(() => nodeText(byD1(reflectionSlot, 'ai-progress-task1')).includes('正在'), 'reflection phase')
-  assert.equal(byD1(reflectionSlot, 'ai-progress-text-task1'), null, 'no reasoning text is shown')
+  assert.match(
+    nodeText(byD1(reflectionSlot, 'ai-progress-text-task1')),
+    /反思思考内容/,
+    'reflection diagnostics are read-only in the shared task history block',
+  )
   done = true
   await waitUntil(() => updates.some((task) => task.status === 'succeeded'), 'reflection completion update')
   assert.equal(updates.at(-1).candidate_id, 'reflection-candidate')
   assert.equal(byD1Button(reflectionSlot, 'ai-view-task1'), null, 'normal reflection completion does not require candidate review')
   assert.match(nodeText(byD1(reflectionSlot, 'ai-progress-task1')), /已收到结果/)
   assert.equal(calls.filter((call) => call.method === 'POST').length, 0, 'progress observation issues no AI/create writes')
-  ok('external reflection starts the shared poller and emits completion without another submit or reasoning text')
+  ok('external reflection starts the shared poller and emits completion without another submit; history keeps escaped diagnostics')
 }
 
 async function testTaskProgressReadFailureKeepsShownText() {
@@ -974,13 +995,21 @@ async function testTaskProgressReadFailureKeepsShownText() {
   await settle()
   assert.match(nodeText(byD1(root, 'ai-progress-task1')), /正在思考/)
   fail = true
-  await settle(40)
+  await waitUntil(
+    () => byD1(root, 'ai-progress-error-task1') !== null,
+    'progress read failure marked',
+  )
   assert.match(
     nodeText(byD1(root, 'ai-progress-task1')),
     /正在思考/,
     'a lost progress response keeps the last accepted stage',
   )
-  ok('tasks streaming: a lost progress response never erases the visible stage')
+  assert.match(
+    nodeText(byD1(root, 'ai-progress-text-task1')),
+    /已知的思考文字/,
+    'a lost progress response keeps the last accepted diagnostic text',
+  )
+  ok('tasks streaming: a lost progress response never erases the visible stage or last text')
 }
 
 async function testTaskProgressExecutionChangeReplacesOldText() {
@@ -1162,8 +1191,12 @@ async function testTaskProgressTerminalFailureStopsThinking() {
     'failed phase',
   )
   assert.doesNotMatch(nodeText(byD1(root, 'ai-progress-task1')), /正在思考/)
-  assert.equal(byD1(root, 'ai-progress-text-task1'), null, 'reasoning is not kept for a failed task')
-  ok('tasks streaming: a failed terminal task stops the thinking phase')
+  assert.match(
+    nodeText(byD1(root, 'ai-progress-text-task1')),
+    /失败前的思考/,
+    'a failed terminal task keeps its already-read diagnostic text',
+  )
+  ok('tasks streaming: a failed terminal task stops the thinking phase but keeps diagnostics')
 }
 
 async function testTaskProgressNoSnapshotKeepsStableTimer() {
@@ -1313,7 +1346,10 @@ async function testTaskProgressTerminalNeverJumpsBackwards() {
           ),
     'GET /api/local/ai/prompts': () => jsonResponse(200, promptsFixture()),
   }
-  const { root, harness } = await mountTaskPanelDom({ routes })
+  const { root, harness } = await mountTaskPanelDom({
+    routes,
+    props: { dialogOpen: true },
+  })
   await waitUntil(
     () => nodeText(byD1(root, 'ai-progress-task1')).includes('正在思考'),
     'thinking before terminal',
@@ -1340,7 +1376,12 @@ async function testTaskProgressTerminalNeverJumpsBackwards() {
   harness.window.__d1AiTasks.progressTick()
   await settle()
   assert.equal(nodeText(byD1(root, 'ai-progress-task1')), terminalText)
-  assert.equal(byD1(root, 'ai-progress-text-task1'), null, 'reasoning is not rendered at terminal state')
+  assert.match(
+    nodeText(byD1(root, 'ai-progress-text-task1')),
+    /结束前的思考/,
+    'the closing read failure still leaves the last accepted diagnostic text',
+  )
+  assert.ok(byD1(root, 'ai-progress-error-task1'), 'the failed closing read is marked')
   ok('tasks streaming: terminal elapsed freezes instead of jumping backwards')
 }
 
@@ -1586,6 +1627,388 @@ async function testTaskProgressWaitingAndGeneratingPhases() {
   )
   assert.match(nodeText(byD1(root, 'ai-progress-task1')), /正在生成结果/)
   ok('tasks streaming: waiting and generating stages are labelled')
+}
+
+async function testTaskHistoryNoCandidateButtonAndInlineSummary() {
+  let live = true
+  const opened = []
+  const routes = {
+    'GET /api/local/ai/tasks': () =>
+      jsonResponse(200, {
+        items: [
+          live
+            ? liveTask()
+            : taskFixture({
+                status: 'succeeded',
+                execution: liveTask().execution,
+                candidate_id: 'cand1',
+                allowed_actions: [],
+              }),
+        ],
+        next_cursor: null,
+      }),
+    'GET /api/local/ai/tasks/task1/progress': () =>
+      jsonResponse(200, progressFixture({ reasoning: '候选生成时的思考' })),
+    'GET /api/local/ai/prompts': () => jsonResponse(200, promptsFixture()),
+  }
+  const { root, harness } = await mountTaskPanelDom({
+    routes,
+    props: {
+      onOpenCandidate: (...args) => opened.push(args),
+    },
+  })
+  await waitUntil(() => byD1(root, 'ai-inline-task1') !== null, 'live inline card')
+  live = false
+  await harness.window.__d1AiTasks.refresh()
+  await waitUntil(
+    () => nodeText(byD1(root, 'ai-inline-summary-task1')).includes('候选已生成'),
+    'succeeded inline summary',
+  )
+  assert.equal(byD1Button(root, 'ai-view-task1'), null, 'no candidate button in normal task history')
+  assert.equal(
+    byD1Button(root, 'ai-inline-action-task1-view-candidate'),
+    null,
+    'no candidate action in the daily inline status',
+  )
+  assert.doesNotMatch(nodeText(root), /查看候选/, 'the normal daily task surfaces never ask to review the candidate')
+  const summary = nodeText(byD1(root, 'ai-inline-summary-task1'))
+  assert.doesNotMatch(summary, /查看候选|点击查看/, 'the success summary no longer sends the teacher to review')
+  assert.match(summary, /自动填入/, 'the success summary describes the existing automatic fill')
+  const task = harness.window.__d1AiTasks.tasks().find((item) => item.id === 'task1')
+  harness.window.__d1AiTasks.viewCandidate(task)
+  await settle()
+  assert.deepEqual(
+    opened.at(-1),
+    ['cand1', 'daily_lesson_split', null],
+    'the guarded candidate recovery emit API is preserved for contextual routes',
+  )
+  ok('daily tasks: normal cards and inline status no longer ask to view candidates; emit recovery stays')
+}
+
+async function testTerminalSuccessHistoryReadsDiagnosticsOnce() {
+  let progressCalls = 0
+  const execution = { ...liveTask().execution, attempt_no: 2 }
+  const routes = {
+    'GET /api/local/ai/tasks': () =>
+      jsonResponse(200, {
+        items: [
+          taskFixture({
+            status: 'succeeded',
+            execution,
+            candidate_id: 'cand1',
+            allowed_actions: [],
+          }),
+        ],
+        next_cursor: null,
+      }),
+    'GET /api/local/ai/tasks/task1/progress': () => {
+      progressCalls += 1
+      return jsonResponse(
+        200,
+        progressFixture({
+          attempt_no: 2,
+          elapsed_ms: 4200,
+          reasoning: '完成后第一次打开读到的思考',
+        }),
+      )
+    },
+    'GET /api/local/ai/prompts': () => jsonResponse(200, promptsFixture()),
+  }
+  const { root, harness, props, calls } = await mountTaskPanelDom({
+    routes,
+    props: { dialogOpen: false },
+  })
+  await settle(20)
+  assert.equal(progressCalls, 0, 'a hidden task/history panel does not read old history')
+  props.dialogOpen = true
+  await vue.nextTick()
+  await waitUntil(
+    () => nodeText(byD1(root, 'ai-progress-text-task1')).includes('完成后第一次打开读到的思考'),
+    'terminal success diagnostic opened after completion',
+  )
+  const card = nodeText(byD1(root, 'ai-progress-task1'))
+  assert.match(card, /已收到结果/)
+  assert.match(card, /第 2 次尝试/)
+  assert.match(card, /已等待 4 秒/)
+  assert.match(card, /供应商思考过程/)
+  assert.match(card, /完成后第一次打开读到的思考/)
+  await harness.window.__d1AiTasks.refresh()
+  await harness.window.__d1AiTasks.fetchProgress()
+  await settle()
+  assert.equal(progressCalls, 1, 'terminal diagnostic history is read once, not continuously')
+  props.dialogOpen = false
+  await vue.nextTick()
+  props.dialogOpen = true
+  await vue.nextTick()
+  await settle(20)
+  assert.equal(progressCalls, 1, 'closing and reopening history reuses the loaded in-memory snapshot')
+  assert.match(nodeText(byD1(root, 'ai-progress-text-task1')), /完成后第一次打开读到的思考/)
+  assert.equal(
+    callsTo(calls, 'POST', '/api/local/ai/tasks').length,
+    0,
+    'reading a terminal diagnostic never creates a task or provider request',
+  )
+  ok('daily tasks: a completed task opened later shows its in-memory diagnostic text with one read')
+}
+
+async function testTerminalFailureHistoryShowsFailureDiagnostics() {
+  const routes = {
+    'GET /api/local/ai/tasks': () =>
+      jsonResponse(200, {
+        items: [
+          taskFixture({
+            status: 'failed',
+            reason: 'output_invalid',
+            execution: liveTask().execution,
+            allowed_actions: ['retry'],
+            retry_requires_ack: false,
+          }),
+        ],
+        next_cursor: null,
+      }),
+    'GET /api/local/ai/tasks/task1/progress': () =>
+      jsonResponse(200, progressFixture({ reasoning: '失败前的供应商思考', attempt_no: 1 })),
+    'GET /api/local/ai/prompts': () => jsonResponse(200, promptsFixture()),
+  }
+  const { root } = await mountTaskPanelDom({
+    routes,
+    props: { dialogOpen: true },
+  })
+  await waitUntil(
+    () => nodeText(byD1(root, 'ai-progress-text-task1')).includes('失败前的供应商思考'),
+    'terminal failure diagnostic',
+  )
+  const card = nodeText(byD1(root, 'ai-progress-task1'))
+  assert.match(card, /已失败/)
+  assert.match(card, /第 1 次尝试/)
+  assert.match(card, /已等待 1 秒/)
+  assert.match(nodeText(byD1(root, 'ai-task')), /不符合约定结构/, 'the persisted failure reason remains visible')
+  ok('daily tasks: a failed task opened later shows phase, attempt, elapsed, reason and provider text')
+}
+
+async function testTerminalDiagnosticEmptyExpiredAndTruncatedStates() {
+  const cases = [
+    {
+      name: 'empty',
+      progress: progressFixture({ reasoning: '' }),
+      marker: '未返回思考过程',
+      text: false,
+    },
+    {
+      name: 'expired',
+      progress: progressFixture({
+        available: false,
+        phase: 'unavailable',
+        reasoning: '',
+        elapsed_ms: 0,
+        last_data_age_ms: null,
+        content_chars: 0,
+        truncated: false,
+      }),
+      marker: '缓存已过期',
+      text: false,
+    },
+    {
+      name: 'truncated',
+      progress: progressFixture({ reasoning: '最近一段可用思考', truncated: true }),
+      marker: '最近一段可用思考',
+      text: true,
+    },
+  ]
+  for (const item of cases) {
+    const routes = {
+      'GET /api/local/ai/tasks': () =>
+        jsonResponse(200, {
+          items: [
+            taskFixture({
+              status: 'succeeded',
+              execution: liveTask().execution,
+              candidate_id: 'cand1',
+              allowed_actions: [],
+            }),
+          ],
+          next_cursor: null,
+        }),
+      'GET /api/local/ai/tasks/task1/progress': () => jsonResponse(200, item.progress),
+      'GET /api/local/ai/prompts': () => jsonResponse(200, promptsFixture()),
+    }
+    const { root } = await mountTaskPanelDom({
+      routes,
+      props: { dialogOpen: true },
+    })
+    await waitUntil(
+      () => {
+        const text = byD1(root, 'ai-progress-text-task1')
+        const empty = byD1(root, 'ai-progress-empty-task1')
+        return nodeText(text).includes(item.marker) || nodeText(empty).includes(item.marker)
+      },
+      `${item.name} diagnostic state`,
+    )
+    if (item.text) {
+      assert.match(nodeText(byD1(root, 'ai-progress-text-task1')), new RegExp(item.marker))
+    } else {
+      assert.equal(byD1(root, 'ai-progress-text-task1'), null, `${item.name}: no text is invented`)
+      assert.match(nodeText(byD1(root, 'ai-progress-empty-task1')), new RegExp(item.marker))
+    }
+    if (item.name === 'truncated') {
+      assert.match(
+        nodeText(byD1(root, 'ai-progress-truncated-task1')),
+        /已截断/,
+      )
+    }
+    if (item.name === 'expired') {
+      assert.match(nodeText(byD1(root, 'ai-progress-task1')), /耗时未知/)
+    }
+  }
+  ok('daily tasks: empty, expired and truncated provider diagnostics are labelled explicitly')
+}
+
+async function testDailyInlineReasoningAbsentAndExpired() {
+  let live = true
+  const routes = {
+    'GET /api/local/ai/tasks': () =>
+      jsonResponse(200, {
+        items: [
+          live
+            ? liveTask()
+            : taskFixture({
+                status: 'succeeded',
+                execution: liveTask().execution,
+                candidate_id: 'cand1',
+                allowed_actions: [],
+              }),
+        ],
+        next_cursor: null,
+      }),
+    'GET /api/local/ai/tasks/task1/progress': () =>
+      jsonResponse(
+        200,
+        progressFixture({
+          available: false,
+          phase: 'unavailable',
+          reasoning: '',
+          elapsed_ms: 0,
+          last_data_age_ms: null,
+          content_chars: 0,
+          truncated: false,
+        }),
+      ),
+    'GET /api/local/ai/prompts': () => jsonResponse(200, promptsFixture()),
+  }
+  const { root, harness } = await mountTaskPanelDom({
+    routes,
+    props: { dialogOpen: true },
+  })
+  await waitUntil(
+    () => nodeText(byD1(root, 'ai-inline-reasoning-text-task1')).includes('尚未返回'),
+    'inline absent reasoning state',
+  )
+  assert.equal(byD1(root, 'ai-progress-text-task1'), null, 'absence is not an invented text')
+  live = false
+  await harness.window.__d1AiTasks.refresh()
+  await waitUntil(
+    () => nodeText(byD1(root, 'ai-inline-reasoning-text-task1')).includes('缓存已过期'),
+    'inline expired reasoning state',
+  )
+  assert.match(
+    nodeText(byD1(root, 'ai-progress-empty-task1')),
+    /缓存已过期/,
+    'the terminal history also states the cache is expired',
+  )
+  assert.equal(byD1(root, 'ai-progress-text-task1'), null)
+  assert.doesNotMatch(nodeText(root), /重试前的旧思考|别的任务/)
+  ok('daily inline: absent and expired snapshots are labelled, never fabricated')
+}
+
+async function testTaskRetryClearsStaleDiagnosticText() {
+  let status = 'failed'
+  const retryBodies = []
+  const routes = {
+    'GET /api/local/ai/tasks': () =>
+      jsonResponse(200, {
+        items: [
+          status === 'failed'
+            ? taskFixture({
+                status: 'failed',
+                reason: 'output_invalid',
+                execution: liveTask().execution,
+                allowed_actions: ['retry'],
+                retry_requires_ack: false,
+              })
+            : taskFixture({
+                status: 'pending',
+                execution: liveTask().execution,
+                allowed_actions: ['cancel'],
+              }),
+        ],
+        next_cursor: null,
+      }),
+    'GET /api/local/ai/tasks/task1/progress': () =>
+      jsonResponse(200, progressFixture({ reasoning: '重试前的旧思考' })),
+    'POST /api/local/ai/tasks/task1/retry': ({ body }) => {
+      retryBodies.push(body)
+      status = 'pending'
+      return jsonResponse(
+        202,
+        taskFixture({
+          status: 'pending',
+          execution: liveTask().execution,
+          allowed_actions: ['cancel'],
+        }),
+      )
+    },
+    'GET /api/local/ai/prompts': () => jsonResponse(200, promptsFixture()),
+  }
+  const { root, harness } = await mountTaskPanelDom({
+    routes,
+    props: { dialogOpen: true },
+  })
+  await waitUntil(
+    () => nodeText(byD1(root, 'ai-progress-text-task1')).includes('重试前的旧思考'),
+    'failed diagnostic before retry',
+  )
+  clickNode(byD1Button(root, 'ai-retry-task1'))
+  await waitUntil(
+    () => status === 'pending' && nodeText(byD1(root, 'ai-progress-task1')).includes('排队等待处理'),
+    'pending after retry',
+  )
+  assert.equal(retryBodies.length, 1)
+  const pending = harness.window.__d1AiTasks.progress('task1')
+  assert.equal(pending.phase, 'waiting')
+  assert.equal(pending.reasoning, '', 'the explicit retry clears the old attempt diagnostic')
+  assert.equal(byD1(root, 'ai-progress-text-task1'), null)
+  assert.doesNotMatch(nodeText(byD1(root, 'ai-progress-task1')), /重试前的旧思考/)
+  const inlineReasoning = byD1(root, 'ai-inline-reasoning-text-task1')
+  assert.ok(inlineReasoning, 'the retried inline card keeps its diagnostic area')
+  assert.doesNotMatch(nodeText(inlineReasoning), /重试前的旧思考/, 'the inline card never keeps the old attempt text')
+  assert.match(nodeText(inlineReasoning), /等待本次尝试返回思考过程/, 'pending shows a neutral wait state instead of old text')
+  ok('daily tasks: an explicit retry clears the previous attempt diagnostic immediately')
+}
+
+async function testTaskProgressMismatchedTaskIdIgnored() {
+  let progressCalls = 0
+  const routes = {
+    'GET /api/local/ai/tasks': () =>
+      jsonResponse(200, { items: [liveTask()], next_cursor: null }),
+    'GET /api/local/ai/tasks/task1/progress': () => {
+      progressCalls += 1
+      return jsonResponse(
+        200,
+        progressFixture({ task_id: 'another-task', reasoning: '别的任务思考' }),
+      )
+    },
+    'GET /api/local/ai/prompts': () => jsonResponse(200, promptsFixture()),
+  }
+  const { root, harness } = await mountTaskPanelDom({ routes })
+  await waitUntil(() => progressCalls > 0, 'progress request')
+  await settle(20)
+  assert.doesNotMatch(
+    nodeText(byD1(root, 'ai-progress-task1')),
+    /别的任务思考/,
+    'a mismatched task id never enters this task diagnostic',
+  )
+  assert.equal(harness.window.__d1AiTasks.progress('task1').reasoning, '')
+  ok('daily tasks: a mismatched task id diagnostic is ignored')
 }
 
 async function testTaskTriggerSavesBodyFirstThenRegisters() {
@@ -5526,6 +5949,13 @@ const tests = [
   testExternalReflectionUsesSharedProgressWithoutAnotherSubmit,
   testTaskProgressReadFailureKeepsShownText,
   testTaskProgressWaitingAndGeneratingPhases,
+  testTaskHistoryNoCandidateButtonAndInlineSummary,
+  testTerminalSuccessHistoryReadsDiagnosticsOnce,
+  testTerminalFailureHistoryShowsFailureDiagnostics,
+  testTerminalDiagnosticEmptyExpiredAndTruncatedStates,
+  testDailyInlineReasoningAbsentAndExpired,
+  testTaskRetryClearsStaleDiagnosticText,
+  testTaskProgressMismatchedTaskIdIgnored,
   testTaskProgressExecutionChangeReplacesOldText,
   testTaskProgressNewAttemptReplacesOldText,
   testTaskProgressTerminalFailureStopsThinking,

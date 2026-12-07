@@ -13,6 +13,7 @@ import re
 import sys
 import uuid
 from dataclasses import asdict, dataclass
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -32,13 +33,81 @@ SOURCE_BUILD_ID = str(
 )
 # ASCII-only full matches: ``\d``/``$`` would admit non-ASCII digits and a
 # trailing newline, which are not release versions.
-_SEMVER_RE = re.compile(
-    r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+_BASE_RE = r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+_SEMVER_RE = re.compile(_BASE_RE)
+# Date-bearing preview: ``test.YYYYMMDD`` with an optional ``vK`` index
+# (positive decimal, no leading zero).  The day must be a real calendar date.
+_DATE_PREVIEW_RE = re.compile(
+    _BASE_RE + r"-test\.([0-9]{4})([0-9]{2})([0-9]{2})(?:v([1-9][0-9]*))?"
 )
+# Legacy serial spellings.  ``listening-test`` never takes the new ``v``
+# suffix; a legacy 8-digit serial that is a real date still counts as
+# date-bearing for ordering and stable-channel staleness.
 _PREVIEW_RE = re.compile(
-    r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
-    r"-(?:listening-)?test\.(0|[1-9][0-9]*)"
+    _BASE_RE + r"-(?:listening-)?test\.(0|[1-9][0-9]*)"
 )
+
+
+@dataclass(frozen=True)
+class _PreviewVersion:
+    base: tuple[int, int, int]
+    release_date: date | None
+    date_index: int
+    serial: int
+
+
+def _calendar_date(year: str, month: str, day: str) -> date | None:
+    try:
+        return date(int(year), int(month), int(day))
+    except ValueError:
+        return None
+
+
+def _parse_preview(value: str) -> _PreviewVersion | None:
+    match = _DATE_PREVIEW_RE.fullmatch(value)
+    if match is not None:
+        release_date = _calendar_date(
+            match.group(4), match.group(5), match.group(6)
+        )
+        if release_date is not None:
+            index = match.group(7)
+            try:
+                date_index = int(index) if index is not None else 0
+            except ValueError:
+                return None
+            return _PreviewVersion(
+                base=(
+                    int(match.group(1)),
+                    int(match.group(2)),
+                    int(match.group(3)),
+                ),
+                release_date=release_date,
+                date_index=date_index,
+                serial=0,
+            )
+        if match.group(7) is not None:
+            # A v-suffixed value must be a real calendar date; the legacy
+            # serial grammar never carries the new suffix.
+            return None
+    match = _PREVIEW_RE.fullmatch(value)
+    if match is None:
+        return None
+    serial_text = match.group(4)
+    try:
+        serial = int(serial_text)
+    except ValueError:
+        return None
+    release_date = None
+    if len(serial_text) == 8:
+        release_date = _calendar_date(
+            serial_text[:4], serial_text[4:6], serial_text[6:]
+        )
+    return _PreviewVersion(
+        base=(int(match.group(1)), int(match.group(2)), int(match.group(3))),
+        release_date=release_date,
+        date_index=0,
+        serial=serial,
+    )
 
 
 @dataclass(frozen=True)
@@ -59,16 +128,30 @@ class AppIdentity:
 
 
 def is_preview_version(value: object) -> bool:
-    """True for ``X.Y.Z-test.N`` and historical ``X.Y.Z-listening-test.N``."""
-    return isinstance(value, str) and _PREVIEW_RE.fullmatch(value) is not None
+    """True for date-bearing and legacy preview spellings.
+
+    Accepted previews are ``X.Y.Z-test.YYYYMMDD`` (optionally ``vK``),
+    ``X.Y.Z-test.N`` and historical ``X.Y.Z-listening-test.N``.  The legacy
+    ``listening-test`` spelling never accepts the ``vK`` suffix.
+    """
+    return isinstance(value, str) and _parse_preview(value) is not None
 
 
-def version_key(value: object) -> tuple[tuple[int, int, int], int, int]:
+def preview_version_date(value: object) -> date | None:
+    """Return the calendar day of a date-bearing preview, else ``None``."""
+    if not isinstance(value, str):
+        return None
+    parsed = _parse_preview(value)
+    return parsed.release_date if parsed is not None else None
+
+
+def version_key(value: object) -> tuple[tuple[int, int, int], int, object]:
     """Sortable stable/preview key without changing SemVer precedence.
 
-    A stable ``X.Y.Z`` sorts above every ``X.Y.Z-test.N`` (including the
-    historical ``X.Y.Z-listening-test.N`` spelling) and below the next base
-    version.  Preview numbers compare numerically across both spellings.
+    A stable ``X.Y.Z`` sorts above every preview of the same base and below
+    the next base version.  Date-bearing previews compare by calendar day and
+    then by ``vK`` (suffix-free before ``v1``, ``v10`` above ``v2``); legacy
+    short serials keep one numeric sequence across both spellings.
     """
     if not isinstance(value, str):
         raise ValueError("版本必须是字符串")
@@ -79,14 +162,17 @@ def version_key(value: object) -> tuple[tuple[int, int, int], int, int]:
             1,
             0,
         )
-    match = _PREVIEW_RE.fullmatch(value)
-    if match is not None:
-        return (
-            (int(match.group(1)), int(match.group(2)), int(match.group(3))),
-            0,
-            int(match.group(4)),
+    parsed = _parse_preview(value)
+    if parsed is None:
+        raise ValueError("版本不是正式版或预览版形状")
+    if parsed.release_date is not None:
+        day = (
+            parsed.release_date.year * 10000
+            + parsed.release_date.month * 100
+            + parsed.release_date.day
         )
-    raise ValueError("版本不是正式版或预览版形状")
+        return (parsed.base, 0, (1, day, parsed.date_index))
+    return (parsed.base, 0, (0, parsed.serial))
 
 
 def _identity_path() -> Path:

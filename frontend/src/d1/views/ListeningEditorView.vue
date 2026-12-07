@@ -79,6 +79,7 @@ import {
   type SaveOutcome,
 } from '../listening'
 import {
+  getListeningAIProgress,
   listListeningRecordAITasks,
   type ListeningAITask,
 } from '../listening-ai'
@@ -298,6 +299,19 @@ const versionDetailError = ref('')
 const versionPhotoUrls = reactive<Record<string, string>>({})
 const versionPhotoErrors = reactive<Record<string, string>>({})
 let tasksGeneration = 0
+// One bounded read per task/execution/attempt when the history is open;
+// repeated opens reuse the accepted snapshot instead of polling or refetching.
+const TASK_REASONING_READ_LIMIT = 20
+interface TaskProgressSnapshot {
+  available: boolean
+  task_id: string
+  execution_id: string | null
+  attempt_no: number | null
+  phase: string
+  reasoning: string
+  truncated: boolean
+}
+const taskReasoningCache = new Map<string, TaskProgressSnapshot | null>()
 let versionPhotoGeneration = 0
 /**
  * Monotonic sequence for version-detail reads. Two clicks on different
@@ -324,6 +338,7 @@ function resetTasksPanelState(): void {
   versionPhotoGeneration += 1
   versionPhotoCache.invalidate()
   releaseVersionPhotoUrls()
+  taskReasoningCache.clear()
   taskRows.value = []
   tasksLoading.value = false
   tasksError.value = ''
@@ -334,6 +349,193 @@ function resetTasksPanelState(): void {
   versionDetail.value = null
   versionDetailLoading.value = false
   versionDetailError.value = ''
+}
+
+interface TaskReasoningFields {
+  reasoning?: string
+  reasoningTruncated?: boolean
+  reasoningUnavailable?: boolean
+}
+
+const TERMINAL_TASK_STATUSES = new Set([
+  'succeeded',
+  'failed',
+  'outcome_unknown',
+  'cancelled',
+  'paused',
+])
+const PRE_REASONING_TASK_STATUSES = new Set([
+  'pending',
+  'claimed',
+  'retry_wait',
+])
+
+function taskReasoningKey(recordId: string, task: ListeningAITask): string {
+  return [
+    recordId,
+    task.task_id,
+    task.execution?.id ?? '',
+    task.execution?.attempt_no ?? '',
+  ].join(':')
+}
+
+const TERMINAL_PROGRESS_PHASES = new Set([
+  'completed',
+  'failed',
+  'unknown',
+  'cancelled',
+  'paused',
+  'unavailable',
+])
+
+function taskProgressMatches(
+  task: ListeningAITask,
+  progress: TaskProgressSnapshot,
+): boolean {
+  if (progress.task_id !== task.task_id) return false
+  if (progress.execution_id !== (task.execution?.id ?? null)) return false
+  const attemptNo = task.execution?.attempt_no ?? null
+  return (
+    attemptNo === null
+    || progress.attempt_no === null
+    || progress.attempt_no === attemptNo
+  )
+}
+
+function acceptedTaskProgress(
+  task: ListeningAITask,
+  progress: TaskProgressSnapshot,
+): TaskProgressSnapshot | null {
+  return taskProgressMatches(task, progress) ? progress : null
+}
+
+function progressIsTerminal(progress: TaskProgressSnapshot): boolean {
+  return TERMINAL_PROGRESS_PHASES.has(progress.phase)
+}
+
+/**
+ * Reasoning is only shown when the accepted snapshot still matches this task,
+ * execution and attempt. Pre-attempt states deliberately discard an older
+ * attempt's text, and an empty or expired snapshot stays explicit.
+ */
+function taskReasoningFields(
+  recordId: string,
+  task: ListeningAITask,
+): TaskReasoningFields {
+  if (PRE_REASONING_TASK_STATUSES.has(task.status)) {
+    return { reasoning: undefined, reasoningTruncated: false, reasoningUnavailable: false }
+  }
+  const progress = taskReasoningCache.get(taskReasoningKey(recordId, task))
+  if (!progress || !taskProgressMatches(task, progress)) {
+    return {
+      reasoning: undefined,
+      reasoningTruncated: false,
+      reasoningUnavailable: TERMINAL_TASK_STATUSES.has(task.status),
+    }
+  }
+  const text = typeof progress.reasoning === 'string' ? progress.reasoning : ''
+  if (!text) {
+    return {
+      reasoning: undefined,
+      reasoningTruncated: false,
+      reasoningUnavailable:
+        progress.available === true || TERMINAL_TASK_STATUSES.has(task.status),
+    }
+  }
+  return {
+    reasoning: text,
+    reasoningTruncated: progress.truncated === true,
+    reasoningUnavailable: false,
+  }
+}
+
+function taskRowFor(recordId: string, task: ListeningAITask): RecordTaskRow {
+  return {
+    key: task.task_id,
+    typeLabel: task.listening_domain
+      ? `${taskTypeLabel(task.task_type)} · ${DOMAIN_LABELS[task.listening_domain as ListeningDomain] ?? task.listening_domain}`
+      : taskTypeLabel(task.task_type),
+    status: task.status,
+    statusLabel: taskStatusLabel(task.status),
+    createdAt: formatRecordTime(task.created_at ?? ''),
+    ...taskReasoningFields(recordId, task),
+  }
+}
+
+async function readTaskReasoning(
+  recordId: string,
+  task: ListeningAITask,
+  generation: number,
+): Promise<void> {
+  const key = taskReasoningKey(recordId, task)
+  const cached = taskReasoningCache.get(key)
+  if (
+    PRE_REASONING_TASK_STATUSES.has(task.status)
+    || !task.execution?.id
+  ) {
+    taskReasoningCache.delete(key)
+    return
+  }
+  if (cached && progressIsTerminal(cached)) return
+  if (cached && !TERMINAL_TASK_STATUSES.has(task.status)) return
+  try {
+    const data = await getListeningAIProgress(recordId, task.task_id)
+    if (generation !== tasksGeneration || recordId !== state.recordId) return
+    const accepted = acceptedTaskProgress(task, data)
+    if (accepted) {
+      taskReasoningCache.set(key, accepted)
+    } else if (!cached) {
+      taskReasoningCache.set(key, null)
+    }
+  } catch {
+    if (generation !== tasksGeneration || recordId !== state.recordId) return
+    // Keep the last accepted text for this execution if the terminal read
+    // fails; a failed first read records the explicit unavailable state.
+    if (!cached) taskReasoningCache.set(key, null)
+  }
+}
+
+function needsTaskReasoningRead(
+  recordId: string,
+  task: ListeningAITask,
+): boolean {
+  if (
+    PRE_REASONING_TASK_STATUSES.has(task.status)
+    || !task.execution?.id
+  ) {
+    return false
+  }
+  const key = taskReasoningKey(recordId, task)
+  const cached = taskReasoningCache.get(key)
+  if (taskReasoningCache.has(key) && !cached) return false
+  if (cached && progressIsTerminal(cached)) return false
+  if (cached && !TERMINAL_TASK_STATUSES.has(task.status)) return false
+  return true
+}
+
+/**
+ * Opening the read-only task history reads each recent task's existing
+ * in-memory progress snapshot at most once. The pass is bounded and never
+ * polls, and a late response cannot patch rows after a refresh/reset.
+ */
+async function hydrateTaskReasoning(
+  recordId: string,
+  tasks: ListeningAITask[],
+  generation: number,
+): Promise<void> {
+  const targets = tasks
+    .filter((task) => needsTaskReasoningRead(recordId, task))
+    .slice(0, TASK_REASONING_READ_LIMIT)
+  if (!targets.length) return
+  await Promise.all(
+    targets.map((task) => readTaskReasoning(recordId, task, generation)),
+  )
+  if (generation !== tasksGeneration || recordId !== state.recordId) return
+  const tasksById = new Map(tasks.map((task) => [task.task_id, task]))
+  taskRows.value = taskRows.value.map((row) => {
+    const task = tasksById.get(row.key)
+    return task ? { ...row, ...taskReasoningFields(recordId, task) } : row
+  })
 }
 
 async function loadTaskRows(recordId: string, generation: number): Promise<void> {
@@ -352,15 +554,15 @@ async function loadTaskRows(recordId: string, generation: number): Promise<void>
       pages += 1
     } while (cursor && pages < 100)
     if (generation !== tasksGeneration || recordId !== state.recordId) return
-    taskRows.value = rows.map((task) => ({
-      key: task.task_id,
-      typeLabel: task.listening_domain
-        ? `${taskTypeLabel(task.task_type)} · ${DOMAIN_LABELS[task.listening_domain as ListeningDomain] ?? task.listening_domain}`
-        : taskTypeLabel(task.task_type),
-      status: task.status,
-      statusLabel: taskStatusLabel(task.status),
-      createdAt: formatRecordTime(task.created_at ?? ''),
-    }))
+    // A pre-attempt task is before the next provider call, so any cached
+    // terminal text from the same task id must not survive into a later status.
+    for (const task of rows) {
+      if (PRE_REASONING_TASK_STATUSES.has(task.status)) {
+        taskReasoningCache.delete(taskReasoningKey(recordId, task))
+      }
+    }
+    taskRows.value = rows.map((task) => taskRowFor(recordId, task))
+    void hydrateTaskReasoning(recordId, rows, generation)
   } catch (error) {
     if (generation !== tasksGeneration || recordId !== state.recordId) return
     tasksError.value = error instanceof Error ? error.message : 'AI 任务读取失败'

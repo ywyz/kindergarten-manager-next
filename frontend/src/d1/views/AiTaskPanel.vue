@@ -23,7 +23,6 @@ import {
   TASK_TYPES,
   TASK_TYPE_HINTS,
   TASK_TYPE_LABELS,
-  actionLabel,
   describeCalendarWarning,
   isLiveTask,
   otherSectionLabel,
@@ -118,6 +117,8 @@ const progressByTask = ref<Record<string, ProgressView>>({})
 const progressCollapsed = ref<Record<string, boolean>>({})
 const progressNow = ref(Date.now())
 const progressFetching: Record<string, boolean> = {}
+/** A failed diagnostic read keeps the last accepted text, never invents one. */
+const progressError = ref<Record<string, boolean>>({})
 
 let pollTimer: ReturnType<typeof setTimeout> | null = null
 let progressTimer: ReturnType<typeof setInterval> | null = null
@@ -337,6 +338,86 @@ function progressTruncatedFor(task: AiTask): boolean {
   return progressFor(task)?.truncated === true
 }
 
+/**
+ * The task history is also reachable after the task finished. Show its
+ * diagnostics when a progress snapshot exists, or when a terminal result still
+ * has an execution that can be read once from the existing in-memory API.
+ */
+function hasTaskDiagnostics(task: AiTask): boolean {
+  if (progressFor(task)) return true
+  return (
+    (task.status === 'succeeded' || task.status === 'failed')
+    && !!task.execution?.id
+  )
+}
+
+function diagnosticPhaseText(task: AiTask): string {
+  const progress = progressFor(task)
+  if (!progress) return taskStatusLabel(task.status)
+  return progressLabelFor(task)
+}
+
+function diagnosticAttemptNo(task: AiTask): number | null {
+  return progressFor(task)?.attempt_no ?? task.execution?.attempt_no ?? null
+}
+
+function diagnosticElapsed(task: AiTask): number | null {
+  const progress = progressFor(task)
+  if (!progress) return null
+  // An unavailable terminal snapshot has no real duration; "0 seconds" would
+  // imply a measurement that no longer exists after an app restart.
+  if (!progress.available && !isLiveTask(task)) return null
+  return progressElapsedSeconds(progress)
+}
+
+function progressEmptyText(task: AiTask): string {
+  const progress = progressFor(task)
+  if (!progress) {
+    return progressError.value[task.id]
+      ? '读取供应商思考过程失败，暂无可显示内容。'
+      : '正在读取供应商思考过程…'
+  }
+  if (progress.reasoning.trim() !== '') return ''
+  if (progress.available) return '供应商本次未返回思考过程。'
+  if (isLiveTask(task)) return '供应商尚未返回思考过程。'
+  return '暂无可用思考过程：供应商未返回，或应用重启后内存缓存已过期。'
+}
+
+function progressHasText(task: AiTask): boolean {
+  return progressTextFor(task).trim() !== ''
+}
+
+function clearProgressError(taskId: string): void {
+  if (!progressError.value[taskId]) return
+  const next = { ...progressError.value }
+  delete next[taskId]
+  progressError.value = next
+}
+
+/** A new attempt must not show the previous attempt's diagnostic text. */
+function resetTaskProgress(taskId: string): void {
+  if (progressByTask.value[taskId]) {
+    const next = { ...progressByTask.value }
+    delete next[taskId]
+    progressByTask.value = next
+  }
+  clearProgressError(taskId)
+  const task = tasks.value.find((item) => item.id === taskId)
+  if (!task) return
+  const key = progressKey(task)
+  if (progressTerminalAt.value[key] !== undefined) {
+    const next = { ...progressTerminalAt.value }
+    delete next[key]
+    progressTerminalAt.value = next
+  }
+  if (progressWaitSince.value[key] !== undefined) {
+    const next = { ...progressWaitSince.value }
+    delete next[key]
+    progressWaitSince.value = next
+  }
+  progressClosingFetched.delete(key)
+}
+
 function progressCollapsedFor(taskId: string): boolean {
   return !!progressCollapsed.value[taskId]
 }
@@ -357,9 +438,15 @@ async function fetchProgress(): Promise<void> {
     if (!task.execution?.id) return false
     if (isLiveTask(task)) return true
     const key = progressKey(task)
+    const terminalDiagnostic =
+      props.dialogOpen !== false
+      && (task.status === 'succeeded' || task.status === 'failed')
+    // The history is read once per terminal task and only while it is visible;
+    // opening the task/history panel later still fetches the in-memory snapshot.
     return (
-      Boolean(progressByTask.value[task.id]) &&
-      !progressClosingFetched.has(key)
+      props.dialogOpen !== false
+      && !progressClosingFetched.has(key)
+      && (Boolean(progressByTask.value[task.id]) || terminalDiagnostic)
     )
   })
   for (const task of candidates) {
@@ -382,9 +469,11 @@ async function fetchProgress(): Promise<void> {
       // attempt that changed while the request was in flight must win, and an
       // old response must never replace the new attempt's text.
       const current = tasks.value.find((item) => item.id === task.id)
-      if (!current || current.execution?.id !== executionId) continue
+      if (!current || current.status === 'pending') continue
+      if (current.execution?.id !== executionId) continue
       const latestAttempt = current.execution?.attempt_no ?? null
       if (latestAttempt !== currentAttempt) continue
+      if (data.task_id !== task.id) continue
       if (
         latestAttempt !== null &&
         data.attempt_no !== null &&
@@ -392,6 +481,7 @@ async function fetchProgress(): Promise<void> {
       ) {
         continue
       }
+      clearProgressError(task.id)
       if (!data.available) {
         const existing = progressByTask.value[task.id]
         if (
@@ -445,6 +535,10 @@ async function fetchProgress(): Promise<void> {
     } catch {
       // A progress read failure keeps the already shown text; it never changes
       // the task state and never triggers a provider request.
+      const current = tasks.value.find((item) => item.id === task.id)
+      if (current && current.status !== 'pending') {
+        progressError.value = { ...progressError.value, [task.id]: true }
+      }
     } finally {
       delete progressFetching[task.id]
       if (closing) progressClosingFetched.add(key)
@@ -526,15 +620,12 @@ function inlineActions(task: AiTask): AiInlineItem['actions'] {
   if (task.status === 'outcome_unknown') {
     actions.push({ key: 'open-tasks', label: '核对回执' })
   }
-  if (task.candidate_id) {
-    actions.push({ key: 'view-candidate', label: '查看候选', kind: 'primary' })
-  }
   return actions
 }
 
 function inlineSummary(task: AiTask): string {
   if (task.status === 'succeeded' && task.candidate_id) {
-    return '候选已生成；可查看、编辑并采用，正文不会自动覆盖。'
+    return '候选已生成；成功结果按当前草稿状态自动填入，未填入时会保留原编辑与恢复入口。'
   }
   if (task.status === 'retry_wait') {
     return '本次未生成候选，正在用同一输入自动重试；请勿重复提交。'
@@ -581,10 +672,20 @@ const inlineItems = computed<AiInlineItem[]>(() =>
     summary: inlineSummary(task),
     elapsedSeconds: progressFor(task) ? progressElapsedFor(task) : undefined,
     attemptNo: task.execution?.attempt_no ?? null,
+    reasoning: progressTextFor(task) || undefined,
+    reasoningTruncated: progressTruncatedFor(task),
+    reasoningUnavailable: inlineReasoningUnavailable(task),
     actions: inlineActions(task),
     dismissible: !isLiveTask(task),
   })),
 )
+
+function inlineReasoningUnavailable(task: AiTask): boolean {
+  if (progressError.value[task.id]) return true
+  const progress = progressFor(task)
+  if (!progress) return false
+  return !progress.available && !isLiveTask(task)
+}
 
 function dismissInline(taskId: string): void {
   inlineDismissed.value = { ...inlineDismissed.value, [taskId]: true }
@@ -603,10 +704,6 @@ async function onInlineAction(taskId: string, action: string): Promise<void> {
   }
   if (action === 'resubmit-action') {
     await resubmitAction(taskId)
-    return
-  }
-  if (action === 'view-candidate') {
-    viewCandidate(task)
     return
   }
   if (action === 'open-tasks') {
@@ -1165,6 +1262,9 @@ async function submitAction(
       `/api/local/ai/tasks/${pathSegment(taskId)}/${kind}`,
       body,
     )
+    // An explicit retry/resume starts a new activity on the same task row; the
+    // previous execution's diagnostic text must never survive into it.
+    if (kind === 'retry' || kind === 'resume') resetTaskProgress(taskId)
     putTask(updated)
     await afterMutation()
     return true
@@ -1228,7 +1328,13 @@ async function queryAction(taskId: string): Promise<void> {
   const query = await queryAiReceipt(pending.requestId)
   if (pendingActions.value[taskId]?.requestId !== pending.requestId) return
   if (query.state === 'found') {
-    putTask(query.result as unknown as AiTask)
+    const recovered = query.result as unknown as AiTask
+    // A recovered retry/resume receipt is still the start of a new activity;
+    // never leave the previous attempt's diagnostic text under it.
+    if (pending.kind === 'retry' || pending.kind === 'resume') {
+      resetTaskProgress(taskId)
+    }
+    putTask(recovered)
     deletePendingAction(taskId)
     actionError.value = { ...actionError.value, [taskId]: '' }
     await afterMutation()
@@ -1292,6 +1398,15 @@ function guidanceLabel(taskType: TaskType): string {
   if (status === 'default') return '使用默认指导'
   return '指导状态未知'
 }
+
+// Terminal diagnostics are read once when the task/history panel becomes
+// visible. A hidden inline panel must not keep reading old history.
+watch(
+  () => props.dialogOpen,
+  (open) => {
+    if (open === true && active) void fetchProgress()
+  },
+)
 
 onMounted(() => {
   ;(window as unknown as { __d1AiTasks?: object }).__d1AiTasks = {
@@ -1486,17 +1601,56 @@ defineExpose({ trigger, triggerOtherSection, continueAfterSplit, observeReflecti
       <p v-if="task.input_summary.calendar_coverage_warning" class="muted">
         {{ describeCalendarWarning(task.input_summary.calendar_coverage_warning) }}
       </p>
-      <div v-if="progressFor(task)" class="progress-block" :data-d1="`ai-progress-${task.id}`">
+      <div v-if="hasTaskDiagnostics(task)" class="progress-block" :data-d1="`ai-progress-${task.id}`">
         <div class="progress-head">
-          <strong>{{ progressLabelFor(task) }}</strong>
-          <span class="muted">已等待 {{ progressElapsedFor(task) }} 秒</span>
-          <span v-if="progressLastFor(task) !== null" class="muted">
+          <strong>{{ diagnosticPhaseText(task) }}</strong>
+          <span v-if="diagnosticAttemptNo(task) !== null" class="muted">
+            第 {{ diagnosticAttemptNo(task) }} 次尝试
+          </span>
+          <span v-else class="muted">尝试次数未知</span>
+          <span v-if="diagnosticElapsed(task) !== null" class="muted">
+            已等待 {{ diagnosticElapsed(task) }} 秒
+          </span>
+          <span v-else class="muted">耗时未知</span>
+          <span v-if="isLiveTask(task) && progressLastFor(task) !== null" class="muted">
             最近数据 {{ progressLastFor(task) }} 秒前
           </span>
         </div>
         <p class="muted progress-note">
-          只显示任务阶段和耗时；供应商的中间推理文字不展示，也不会写入正文。
+          只读诊断：阶段、尝试次数与耗时来自任务状态；供应商思考过程来自已返回的进度，不写入正文、备份或导出。
         </p>
+        <div class="progress-reasoning" :data-d1="`ai-progress-reasoning-${task.id}`">
+          <div class="progress-reasoning-head">
+            <strong>供应商思考过程</strong>
+            <span class="muted">只读 · 仅用于排查</span>
+          </div>
+          <pre
+            v-if="progressHasText(task)"
+            class="progress-text"
+            :data-d1="`ai-progress-text-${task.id}`"
+          >{{ progressTextFor(task) }}</pre>
+          <p
+            v-else
+            class="muted progress-empty"
+            :data-d1="`ai-progress-empty-${task.id}`"
+          >
+            {{ progressEmptyText(task) }}
+          </p>
+          <p
+            v-if="progressTruncatedFor(task)"
+            class="muted progress-truncated"
+            :data-d1="`ai-progress-truncated-${task.id}`"
+          >
+            内容过长，已截断：仅显示供应商最近返回的部分。
+          </p>
+          <p
+            v-if="progressError[task.id]"
+            class="muted progress-error"
+            :data-d1="`ai-progress-error-${task.id}`"
+          >
+            读取思考过程失败：{{ progressHasText(task) ? '显示上次已读取的内容。' : '暂无可显示内容。' }}
+          </p>
+        </div>
       </div>
       <el-alert
         v-if="task.status === 'outcome_unknown'"
@@ -1544,16 +1698,6 @@ defineExpose({ trigger, triggerOtherSection, continueAfterSplit, observeReflecti
             {{ ackPending === task.id ? (task.retry_requires_ack ? '确认可能重复计费并重试' : '确认新请求可能计费并重试') : '重试' }}
           </el-button>
         </template>
-        <el-button
-          v-if="task.candidate_id && task.id !== observedReflectionTaskId"
-          size="small"
-          type="primary"
-          :disabled="frozen"
-          :data-d1="`ai-view-${task.id}`"
-          @click="viewCandidate(task)"
-        >
-          {{ actionLabel('view') }}
-        </el-button>
       </div>
     </el-card>
     </Teleport>
@@ -1647,6 +1791,20 @@ defineExpose({ trigger, triggerOtherSection, continueAfterSplit, observeReflecti
 .progress-note {
   margin: 4px 0;
 }
+.progress-reasoning {
+  margin-top: 6px;
+}
+.progress-reasoning-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.progress-empty,
+.progress-truncated,
+.progress-error {
+  margin: 4px 0 0;
+}
 .progress-text {
   margin: 4px 0 0;
   padding: 8px;
@@ -1657,7 +1815,9 @@ defineExpose({ trigger, triggerOtherSection, continueAfterSplit, observeReflecti
   background: var(--kgm-surface);
   border: 1px solid var(--kgm-border);
   border-radius: 4px;
+  font-family: inherit;
   font-size: 0.8rem;
+  line-height: 1.5;
 }
 .task-head {
   display: flex;
@@ -1678,5 +1838,8 @@ defineExpose({ trigger, triggerOtherSection, continueAfterSplit, observeReflecti
 .muted {
   color: var(--kgm-muted);
   font-size: 0.85rem;
+}
+.muted.progress-error {
+  color: var(--kgm-warning);
 }
 </style>

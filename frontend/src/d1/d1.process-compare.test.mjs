@@ -17,12 +17,30 @@ const js = ts.transpileModule(source, {
 }).outputText
 const module = { exports: {} }
 vm.runInNewContext(js, { module, exports: module.exports, console })
-const { alignProcess, splitProcessSteps } = module.exports
+const { alignProcess, splitProcessSteps, inlineDiff } = module.exports
 
 let passed = 0
 function ok(name) {
   passed += 1
   console.log(`  ok - ${name}`)
+}
+
+function joined(segments) {
+  return segments.map((segment) => segment.text).join('')
+}
+
+function changedText(segments) {
+  return segments.filter((segment) => segment.changed).map((segment) => segment.text).join('')
+}
+
+function longProcess() {
+  const lines = []
+  for (let i = 1; i <= 60; i += 1) {
+    lines.push(`第${i}环节：教师引导幼儿观察材料并尝试操作，记录发现，交流想法。`)
+  }
+  const text = lines.join('\n')
+  assert.ok(text.length >= 1858, 'fixture is a long 1858+ character process')
+  return text
 }
 
 function testInsertionKeepsLaterStepsUnchanged() {
@@ -142,6 +160,62 @@ function testInsertionBeforeSameTitleRenumbers() {
   ok('#21 insertion before a titled step renumbers it but keeps it unchanged')
 }
 
+function testLongIdenticalProcessHasNoRed() {
+  const before = longProcess()
+  const result = inlineDiff(before, before)
+  assert.equal(joined(result.after), before, 'identical current text is preserved exactly')
+  assert.equal(changedText(result.after), '', 'identical long text has no changed current segment')
+  assert.equal(changedText(result.before), '', 'identical long text has no changed baseline segment')
+  ok('long process: identical text is a direct unchanged fast path')
+}
+
+function testLongShortInsertOnlyMarksInsertion() {
+  const before = longProcess()
+  const marker = '新增安全提示。'
+  const firstNewline = before.indexOf('\n')
+  const after = before.slice(0, firstNewline + 1) + marker + before.slice(firstNewline + 1)
+  const result = inlineDiff(before, after)
+  assert.equal(joined(result.after), after, 'the full current long process is preserved exactly')
+  assert.equal(changedText(result.after), marker, 'only the inserted sentence is red')
+  assert.equal(changedText(result.before), '', 'a pure insertion deletes no baseline text')
+  assert.ok(changedText(result.after).length < after.length / 20, 'one short insert never marks the whole process')
+  ok('long process: one short insert after the first newline stays local')
+}
+
+function testLongDistantEditsKeepMiddleUnchanged() {
+  const before = longProcess()
+  const after = before
+    .replace('第2环节', '第2环节（修改甲）')
+    .replace('第30环节', '第30环节（修改乙）')
+    .replace('第58环节', '第58环节（修改丙）')
+  const result = inlineDiff(before, after)
+  assert.equal(joined(result.after), after, 'the current text survives distant edits exactly')
+  assert.equal(
+    changedText(result.after),
+    '（修改甲）（修改乙）（修改丙）',
+    'only the three edited fragments are red',
+  )
+  const middleLine = before.split('\n')[31]
+  assert.ok(
+    result.after.some((segment) => !segment.changed && segment.text.includes(middleLine)),
+    'an unchanged middle line is still rendered as normal text',
+  )
+  ok('long process: multiple distant edits keep the middle unchanged')
+}
+
+function testLongRemovalHidesDeletedTextFromCurrent() {
+  const before = longProcess()
+  const lines = before.split('\n')
+  const removed = lines[30]
+  const after = lines.filter((_, index) => index !== 30).join('\n')
+  const result = inlineDiff(before, after)
+  assert.equal(joined(result.after), after, 'the current text excludes the removed line exactly')
+  assert.ok(!joined(result.after).includes(removed), 'deleted baseline text never appears inline as current')
+  assert.equal(changedText(result.after), '', 'a pure removal leaves the remaining current text normal')
+  assert.ok(changedText(result.before).includes(removed), 'the baseline side still identifies the removal')
+  ok('long process: removal only marks the deleted baseline line')
+}
+
 const tests = [
   testInsertionKeepsLaterStepsUnchanged,
   testLeadingUnnumberedIntro,
@@ -153,6 +227,10 @@ const tests = [
   testSameTitleSpeechRewriteIsModified,
   testDecimalIsNotAStepStart,
   testInsertionBeforeSameTitleRenumbers,
+  testLongIdenticalProcessHasNoRed,
+  testLongShortInsertOnlyMarksInsertion,
+  testLongDistantEditsKeepMiddleUnchanged,
+  testLongRemovalHidesDeletedTextFromCurrent,
 ]
 for (const test of tests) test()
 console.log(`process-compare: ${passed} checks passed`)

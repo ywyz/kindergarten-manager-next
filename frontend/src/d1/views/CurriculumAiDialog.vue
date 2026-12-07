@@ -126,7 +126,12 @@ const progressVisible = computed(
     !!progress.value &&
     (curriculumAiTaskIsLive(task.value.status) ||
       progress.value.phase === 'completed' ||
-      progress.value.phase === 'validating'),
+      progress.value.phase === 'validating' ||
+      progress.value.phase === 'failed' ||
+      progress.value.phase === 'unknown' ||
+      progress.value.phase === 'cancelled' ||
+      progress.value.phase === 'paused' ||
+      progress.value.phase === 'unavailable'),
 )
 
 const progressPhase = computed(() =>
@@ -143,21 +148,62 @@ const progressElapsed = computed(() => {
     value.phase === 'failed' ||
     value.phase === 'unknown' ||
     value.phase === 'cancelled' ||
-    value.phase === 'paused'
+    value.phase === 'paused' ||
+    value.phase === 'unavailable'
   const local = terminal
     ? 0
     : Math.max(0, progressNow.value - progressReceivedAt.value)
   return Math.max(0, Math.floor((value.elapsed_ms + local) / 1000))
 })
 
+/** Only the provider-returned displayable text; never inferred or fabricated. */
+const progressReasoning = computed(() => {
+  const value = progress.value
+  if (!value) return ''
+  const text = typeof value.reasoning === 'string' ? value.reasoning : ''
+  const terminal =
+    value.phase === 'unavailable' ||
+    value.phase === 'completed' ||
+    value.phase === 'failed' ||
+    value.phase === 'unknown' ||
+    value.phase === 'cancelled' ||
+    value.phase === 'paused'
+  // A retained last snapshot for this same execution may outlive the live
+  // provider cache; anything else must come from a currently available read.
+  if (!value.available && !terminal) return ''
+  return text.trim() === '' ? '' : text
+})
+
+const progressReasoningUnavailable = computed(() => {
+  const value = progress.value
+  if (!value || progressReasoning.value !== '') return false
+  // A synthetic pre-read "waiting" card is not a provider answer; only a real
+  // snapshot (available) or an explicit/terminal phase states that no text exists.
+  return (
+    value.available ||
+    value.phase === 'unavailable' ||
+    value.phase === 'completed' ||
+    value.phase === 'failed' ||
+    value.phase === 'unknown' ||
+    value.phase === 'cancelled' ||
+    value.phase === 'paused'
+  )
+})
+
+const progressReasoningTruncated = computed(
+  () => progressReasoning.value !== '' && progress.value?.truncated === true,
+)
+
 const inlineItems = computed<AiInlineItem[]>(() => {
   if (!lastTaskId.value || inlineDismissed.value) return []
   const status = task.value?.status ?? (pendingSubmit.value ? 'pending' : '')
   if (!status) return []
   const actions: AiInlineItem['actions'] = []
-  if (status === 'succeeded' && candidate.value) {
-    actions.push({ key: 'view', label: '查看候选', kind: 'primary' })
-  } else if (
+  const preAttempt =
+    status === 'pending' ||
+    status === 'claimed' ||
+    status === 'retry_wait'
+  if (
     status === 'failed'
     || status === 'paused'
     || status === 'outcome_unknown'
@@ -185,8 +231,15 @@ const inlineItems = computed<AiInlineItem[]>(() => {
             : status === 'outcome_unknown'
               ? '无法确认供应商是否已处理；不会自动重发，请先核对任务。'
               : status === 'succeeded'
-                ? '候选已生成；正常成功路径会自动带入当前草稿，可在草稿中继续修改。'
+                ? '候选已生成；正常成功路径会自动带入当前草稿。若未带入，可在本页「AI 审议建议」重新打开核对，不会自动覆盖。'
                 : '',
+      reasoning: preAttempt ? undefined : progressReasoning.value || undefined,
+      reasoningTruncated: preAttempt
+        ? undefined
+        : progressReasoningTruncated.value || undefined,
+      reasoningUnavailable: preAttempt
+        ? undefined
+        : progressReasoningUnavailable.value || undefined,
       elapsedSeconds: progress.value ? progressElapsed.value : undefined,
       attemptNo: task.value?.execution?.attempt_no ?? null,
       actions,
@@ -194,11 +247,6 @@ const inlineItems = computed<AiInlineItem[]>(() => {
     },
   ]
 })
-
-function openInlineCandidate(): void {
-  resumeWithoutReset.value = true
-  emit('update:open', true)
-}
 
 async function retryInlineTask(): Promise<void> {
   const last = lastSubmission.value
@@ -225,12 +273,8 @@ async function retryInlineTask(): Promise<void> {
 }
 
 async function onInlineAction(_key: string, action: string): Promise<void> {
-  if (action === 'view' || action === 'retry') {
-    if (action === 'retry') {
-      await retryInlineTask()
-      return
-    }
-    openInlineCandidate()
+  if (action === 'retry') {
+    await retryInlineTask()
     return
   }
   if (action === 'query') {
@@ -387,6 +431,7 @@ async function fetchProgress(): Promise<void> {
   const taskId = current.id
   const executionId = execution.id
   const attemptNo = execution.attempt_no
+  const recordId = props.recordId
   progressFetching = true
   try {
     const data = await getCurriculumAiTaskProgress(props.recordId, taskId)
@@ -405,11 +450,52 @@ async function fetchProgress(): Promise<void> {
       (data.execution_id !== null && data.execution_id !== executionId) ||
       (attemptNo !== null &&
         data.attempt_no !== null &&
-        data.attempt_no !== attemptNo)
+        data.attempt_no !== attemptNo) ||
+      props.recordId !== recordId
     ) {
       return
     }
-    progress.value = data
+    const previous = progress.value
+    const latestPreAttempt =
+      latest.status === 'pending' ||
+      latest.status === 'claimed' ||
+      latest.status === 'retry_wait'
+    if (latestPreAttempt) {
+      // A pending/retry-wait task has no current attempt stream; the snapshot
+      // still readable for the failed attempt must never look current.
+      progress.value = { ...data, reasoning: '', truncated: false }
+      progressReceivedAt.value = Date.now()
+      progressNow.value = Date.now()
+      return
+    }
+    const responseReasoning =
+      typeof data.reasoning === 'string' ? data.reasoning : ''
+    const previousReasoning =
+      previous && typeof previous.reasoning === 'string'
+        ? previous.reasoning
+        : ''
+    const sameAttempt =
+      previous !== null &&
+      previous.task_id === data.task_id &&
+      (previous.execution_id ?? null) === (data.execution_id ?? null) &&
+      (previous.attempt_no ?? null) === (data.attempt_no ?? null)
+    if (
+      previous !== null &&
+      sameAttempt &&
+      previous.available &&
+      previousReasoning.trim() !== '' &&
+      (responseReasoning.trim() === '' || !data.available)
+    ) {
+      // Terminal tasks keep the last valid text from this same attempt even
+      // when the bounded provider cache has already dropped the snapshot.
+      progress.value = {
+        ...data,
+        reasoning: previousReasoning,
+        truncated: previous.truncated || data.truncated === true,
+      }
+    } else {
+      progress.value = data
+    }
     progressReceivedAt.value = Date.now()
     progressNow.value = Date.now()
   } catch {
@@ -486,7 +572,11 @@ watch(
 watch(
   () => [props.recordId, props.profileEpoch, props.mode] as const,
   () => {
-    if (props.open) reset()
+    operationSeq += 1
+    stopPolling()
+    stopProgressTimer()
+    reset()
+    if (!props.open) void restoreLiveTask()
   },
 )
 
@@ -520,12 +610,6 @@ async function restoreLiveTask(): Promise<void> {
 }
 
 onMounted(() => void restoreLiveTask())
-watch(
-  () => props.recordId,
-  () => {
-    if (!props.open) void restoreLiveTask()
-  },
-)
 
 function resolutionFor(id: string): CurriculumAiSection | '' {
   return resolutions.value[id] ?? ''
@@ -641,6 +725,27 @@ function handleTask(
   kind: CurriculumAiKind,
   seq: number,
 ): void {
+  const previous = task.value
+  const preAttempt =
+    result.status === 'pending' ||
+    result.status === 'claimed' ||
+    result.status === 'dispatching' ||
+    result.status === 'retry_wait'
+  // A different task/execution/attempt is a different provider activity, and
+  // entering a pre-attempt state invalidates the prior attempt's text. A task
+  // that is already dispatching is actively streaming: repeated polls of the
+  // same attempt must not clear its current reasoning.
+  const activityChanged =
+    previous !== null &&
+    (previous.id !== result.id ||
+      (previous.execution?.id ?? null) !== (result.execution?.id ?? null) ||
+      (previous.execution?.attempt_no ?? null) !==
+        (result.execution?.attempt_no ?? null))
+  const enteredPreAttempt =
+    previous !== null && preAttempt && previous.status !== result.status
+  if (activityChanged || enteredPreAttempt) {
+    clearProgress()
+  }
   task.value = result
   lastTaskId.value = result.id
   lastKind.value = kind
@@ -1422,7 +1527,28 @@ onBeforeUnmount(() => {
         <span class="muted">已等待 {{ progressElapsed }} 秒</span>
       </div>
       <p class="muted progress-note">
-        只显示任务阶段和耗时；供应商的中间推理文字不展示，也不会写入正文。
+        以下为供应商实际返回且可显示的思考过程，仅供排查；不会写入正文、提示词或历史记录，重试后只显示当前尝试。
+      </p>
+      <div
+        v-if="progressReasoning"
+        class="progress-reasoning"
+        data-d1="curriculum-ai-progress-reasoning"
+      >
+        <pre class="block progress-reasoning-text">{{ progressReasoning }}</pre>
+        <p
+          v-if="progressReasoningTruncated"
+          class="muted"
+          data-d1="curriculum-ai-progress-reasoning-truncated"
+        >
+          思考过程过长，仅保留并显示末尾部分。
+        </p>
+      </div>
+      <p
+        v-else-if="progressReasoningUnavailable"
+        class="muted"
+        data-d1="curriculum-ai-progress-reasoning-empty"
+      >
+        供应商尚未返回可显示的思考过程，或该过程已失效；任务阶段与结果仍以实际状态为准。
       </p>
     </div>
     <div
@@ -1489,6 +1615,17 @@ onBeforeUnmount(() => {
 }
 .progress-note {
   margin: 4px 0;
+}
+.progress-reasoning {
+  margin-top: 6px;
+}
+.progress-reasoning-text {
+  max-height: 240px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow: auto;
+  font-size: 0.8rem;
+  line-height: 1.5;
 }
 .field {
   display: flex;

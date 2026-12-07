@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from update_identity import is_preview_version, version_key
+
 _SCHEME = "https"
 _DEFAULT_METADATA_PATH = "/stable/windows-x64/manifest.json"
 _PATH_RE = re.compile(r"^/[A-Za-z0-9._~!$&'()*+,;=:@%/-]+$")
@@ -24,10 +26,18 @@ _HOST_RE = re.compile(r"^[A-Za-z0-9.-]+$")
 _TEST_ONLY_FIELDS = frozenset(
     {"test_only", "ca_pem", "connect_host", "connect_port", "server_hostname"}
 )
-_GITHUB_TAG_RE = re.compile(
-    r"v?(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
-    r"(?:-(?:listening-)?test\.(?:0|[1-9][0-9]*))?"
-)
+
+
+def _github_tag_state(tag: object) -> tuple[bool, bool]:
+    """Return ``(valid, is_preview)`` for one fixed GitHub Release tag."""
+    if not isinstance(tag, str) or not tag:
+        return False, False
+    version = tag[1:] if tag.startswith("v") else tag
+    try:
+        version_key(version)
+    except (TypeError, ValueError):
+        return False, False
+    return True, is_preview_version(version)
 
 
 class ReleaseConfigError(ValueError):
@@ -92,12 +102,9 @@ class ReleaseSource:
             if self.github_repo != "ywyz/kindergarten-manager-next":
                 raise ReleaseConfigError("GitHub 仓库不是固定项目")
             if self.origin == "https://github.com":
-                if (
-                    not self.github_tag
-                    or not _GITHUB_TAG_RE.fullmatch(self.github_tag)
-                ):
+                tag_valid, tag_is_preview = _github_tag_state(self.github_tag)
+                if not tag_valid:
                     raise ReleaseConfigError("GitHub Release tag 不合法")
-                tag_is_preview = "-test." in self.github_tag
                 if (self.channel == "preview") != tag_is_preview:
                     raise ReleaseConfigError("GitHub Release tag 与渠道不匹配")
                 if tuple(self.allowed_redirect_hosts) != ("release-assets.githubusercontent.com",):

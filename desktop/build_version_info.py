@@ -25,10 +25,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import re
 import struct
 import sys
 from pathlib import Path
+
+from update_identity import version_key
+
 LEGAL_COPYRIGHT = "Copyright \u00a9 2026 ywyz"
 # Exact approved disclaimer; kept as explicit escapes so the source file itself
 # needs no locale-specific encoding decisions.
@@ -52,23 +54,17 @@ INNO_LOADER_SIGNATURE_NAME = "SetupLdr.e32.issig"
 RT_VERSION = 16
 _RESOURCE_DIRECTORY = 2
 
-_SEMVER = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
-_PREVIEW = re.compile(
-    r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
-    r"-(?:listening-)?test\.(0|[1-9][0-9]*)"
-)
-
-
 class VersionInfoError(ValueError):
     """A version, PE resource or loader is not acceptable."""
 
 
 def numeric_version(value: str) -> tuple[int, int, int, int]:
     """Return the PE fixed version for a stable or preview release string."""
-    match = _SEMVER.fullmatch(value) or _PREVIEW.fullmatch(value)
-    if match is None:
-        raise VersionInfoError(f"version shape rejected: {value!r}")
-    return (int(match.group(1)), int(match.group(2)), int(match.group(3)), 0)
+    try:
+        base, _channel, _preview = version_key(value)
+    except (TypeError, ValueError):
+        raise VersionInfoError(f"version shape rejected: {value!r}") from None
+    return (base[0], base[1], base[2], 0)
 
 def _fixed_file_info(version):
     major, minor, patch, build = version

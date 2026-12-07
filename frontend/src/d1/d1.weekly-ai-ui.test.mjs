@@ -46,6 +46,8 @@ let taskGate = null
 let taskPageMode = false
 let taskReturnAll = false
 let pollLiveMode = false
+let terminalTaskMode = false
+let progressCalls = 0
 let candidateListCalls = 0
 let progressAttempt = null
 let tasksErrorOnce = false
@@ -88,20 +90,23 @@ const aiStub = {
   weeklyEditSignature: (value) => JSON.stringify(value),
   groupStatus: () => 'outcome_unknown',
   groupStatusLabel: () => '结果待核对',
+  targetLabel: (value) => value,
+  gameScopeLabel: (value) => value,
+  taskStatusLabel: (value) => value,
   previewLines: (before, after) => ['采用前：' + JSON.stringify(before), '采用后：' + JSON.stringify(after)],
   projectWeeklyAiError: (error) => ({ message: String(error), retry: String(error).includes('offline') ? 'query' : 'none' }),
   createWeeklyAiApi: () => ({
     games: async (planId, body) => { calls.push({ kind: 'games', planId, body: clone(body) }); if (failGamesOnce) { failGamesOnce = false; throw new Error('offline') }; return clone(createOut) },
     columns: async (planId, body) => { calls.push({ kind: 'columns', planId, body: clone(body) }); if (failColumnsOnce) { failColumnsOnce = false; throw new Error('offline') }; return { request_id: 'req-2', operation_kind: 'columns', weekly_plan_id: 'p1', draft: { id: 'd1', version: 8 }, tasks: [{ target: 'key_week_focus', task_id: 't2' }], replayed: false } },
     materials: async (planId, body) => { calls.push({ kind: 'materials', planId, body: clone(body) }); return { request_id: body.request_id, operation_kind: 'materials', weekly_plan_id: planId, draft: { id: 'd1', version: body.expected_draft_version }, tasks: [], replayed: false } },
-    tasks: async (_planId, query = {}) => { if (tasksErrorOnce) { tasksErrorOnce = false; throw new Error('raw tasks error') }; if (taskDelay && taskGate) await taskGate; if (pollLiveMode) return { items: [clone(liveTask)], next_cursor: null }; if (taskPageMode) return query.cursor ? { items: [task2], next_cursor: null } : { items: [task], next_cursor: 'next' }; if (taskReturnAll) return { items: [task, task2], next_cursor: null }; return { items: [task], next_cursor: null } },
+    tasks: async (_planId, query = {}) => { if (tasksErrorOnce) { tasksErrorOnce = false; throw new Error('raw tasks error') }; if (taskDelay && taskGate) await taskGate; if (terminalTaskMode) return { items: [clone(task2)], next_cursor: null }; if (pollLiveMode) return { items: [clone(liveTask)], next_cursor: null }; if (taskPageMode) return query.cursor ? { items: [task2], next_cursor: null } : { items: [task], next_cursor: 'next' }; if (taskReturnAll) return { items: [task, task2], next_cursor: null }; return { items: [task], next_cursor: null } },
     candidates: async () => { candidateListCalls += 1; return { items: [candidate, { ...candidate, candidate_id: 'c2', task_id: 't2', target: 'key_week_focus', available_targets: ['key_week_focus'], data: { text: '新批候选' } }], next_cursor: null } },
     candidate: async (_planId, candidateId) => { if (candidateErrorOnce) { candidateErrorOnce = false; throw new Error('raw candidate error') }; if (oldDetailDelay && candidateId === 'c1') { await oldDetailGate; if (oldDetailFail) throw new Error('raw old detail error') }; return candidateId === 'c2' ? { ...candidate, candidate_id: 'c2', task_id: 't2', target: 'key_week_focus', available_targets: ['key_week_focus'], data: { text: '新批候选' } } : clone(candidate) },
     adoptionPreview: async (planId, body) => { calls.push({ kind: 'preview', planId, body: clone(body) }); if (mutateSessionOnPreview) { mutateSessionOnPreview = false; sessionValue = 3 }; return clone(preview) },
     adopt: async (planId, body) => { calls.push({ kind: 'adopt', planId, body: clone(body) }); if (failAdoptOnce) { failAdoptOnce = false; throw new Error('offline') }; if (malformedAdoptShape === 'null-selections') return { ...clone(adopted), request_id: body.request_id, selections: null }; if (malformedAdoptShape === 'missing-draft') return { ...clone(adopted), request_id: body.request_id, draft: null }; return { ...clone(adopted), request_id: body.request_id } },
     operation: async (planId, requestId) => requestId === 'req-test' ? { request_id: 'req-test', operation_kind: 'games', status: 'committed', result: clone(createOut) } : { request_id: requestId, operation_kind: 'weekly_ai_adopt', status: 'committed', result: { ...clone(adopted), request_id: requestId } },
     taskOperation: async (requestId) => ({ request_id: requestId, operation_kind: 'ai_task_retry', result: { ...task, source_kind: 'weekly_plan', source_id: 'p1', weekly_plan_id: taskOperationWrongPlan ? 'other-plan' : 'p1' }, committed_at: '2026-11-03T00:00:00Z' }),
-    progress: async (_planId, taskId) => ({ available: true, task_id: taskId, execution_id: progressExecution, attempt_id: 'a1', attempt_no: progressAttempt, seq: 2, phase: 'thinking', elapsed_ms: 900, last_data_age_ms: 100, reasoning: '思考增量：先核对周计划来源', content_chars: 18, truncated: false }),
+    progress: async (_planId, taskId) => { progressCalls += 1; return { available: true, task_id: taskId, execution_id: progressExecution, attempt_id: 'a1', attempt_no: progressAttempt, seq: 2, phase: 'thinking', elapsed_ms: 900, last_data_age_ms: 100, reasoning: '思考增量：先核对周计划来源', content_chars: 18, truncated: false } },
     task: async (_planId, taskId) => ({ ...clone(task), task_id: taskId, execution: { id: refreshedExecution } }),
     cancel: async () => { actionCalls.push('cancel'); return task }, resume: async () => { actionCalls.push('resume'); return task }, retry: async () => { actionCalls.push('retry'); if (failActionOnce) { failActionOnce = false; throw new Error('offline') }; return task },
   }),
@@ -124,10 +129,17 @@ assert.equal(
   0,
   'loading tasks and candidates never starts a generation request',
 )
+state.inlineTaskIds.value = { ...state.inlineTaskIds.value, t1: true }
 await state.loadProgress(state.tasks.value[0])
 assert.equal(state.progressFor(state.tasks.value[0])?.task_id, 't1')
 assert.equal(state.progressFor(state.tasks.value[0])?.phase, 'thinking')
-assert.doesNotMatch(JSON.stringify(state.inlineItems.value), /思考增量/, 'reasoning never enters the inline card')
+assert.equal(
+  state.inlineItems.value[0]?.reasoning,
+  '思考增量：先核对周计划来源',
+  'plain provider reasoning is shown in the inline progress card',
+)
+assert.equal(state.inlineItems.value[0]?.reasoningTruncated, undefined)
+assert.equal(state.inlineItems.value[0]?.reasoningUnavailable, undefined)
 assert.equal(
   state.progressFor({ ...state.tasks.value[0], execution: { id: 'other' } }),
   null,
@@ -139,7 +151,7 @@ assert.equal(
   await state.loadProgress(state.tasks.value[0])
   assert.equal(state.tasks.value[0].execution.id, 'e2')
   assert.equal(state.progressFor(state.tasks.value[0])?.execution_id, 'e2')
-  assert.doesNotMatch(JSON.stringify(state.inlineItems.value), /思考增量/)
+  assert.equal(state.inlineItems.value[0]?.reasoning, '思考增量：先核对周计划来源')
 
   progressExecution = 'e1'
   refreshedExecution = 'e2'
@@ -149,6 +161,86 @@ assert.equal(
   progressExecution = 'e1'
   refreshedExecution = 'e1'
   ok('a lagging task identity is refreshed once, while an old execution progress stays rejected')
+}
+{
+  const originalTasks = state.tasks.value
+  state.tasks.value = [{ ...task, task_id: 't-success', status: 'succeeded', candidate_id: 'c1', allowed_actions: ['view'], retry_requires_ack: false }]
+  state.inlineTaskIds.value = { ...state.inlineTaskIds.value, 't-success': true }
+  const succeededActions = state.inlineItems.value[0]?.actions ?? []
+  assert.equal(
+    succeededActions.some((item) => item.key === 'show-candidates'),
+    false,
+    'normal success no longer offers a candidate-review click',
+  )
+  state.tasks.value = [{ ...task, task_id: 't-unknown', status: 'outcome_unknown' }]
+  state.inlineTaskIds.value = { ...state.inlineTaskIds.value, 't-unknown': true }
+  const unknownActions = state.inlineItems.value[0]?.actions ?? []
+  assert.ok(
+    unknownActions.some((item) => item.key === 'show-candidates' && item.label === '核对任务'),
+    'an unknown receipt keeps its recovery entry',
+  )
+  state.tasks.value = originalTasks
+  assert.match(source, /class="task-progress-text"/, 'task rows render provider progress text')
+  assert.match(source, /progressReasoningFor\(task\)/, 'task rows use the validated progress snapshot')
+  ok('successful weekly tasks skip candidate review while unknown receipts keep recovery')
+}
+{
+  terminalTaskMode = true
+  progressAttempt = null
+  progressExecution = 'e1'
+  state.batch.value = null
+  state.tasks.value = []
+  state.progress.value = {}
+  const before = progressCalls
+  await state.refreshBatch()
+  assert.equal(state.tasks.value[0]?.task_id, 't2')
+  assert.equal(state.tasks.value[0]?.status, 'succeeded')
+  assert.equal(progressCalls, before + 1, 'finished task progress is read once after loading the row')
+  assert.equal(state.progressFor(state.tasks.value[0])?.task_id, 't2')
+  assert.equal(state.progressFor(state.tasks.value[0])?.phase, 'thinking')
+  state.inlineTaskIds.value = { ...state.inlineTaskIds.value, t2: true }
+  assert.equal(
+    state.inlineItems.value[0]?.reasoning,
+    '思考增量：先核对周计划来源',
+    'finished diagnostics appear without clicking 只读进度',
+  )
+  await state.refreshBatch()
+  assert.equal(progressCalls, before + 1, 'already loaded finished diagnostics are not read again')
+  const finished = state.tasks.value[0]
+  for (const status of ['pending', 'claimed', 'retry_wait']) {
+    const retried = { ...finished, status }
+    assert.equal(
+      state.progressReasoningFor(retried),
+      '',
+      `${status} does not show the previous attempt's provider text`,
+    )
+    assert.equal(
+      state.progressReasoningUnavailableFor(retried),
+      false,
+      `${status} does not claim expired provider text`,
+    )
+    assert.equal(state.progressEmptyTextFor(retried), '等待本次尝试返回思考过程…')
+  }
+  assert.equal(
+    state.progressReasoningFor({ ...finished, status: 'dispatching' }),
+    '思考增量：先核对周计划来源',
+    'dispatching keeps the current provider text',
+  )
+  assert.equal(
+    state.progressReasoningFor(finished),
+    '思考增量：先核对周计划来源',
+    'completed text stays valid',
+  )
+  state.tasks.value = [{ ...finished, status: 'pending' }]
+  assert.equal(state.inlineItems.value[0]?.reasoning, undefined, 'inline retry hides stale provider text')
+  assert.equal(
+    state.inlineItems.value[0]?.reasoningUnavailable,
+    undefined,
+    'inline retry makes no stale unavailable claim',
+  )
+  state.tasks.value = [finished]
+  terminalTaskMode = false
+  ok('finished weekly tasks load cached diagnostics on first refresh without clicking 只读进度')
 }
 {
   pollLiveMode = true

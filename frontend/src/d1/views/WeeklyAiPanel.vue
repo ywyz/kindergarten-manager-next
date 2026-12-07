@@ -69,8 +69,11 @@ let panelRequestFlight = false
 let refreshGeneration = 0
 function beginAiBusy(): number { const token = ++aiBusyToken; aiBusy.value = true; return token }
 function endAiBusy(token: number): void { if (token === aiBusyToken) aiBusy.value = false }
-onBeforeUnmount(() => { alive = false; aiBusyToken += 1; refreshGeneration += 1; panelRequestFlight = false; stopTaskPoll(); directionalOpen.value = false; directionalBusy.value = false; directionalRequest.value = null; releaseAdoptGate(); emit('busy', false); emit('blocking', null) })
+onBeforeUnmount(() => { alive = false; aiBusyToken += 1; refreshGeneration += 1; panelRequestFlight = false; stopTaskPoll(); terminalProgressAttempts.clear(); terminalProgressPending.value = {}; directionalOpen.value = false; directionalBusy.value = false; directionalRequest.value = null; releaseAdoptGate(); emit('busy', false); emit('blocking', null) })
 const progress = ref<Record<string, AiProgressView>>({})
+const progressReadError = ref<Record<string, { executionId: string | null; attemptNo: number | null }>>({})
+const terminalProgressPending = ref<Record<string, boolean>>({})
+const terminalProgressAttempts = new Set<string>()
 const inlineTaskIds = ref<Record<string, boolean>>({})
 const inlineDismissed = ref<Record<string, boolean>>({})
 const materialsFocusReady = computed(() => props.focusSelected || Boolean(props.controller.getContent().focus_area))
@@ -121,7 +124,7 @@ watch(() => props.detail, syncMaterialFromActual, { immediate: true })
 watch(() => props.planId, () => {
   refreshGeneration += 1
   stopTaskPoll()
-  batch.value = null; tasks.value = []; candidates.value = []; selectedKeys.value = []; candidateEdits.value = {}; candidateEditBaselines.value = {}; regenerateInstructions.value = {}; regeneratedNotice.value = ''; preview.value = null; pendingCreate.value = null; pendingAdopt.value = null; adoptCommitted.value = null; pendingAction.value = null; autoAdoptRequest.value = null; autoAdoptFlight = false; releaseAdoptGate(); progress.value = {}; error.value = ''; readError.value = ''; batchReadPending.value = false; notice.value = ''; directionalOpen.value = false; directionalBusy.value = false; directionalRequest.value = null; directionalSelections.value = {}; directionalNotice.value = ''; directionalNoticeCandidateId.value = ''
+  batch.value = null; tasks.value = []; candidates.value = []; selectedKeys.value = []; candidateEdits.value = {}; candidateEditBaselines.value = {}; regenerateInstructions.value = {}; regeneratedNotice.value = ''; preview.value = null; pendingCreate.value = null; pendingAdopt.value = null; adoptCommitted.value = null; pendingAction.value = null; autoAdoptRequest.value = null; autoAdoptFlight = false; releaseAdoptGate(); progress.value = {}; progressReadError.value = {}; terminalProgressPending.value = {}; terminalProgressAttempts.clear(); error.value = ''; readError.value = ''; batchReadPending.value = false; notice.value = ''; directionalOpen.value = false; directionalBusy.value = false; directionalRequest.value = null; directionalSelections.value = {}; directionalNotice.value = ''; directionalNoticeCandidateId.value = ''
   void refreshBatch()
 })
 function fail(errorValue: unknown) { const projected = projectWeeklyAiError(errorValue); error.value = projected.message; notice.value = ''; return projected }
@@ -657,6 +660,8 @@ async function refreshBatch(): Promise<void> {
     readError.value = ''
     scheduleTaskPoll()
     await autoAdoptCompletedBatch()
+    if (!currentEpoch(ctx) || !currentGeneration()) return
+    await loadTerminalProgressRows(taskRows, ctx, currentGeneration)
   } catch {
     if (!currentEpoch(ctx) || !currentGeneration()) return
     readError.value = 'AI 任务与候选读取失败，请刷新后重试；原任务和候选不会被修改'
@@ -764,6 +769,177 @@ function progressFor(task: WeeklyAiTask): AiProgressView | null {
     : null
 }
 
+function terminalProgressTask(task: WeeklyAiTask): boolean {
+  return (
+    (task.status === 'succeeded' || task.status === 'failed')
+    && !!task.execution?.id
+  )
+}
+
+function progressReadFailedFor(task: WeeklyAiTask): boolean {
+  if (!terminalProgressTask(task)) return false
+  const failed = progressReadError.value[task.task_id]
+  if (!failed) return false
+  return (
+    failed.executionId === (task.execution?.id ?? null)
+    && failed.attemptNo === (task.execution?.attempt_no ?? null)
+  )
+}
+
+function clearProgressReadError(taskId: string): void {
+  if (!progressReadError.value[taskId]) return
+  const next = { ...progressReadError.value }
+  delete next[taskId]
+  progressReadError.value = next
+}
+
+/**
+ * Finished tasks have no live poller. Read their bounded in-memory progress
+ * once per plan/task/execution/attempt so the history and first refresh can
+ * show diagnostics without clicking 只读进度. The read is display-only and is
+ * rejected if the plan, generation, task identity or terminal status changes.
+ */
+async function loadTerminalProgressOnce(
+  task: WeeklyAiTask,
+  ctx: PanelEpoch,
+  currentGeneration: () => boolean,
+): Promise<void> {
+  if (!terminalProgressTask(task) || progressFor(task)) return
+  const taskId = task.task_id
+  const executionId = task.execution?.id ?? null
+  const attemptNo = task.execution?.attempt_no ?? null
+  const key = `${ctx.plan}:${taskId}:${executionId}:${attemptNo ?? ''}`
+  if (terminalProgressAttempts.has(key)) return
+  terminalProgressAttempts.add(key)
+  terminalProgressPending.value = { ...terminalProgressPending.value, [taskId]: true }
+  try {
+    const value = await api.progress(ctx.plan, taskId)
+    if (!currentEpoch(ctx) || !currentGeneration()) {
+      terminalProgressAttempts.delete(key)
+      return
+    }
+    const current = tasks.value.find((row) => row.task_id === taskId)
+    if (
+      !current
+      || !terminalProgressTask(current)
+      || (current.execution?.id ?? null) !== executionId
+      || (current.execution?.attempt_no ?? null) !== attemptNo
+    ) return
+    const accepted = acceptedProgress(taskId, executionId, attemptNo, value)
+    if (!accepted) return
+    progress.value = { ...progress.value, [taskId]: accepted }
+    clearProgressReadError(taskId)
+  } catch {
+    if (!currentEpoch(ctx) || !currentGeneration()) return
+    const current = tasks.value.find((row) => row.task_id === taskId)
+    if (
+      current
+      && terminalProgressTask(current)
+      && (current.execution?.id ?? null) === executionId
+      && (current.execution?.attempt_no ?? null) === attemptNo
+    ) {
+      // Keep any previously accepted text; only mark the failed read so an
+      // empty terminal row never claims the cache expired when it did not.
+      progressReadError.value = {
+        ...progressReadError.value,
+        [taskId]: { executionId, attemptNo },
+      }
+    }
+  } finally {
+    if (terminalProgressPending.value[taskId]) {
+      const next = { ...terminalProgressPending.value }
+      delete next[taskId]
+      terminalProgressPending.value = next
+    }
+  }
+}
+
+async function loadTerminalProgressRows(
+  rows: WeeklyAiTask[],
+  ctx: PanelEpoch,
+  currentGeneration: () => boolean,
+): Promise<void> {
+  const targets = rows.filter((task) => terminalProgressTask(task) && !progressFor(task))
+  await Promise.all(
+    targets.map((task) => loadTerminalProgressOnce(task, ctx, currentGeneration)),
+  )
+}
+
+const PRE_ATTEMPT_TASK_STATUSES = new Set(['pending', 'claimed', 'retry_wait'])
+const PRE_ATTEMPT_WAIT_TEXT = '等待本次尝试返回思考过程…'
+
+function progressReasoningFor(task: WeeklyAiTask): string {
+  if (PRE_ATTEMPT_TASK_STATUSES.has(task.status)) return ''
+  const progress = progressFor(task)
+  if (!progress || !progress.available) return ''
+  return progress.reasoning.trim() === '' ? '' : progress.reasoning
+}
+
+function progressReasoningUnavailableFor(task: WeeklyAiTask): boolean {
+  if (PRE_ATTEMPT_TASK_STATUSES.has(task.status)) return false
+  const progress = progressFor(task)
+  if (!progress || progressReasoningFor(task) !== '') return false
+  // A synthetic pre-read waiting card is not a provider answer; only a real
+  // snapshot (available) or an explicit/terminal phase states that no text
+  // exists for this execution and attempt.
+  return (
+    progress.available
+    || progress.phase === 'unavailable'
+    || progress.phase === 'completed'
+    || progress.phase === 'failed'
+    || progress.phase === 'unknown'
+    || progress.phase === 'cancelled'
+    || progress.phase === 'paused'
+  )
+}
+
+function progressReasoningTruncatedFor(task: WeeklyAiTask): boolean {
+  return progressReasoningFor(task) !== '' && progressFor(task)?.truncated === true
+}
+
+function progressAttemptFor(task: WeeklyAiTask): number | null {
+  return progressFor(task)?.attempt_no ?? task.execution?.attempt_no ?? null
+}
+
+function progressElapsedFor(task: WeeklyAiTask): number | null {
+  const progress = progressFor(task)
+  return progress ? progressElapsedSeconds(progress) : null
+}
+
+function progressPhaseFor(task: WeeklyAiTask): string {
+  const progress = progressFor(task)
+  return progress ? progressPhaseLabel(progress.phase) : taskStatusLabel(task.status)
+}
+
+function progressEmptyTextFor(task: WeeklyAiTask): string {
+  if (PRE_ATTEMPT_TASK_STATUSES.has(task.status)) return PRE_ATTEMPT_WAIT_TEXT
+  if (progressReadFailedFor(task) && progressReasoningFor(task) === '') {
+    return '读取供应商思考过程失败，暂无可显示内容。'
+  }
+  const progress = progressFor(task)
+  if (!progress) {
+    if (terminalProgressPending.value[task.task_id]) {
+      return '正在读取供应商思考过程…'
+    }
+    return LIVE_TASK_STATUSES.has(task.status)
+      ? '正在读取供应商思考过程…'
+      : '暂无可用思考过程：供应商未返回，或应用重启后内存缓存已过期。'
+  }
+  if (progress.reasoning.trim() !== '') return ''
+  if (progress.available) return '供应商本次未返回思考过程。'
+  if (LIVE_TASK_STATUSES.has(task.status)) return '供应商尚未返回思考过程。'
+  return '暂无可用思考过程：供应商未返回，或应用重启后内存缓存已过期。'
+}
+
+function hasTaskProgressDetail(task: WeeklyAiTask): boolean {
+  if (progressFor(task)) return true
+  if (LIVE_TASK_STATUSES.has(task.status)) return true
+  return (
+    (task.status === 'succeeded' || task.status === 'failed')
+    && !!task.execution?.id
+  )
+}
+
 function inlineTitleFor(task: WeeklyAiTask): string {
   const scope = task.game_scope ? `（${gameScopeLabel(task.game_scope)}）` : ''
   return `周计划 · ${targetLabel(task.target)}${scope}`
@@ -789,9 +965,6 @@ function inlineActionsFor(task: WeeklyAiTask): AiInlineItem['actions'] {
       disabled: aiBusy.value,
     })
   }
-  if (task.status === 'succeeded') {
-    actions.push({ key: 'show-candidates', label: '查看候选', kind: 'primary' })
-  }
   if (task.status === 'outcome_unknown') {
     actions.push({ key: 'show-candidates', label: '核对任务' })
   }
@@ -809,7 +982,7 @@ function inlineSummaryFor(task: WeeklyAiTask): string {
     return '无法确认供应商是否已处理；不会自动重发，请先核对任务。'
   }
   if (task.status === 'succeeded') {
-    return '候选已生成；请在 AI 面板核对并采用，正文不会自动覆盖。'
+    return '候选已生成；正常成功路径会自动带入当前草稿。若未带入，可在「AI 任务与候选」中核对，不会自动覆盖。'
   }
   return ''
 }
@@ -824,6 +997,7 @@ const inlineTasks = computed(() =>
 const inlineItems = computed<AiInlineItem[]>(() =>
   inlineTasks.value.map((task) => {
     const progress = progressFor(task)
+    const reasoning = progressReasoningFor(task)
     return {
       key: task.task_id,
       title: inlineTitleFor(task),
@@ -831,8 +1005,11 @@ const inlineItems = computed<AiInlineItem[]>(() =>
       status: task.status,
       detail: task.target,
       summary: inlineSummaryFor(task),
+      reasoning: reasoning || undefined,
+      reasoningTruncated: progressReasoningTruncatedFor(task) || undefined,
+      reasoningUnavailable: progressReasoningUnavailableFor(task) || undefined,
       elapsedSeconds: progress ? progressElapsedSeconds(progress) : undefined,
-      attemptNo: task.execution?.attempt_no ?? null,
+      attemptNo: progressAttemptFor(task),
       actions: inlineActionsFor(task),
       dismissible: !LIVE_TASK_STATUSES.has(task.status),
     }
@@ -900,6 +1077,7 @@ async function loadProgress(task: WeeklyAiTask): Promise<void> {
       return
     }
     progress.value = { ...progress.value, [task.task_id]: accepted }
+    clearProgressReadError(task.task_id)
     scheduleTaskPoll()
   } catch (errorValue) { if (!currentEpoch(ctx)) return; fail(errorValue) }
 }
@@ -1497,9 +1675,52 @@ defineExpose({
           <el-button v-if="task.allowed_actions.includes('resume')" size="small" :disabled="disabled || aiBusy || !task.execution" @click="action(task, 'resume')">继续</el-button>
           <el-button v-if="task.allowed_actions.includes('retry')" size="small" :disabled="disabled || aiBusy || !task.execution" @click="action(task, 'retry')">明确重试</el-button>
           <el-checkbox v-if="task.retry_requires_ack" v-model="retryAckByTask[task.task_id]">我确认此任务重试可能产生新的请求或费用</el-checkbox>
-          <span v-if="progressFor(task)" class="muted" data-d1="weekly-ai-progress-phase">
-            {{ progressPhaseLabel(progressFor(task)?.phase ?? '') }}
-          </span>
+        </div>
+        <div
+          v-if="hasTaskProgressDetail(task)"
+          class="task-progress"
+          :data-d1="`weekly-ai-task-progress-${task.task_id}`"
+        >
+          <div class="task-progress-head">
+            <strong data-d1="weekly-ai-progress-phase">{{ progressPhaseFor(task) }}</strong>
+            <span v-if="progressAttemptFor(task) !== null" class="muted">
+              第 {{ progressAttemptFor(task) }} 次尝试
+            </span>
+            <span v-else class="muted">尝试次数未知</span>
+            <span v-if="progressElapsedFor(task) !== null" class="muted">
+              已等待 {{ progressElapsedFor(task) }} 秒
+            </span>
+            <span v-else class="muted">耗时未知</span>
+          </div>
+          <p class="muted task-progress-note">
+            只读诊断：阶段、尝试次数和耗时来自任务状态；供应商思考过程来自已返回的进度，不写入正文、备份或导出。
+          </p>
+          <pre
+            v-if="progressReasoningFor(task)"
+            class="task-progress-text"
+            :data-d1="`weekly-ai-task-progress-text-${task.task_id}`"
+          >{{ progressReasoningFor(task) }}</pre>
+          <p
+            v-else
+            class="muted task-progress-empty"
+            :data-d1="`weekly-ai-task-progress-empty-${task.task_id}`"
+          >
+            {{ progressEmptyTextFor(task) }}
+          </p>
+          <p
+            v-if="progressReasoningTruncatedFor(task)"
+            class="muted task-progress-truncated"
+            :data-d1="`weekly-ai-task-progress-truncated-${task.task_id}`"
+          >
+            思考过程过长，仅显示供应商最近返回的部分。
+          </p>
+          <p
+            v-if="progressReadFailedFor(task) && progressReasoningFor(task)"
+            class="muted task-progress-error"
+            :data-d1="`weekly-ai-task-progress-error-${task.task_id}`"
+          >
+            读取思考过程失败：显示上次已读取的内容。
+          </p>
         </div>
       </div>
       <div v-for="candidate in visibleCandidates" :key="candidate.candidate_id" class="candidate" :data-d1="`weekly-candidate-${candidate.candidate_id}`">
@@ -1696,6 +1917,24 @@ defineExpose({
 .columns { display: flex; gap: .5rem; flex-wrap: wrap; margin: .4rem 0; }
 .focus-hint { display: flex; align-items: center; gap: .4rem; flex-wrap: wrap; color: var(--kgm-muted); margin: .2rem 0 .5rem; }
 .task, .candidate, .preview, .materials { margin: .6rem 0; }
+.task-progress { margin: .35rem 0; }
+.task-progress-head { display: flex; align-items: baseline; gap: .4rem; flex-wrap: wrap; }
+.task-progress-note, .task-progress-empty, .task-progress-truncated, .task-progress-error { margin: .25rem 0 0; font-size: .8rem; }
+.task-progress-error { color: var(--kgm-warning); }
+.task-progress-text {
+  margin: .25rem 0 0;
+  padding: .4rem .5rem;
+  max-height: 240px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  border: 1px solid var(--kgm-border);
+  border-radius: 4px;
+  background: var(--kgm-surface);
+  font-family: inherit;
+  font-size: .8rem;
+  line-height: 1.5;
+}
 .candidate-edit { margin: .4rem 0; }
 .candidate-edit-group { margin: .5rem 0; padding: .4rem 0; border-top: 1px dashed var(--kgm-border); }
 .candidate-edit-row { display: block; margin: .3rem 0; }

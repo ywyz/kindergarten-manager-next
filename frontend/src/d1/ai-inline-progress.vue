@@ -2,10 +2,13 @@
 /**
  * Page-level inline generation progress.
  *
- * This component is display-only and deliberately never renders provider
- * reasoning text. It is mounted as a fixed, non-modal stack in the lower-right
- * corner so a teacher can keep reading/editing the record while generation
- * runs. The owning page keeps the task state, polling and business guards.
+ * This component is display-only. It is mounted as a fixed, non-modal stack in
+ * the lower-right corner so a teacher can keep reading/editing the record while
+ * generation runs. When a module supplies the provider's displayable
+ * `progress.reasoning` snapshot, it is shown as escaped, bounded, scrollable
+ * plain text for diagnosis; hidden chain-of-thought is never requested or
+ * fabricated. The owning page keeps the task state, polling and business
+ * guards.
  */
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
@@ -32,6 +35,12 @@ export interface AiInlineItem {
   attemptNo?: number | null
   actions?: AiInlineAction[]
   dismissible?: boolean
+  /** Provider-returned displayable reasoning for the current snapshot. */
+  reasoning?: string
+  /** The provider text was cut off by the progress cache. */
+  reasoningTruncated?: boolean
+  /** No snapshot is retrievable (provider empty, read failed, or cache expired). */
+  reasoningUnavailable?: boolean
 }
 
 const props = defineProps<{
@@ -139,6 +148,50 @@ function toneFor(item: AiInlineItem): AiProgressTone {
 function statusText(item: AiInlineItem): string {
   return progressRetryMessage(item.status, item.attemptNo ?? null, item.phase)
 }
+
+/**
+ * Provider reasoning is diagnostic text only. A module passes a snapshot that
+ * already matches the current task/execution/attempt; pending or retry states
+ * suppress any leftover text so an earlier attempt cannot look current.
+ */
+// `dispatching` is the real in-flight streaming status on this backend, so a
+// current snapshot must remain visible throughout it. Only states before an
+// attempt produces provider data suppress leftovers.
+const PRE_REASONING_STATUSES = new Set([
+  'pending',
+  'claimed',
+  'retry_wait',
+])
+
+function hasReasoning(item: AiInlineItem): boolean {
+  return (
+    item.reasoning !== undefined ||
+    item.reasoningTruncated !== undefined ||
+    item.reasoningUnavailable !== undefined
+  )
+}
+
+function reasoningIsPreAttempt(item: AiInlineItem): boolean {
+  return PRE_REASONING_STATUSES.has(item.status)
+}
+
+function reasoningText(item: AiInlineItem): string {
+  if (reasoningIsPreAttempt(item)) return '等待本次尝试返回思考过程…'
+  if (typeof item.reasoning === 'string' && item.reasoning.trim() !== '') {
+    return item.reasoning
+  }
+  if (item.reasoningUnavailable === true) {
+    return '暂无可用思考过程：供应商未返回，或应用重启后内存缓存已过期。'
+  }
+  return '供应商尚未返回思考过程。'
+}
+
+function reasoningNote(item: AiInlineItem): string {
+  if (item.reasoningTruncated === true && !reasoningIsPreAttempt(item)) {
+    return '供应商思考过程过长，已截断，仅显示可用部分。'
+  }
+  return ''
+}
 </script>
 
 <template>
@@ -183,6 +236,27 @@ function statusText(item: AiInlineItem): string {
         <p v-if="item.summary" class="ai-inline-summary" :data-d1="`ai-inline-summary-${item.key}`">
           {{ item.summary }}
         </p>
+        <div
+          v-if="hasReasoning(item)"
+          class="ai-inline-reasoning"
+          :data-d1="`ai-inline-reasoning-${item.key}`"
+          :data-truncated="item.reasoningTruncated === true ? 'true' : undefined"
+          :data-unavailable="item.reasoningUnavailable === true ? 'true' : undefined"
+        >
+          <p class="ai-inline-reasoning-label">供应商思考过程</p>
+          <pre
+            class="ai-inline-reasoning-text"
+            tabindex="0"
+            aria-label="供应商思考过程，可用方向键滚动"
+            aria-live="off"
+            :data-d1="`ai-inline-reasoning-text-${item.key}`"
+          >{{ reasoningText(item) }}</pre>
+          <p
+            v-if="reasoningNote(item)"
+            class="ai-inline-reasoning-note"
+            :data-d1="`ai-inline-reasoning-note-${item.key}`"
+          >{{ reasoningNote(item) }}</p>
+        </div>
         <div v-if="item.actions?.length" class="ai-inline-actions">
           <button
             v-for="action in item.actions"
@@ -316,6 +390,45 @@ function statusText(item: AiInlineItem): string {
   word-break: break-word;
   max-height: 7.5em;
   overflow: auto;
+}
+
+.ai-inline-reasoning {
+  margin-top: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--kgm-border, #d0d5dd);
+  border-radius: 6px;
+  background: var(--kgm-surface-muted, rgba(15, 23, 42, 0.035));
+}
+
+.ai-inline-reasoning-label {
+  margin: 0 0 3px;
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--kgm-muted, #667085);
+}
+
+.ai-inline-reasoning-text {
+  margin: 0;
+  max-height: 9em;
+  overflow: auto;
+  font: inherit;
+  font-size: 0.78rem;
+  line-height: 1.45;
+  color: var(--kgm-text, #344054);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.ai-inline-reasoning-text:focus-visible {
+  outline: 2px solid var(--kgm-primary, #409eff);
+  outline-offset: 1px;
+}
+
+.ai-inline-reasoning-note {
+  margin: 4px 0 0;
+  font-size: 0.75rem;
+  color: var(--kgm-warning, #b88230);
 }
 
 .ai-inline-actions {

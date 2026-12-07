@@ -122,8 +122,9 @@ def main() -> int:
         "--version",
         default=None,
         help=(
-            "full release version (stable X.Y.Z or preview X.Y.Z-test.N / "
-            "historical X.Y.Z-listening-test.N); default is the current APP_VERSION"
+            "full release version (stable X.Y.Z or preview "
+            "X.Y.Z-test.YYYYMMDD[vK] / X.Y.Z-test.N / historical "
+            "X.Y.Z-listening-test.N); default is the current APP_VERSION"
         ),
     )
     parser.add_argument(

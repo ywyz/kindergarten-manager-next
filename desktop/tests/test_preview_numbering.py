@@ -1,8 +1,10 @@
-"""Preview numbering: ``X.Y.Z-test.N`` plus historical ``-listening-test.N``.
+"""Preview numbering: date-bearing ``X.Y.Z-test.YYYYMMDD[vK]`` and legacy forms.
 
-Both spellings share one numeric sequence.  A stable ``X.Y.Z`` keeps its
-existing identity and sorts above every preview of the same base.  Nothing
-here builds, signs, installs, publishes or touches the network.
+Legacy ``X.Y.Z-test.N`` and ``X.Y.Z-listening-test.N`` keep their numeric
+sequence.  A stable ``X.Y.Z`` keeps its existing identity and sorts above every
+preview of the same base, while a stale stable release never replaces a
+date-bearing preview.  Nothing here builds, signs, installs, publishes or
+touches the network.
 """
 
 from __future__ import annotations
@@ -42,6 +44,7 @@ BUILD_ID = "f7ac37b2-8af4-4aa6-847b-345a73a9e25c"
 
 NEW_PREVIEW = "1.0.1-test.20261208"
 OLD_PREVIEW = "1.0.1-listening-test.20261208"
+DATE_INDEXED_PREVIEW = "1.0.2-test.20261207v1"
 STABLE = "1.0.1"
 
 
@@ -50,13 +53,16 @@ STABLE = "1.0.1"
     (
         NEW_PREVIEW,
         OLD_PREVIEW,
+        DATE_INDEXED_PREVIEW,
+        "1.0.2-test.20261207",
+        "12.34.56-test.20261207v10",
         "0.1.0-test.0",
         "0.1.0-listening-test.0",
         "12.34.56-test.789",
         "12.34.56-listening-test.789",
     ),
 )
-def test_is_preview_version_accepts_both_spellings(value):
+def test_is_preview_version_accepts_all_supported_spellings(value):
     assert is_preview_version(value) is True
 
 
@@ -81,6 +87,13 @@ def test_is_preview_version_accepts_both_spellings(value):
         "1.0.1-preview.1",
         "1.0.1-listening-preview.1",
         "v1.0.1-test.1",
+        "1.0.2-test.20261207v0",
+        "1.0.2-test.20261207v01",
+        "1.0.2-test.20261207V1",
+        "1.0.2-test.20260230v1",
+        "1.0.2-test.20261207v\u0661",
+        "1.0.2-listening-test.20261207v1",
+        "1.0.2-test.20261207v1.2",
         "1.0.1-test.1-extra",
         "01.0.1-test.1",
         "1.0.1-listening-test",
@@ -96,15 +109,46 @@ def test_is_preview_version_rejects_stable_malformed_and_non_ascii(value):
 
 def test_stable_keeps_its_key_and_sorts_above_same_base_previews():
     assert version_key(STABLE) == ((1, 0, 1), 1, 0)
+    assert version_key(NEW_PREVIEW) == ((1, 0, 1), 0, (1, 20261208, 0))
+    assert version_key(DATE_INDEXED_PREVIEW) == ((1, 0, 2), 0, (1, 20261207, 1))
     assert version_key(STABLE) > version_key(NEW_PREVIEW)
     assert version_key(STABLE) > version_key(OLD_PREVIEW)
+    assert version_key("1.0.2") > version_key("1.0.2-test.20261207v99")
     assert version_key("1.0.2") > version_key(STABLE)
     assert version_key("1.0.2-test.1") > version_key(STABLE)
     assert version_key("1.0.1-test.9") < version_key("1.0.1-test.10")
 
 
+def test_date_previews_order_by_calendar_day_then_numeric_index():
+    assert version_key("1.0.2-test.20261207") < version_key(
+        "1.0.2-test.20261207v1"
+    )
+    assert version_key("1.0.2-test.20261207v1") < version_key(
+        "1.0.2-test.20261207v2"
+    )
+    assert version_key("1.0.2-test.20261207v2") < version_key(
+        "1.0.2-test.20261207v10"
+    )
+    assert version_key("1.0.2-test.20261207v99") < version_key(
+        "1.0.2-test.20261208"
+    )
+    assert version_key("1.0.2-test.20261208") < version_key(
+        "1.0.2-test.20261208v1"
+    )
+    assert version_key("1.0.2-test.20261208v99") < version_key(
+        "1.0.2-test.20261209"
+    )
+    assert version_key("1.0.2-test.20261209") > version_key(
+        "1.0.2-test.20261208v99"
+    )
+    assert version_key("1.0.2-test.20261207v1") > version_key("1.0.2-test.3")
+
+
 def test_both_spellings_share_one_numeric_sequence():
     assert version_key(NEW_PREVIEW) == version_key(OLD_PREVIEW)
+    assert version_key("1.0.2-test.20261208") == version_key(
+        "1.0.2-listening-test.20261208"
+    )
     assert version_key("1.0.1-test.9") == version_key("1.0.1-listening-test.9")
     assert version_key("1.0.1-test.9") < version_key("1.0.1-listening-test.10")
     assert version_key("1.0.1-listening-test.9") < version_key("1.0.1-test.10")
@@ -112,7 +156,15 @@ def test_both_spellings_share_one_numeric_sequence():
 
 @pytest.mark.parametrize(
     "value",
-    ("1.0.1-test.01", "1.0.1-preview.1", "1.0.1-test.1\n", "1.0.1", ""),
+    (
+        "1.0.1-test.01",
+        "1.0.1-preview.1",
+        "1.0.1-test.1\n",
+        "1.0.2-test.20261207v0",
+        "1.0.2-listening-test.20261207v1",
+        "1.0.1",
+        "",
+    ),
 )
 def test_version_key_rejects_malformed_values_outside_the_real_shapes(value):
     if value == "1.0.1":
@@ -122,8 +174,8 @@ def test_version_key_rejects_malformed_values_outside_the_real_shapes(value):
         version_key(value)
 
 
-def test_release_identity_resolvers_accept_both_preview_spellings():
-    for version in (NEW_PREVIEW, OLD_PREVIEW):
+def test_release_identity_resolvers_accept_all_preview_spellings():
+    for version in (NEW_PREVIEW, OLD_PREVIEW, DATE_INDEXED_PREVIEW):
         assert build_update_helper.resolve_release_identity(version, None) == (
             version,
             "preview",
@@ -148,8 +200,11 @@ def test_release_identity_resolvers_accept_both_preview_spellings():
     (
         (NEW_PREVIEW, "stable"),
         (OLD_PREVIEW, "stable"),
+        (DATE_INDEXED_PREVIEW, "stable"),
         (STABLE, "preview"),
         ("1.0.1-test.01", "preview"),
+        ("1.0.2-test.20261207v0", "preview"),
+        ("1.0.2-listening-test.20261207v1", "preview"),
         ("1.0.1-beta.1", "preview"),
     ),
 )
@@ -262,9 +317,18 @@ def test_installed_identity_rejects_channel_and_marker_mismatch(
     assert caught.value.code == "INSTALL_OLD_IDENTITY_INVALID"
 
 
-@pytest.mark.parametrize("version", (NEW_PREVIEW, OLD_PREVIEW, STABLE))
-def test_pe_numeric_version_accepts_both_preview_spellings(version):
-    assert build_version_info.numeric_version(version) == (1, 0, 1, 0)
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    (
+        (NEW_PREVIEW, (1, 0, 1, 0)),
+        (OLD_PREVIEW, (1, 0, 1, 0)),
+        (DATE_INDEXED_PREVIEW, (1, 0, 2, 0)),
+        ("1.0.2-test.20261207", (1, 0, 2, 0)),
+        (STABLE, (1, 0, 1, 0)),
+    ),
+)
+def test_pe_numeric_version_accepts_all_preview_spellings(version, expected):
+    assert build_version_info.numeric_version(version) == expected
 
 
 @pytest.mark.parametrize(
@@ -277,6 +341,9 @@ def test_pe_numeric_version_accepts_both_preview_spellings(version):
         "1.0.1-beta.1",
         "1.0.1-test.1\n",
         "v1.0.1-test.1",
+        "1.0.2-test.20261207v0",
+        "1.0.2-test.20261207v01",
+        "1.0.2-listening-test.20261207v1",
         "1.0.1.2",
     ),
 )
@@ -348,18 +415,61 @@ def test_preview_discovery_skips_drafts_stable_and_malformed_markers():
             _release_item("v1.0.1-preview.1"),
             _release_item("v1.0.1-test.01"),
             _release_item("v1.0.1-listening-test.1\n"),
+            _release_item("v1.0.2-test.20261207v0"),
+            _release_item("v1.0.2-test.20261207v01"),
+            _release_item("v1.0.2-listening-test.20261207v1"),
             _release_item("v1.0.1-test.12", assets=False),
         ]
     )
     releases, item_count, preview_count = update_github.parse_preview_release_page(
         raw
     )
-    assert item_count == 7
+    assert item_count == 10
     assert preview_count == 1
     assert releases[0].version == "1.0.1-test.12"
     assert releases[0].channel == "preview"
     assert releases[0].assets_complete is False
     assert releases[0].missing_assets == (update_github.MANIFEST_ASSET,)
+
+
+def test_preview_discovery_accepts_indexed_date_tags_and_orders_them():
+    raw = _preview_page(
+        [
+            _release_item("v1.0.2-test.20261207"),
+            _release_item("v1.0.2-test.20261207v2"),
+            _release_item("v1.0.2-test.20261207v10"),
+            _release_item("v1.0.2-test.20261208"),
+        ]
+    )
+    releases, item_count, preview_count = update_github.parse_preview_release_page(
+        raw
+    )
+    assert item_count == 4
+    assert preview_count == 4
+    assert {release.version for release in releases} == {
+        "1.0.2-test.20261207",
+        "1.0.2-test.20261207v2",
+        "1.0.2-test.20261207v10",
+        "1.0.2-test.20261208",
+    }
+    same_day = [
+        release
+        for release in releases
+        if release.version.startswith("1.0.2-test.20261207")
+    ]
+    selected = update_github.select_preview_release(
+        same_day, "1.0.2-test.20261207v2"
+    )
+    assert selected is not None
+    assert selected.version == "1.0.2-test.20261207v10"
+    selected = update_github.select_preview_release(same_day, "1.0.2-test.20261207")
+    assert selected is not None
+    assert selected.version == "1.0.2-test.20261207v10"
+    selected = update_github.select_preview_release(
+        releases, "1.0.2-test.20261207v99"
+    )
+    assert selected is not None
+    assert selected.version == "1.0.2-test.20261208"
 
 
 def _stable_item(tag, *, prerelease=False):
@@ -368,7 +478,7 @@ def _stable_item(tag, *, prerelease=False):
 
 def test_stable_latest_release_remains_a_separate_stable_channel():
     release = update_github.parse_latest_release(
-        _preview_page(_stable_item("v1.0.1")), OLD_PREVIEW
+        _preview_page(_stable_item("v1.0.1")), "1.0.1-listening-test.3"
     )
     assert release.version == STABLE
     assert release.channel == "stable"
@@ -390,6 +500,88 @@ def test_stable_latest_release_remains_a_separate_stable_channel():
             _preview_page(_stable_item("v1.0.1")), "1.0.2-test.1"
         )
     assert below.value.code == "UPDATE_STABLE_BELOW_INSTALLED"
+
+
+def test_date_bearing_preview_blocks_stale_and_same_day_stable():
+    # ``1.0.1-test.20261208`` must not be replaced by an older (or same-day)
+    # stable ``v1.0.1`` even though SemVer sorts the stable above the preview.
+    for published in (
+        "2026-12-07T00:00:00Z",
+        "2026-12-07T23:59:59Z",
+        "2026-12-08T00:00:00Z",
+        "2026-12-08T15:59:59Z",
+        "2026-12-08T15:59:59+08:00",
+    ):
+        item = dict(_stable_item("v1.0.1"), published_at=published)
+        with pytest.raises(ManifestError) as caught:
+            update_github.parse_latest_release(
+                _preview_page(item), NEW_PREVIEW
+            )
+        assert caught.value.code == "UPDATE_STABLE_BELOW_INSTALLED"
+
+
+def test_date_bearing_preview_accepts_stable_on_a_later_shanghai_day():
+    for published in ("2026-12-08T16:00:00Z", "2026-12-09T00:00:00+08:00"):
+        item = dict(_stable_item("v1.0.1"), published_at=published)
+        release = update_github.parse_latest_release(
+            _preview_page(item), NEW_PREVIEW
+        )
+        assert release.version == STABLE
+        assert release.channel == "stable"
+
+
+def test_date_bearing_preview_rejects_missing_or_malformed_stable_date():
+    base = _stable_item("v1.0.1")
+    missing = dict(base)
+    missing.pop("published_at", None)
+    for item in (
+        missing,
+        dict(base, published_at=None),
+        dict(base, published_at=""),
+        dict(base, published_at="not-a-date"),
+        dict(base, published_at="2026-12-08T16:00:00"),
+    ):
+        with pytest.raises(ManifestError) as caught:
+            update_github.parse_latest_release(
+                _preview_page(item), NEW_PREVIEW
+            )
+        assert caught.value.code == "UPDATE_STABLE_BELOW_INSTALLED"
+
+
+def test_legacy_date_serial_preview_also_blocks_a_stale_stable():
+    for current in (OLD_PREVIEW, "1.0.1-test.20261208"):
+        item = dict(
+            _stable_item("v1.0.1"), published_at="2026-12-07T00:00:00Z"
+        )
+        with pytest.raises(ManifestError) as caught:
+            update_github.parse_latest_release(_preview_page(item), current)
+        assert caught.value.code == "UPDATE_STABLE_BELOW_INSTALLED"
+
+
+def test_stable_to_stable_and_short_serial_preview_keep_promotion():
+    item = dict(_stable_item("v1.0.1"), published_at="2020-01-01T00:00:00Z")
+    raw = _preview_page(item)
+    assert update_github.parse_latest_release(raw, "1.0.0").version == STABLE
+    for current in ("1.0.1-test.3", "1.0.1-listening-test.3"):
+        assert (
+            update_github.parse_latest_release(raw, current).version == STABLE
+        )
+
+
+def test_stale_stable_is_rejected_even_for_a_higher_base():
+    stale = dict(_stable_item("v1.0.2"), published_at="2026-12-07T00:00:00Z")
+    with pytest.raises(ManifestError) as caught:
+        update_github.parse_latest_release(
+            _preview_page(stale), NEW_PREVIEW
+        )
+    assert caught.value.code == "UPDATE_STABLE_BELOW_INSTALLED"
+    fresh = dict(_stable_item("v1.0.2"), published_at="2026-12-09T00:00:00Z")
+    assert (
+        update_github.parse_latest_release(
+            _preview_page(fresh), NEW_PREVIEW
+        ).version
+        == "1.0.2"
+    )
 
 
 def _signed_manifest(version, channel, tag, *, key_id="test-key"):
@@ -456,6 +648,24 @@ def test_signed_manifest_accepts_cross_spelling_binding():
     )
     assert manifest.version == OLD_PREVIEW
     update_github.validate_manifest_binding(manifest, stable)
+
+
+def test_signed_manifest_binds_indexed_date_preview_tag():
+    release = _preview_release("v1.0.2-test.20261207v1")
+    source = update_github.manifest_source(release, {"test-key": PUBLIC})
+    manifest = parse_signed_manifest(
+        _signed_manifest(
+            "1.0.2-test.20261207v1", "preview", release.tag
+        ),
+        source,
+        "1.0.2-test.20261207",
+        CURRENT_DB,
+    )
+    assert manifest.version == DATE_INDEXED_PREVIEW
+    update_github.validate_manifest_binding(manifest, release)
+    update_github.validate_github_manifest_for_version(
+        manifest, DATE_INDEXED_PREVIEW
+    )
 
 
 def test_signed_manifest_rejects_channel_mismatch():
@@ -552,9 +762,14 @@ def _github_source(tag, channel):
 
 @pytest.mark.parametrize(
     "tag",
-    ("v1.0.1-test.20261208", "v1.0.1-listening-test.20261208"),
+    (
+        "v1.0.1-test.20261208",
+        "v1.0.1-listening-test.20261208",
+        "v1.0.2-test.20261207v1",
+        "1.0.2-test.20261207v10",
+    ),
 )
-def test_github_release_source_accepts_both_preview_tags_only_on_preview(tag):
+def test_github_release_source_accepts_preview_tags_only_on_preview(tag):
     _github_source(tag, "preview").validate()
     with pytest.raises(update_trust.ReleaseConfigError):
         _github_source(tag, "stable").validate()
@@ -568,6 +783,9 @@ def test_github_release_source_rejects_stable_or_malformed_tag_on_preview():
         "v1.0.1-preview.1",
         "v1.0.1-test.01",
         "v1.0.1-test.20261208\n",
+        "v1.0.2-test.20261207v0",
+        "v1.0.2-test.20261207v01",
+        "v1.0.2-listening-test.20261207v1",
     ):
         with pytest.raises(update_trust.ReleaseConfigError):
             _github_source(tag, "preview").validate()
@@ -622,11 +840,24 @@ def test_prompt_package_compatibility_spans_both_spellings():
     from app.local import prompt_package
 
     raw, trust = _prompt_package("0.0.1-test.1", "0.1.0-test.9")
-    for client in ("0.1.0", "0.1.0-test.5", "0.1.0-listening-test.5"):
+    for client in (
+        "0.1.0",
+        "0.1.0-test.5",
+        "0.1.0-listening-test.5",
+        "0.1.0-test.20261107",
+        "0.1.0-test.20261107v10",
+    ):
         verified = prompt_package.verify_package(
             raw, trust, client_version=client
         )
         assert verified.release_sequence == 1
+
+    raw, trust = _prompt_package(
+        "0.1.0-test.20261201", "0.1.0-test.20261231v9"
+    )
+    assert prompt_package.verify_package(
+        raw, trust, client_version="0.1.0"
+    ).release_sequence == 1
 
     raw, trust = _prompt_package(
         "0.0.1-listening-test.1", "0.1.0-listening-test.9"
@@ -661,6 +892,9 @@ def test_prompt_package_compatibility_spans_both_spellings():
         "0.1.0-preview.1",
         "0.1.0-beta.1",
         "v0.1.0-test.1",
+        "0.1.0-test.20261207v0",
+        "0.1.0-test.20260230v1",
+        "0.1.0-listening-test.20261207v1",
     ),
 )
 def test_prompt_package_rejects_malformed_client_markers(client):

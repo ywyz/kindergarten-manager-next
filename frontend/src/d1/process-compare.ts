@@ -211,63 +211,266 @@ function diffTokens(text: string): DiffToken[] {
   return (text.match(/[A-Za-z0-9]+|\s+|[\s\S]/gu) ?? []).map((part) => ({ text: part }))
 }
 
-function mergeSegments(parts: DiffToken[], changed: boolean): DiffSegment[] {
-  const out: DiffSegment[] = []
-  for (const part of parts) {
-    if (part.text === '') continue
-    const last = out[out.length - 1]
-    if (last && last.changed === changed) last.text += part.text
-    else out.push({ text: part.text, changed })
-  }
-  return out
+type DiffOpKind = 'equal' | 'del' | 'ins'
+
+interface DiffOp {
+  kind: DiffOpKind
+  text: string
+}
+
+/** Keep exact text while splitting at newlines; the newline stays with its line. */
+function splitDiffLines(text: string): string[] {
+  return text.match(/[^\n]*\n|[^\n]+$/g) ?? []
 }
 
 /**
- * Bounded inline character/word diff for a same-paragraph change. Long text
- * falls back to whole-segment highlighting so a very large process never
- * stalls the review dialog.
+ * Standard forward Myers diff over a bounded edit distance. The trace is only
+ * kept for the visited diagonals, so memory stays bounded for isolated edits
+ * instead of allocating a full before×after matrix.
+ */
+function myersOps(left: string[], right: string[], maxD: number): DiffOp[] | null {
+  const n = left.length
+  const m = right.length
+  if (n === 0) return right.map((text) => ({ kind: 'ins', text }))
+  if (m === 0) return left.map((text) => ({ kind: 'del', text }))
+  const limit = Math.min(n + m, maxD)
+  const offset = limit + 1
+  const v = new Int32Array(2 * limit + 3)
+  const trace: Int32Array[] = []
+  for (let d = 0; d <= limit; d += 1) {
+    trace.push(v.slice())
+    for (let k = -d; k <= d; k += 2) {
+      let x: number
+      if (k === -d || (k !== d && v[offset + k - 1] < v[offset + k + 1])) {
+        x = v[offset + k + 1]
+      } else {
+        x = v[offset + k - 1] + 1
+      }
+      let y = x - k
+      while (x < n && y < m && left[x] === right[y]) {
+        x += 1
+        y += 1
+      }
+      v[offset + k] = x
+      if (x >= n && y >= m) {
+        return backtrackMyers(trace, left, right, d, offset)
+      }
+    }
+  }
+  return null
+}
+
+function backtrackMyers(
+  trace: Int32Array[],
+  left: string[],
+  right: string[],
+  finalD: number,
+  offset: number,
+): DiffOp[] {
+  let x = left.length
+  let y = right.length
+  const reversed: DiffOp[] = []
+  for (let d = finalD; d > 0; d -= 1) {
+    const v = trace[d]
+    const k = x - y
+    const down = k === -d || (k !== d && v[offset + k - 1] < v[offset + k + 1])
+    const prevK = down ? k + 1 : k - 1
+    const prevX = v[offset + prevK]
+    const prevY = prevX - prevK
+    while (x > prevX && y > prevY) {
+      x -= 1
+      y -= 1
+      reversed.push({ kind: 'equal', text: left[x] })
+    }
+    if (down) {
+      y -= 1
+      reversed.push({ kind: 'ins', text: right[y] })
+    } else {
+      x -= 1
+      reversed.push({ kind: 'del', text: left[x] })
+    }
+  }
+  while (x > 0 && y > 0) {
+    x -= 1
+    y -= 1
+    reversed.push({ kind: 'equal', text: left[x] })
+  }
+  while (x > 0) {
+    x -= 1
+    reversed.push({ kind: 'del', text: left[x] })
+  }
+  while (y > 0) {
+    y -= 1
+    reversed.push({ kind: 'ins', text: right[y] })
+  }
+  return reversed.reverse()
+}
+
+const MAX_LCS_CELLS = 4_500_000
+const MAX_TOKEN_MYERS_D = 1000
+const MAX_LINE_MYERS_D = 600
+
+/** Exact LCS on a bounded flat table; tie-breaks toward current-only inserts. */
+function lcsOps(left: string[], right: string[]): DiffOp[] {
+  const n = left.length
+  const m = right.length
+  const width = m + 1
+  const dp = new Uint32Array((n + 1) * width)
+  for (let i = n - 1; i >= 0; i -= 1) {
+    const row = i * width
+    const next = (i + 1) * width
+    for (let j = m - 1; j >= 0; j -= 1) {
+      dp[row + j] = left[i] === right[j]
+        ? dp[next + j + 1] + 1
+        : Math.max(dp[next + j], dp[row + j + 1])
+    }
+  }
+  const ops: DiffOp[] = []
+  let i = 0
+  let j = 0
+  while (i < n || j < m) {
+    if (i < n && j < m && left[i] === right[j]) {
+      ops.push({ kind: 'equal', text: left[i] })
+      i += 1
+      j += 1
+    } else if (j < m && (i >= n || dp[i * width + j + 1] >= dp[(i + 1) * width + j])) {
+      ops.push({ kind: 'ins', text: right[j] })
+      j += 1
+    } else {
+      ops.push({ kind: 'del', text: left[i] })
+      i += 1
+    }
+  }
+  return ops
+}
+
+function appendOps(
+  before: DiffSegment[],
+  after: DiffSegment[],
+  ops: DiffOp[],
+): void {
+  for (const op of ops) {
+    if (op.kind === 'equal') {
+      pushSegment(before, op.text, false)
+      pushSegment(after, op.text, false)
+    } else if (op.kind === 'del') {
+      pushSegment(before, op.text, true)
+    } else {
+      pushSegment(after, op.text, true)
+    }
+  }
+}
+
+/**
+ * Token diff for one changed line block. Common token prefix/suffix are cut
+ * first, so long processes with one local edit only diff the small remainder.
+ */
+function tokenDiff(beforeText: string, afterText: string): { before: DiffSegment[]; after: DiffSegment[] } {
+  if (beforeText === afterText) {
+    if (beforeText === '') return { before: [], after: [] }
+    return {
+      before: [{ text: beforeText, changed: false }],
+      after: [{ text: afterText, changed: false }],
+    }
+  }
+  const left = diffTokens(beforeText)
+  const right = diffTokens(afterText)
+  const before: DiffSegment[] = []
+  const after: DiffSegment[] = []
+  let start = 0
+  while (start < left.length && start < right.length && left[start].text === right[start].text) {
+    start += 1
+  }
+  let endLeft = left.length
+  let endRight = right.length
+  while (endLeft > start && endRight > start && left[endLeft - 1].text === right[endRight - 1].text) {
+    endLeft -= 1
+    endRight -= 1
+  }
+  for (let i = 0; i < start; i += 1) {
+    pushSegment(before, left[i].text, false)
+    pushSegment(after, right[i].text, false)
+  }
+  const middleLeft = left.slice(start, endLeft).map((token) => token.text)
+  const middleRight = right.slice(start, endRight).map((token) => token.text)
+  let ops: DiffOp[] | null = null
+  if (middleLeft.length === 0) {
+    ops = middleRight.map((text) => ({ kind: 'ins', text }))
+  } else if (middleRight.length === 0) {
+    ops = middleLeft.map((text) => ({ kind: 'del', text }))
+  } else if ((middleLeft.length + 1) * (middleRight.length + 1) <= MAX_LCS_CELLS) {
+    ops = lcsOps(middleLeft, middleRight)
+  } else {
+    ops = myersOps(middleLeft, middleRight, MAX_TOKEN_MYERS_D)
+  }
+  if (!ops) {
+    pushSegment(before, middleLeft.join(''), true)
+    pushSegment(after, middleRight.join(''), true)
+  } else {
+    appendOps(before, after, ops)
+  }
+  for (let i = endLeft; i < left.length; i += 1) {
+    pushSegment(before, left[i].text, false)
+    pushSegment(after, right[endRight + (i - endLeft)].text, false)
+  }
+  return { before, after }
+}
+
+/**
+ * Line anchors keep widely separated edits local: unchanged lines are emitted
+ * as ordinary text and only changed line blocks go through tokenDiff.
+ */
+function diffByLines(
+  beforeText: string,
+  afterText: string,
+): { before: DiffSegment[]; after: DiffSegment[] } {
+  const left = splitDiffLines(beforeText)
+  const right = splitDiffLines(afterText)
+  const ops = myersOps(left, right, MAX_LINE_MYERS_D)
+  if (!ops) return tokenDiff(beforeText, afterText)
+  const before: DiffSegment[] = []
+  const after: DiffSegment[] = []
+  let index = 0
+  while (index < ops.length) {
+    if (ops[index].kind === 'equal') {
+      pushSegment(before, ops[index].text, false)
+      pushSegment(after, ops[index].text, false)
+      index += 1
+      continue
+    }
+    let hunkBefore = ''
+    let hunkAfter = ''
+    while (index < ops.length && ops[index].kind !== 'equal') {
+      if (ops[index].kind === 'del') hunkBefore += ops[index].text
+      else hunkAfter += ops[index].text
+      index += 1
+    }
+    const hunk = tokenDiff(hunkBefore, hunkAfter)
+    for (const segment of hunk.before) pushSegment(before, segment.text, segment.changed)
+    for (const segment of hunk.after) pushSegment(after, segment.text, segment.changed)
+  }
+  return { before, after }
+}
+
+/**
+ * Bounded inline character/word diff for a same-paragraph change. Equal text
+ * is a direct fast path; long text trims common prefixes/suffixes and keeps
+ * unchanged line anchors, so isolated edits never turn the whole current text
+ * red. Fully dissimilar oversized blocks fall back to one changed block rather
+ * than allocating an unbounded quadratic matrix.
  */
 export function inlineDiff(
   before: string,
   after: string,
 ): { before: DiffSegment[]; after: DiffSegment[] } {
-  const left = diffTokens(before)
-  const right = diffTokens(after)
-  if (left.length === 0 && right.length === 0) {
-    return { before: [], after: [] }
-  }
-  if (left.length > 1500 || right.length > 1500) {
-    return { before: mergeSegments(left, true), after: mergeSegments(right, true) }
-  }
-  const n = left.length
-  const m = right.length
-  const dp: number[][] = Array.from({ length: n + 1 }, () => Array(m + 1).fill(0))
-  for (let i = n - 1; i >= 0; i -= 1) {
-    for (let j = m - 1; j >= 0; j -= 1) {
-      dp[i][j] = left[i].text === right[j].text
-        ? dp[i + 1][j + 1] + 1
-        : Math.max(dp[i + 1][j], dp[i][j + 1])
+  if (before === after) {
+    if (before === '') return { before: [], after: [] }
+    return {
+      before: [{ text: before, changed: false }],
+      after: [{ text: after, changed: false }],
     }
   }
-  const beforeSegments: DiffSegment[] = []
-  const afterSegments: DiffSegment[] = []
-  let i = 0
-  let j = 0
-  while (i < n || j < m) {
-    if (i < n && j < m && left[i].text === right[j].text) {
-      pushSegment(beforeSegments, left[i].text, false)
-      pushSegment(afterSegments, right[j].text, false)
-      i += 1
-      j += 1
-    } else if (j < m && (i >= n || dp[i][j + 1] >= dp[i + 1][j])) {
-      pushSegment(afterSegments, right[j].text, true)
-      j += 1
-    } else {
-      pushSegment(beforeSegments, left[i].text, true)
-      i += 1
-    }
-  }
-  return { before: beforeSegments, after: afterSegments }
+  return diffByLines(before, after)
 }
 
 function pushSegment(target: DiffSegment[], text: string, changed: boolean): void {

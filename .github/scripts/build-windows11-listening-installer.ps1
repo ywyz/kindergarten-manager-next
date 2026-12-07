@@ -106,7 +106,7 @@ function Get-MigrationHead {
 function Assert-ReleaseIdentity {
     param([string]$Version, [string]$Channel, [string]$Label)
     $stable = '\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z'
-    $preview = '\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-(?:listening-)?test\.(0|[1-9][0-9]*)\z'
+    $preview = '\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-(?:test\.(?:[0-9]{8}(?:v[1-9][0-9]*)?|(?:0|[1-9][0-9]*))|listening-test\.(?:0|[1-9][0-9]*))\z'
     if (@('stable', 'preview') -cnotcontains $Channel) {
         Fail "$Label has an invalid channel: $Channel"
     }

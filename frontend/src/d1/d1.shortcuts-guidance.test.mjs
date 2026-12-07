@@ -95,7 +95,10 @@ assert.equal(daily.includes('autoShareEndpointMissing'), false, 'no silent creat
 assert.equal(daily.includes('autoSharedActivity'), false)
 assert.equal(daily.includes('daily-share-consent'), false, 'no first-open blocking consent dialog')
 assert.match(daily, /candidateInline\.value = candidateDirectAdopt\.value && !!inlineTarget/)
-assert.match(daily, /rail-accept-split-adapt/)
+assert.equal(daily.includes('rail-accept-split-adapt'), false, 'obsolete rail accept-split-adapt control is removed')
+assert.equal(daily.includes('split-adapt-inline'), false, 'obsolete split-adapt-inline element is removed')
+assert.match(daily, /data-d1="read-group-process"/)
+assert.match(guidanceSource, /target: '\[data-d1="read-group-process"\]'/)
 ok('daily editor: direct candidate inline, auto-share toggle, clear-current and no blocking first-open consent')
 
 const weekly = read('views/WeeklyPlanEditorView.vue')

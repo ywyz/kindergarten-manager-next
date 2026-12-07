@@ -20,6 +20,7 @@ const editorSource = fs.readFileSync(
   'utf8',
 )
 assert.doesNotMatch(editorSource, /data-d1="listening-observation-area"/)
+assert.doesNotMatch(editorSource, /查看候选/)
 assert.match(editorSource, /<ListeningAiPanel/)
 assert.ok(
   editorSource.indexOf('<ListeningAiPanel') < editorSource.indexOf('<div class="groups">'),
@@ -1048,6 +1049,166 @@ function sessionGoal(state) {
   await wait(20)
   assert.equal(state.versionDetail.value, null)
   ok('tasks panel lists record AI tasks, opens full saved versions and resets on record switch')
+}
+
+// Read-only history diagnostics: only a matching provider snapshot supplies
+// the displayable reasoning; stale execution, empty text and truncation stay
+// explicit, each task/status is read once, and a late GET after reset is lost.
+{
+  let progressCalls = 0
+  let progressImpl = async (_recordId, taskId) => {
+    progressCalls += 1
+    if (taskId === 'task-r1') {
+      return {
+        available: true,
+        task_id: 'task-r1',
+        execution_id: 'exec-r1',
+        attempt_id: 'attempt-r1',
+        attempt_no: 1,
+        seq: 4,
+        phase: 'completed',
+        elapsed_ms: 900,
+        last_data_age_ms: 100,
+        reasoning: '当前供应商思考过程',
+        content_chars: 10,
+        truncated: false,
+      }
+    }
+    if (taskId === 'task-r2') {
+      return {
+        available: true,
+        task_id: 'task-r2',
+        execution_id: 'exec-r2',
+        attempt_id: 'attempt-r2',
+        attempt_no: 2,
+        seq: 5,
+        phase: 'failed',
+        elapsed_ms: 1200,
+        last_data_age_ms: 200,
+        reasoning: '失败前的有效思考过程',
+        content_chars: 11,
+        truncated: true,
+      }
+    }
+    return {
+      available: true,
+      task_id: taskId,
+      execution_id: 'stale-exec',
+      attempt_id: 'stale-attempt',
+      attempt_no: 1,
+      seq: 2,
+      phase: 'thinking',
+      elapsed_ms: 100,
+      last_data_age_ms: 10,
+      reasoning: '不应显示的旧执行思考',
+      content_chars: 10,
+      truncated: false,
+    }
+  }
+  const aiTasks = {
+    items: [
+      {
+        task_id: 'task-r1',
+        task_type: 'listening_domain_evaluate',
+        status: 'succeeded',
+        source_kind: 'one_to_one_listening',
+        listening_record_id: 'record-1',
+        listening_domain: 'health',
+        listening_group_id: null,
+        execution: { id: 'exec-r1', attempt_no: 1 },
+        created_at: '2026-11-03T10:00:00',
+      },
+      {
+        task_id: 'task-r2',
+        task_type: 'listening_note_draft',
+        status: 'failed',
+        source_kind: 'one_to_one_listening',
+        listening_record_id: 'record-1',
+        listening_domain: 'language',
+        listening_group_id: 'g-language-0',
+        execution: { id: 'exec-r2', attempt_no: 2 },
+        created_at: '2026-11-03T09:00:00',
+      },
+      {
+        task_id: 'task-r3',
+        task_type: 'listening_goal_suggest',
+        status: 'succeeded',
+        source_kind: 'one_to_one_listening',
+        listening_record_id: 'record-1',
+        listening_domain: 'social',
+        listening_group_id: null,
+        execution: { id: 'exec-r3', attempt_no: 1 },
+        created_at: '2026-11-03T08:00:00',
+      },
+    ],
+    next_cursor: null,
+  }
+  const { state } = await mountedEditor({
+    client: editorClient({ assetId: null }),
+    listeningAi: {
+      listListeningRecordAITasks: async () => aiTasks,
+      getListeningAIProgress: (recordId, taskId) => progressImpl(recordId, taskId),
+    },
+  })
+  state.tasksOpen.value = true
+  state.refreshTasksPanel()
+  await wait(30)
+  assert.equal(progressCalls, 3, 'each matching history task is read once')
+  const [succeededRow, failedRow, staleRow] = state.taskRows.value
+  assert.equal(succeededRow.reasoning, '当前供应商思考过程')
+  assert.equal(succeededRow.reasoningTruncated, false)
+  assert.equal(succeededRow.reasoningUnavailable, false)
+  assert.equal(failedRow.reasoning, '失败前的有效思考过程')
+  assert.equal(failedRow.reasoningTruncated, true, 'truncation is explicit')
+  assert.equal(failedRow.reasoningUnavailable, false)
+  assert.equal(staleRow.reasoning, undefined, 'another execution never supplies history text')
+  assert.equal(staleRow.reasoningUnavailable, true)
+  // Reopening/refreshing reuses the accepted snapshot; it does not poll or
+  // reissue the same progress reads.
+  const cachedCalls = progressCalls
+  state.refreshTasksPanel()
+  await wait(30)
+  assert.equal(progressCalls, cachedCalls)
+  // A response returned after a record reset may not patch the cleared rows.
+  let resolveLate
+  progressImpl = () =>
+    new Promise((resolve) => {
+      resolveLate = resolve
+    })
+  aiTasks.items = [
+    {
+      task_id: 'task-r4',
+      task_type: 'listening_domain_evaluate',
+      status: 'succeeded',
+      source_kind: 'one_to_one_listening',
+      listening_record_id: 'record-1',
+      listening_domain: 'art',
+      listening_group_id: null,
+      execution: { id: 'exec-r4', attempt_no: 1 },
+      created_at: '2026-11-03T11:00:00',
+    },
+  ]
+  state.refreshTasksPanel()
+  await wait(15)
+  assert.equal(state.taskRows.value.length, 1)
+  state.resetTasksPanelState()
+  resolveLate({
+    available: true,
+    task_id: 'task-r4',
+    execution_id: 'exec-r4',
+    attempt_id: 'attempt-r4',
+    attempt_no: 1,
+    seq: 1,
+    phase: 'completed',
+    elapsed_ms: 300,
+    last_data_age_ms: 20,
+    reasoning: '迟到的思考过程',
+    content_chars: 6,
+    truncated: false,
+  })
+  await wait(20)
+  assert.equal(state.taskRows.value.length, 0, 'late history reasoning never repopulates reset rows')
+  ok('task history reasoning is matching-only, explicit, cached and reset-guarded')
 }
 
 // r2 regression: two version clicks whose responses finish reversed, plus a

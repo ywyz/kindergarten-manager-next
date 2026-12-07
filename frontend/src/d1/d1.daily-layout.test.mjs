@@ -94,16 +94,17 @@ function between(source, startToken, endToken, needle, label) {
   assert.ok(dialogStart > 0 && rawInput > dialogStart, 'the raw textarea is inside the edit dialog only')
   assert.match(editorSource, /layoutDraft\.raw/, 'the dialog edits its own raw copy')
 
-  // All columns render their real stored fields, including the split baseline
-  // and the reflection material.
+  // All columns render their real stored fields; the split baseline is no
+  // longer a second read-only copy — only the current process is shown, with
+  // its changed segments red.
   for (const marker of [
     'form.group_activity.objectives',
     'form.group_activity.preparation',
     'form.group_activity.key_points',
     'form.group_activity.difficult_points',
     'form.group_activity.process',
-    'data-d1="read-split-baseline"',
-    'splitBaselineProcess',
+    'data-d1="read-group-process"',
+    'splitProcessSegments',
     'form.post_group_games',
     'form.afternoon_outdoor.observation_focus',
     'data-d1="read-reflection"',
@@ -111,6 +112,40 @@ function between(source, startToken, endToken, needle, label) {
   ]) {
     assert.ok(editorSource.includes(marker), `the document keeps ${marker}`)
   }
+  assert.doesNotMatch(
+    editorSource,
+    /data-d1="read-split-baseline"|splitBaselineProcess/,
+    'no separate split-baseline copy or comparison panel remains',
+  )
+  assert.doesNotMatch(
+    editorSource,
+    /data-d1="split-adapt-(original|modified|inline)"|splitAdaptDiff/,
+    'no before/after comparison columns remain; only one process is rendered',
+  )
+  const processBlock = editorSource.slice(
+    editorSource.indexOf('data-d1="read-group-process"'),
+    editorSource.indexOf('data-d1="split-process-status"'),
+  )
+  assert.match(
+    processBlock,
+    /v-for="\(segment, index\) in splitProcessSegments"[\s\S]{0,160}:class="\{ 'diff-changed': segment\.changed \}"/,
+    'the one process renders inlineDiff(baseline, current).after with changed segments highlighted',
+  )
+  assert.match(
+    editorSource,
+    /<pre v-if="form\.group_activity\.process\.trim\(\)" class="read-pre" data-d1="read-group-process"/,
+    'the process keeps its existing pre-wrap read block',
+  )
+  assert.doesNotMatch(
+    processBlock,
+    /splitProcessBaseline\.trim\(\)|splitBaselineProcess/,
+    'no second baseline copy is rendered in the process block',
+  )
+  assert.match(
+    processBlock,
+    />\{\{ segment\.text \}\}<\/span>/,
+    'segment text is interpolated literally (no v-html markup injection)',
+  )
   assert.doesNotMatch(
     editorSource,
     /morningFocusGroupIndex|dailyMorningGroupHasHiddenDetails/,
@@ -164,10 +199,11 @@ function between(source, startToken, endToken, needle, label) {
 
   // Main operations: the rail actions in the required order (拆分教案并修改 —
   // shown as 填入原教案 while the raw lesson is empty — plus the two generation
-  // entries), plus the auxiliary entries (任务, consent-based library sharing,
-  // the existing split/adapt comparison entry and the real back-to-calendar
-  // destination); the shell rail owns the true 返回工作台 and the module
-  // navigation owns settings, so the editor must not duplicate either.
+  // entries), plus the auxiliary entries (任务, consent-based library sharing
+  // and the real back-to-calendar destination); the shell rail owns the true
+  // 返回工作台 and the module navigation owns settings, so the editor must not
+  // duplicate either. The obsolete split-comparison navigation/accept entries
+  // are gone with the comparison panel: only the one process card remains.
   assert.match(editorSource, /data-d1="start-split-from-rail"/)
   assert.match(editorSource, /@click="startSplitFromRail"/)
   assert.match(editorSource, /data-d1="start-split-from-rail"[\s\S]{0,200}拆分教案并修改/)
@@ -177,6 +213,10 @@ function between(source, startToken, endToken, needle, label) {
   assert.doesNotMatch(editorSource, /data-d1="open-ai-history"/, 'the separate AI history rail entry is consolidated')
   assert.doesNotMatch(editorSource, /data-d1="open-history"/, 'the separate version-history rail entry is consolidated')
   assert.doesNotMatch(editorSource, /data-d1="go-settings"/, 'the duplicate settings entry is removed; module navigation still reaches it')
+  assert.doesNotMatch(editorSource, /data-d1="rail-focus-split-adapt"/, 'the comparison navigation entry is gone with the panel')
+  assert.doesNotMatch(editorSource, /data-d1="rail-accept-split-adapt"/, 'the duplicate accept entry is gone; the process card owns accept')
+  assert.doesNotMatch(editorSource, /适龄修改对照/, 'the comparison panel/navigation label is removed')
+  assert.doesNotMatch(editorSource, /read-label">拆分基准过程/, 'the baseline copy label is removed')
   const railStart = editorSource.indexOf('data-d1="editor-actions-rail"')
   const railBlock = editorSource.slice(railStart, editorSource.indexOf('</aside>', railStart))
   assert.deepEqual(
@@ -194,8 +234,6 @@ function between(source, startToken, endToken, needle, label) {
       'daily-share-toggle',
       'open-tasks',
       'open-library-share',
-      'rail-focus-split-adapt',
-      'rail-accept-split-adapt',
       'back-calendar',
     ],
     'the rail keeps the main actions in order plus the auxiliary entries',

@@ -441,7 +441,14 @@ async function testSplitModifyRevision() {
   assert.equal(state.splitFlow.value.process, revisedProcess)
   assert.equal(state.splitFlow.value.status, 'ready')
   assert.equal(state.splitReviewStale.value, false)
-  assert.ok(state.splitAdaptDiff.value?.after.some((segment) => segment.changed))
+  // The single read-only process shows the live draft, never the unapplied
+  // revised result: before acceptance the current text is still the original.
+  assert.equal(
+    state.splitProcessSegments.value.map((segment) => segment.text).join(''),
+    initialProcess,
+    'the pending revision is not previewed as already applied',
+  )
+  assert.equal(state.splitProcessHasChanges.value, false)
 
   await state.adoptSplitAdaptInline()
   await settle()
@@ -452,6 +459,18 @@ async function testSplitModifyRevision() {
     'acceptance uses the newly revised right-hand result',
   )
   assert.equal(state.splitFlow.value.applied, true)
+  // After acceptance the exact revised text is the current process; the frozen
+  // original split process stays the comparison base, so only the changed
+  // segments are red and the replaced original text is never repeated inline.
+  const adoptedSegments = state.splitProcessSegments.value
+  assert.equal(adoptedSegments.map((segment) => segment.text).join(''), revisedProcess)
+  assert.equal(state.splitProcessHasChanges.value, true)
+  assert.ok(adoptedSegments.some((segment) => segment.changed))
+  assert.equal(
+    adoptedSegments.map((segment) => segment.text).join('').includes('拆分原过程第二段'),
+    false,
+    'the replaced original line is not repeated inline',
+  )
 
   // The ordinary generic targeted modify remains available once no unsaved
   // split review is active.
@@ -1533,11 +1552,13 @@ async function testSplitAutofillAndAdaptComparison() {
   assert.equal(state.layoutSection.value, 'group')
   assert.equal(state.splitFlow.value.autoFilled, true)
   assert.equal(state.splitFlow.value.originalProcess, '拆分原过程第一段\n拆分原过程第二段')
+  // A fresh split still shows the one live process unchanged: no adapted
+  // comparison and no invented red before the child task result arrives.
   assert.equal(
-    state.splitAdaptDiff.value,
-    null,
-    'no adapted comparison before the child task result',
+    state.splitProcessSegments.value.map((segment) => segment.text).join(''),
+    '拆分原过程第一段\n拆分原过程第二段',
   )
+  assert.equal(state.splitProcessHasChanges.value, false)
 
   // A teacher edit made while the adapt task is still running must win: the
   // normal-success auto-adopt is skipped and the manual accept stays stale.
@@ -1558,8 +1579,13 @@ async function testSplitAutofillAndAdaptComparison() {
   })
   await settle()
   assert.equal(state.splitFlow.value.status, 'ready')
-  assert.ok(state.splitAdaptDiff.value)
-  assert.ok(state.splitAdaptDiff.value.after.some((segment) => segment.changed))
+  // The teacher's mid-generation edit stays the one rendered process; it is
+  // red against the frozen original split process, and the unapplied adapted
+  // text is never previewed as the current process.
+  const midEditSegments = state.splitProcessSegments.value
+  assert.equal(midEditSegments.map((segment) => segment.text).join(''), '教师回复后新过程')
+  assert.equal(state.splitProcessHasChanges.value, true)
+  assert.ok(midEditSegments.some((segment) => segment.changed))
   assert.equal(previews.length, 0, 'a mid-generation edit skips auto adoption')
 
   assert.equal(state.splitReviewStale.value, true)
@@ -1659,10 +1685,19 @@ async function testSplitAutofillAndAdaptComparison() {
     'the adopted process is present after reopening',
   )
   assert.equal(
-    reopened.state.splitBaselineProcess.value,
+    reopened.state.splitProcessBaseline.value,
     '拆分原过程第一段\n拆分原过程第二段',
     'the real split baseline survives reopen instead of staying null',
   )
+  // The reopened process is compared with that frozen baseline: the adapted
+  // line is red and the reconstructed text is exactly the saved process.
+  const reopenedSegments = reopened.state.splitProcessSegments.value
+  assert.equal(
+    reopenedSegments.map((segment) => segment.text).join(''),
+    '拆分原过程第一段\n适龄调整后的第二段',
+  )
+  assert.equal(reopened.state.splitProcessHasChanges.value, true)
+  assert.ok(reopenedSegments.some((segment) => segment.changed))
 
   // A genuine edit started before the async split result must not be replaced.
   const lateEdit = setupEditor(router({

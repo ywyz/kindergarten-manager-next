@@ -47,6 +47,8 @@ def test_approved_notices_are_fixed_and_exact():
     (
         ("1.0.1", (1, 0, 1, 0)),
         ("1.0.1-listening-test.20261206", (1, 0, 1, 0)),
+        ("1.0.2-test.20261207v1", (1, 0, 2, 0)),
+        ("1.0.2-test.20261207", (1, 0, 2, 0)),
         ("0.1.0", (0, 1, 0, 0)),
     ),
 )
@@ -56,7 +58,18 @@ def test_numeric_version_accepts_release_shapes(value, expected):
 
 @pytest.mark.parametrize(
     "value",
-    ("1.0", "1.0.1.2", "1.0.0-beta", "01.2.3", "", "1.0.0-listening-test.01"),
+    (
+        "1.0",
+        "1.0.1.2",
+        "1.0.0-beta",
+        "01.2.3",
+        "",
+        "1.0.0-listening-test.01",
+        "1.0.2-test.20261207v0",
+        "1.0.2-test.20261207v01",
+        "1.0.2-listening-test.20261207v1",
+        "1.0.2-test.20260230v1",
+    ),
 )
 def test_numeric_version_rejects_other_shapes(value):
     with pytest.raises(version_info.VersionInfoError):

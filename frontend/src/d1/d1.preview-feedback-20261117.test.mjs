@@ -119,6 +119,17 @@ assert.match(candidate, /showBoard\('afternoon_outdoor'\)/)
 assert.match(candidate, /props\.targetSection/)
 assert.match(candidate, /splitAdapt\?\.process/)
 assert.match(compare, /export function inlineDiff/)
+// Daily editor: the collective-activity process is the only rendered copy; the
+// split baseline/adapt comparison panel and its duplicate rail entries are gone.
+assert.doesNotMatch(editor, /data-d1="read-split-baseline"/)
+assert.doesNotMatch(editor, /data-d1="split-adapt-(inline|original|modified)"/)
+assert.doesNotMatch(editor, /data-d1="rail-focus-split-adapt"/)
+assert.doesNotMatch(editor, /data-d1="rail-accept-split-adapt"/)
+assert.match(
+  editor,
+  /data-d1="read-group-process"[\s\S]{0,200}splitProcessSegments/,
+  'the one process renders the redlined current text',
+)
 ok('preview-feedback wiring: right actions, section isolation, split/adapt chain, inline comparison and dialog guards')
 
 console.log(`preview-feedback wiring: ${passed} checks passed`)

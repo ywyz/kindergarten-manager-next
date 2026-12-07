@@ -1634,6 +1634,104 @@ async function main() {
     ok('history preview protects the draft and restores a new version')
   }
 
+  // -- task history reads current provider text once, never stale/polled ----
+  {
+    const impl = router({
+      'GET /api/observations/o1': () => jsonResponse(200, currentFixture()),
+      'GET /api/observations/o1/ai-tasks': () =>
+        jsonResponse(200, { items: [] }),
+      'GET /api/observations/o1/ai-candidates*': () =>
+        jsonResponse(200, { items: [], next_cursor: null }),
+      'GET /api/local/ai/observation-tasks': () =>
+        jsonResponse(200, {
+          items: [
+            {
+              id: 't1',
+              task_type: 'game_observation_generate',
+              status: 'succeeded',
+              reason: null,
+              candidate_id: 'c1',
+              created_at: '2026-09-15T09:00:00',
+              execution: { id: 'e1', attempt_no: 1 },
+            },
+            {
+              id: 't2',
+              task_type: 'game_observation_rewrite',
+              status: 'failed',
+              reason: 'provider_error',
+              candidate_id: null,
+              created_at: '2026-09-15T09:30:00',
+              execution: { id: 'e2', attempt_no: 1 },
+            },
+          ],
+          next_cursor: null,
+        }),
+      'GET /api/observations/o1/ai-tasks/t1/progress': () =>
+        jsonResponse(200, {
+          available: true,
+          task_id: 't1',
+          phase: 'completed',
+          reasoning: 'T1_CURRENT_REASONING',
+          truncated: false,
+          execution_id: 'e1',
+          attempt_no: 1,
+          seq: 4,
+        }),
+      'GET /api/observations/o1/ai-tasks/t2/progress': () =>
+        jsonResponse(200, {
+          available: true,
+          task_id: 't2',
+          phase: 'failed',
+          reasoning: 'T2_OLD_EXECUTION_REASONING',
+          truncated: false,
+          execution_id: 'old-e2',
+          attempt_no: 1,
+          seq: 9,
+        }),
+      'GET /api/observations/o1/history': () => jsonResponse(200, []),
+    })
+    const harness = new Harness({ fetchImpl: impl })
+    const view = harness.setup('views/ObservationEditorView.vue', {
+      context,
+      observationId: 'o1',
+      frozen: false,
+    })
+    harness.runMounted()
+    await settle()
+    const hook = harness.window.__d1ObservationEditor
+    await hook.openHistory()
+    await waitUntil(
+      () => hook.aiTaskRowProgress().t1 !== undefined && hook.aiTaskRowProgress().t2 !== undefined,
+      'task history diagnostics',
+    )
+    const progress = hook.aiTaskRowProgress()
+    assert.equal(progress.t1.progress.reasoning, 'T1_CURRENT_REASONING')
+    assert.equal(progress.t1.progress.execution_id, 'e1')
+    assert.equal(progress.t1.progress.attempt_no, 1)
+    assert.equal(progress.t1.progress.seq, 4)
+    assert.equal(progress.t2.progress, null)
+    assert.equal(progress.t2.error, 'progress_stale')
+
+    const progressCalls = (taskId) => impl.calls.filter(
+      (call) => call.path === `/api/observations/o1/ai-tasks/${taskId}/progress`,
+    ).length
+    assert.equal(progressCalls('t1'), 1)
+    assert.equal(progressCalls('t2'), 1)
+    await new Promise((resolve) => setTimeout(resolve, 1500))
+    await settle()
+    assert.equal(progressCalls('t1'), 1, 'history progress is not polled')
+    assert.equal(progressCalls('t2'), 1, 'stale history progress is not polled')
+
+    // A manual refresh performs one new one-shot read per visible task row.
+    await hook.refreshAiTaskList()
+    await settle()
+    assert.equal(progressCalls('t1'), 2)
+    assert.equal(progressCalls('t2'), 2)
+    harness.unmount()
+    await settle()
+    ok('R08 task history shows current provider text once and clears stale execution text')
+  }
+
   // -- reissue a historical version under the current term name -------------
   {
     let current = currentFixture()
@@ -3566,9 +3664,20 @@ async function main() {
     assert.equal(hook.aiTaskPhase(), 'thinking')
     assert.equal(hook.aiTaskElapsedMs(), 2000)
     assert.equal(hook.aiTaskSeq(), 1)
+    assert.equal(hook.aiTaskExecutionId(), 'e2')
+    assert.equal(hook.aiTaskAttemptNo(), 2)
+    assert.equal(hook.aiTaskReasoning(), '当前执行思考')
+    const inline = hook.aiInlineItems()
+    assert.equal(inline.length, 1)
+    assert.equal(inline[0].reasoning, '当前执行思考')
+    assert.equal(
+      inline[0].actions?.some((action) => action.key === 'view-candidate'),
+      false,
+      'normal success never asks the teacher to open a candidate manually',
+    )
     harness.unmount()
     await settle()
-    ok('R07/R08 stale execution progress is ignored and only the stage is visible')
+    ok('R07/R08 stale execution progress is ignored and current provider text is shown')
   }
 
 
@@ -5437,6 +5546,7 @@ async function main() {
     assert.equal(posts.length, 1)
     assert.equal(hook.aiTaskStatus(), 'pending')
     assert.equal(hook.aiTaskElapsedMs(), 0)
+    assert.equal(hook.aiTaskReasoning(), '')
 
     // A claimed new execution still receives a late old progress frame.
     phase = 'claimed'
@@ -5444,6 +5554,7 @@ async function main() {
     await new Promise((resolve) => setTimeout(resolve, 850))
     await settle()
     assert.equal(hook.aiTaskElapsedMs(), 0)
+    assert.equal(hook.aiTaskReasoning(), '')
 
     // A genuinely new progress frame is displayed.
     progress = {
@@ -5459,12 +5570,14 @@ async function main() {
     assert.equal(hook.aiTaskPhase(), 'thinking')
     assert.equal(hook.aiTaskElapsedMs(), 1000)
     assert.equal(hook.aiTaskSeq(), 5)
+    assert.equal(hook.aiTaskReasoning(), 'NEW_EXECUTION_REASONING')
 
     // A sequence regression and an attempt change are both rejected.
     progress = { ...progress, reasoning: 'SEQ_REGRESSION', seq: 3 }
     await new Promise((resolve) => setTimeout(resolve, 850))
     await settle()
     assert.equal(hook.aiTaskPhase(), 'thinking')
+    assert.equal(hook.aiTaskReasoning(), 'NEW_EXECUTION_REASONING')
     execution = { id: 'new-e2', attempt_no: 3 }
     progress = {
       phase: 'thinking',
@@ -5477,6 +5590,7 @@ async function main() {
     await new Promise((resolve) => setTimeout(resolve, 850))
     await settle()
     assert.equal(hook.aiTaskElapsedMs(), 0)
+    assert.equal(hook.aiTaskReasoning(), '')
 
     progress = {
       phase: 'thinking',
@@ -5490,9 +5604,10 @@ async function main() {
     await settle()
     assert.equal(hook.aiTaskPhase(), 'thinking')
     assert.equal(hook.aiTaskElapsedMs(), 3000)
+    assert.equal(hook.aiTaskReasoning(), 'CURRENT_ATTEMPT')
     harness.unmount()
     await settle()
-    ok('R19 pending/old progress is hidden and the new execution is bound strictly')
+    ok('R19 pending/old progress is hidden, stale text is cleared and the new attempt is bound strictly')
   }
 
 

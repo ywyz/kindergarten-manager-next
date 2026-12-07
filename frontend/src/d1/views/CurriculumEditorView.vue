@@ -13,6 +13,7 @@ import CurriculumExportDialog from './CurriculumExportDialog.vue'
 import CurriculumAiDialog from './CurriculumAiDialog.vue'
 import RecordTasksDialog from '../components/RecordTasksDialog.vue'
 import type { RecordTaskRow, RecordVersionRow } from '../components/RecordTasksDialog.vue'
+import type { AiTaskProgress } from '../types'
 import { taskStatusLabel, taskTypeLabel } from '../ai'
 import {
   CURRICULUM_AI_EDIT_FIELDS,
@@ -35,6 +36,7 @@ import {
   curriculumValidationErrors,
   emptyCurriculumContent,
   formatCurriculumUpdatedAt,
+  getCurriculumAiTaskProgress,
   getCurriculumDeliberation,
   getCurriculumVersion,
   isCurriculumIndeterminateError,
@@ -146,7 +148,12 @@ let compositionWaiters: Array<() => void> = []
 // Every reopen refetches; a context/record switch resets the state so another
 // record's rows can never appear here. The panel performs no writes.
 const tasksOpen = ref(false)
-const taskRows = ref<RecordTaskRow[]>([])
+type CurriculumTaskRow = RecordTaskRow & {
+  reasoning?: string
+  reasoningTruncated?: boolean
+  reasoningUnavailable?: boolean
+}
+const taskRows = ref<CurriculumTaskRow[]>([])
 const tasksLoading = ref(false)
 const tasksError = ref('')
 const versionRows = ref<RecordVersionRow[]>([])
@@ -204,11 +211,61 @@ async function loadTaskRows(recordId: string, generation: number): Promise<void>
       statusLabel: taskStatusLabel(item.status),
       createdAt: formatCurriculumUpdatedAt(item.created_at),
     }))
+    // Rows are readable immediately; the bounded diagnostic reads below never
+    // block opening the history or regular editor work.
+    if (generation === tasksGeneration) tasksLoading.value = false
+    await loadTaskHistoryReasoning(recordId, generation, items)
   } catch (error) {
     if (generation !== tasksGeneration || recordId !== props.recordId) return
     tasksError.value = `AI 任务读取失败：${curriculumErrorMessage(error)}`
   } finally {
     if (generation === tasksGeneration) tasksLoading.value = false
+  }
+}
+
+/** Bounded read of the provider cache for the newest history rows only. */
+const TASK_HISTORY_REASONING_LIMIT = 5
+
+function reasoningFields(data: AiTaskProgress): Pick<
+  CurriculumTaskRow,
+  'reasoning' | 'reasoningTruncated' | 'reasoningUnavailable'
+> {
+  const text =
+    data.available && typeof data.reasoning === 'string' ? data.reasoning : ''
+  if (text.trim() === '') {
+    return {
+      reasoning: undefined,
+      reasoningTruncated: false,
+      reasoningUnavailable: true,
+    }
+  }
+  return {
+    reasoning: text,
+    reasoningTruncated: data.truncated === true,
+    reasoningUnavailable: false,
+  }
+}
+
+async function loadTaskHistoryReasoning(
+  recordId: string,
+  generation: number,
+  items: CurriculumAiTaskSummary[],
+): Promise<void> {
+  // The provider cache is bounded to the current plus one previous attempt;
+  // only the newest few rows can still have text. Never poll history.
+  for (const item of items.slice(0, TASK_HISTORY_REASONING_LIMIT)) {
+    let data: AiTaskProgress
+    try {
+      data = await getCurriculumAiTaskProgress(recordId, item.task_id)
+    } catch {
+      // A failed/expired read is not evidence of empty text; leave it unstated.
+      continue
+    }
+    if (generation !== tasksGeneration || recordId !== props.recordId) return
+    if (data.task_id !== item.task_id) continue
+    taskRows.value = taskRows.value.map((row) =>
+      row.key === item.task_id ? { ...row, ...reasoningFields(data) } : row,
+    )
   }
 }
 
@@ -2826,7 +2883,7 @@ defineExpose({
       :versions-error="versionsError"
       :selected-version="selectedVersion"
       history-label="版本历史"
-      history-hint="只读；显示当时实际保存的审议内容、修订状态与教案正文。"
+      history-hint="只读；显示当时实际保存的审议内容、修订状态与教案正文。最近任务会显示供应商实际返回且可显示的思考过程；过期或未返回时明确标注。"
       @update:open="tasksOpen = $event"
       @refresh="refreshTasksPanel"
       @select-version="selectRecordVersion"

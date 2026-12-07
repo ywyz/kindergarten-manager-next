@@ -20,6 +20,12 @@ export interface RecordTaskRow {
   statusLabel: string
   createdAt: string
   note?: string
+  /** Provider-returned displayable reasoning for this task's current snapshot. */
+  reasoning?: string
+  /** The provider text was cut off by the progress cache. */
+  reasoningTruncated?: boolean
+  /** No snapshot is retrievable (provider empty, read failed, or cache expired). */
+  reasoningUnavailable?: boolean
 }
 
 export interface RecordVersionRow {
@@ -73,6 +79,50 @@ function selectVersion(version: number): void {
   if (props.disabled) return
   emit('select-version', version)
 }
+
+/**
+ * Provider reasoning is diagnostic text only. The parent supplies a snapshot
+ * already matched to that task's current execution/attempt; pending or retry
+ * rows suppress leftover text so a previous attempt cannot look current.
+ */
+// `dispatching` is the real in-flight streaming status on this backend, so a
+// current snapshot must remain visible throughout it. Only states before an
+// attempt produces provider data suppress leftovers.
+const PRE_REASONING_STATUSES = new Set([
+  'pending',
+  'claimed',
+  'retry_wait',
+])
+
+function hasReasoning(task: RecordTaskRow): boolean {
+  return (
+    task.reasoning !== undefined ||
+    task.reasoningTruncated !== undefined ||
+    task.reasoningUnavailable !== undefined
+  )
+}
+
+function reasoningIsPreAttempt(task: RecordTaskRow): boolean {
+  return PRE_REASONING_STATUSES.has(task.status)
+}
+
+function reasoningText(task: RecordTaskRow): string {
+  if (reasoningIsPreAttempt(task)) return '等待本次尝试返回思考过程…'
+  if (typeof task.reasoning === 'string' && task.reasoning.trim() !== '') {
+    return task.reasoning
+  }
+  if (task.reasoningUnavailable === true) {
+    return '暂无可用思考过程：供应商未返回，或应用重启后内存缓存已过期。'
+  }
+  return '供应商尚未返回思考过程。'
+}
+
+function reasoningNote(task: RecordTaskRow): string {
+  if (task.reasoningTruncated === true && !reasoningIsPreAttempt(task)) {
+    return '供应商思考过程过长，已截断，仅显示可用部分。'
+  }
+  return ''
+}
 // Every reopen refetches through the parent, so no stale row from another
 // record survives a close/reopen or a record switch.
 watch(() => props.open, (open) => {
@@ -112,17 +162,40 @@ watch(() => props.open, (open) => {
         />
         <p v-if="tasksLoading" class="muted" data-d1="record-tasks-loading">正在读取 AI 任务…</p>
         <div v-else-if="tasks.length" class="task-rows" data-d1="record-task-rows">
-          <p
+          <div
             v-for="task in tasks"
             :key="task.key"
             class="task-row"
             :data-d1="`record-task-${task.key}`"
           >
-            <strong>{{ task.typeLabel }}</strong>
-            <span :data-status="task.status">{{ task.statusLabel }}</span>
-            <span class="muted">{{ task.createdAt }}</span>
-            <span v-if="task.note" class="muted">{{ task.note }}</span>
-          </p>
+            <div class="task-row-head">
+              <strong>{{ task.typeLabel }}</strong>
+              <span :data-status="task.status">{{ task.statusLabel }}</span>
+              <span class="muted">{{ task.createdAt }}</span>
+              <span v-if="task.note" class="muted">{{ task.note }}</span>
+            </div>
+            <div
+              v-if="hasReasoning(task)"
+              class="task-reasoning"
+              :data-d1="`record-task-reasoning-${task.key}`"
+              :data-truncated="task.reasoningTruncated === true ? 'true' : undefined"
+              :data-unavailable="task.reasoningUnavailable === true ? 'true' : undefined"
+            >
+              <span class="task-reasoning-label">供应商思考过程</span>
+              <pre
+                class="task-reasoning-text"
+                tabindex="0"
+                aria-label="供应商思考过程，可用方向键滚动"
+                aria-live="off"
+                :data-d1="`record-task-reasoning-text-${task.key}`"
+              >{{ reasoningText(task) }}</pre>
+              <span
+                v-if="reasoningNote(task)"
+                class="task-reasoning-note"
+                :data-d1="`record-task-reasoning-note-${task.key}`"
+              >{{ reasoningNote(task) }}</span>
+            </div>
+          </div>
         </div>
         <p v-else-if="!tasksError" class="muted" data-d1="record-tasks-empty">{{ tasksEmpty }}</p>
       </section>
@@ -181,18 +254,52 @@ watch(() => props.open, (open) => {
 }
 .block-head h4 { margin: 0.15rem 0; font-size: 0.95rem; }
 .muted { color: var(--kgm-muted); margin: 0.2rem 0; font-size: 0.82rem; }
-.task-rows { max-height: 176px; overflow: auto; }
-.task-row {
+.task-rows { max-height: 260px; overflow: auto; }
+.task-row { margin: 0.45rem 0; font-size: 0.85rem; }
+.task-row-head {
   display: flex;
   align-items: baseline;
   gap: 0.7rem;
   flex-wrap: wrap;
-  margin: 0.3rem 0;
-  font-size: 0.85rem;
 }
 .task-row [data-status='succeeded'] { color: var(--kgm-success); }
 .task-row [data-status='failed'],
 .task-row [data-status='outcome_unknown'],
 .task-row [data-status='paused'] { color: var(--kgm-warning); }
+.task-reasoning {
+  margin-top: 0.25rem;
+  padding: 0.3rem 0.45rem;
+  border: 1px solid var(--kgm-border);
+  border-radius: 6px;
+  background: var(--kgm-surface-muted, rgba(15, 23, 42, 0.035));
+}
+.task-reasoning-label {
+  display: block;
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--kgm-muted);
+}
+.task-reasoning-text {
+  margin: 0.15rem 0 0;
+  max-height: 8em;
+  overflow: auto;
+  font: inherit;
+  font-size: 0.8rem;
+  line-height: 1.45;
+  color: var(--kgm-text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.task-reasoning-text:focus-visible {
+  outline: 2px solid var(--kgm-primary, #409eff);
+  outline-offset: 1px;
+}
+.task-reasoning-note {
+  display: block;
+  margin-top: 0.2rem;
+  color: var(--kgm-warning);
+  font-size: 0.75rem;
+}
 .version-list { display: flex; flex-direction: column; align-items: flex-start; gap: 0.15rem; margin-top: 0.2rem; }
 </style>

@@ -264,7 +264,8 @@ function ok(name) {
   assert.equal(editor.includes('daily-share-consent'), false, 'no blocking first-open consent dialog')
   assert.match(editor, /data-d1="editor-prev-day"/)
   assert.match(editor, /data-d1="editor-next-day"/)
-  assert.match(editor, /data-d1="rail-focus-split-adapt"/)
+  assert.doesNotMatch(editor, /data-d1="rail-focus-split-adapt"/, 'the comparison rail navigation is removed')
+  assert.doesNotMatch(editor, /data-d1="rail-accept-split-adapt"/, 'the duplicate rail accept is removed')
   assert.match(editor, /direct-adopt="candidateDirectAdopt"/)
   assert.match(editor, /scheduleAutoShare\(updated\)/)
   assert.match(editor, /scheduleAutoShare\(server\)/)
@@ -285,7 +286,15 @@ function ok(name) {
   assert.match(editor, /white-space: normal/)
   assert.match(editor, /focusLayoutSection\('group'\)/)
   assert.match(editor, /autoFillSplitCandidate/)
-  assert.match(editor, /data-d1="split-adapt-inline"/)
+  assert.doesNotMatch(editor, /data-d1="split-adapt-inline"/, 'no separate 适龄修改对照 panel remains')
+  assert.doesNotMatch(editor, /data-d1="split-adapt-original"/, 'no baseline copy column remains')
+  assert.doesNotMatch(editor, /data-d1="split-adapt-modified"/, 'no adapted comparison column remains')
+  assert.match(
+    editor,
+    /data-d1="read-group-process"[\s\S]{0,200}v-for="\(segment, index\) in splitProcessSegments"/,
+    'the one process renders inlineDiff(baseline, current).after',
+  )
+  assert.match(editor, /return inlineDiff\(baseline, current\)\.after/)
   assert.match(editor, /data-d1="split-adapt-accept"/)
   assert.match(editor, /data-d1="split-adapt-modify"/)
   assert.match(editor, /data-d1="split-adapt-cancel"/)
