@@ -2,9 +2,9 @@
 
 ## 2026-12-07 日计划拆分与预览编号
 
-已复验 Word 教案粘贴后的拆分、采用、保存和重开。预览编号改用 `X.Y.Z-test.N`。旧预览版首次迁移需要运行完整安装程序。正式版保持 1.0.1。[复验和基线差异](../bootstrap/desktop-daily-split-20261207-review.md)
+[签名预览版 1.0.1-test.20261208](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.1-test.20261208) 已发布。用真实 AI 复验了 Word 教案粘贴后的拆分、采用、保存和重开。旧预览版无法发现新编号，请先备份并运行[完整安装程序](https://github.com/ywyz/kindergarten-manager-next/releases/download/v1.0.1-test.20261208/KGNext-Windows-x64-Preview-Setup.exe)。正式版保持 1.0.1。[复验和基线差异](../bootstrap/desktop-daily-split-20261207-review.md)
 
-## Windows 1.0.1 正式版和签名预览已发布
+## 2026-12-05 Windows 1.0.1 正式版与上一轮签名预览
 
 [正式版](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.1) · [签名预览](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.1-listening-test.20261207) · [版权、升级与公开下载复验](../bootstrap/desktop-copyright-release-1.0.1.md)
 

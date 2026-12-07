@@ -4,14 +4,14 @@
 
 默认分支 `main` 保存稳定源码，`dev/0.1` 用于开发集成，`docs` 用于文档维护。
 
-首次安装或调整 Nextcloud 组件，请下载完整安装程序。缺少 WebView2 时，向导会询问是否联网补装。已有正式版或预览版可在工作台检查更新。
+首次安装或调整 Nextcloud 组件，请下载完整安装程序。缺少 WebView2 时，向导会询问是否联网补装。**旧预览版首次升级到新编号时，请先备份档案，再下载下表的预览版完整安装程序。** 旧版的「检查更新」无法发现新编号。
 
 | 渠道 | 完整安装程序 | 发行说明 |
 | --- | --- | --- |
 | 正式版 1.0.1 | [下载正式版](https://github.com/ywyz/kindergarten-manager-next/releases/download/v1.0.1/KGNext-Windows-x64-Setup.exe) | [查看正式版说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.1) |
-| 签名预览版 1.0.1-listening-test.20261207 | [下载预览版](https://github.com/ywyz/kindergarten-manager-next/releases/download/v1.0.1-listening-test.20261207/KGNext-Windows-x64-Preview-Setup.exe) | [查看预览版说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.1-listening-test.20261207) |
+| 签名预览版 1.0.1-test.20261208 | [下载预览版](https://github.com/ywyz/kindergarten-manager-next/releases/download/v1.0.1-test.20261208/KGNext-Windows-x64-Preview-Setup.exe) | [查看预览版说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.1-test.20261208) |
 
-在「设置 → 关于本软件」可查看版权署名、免责声明及两份离线许可材料。[本轮复验](docs/bootstrap/desktop-copyright-release-1.0.1.md) · [当前任务](docs/tasks/current.md)
+在「设置 → 关于本软件」可查看版权署名、免责声明及两份离线许可材料。[版权与许可复验](docs/bootstrap/desktop-copyright-release-1.0.1.md) · [教案拆分与预览版复验](docs/bootstrap/desktop-daily-split-20261207-review.md) · [当前任务](docs/tasks/current.md)
 
 两个渠道均支持通过 WebDAV 自动备份迁移 AI 密钥。在「设置 → 备份与更新 → 自动备份计划」选择密码加密，勾选「同时备份 AI 配置和密钥」后保存。换机时，使用该备份密码恢复新生成的完整或增量版本。旧备份缺少可迁移密钥时，需要在新电脑填写一次。[备份与恢复说明](docs/specs/desktop-backup-restore.md)
 
@@ -39,7 +39,7 @@ The Windows 10 and 11 x64 stable edition includes daily and weekly planning, gam
 
 一对一倾听记录和课程审议已实现并纳入当前桌面源码；可选同班在线协作分别部署到正式与预览服务，桌面仍以本地 SQLite 保存个人资料，在线服务保存同班共享字段。见[倾听产品规格](docs/specs/desktop-one-to-one-listening.md)、[倾听工程设计](docs/specs/desktop-one-to-one-listening-engineering.md)、[课程审议规格](docs/specs/desktop-curriculum-deliberation.md)及[当前任务](docs/tasks/current.md)。
 
-应用更新通过本项目 GitHub Releases 判断版本，普通代码提交不会触发更新提示；源码运行只读检查版本，禁止下载／安装替换仓库程序。正式版默认从正式渠道接收更新。需要同时体验预览功能时，可另行安装上方的签名预览版。已安装预览版的教师可在预览程序的工作台选择「检查更新 → 预览」，下载并验签后选择「安装并重启」。AI 失败时保留原内容，结果不明的重试须确认可能重复处理或计费。[在线更新核查](docs/bootstrap/desktop-update-fix-20261117-review.md)和[多设备反馈](docs/bootstrap/desktop-multi-device-preview-review.md)保留各版本的验证边界。
+应用更新通过本项目 GitHub Releases 判断版本，普通代码提交不会触发更新提示；源码运行只读检查版本，禁止下载／安装替换仓库程序。正式版默认从正式渠道接收更新。需要同时体验预览功能时，可另行安装上方的签名预览版。从 `1.0.1-test.20261208` 起，可在预览程序的工作台选择「检查更新 → 预览」，下载并验签后选择「安装并重启」。AI 失败时保留原内容，结果不明的重试须确认可能重复处理或计费。[在线更新核查](docs/bootstrap/desktop-update-fix-20261117-review.md)和[多设备反馈](docs/bootstrap/desktop-multi-device-preview-review.md)保留各版本的验证边界。
 
 ## 数据和 AI
 
