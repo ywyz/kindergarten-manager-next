@@ -84,6 +84,34 @@ def _error(
     )
 
 
+def _collaboration_credential_store_factory(runtime: LocalRuntime):
+    """Bind one remembered-credential store to this runtime and origin.
+
+    The archive identity is read from SQLite read-only at call time, so a
+    reset (which deletes it) or a restore (which replaces the database family)
+    can never let a stale file match.  Only the collaboration proxy calls this,
+    and only on a connect/redeem/status path -- never at launch.
+    """
+    from app.local.collaboration_credentials import (
+        CollaborationCredentialStore,
+        read_archive_identity,
+    )
+
+    credential_root = getattr(runtime, "credential_root", None)
+    db_path = getattr(runtime, "db_path", None)
+    if credential_root is None or db_path is None:
+        return None
+
+    def _factory(origin: str):
+        return CollaborationCredentialStore(
+            credential_root,
+            origin,
+            identity_provider=lambda: read_archive_identity(db_path),
+        )
+
+    return _factory
+
+
 def initialize_prompt_package(
     runtime: LocalRuntime,
     *,
@@ -182,8 +210,12 @@ def create_local_app(
     )
     app.state.prompt_package = prompt_package
     # No network at startup: this only reads the deployment-configured HTTPS
-    # origin and creates the process-memory collaboration session holder.
-    app.state.collaboration_proxy = create_collaboration_proxy()
+    # origin and creates the process-memory collaboration session holder.  The
+    # remembered-account store is resolved lazily (read-only archive identity +
+    # DPAPI file under the runtime credential root) so launch never touches it.
+    app.state.collaboration_proxy = create_collaboration_proxy(
+        remembered_store_factory=_collaboration_credential_store_factory(runtime)
+    )
 
     def _start_over_online(request_id: str, verify_token: str) -> dict:
         """End this teacher's online session and release her service links.

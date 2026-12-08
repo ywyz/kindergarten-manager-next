@@ -23,7 +23,7 @@ import urllib.error
 import urllib.request
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -44,8 +44,20 @@ API_PREFIX = "/api/collaboration"
 MAX_RESPONSE_BYTES = 2_000_000
 MAX_ERROR_BYTES = 65_536
 REQUEST_TIMEOUT_SECONDS = 15.0
+# The lazy reopen probe runs inside the first status read, so it must fail fast
+# when the machine is offline instead of making the page wait a full request.
+RESTORE_TIMEOUT_SECONDS = 6.0
 _OPERATION_PATH_PREFIX = "/game-config/operations/"
 _PROMOTION_OPERATION_PATH_PREFIX = "/me/class/promotion/operations/"
+_RESTORE_RETRY_SECONDS = 120.0
+# Only a server-confirmed rejection means the sealed bearer is unusable.  Every
+# other failure (offline, upstream outage, malformed response) is recoverable.
+_RESTORE_FATAL_CODES = frozenset(
+    {
+        "COLLABORATION_AUTH_FAILED",
+        "COLLABORATION_UPSTREAM_INVALID",
+    }
+)
 _WEEKLY_GAME_SLOTS = ("collective_1", "collective_2", "free_choice_1", "focus_area")
 _ALLOWED_ENDPOINTS = frozenset(
     {
@@ -458,6 +470,13 @@ def _endpoint_allowed(method: str, path: str) -> bool:
     return False
 
 
+def _now() -> float:
+    """Monotonic seconds, used only for the lazy-restore retry cooldown."""
+    import time
+
+    return time.monotonic()
+
+
 def _not_configured() -> LocalError:
     return _error(
         503,
@@ -699,9 +718,24 @@ _OPENER = urllib.request.build_opener(
 
 
 class CollaborationProxy(LibraryProxyMixin):
-    """Process-memory session plus a fixed, allowlisted HTTPS client."""
+    """Process-memory session plus a fixed, allowlisted HTTPS client.
 
-    def __init__(self, origin: str | None) -> None:
+    The bearer stays memory-only for every request.  When ``remembered_store``
+    is supplied (desktop default), a successful connect/redeem also seals the
+    bearer for *this* archive and origin with Windows DPAPI in its own
+    credential store, so reopening the same archive can re-verify ``/me`` once
+    instead of showing "not connected".  That file is never the source of a
+    session on its own: only a server-confirmed identity installs a session.
+    """
+
+    def __init__(
+        self,
+        origin: str | None,
+        *,
+        remembered_store_factory: (
+            Callable[[str], Any] | None
+        ) = None,
+    ) -> None:
         self._lock = threading.RLock()
         self._generation = 0
         self._token: str | None = None
@@ -711,8 +745,52 @@ class CollaborationProxy(LibraryProxyMixin):
             self._configuration_code,
             self._configuration_error,
         ) = _normalize_origin(origin)
+        self._remembered_store_factory = remembered_store_factory
+        # The first usable status read re-verifies the remembered bearer with
+        # ``/me``.  One attempt per session generation; a transient network
+        # failure keeps the sealed file and allows a later read after a short
+        # cooldown, while a definite rejection clears it.
+        self._restore_epoch = -1
+        self._restore_busy = False
+        # ``inf`` means "no retry scheduled": an unremembered/complete state
+        # stays cheap, and only a transient failure sets a finite retry time.
+        self._restore_retry_at = float("inf")
+        # Display-only explanation while the remembered sign-in waits for the
+        # service (never a claim of being connected).
+        self._restore_note: str | None = None
+        # A lazy restore is only allowed while no explicit disconnect/expiry
+        # has happened in this process.  A clear that fails leaves a file
+        # behind, but this flag still stops the same process from reviving it.
+        self._restore_allowed = True
+        # True while the current generation must not leave a remembered file:
+        # an in-flight ``save`` that started before a disconnect/replacement
+        # removes what it wrote instead of resurrecting the old account.
+        self._remember_revoked = False
+        # Serializes the (blocking) save/clear sequence so a slow save cannot
+        # interleave with a clear from another generation.
+        self._remember_lock = threading.Lock()
 
     def status(self) -> StatusOut:
+        with self._lock:
+            if self._origin is None:
+                return StatusOut(
+                    configured=False,
+                    connected=False,
+                    teacher=None,
+                    message=self._configuration_error,
+                )
+            needs_restore = (
+                self._token is None
+                and self._restore_allowed
+                and self._remembered_store_factory is not None
+                and not self._restore_busy
+                and (
+                    self._restore_epoch != self._generation
+                    or self._restore_retry_at <= _now()
+                )
+            )
+        if needs_restore:
+            self._restore_remembered()
         with self._lock:
             if self._origin is None:
                 return StatusOut(
@@ -725,8 +803,215 @@ class CollaborationProxy(LibraryProxyMixin):
                 configured=True,
                 connected=self._token is not None,
                 teacher=self._teacher,
-                message=None if self._token is not None else "尚未连接在线协作",
+                message=(
+                    None
+                    if self._token is not None
+                    else self._restore_note or "尚未连接在线协作"
+                ),
             )
+
+    def _remembered_store(self) -> Any:
+        factory = self._remembered_store_factory
+        if factory is None or self._origin is None:
+            return None
+        try:
+            return factory(self._origin)
+        except Exception:  # noqa: BLE001 - remembering is never a gate
+            return None
+
+    def _remember(self, generation: int, token: str, teacher: TeacherOut) -> None:
+        """Best-effort sealed copy, scoped to the connect that produced it.
+
+        The write can block (DPAPI + fsync).  A disconnect, replacement,
+        invalidation or start-over that lands meanwhile bumps the generation
+        and sets the revocation flag, so this method removes whatever it wrote
+        instead of resurrecting an account the teacher just ended.  A slow
+        save therefore can never leave a reopenable file for a closed session.
+        """
+        store = self._remembered_store()
+        if store is None:
+            return
+        with self._remember_lock:
+            with self._lock:
+                if generation != self._generation or self._remember_revoked:
+                    return
+            try:
+                store.save(
+                    token=token,
+                    teacher_id=str(teacher.teacher_id),
+                    school_id=str(teacher.school_id),
+                    teacher_name=teacher.display_name,
+                    school_name=teacher.school_name,
+                )
+            except Exception:  # noqa: BLE001 - the session already succeeded
+                return
+            with self._lock:
+                revoked = (
+                    generation != self._generation or self._remember_revoked
+                )
+            if revoked:
+                # Someone ended/replaced this session while the save was in
+                # flight; the just-written file is not allowed to survive.
+                try:
+                    store.clear()
+                except Exception:  # noqa: BLE001 - clear is retried on next end
+                    pass
+
+    def _forget(self) -> None:
+        """Remove this archive/origin file and forbid restoring it in-process.
+
+        Called for explicit disconnect, start-over, invalidation and every new
+        connect/redeem decision.  The in-process prohibition is set even when
+        the file cannot be removed right now, so an explicit disconnect is
+        never immediately undone by the lazy restore.
+        """
+        with self._lock:
+            self._remember_revoked = True
+            self._restore_allowed = False
+            self._restore_note = None
+            self._restore_retry_at = float("inf")
+            generation = self._generation
+        self._clear_for_generation(generation)
+
+    def _clear_for_generation(self, generation: int) -> None:
+        """Clear the sealed file only if ``generation`` still owns this proxy.
+
+        The clear can block (DPAPI + delete).  A disconnect, start-over,
+        invalidation or replacement that lands meanwhile bumps the generation,
+        so waiting here and deleting blindly would wipe a credential a newer
+        connect just wrote.  Cancel instead; the newer owner is authoritative.
+        """
+        store = self._remembered_store()
+        if store is None:
+            return
+        with self._remember_lock:
+            with self._lock:
+                if generation != self._generation:
+                    return
+            try:
+                store.clear()
+            except Exception:  # noqa: BLE001 - clearing is best effort
+                pass
+
+    def _restore_remembered(self) -> None:
+        """Re-verify a remembered bearer with ``/me`` at most once per session.
+
+        Only a server-confirmed identity installs a session; the file itself is
+        never trusted as proof.  Every state change is generation-checked, so a
+        late failure/mismatch from an old attempt can never clear a file a
+        newer explicit connect just wrote.  A transient failure keeps the file
+        for a later retry; an absent file is not retried at all.
+        """
+        with self._lock:
+            if (
+                not self._restore_allowed
+                or self._restore_busy
+                or self._token is not None
+            ):
+                return
+        store = self._remembered_store()
+        if store is None:
+            return
+        with self._lock:
+            if (
+                not self._restore_allowed
+                or self._restore_busy
+                or self._token is not None
+            ):
+                return
+            epoch = self._generation
+            self._restore_busy = True
+            self._restore_epoch = epoch
+        retry = False
+        try:
+            try:
+                remembered = store.load()
+            except Exception:  # noqa: BLE001 - unreadable is "not remembered"
+                remembered = None
+            if remembered is None:
+                # Nothing stored: this is a final answer, not a transient
+                # failure, so no cooldown retry is scheduled.
+                with self._lock:
+                    self._restore_note = None
+                return
+            try:
+                payload = self._send(
+                    epoch,
+                    remembered.token,
+                    "GET",
+                    "/me",
+                    None,
+                    timeout_seconds=RESTORE_TIMEOUT_SECONDS,
+                )
+                teacher = self._validate(epoch, TeacherOut, payload)
+            except LocalError as exc:
+                # A definite rejection removes the unusable file.  Anything else
+                # (offline, upstream outage, unexplained status) is treated as
+                # recoverable: the sealed file stays and a later read or the
+                # next launch may still restore it.
+                if exc.code in _RESTORE_FATAL_CODES:
+                    self._discard_if_current(epoch)
+                else:
+                    retry = True
+                    with self._lock:
+                        if epoch == self._generation:
+                            self._restore_note = (
+                                "本机已记住在线账号，但暂时无法连接；"
+                                "网络恢复后会自动重新核实，无需重新兑换"
+                            )
+                return
+            if (
+                str(teacher.teacher_id) != remembered.teacher_id
+                or str(teacher.school_id) != remembered.school_id
+            ):
+                # The sealed identity does not describe this service account;
+                # it is not safe to present or retry.
+                self._discard_if_current(epoch)
+                return
+            with self._lock:
+                if (
+                    epoch != self._generation
+                    or self._token is not None
+                    or not self._restore_allowed
+                ):
+                    # A concurrent connect/disconnect already moved on; never
+                    # let a stale restore overwrite a newer explicit choice.
+                    return
+                self._token = remembered.token
+                self._teacher = teacher
+                self._restore_note = None
+        finally:
+            with self._lock:
+                self._restore_busy = False
+                if retry:
+                    self._restore_retry_at = _now() + _RESTORE_RETRY_SECONDS
+
+    def _discard_if_current(self, epoch: int) -> None:
+        """Clear the sealed file only if this attempt still owns the session."""
+        with self._lock:
+            if (
+                epoch != self._generation
+                or self._token is not None
+                or not self._restore_allowed
+            ):
+                return
+            self._restore_note = None
+            self._remember_revoked = True
+        store = self._remembered_store()
+        if store is None:
+            return
+        with self._remember_lock:
+            with self._lock:
+                if (
+                    epoch != self._generation
+                    or self._token is not None
+                    or not self._restore_allowed
+                ):
+                    return
+            try:
+                store.clear()
+            except Exception:  # noqa: BLE001 - retried on the next end
+                pass
 
     def connect(
         self,
@@ -757,12 +1042,16 @@ class CollaborationProxy(LibraryProxyMixin):
                 raise _session_changed()
             self._token = credential
             self._teacher = teacher
-            return StatusOut(
-                configured=True,
-                connected=True,
-                teacher=teacher,
-                message=None,
-            )
+            self._restore_epoch = generation
+            self._restore_allowed = True
+            self._remember_revoked = False
+        self._remember(generation, credential, teacher)
+        return StatusOut(
+            configured=True,
+            connected=True,
+            teacher=teacher,
+            message=None,
+        )
 
     def redeem(self, code: str) -> RedeemResultOut:
         """Exchange a one-time code and install the resulting teacher session.
@@ -801,27 +1090,44 @@ class CollaborationProxy(LibraryProxyMixin):
                 raise _session_changed()
             self._token = redeemed.token
             self._teacher = teacher
-            message = (
-                "已恢复在线身份并读取仍有效的原班级"
-                if redeemed.purpose == "recovery" and membership is not None
-                else "已恢复在线身份，但服务端没有仍有效的原班级；请明确选择班级"
-                if redeemed.purpose == "recovery"
-                else "已确认在线教师与园所；请从本园班级目录选择班级"
-            )
-            return RedeemResultOut(
-                configured=True,
-                connected=True,
-                teacher=teacher,
-                message=message,
-                purpose=redeemed.purpose,
-                membership=membership,
-            )
+            self._restore_epoch = generation
+            self._restore_allowed = True
+            self._remember_revoked = False
+        self._remember(generation, redeemed.token, teacher)
+        message = (
+            "已恢复在线身份并读取仍有效的原班级"
+            if redeemed.purpose == "recovery" and membership is not None
+            else "已恢复在线身份，但服务端没有仍有效的原班级；请明确选择班级"
+            if redeemed.purpose == "recovery"
+            else "已确认在线教师与园所；请从本园班级目录选择班级"
+        )
+        return RedeemResultOut(
+            configured=True,
+            connected=True,
+            teacher=teacher,
+            message=message,
+            purpose=redeemed.purpose,
+            membership=membership,
+        )
 
     def disconnect(self) -> StatusOut:
+        # An explicit disconnect is a definite "do not reconnect for me".  The
+        # generation bump and the in-process prohibition happen first; a slow
+        # in-flight save from the old generation then cleans up after itself,
+        # and a failed clear can still never be revived in this process.
         with self._lock:
             self._generation += 1
+            generation = self._generation
             self._token = None
             self._teacher = None
+            self._restore_epoch = generation
+            self._remember_revoked = True
+            self._restore_allowed = False
+            self._restore_note = None
+            self._restore_retry_at = float("inf")
+        # Only this generation may clear; a bounded wait must never delete a
+        # credential that a newer connect wrote after us.
+        self._clear_for_generation(generation)
         return self.status()
 
     def start_over(self, request_id: str, verify_token: str) -> dict:
@@ -858,11 +1164,21 @@ class CollaborationProxy(LibraryProxyMixin):
             if proven is None:
                 raise
             payload = proven
+        ended = False
         with self._lock:
             if generation == self._generation:
                 self._generation += 1
                 self._token = None
                 self._teacher = None
+                self._restore_epoch = self._generation
+                self._remember_revoked = True
+                self._restore_allowed = False
+                self._restore_note = None
+                self._restore_retry_at = float("inf")
+                generation = self._generation
+                ended = True
+        if ended:
+            self._clear_for_generation(generation)
         return dict(payload or {})
 
     @staticmethod
@@ -1132,11 +1448,35 @@ class CollaborationProxy(LibraryProxyMixin):
             return self._generation, self._token
 
     def _begin_connect(self) -> int:
+        # Every explicit connect/redeem is a new identity decision.  The
+        # generation is captured *inside* this first lock and never re-read
+        # afterwards: waiting on a blocking clear must not let this old request
+        # borrow a newer generation (e.g. after a concurrent disconnect) and
+        # then install a session or reset the newer state.
         with self._lock:
             self._generation += 1
+            generation = self._generation
             self._token = None
             self._teacher = None
-            return self._generation
+            self._restore_epoch = generation
+            self._restore_note = None
+            self._restore_retry_at = float("inf")
+            # Until this exact connect completes, nothing may be restored and
+            # an in-flight save from the previous session must clean up.
+            self._remember_revoked = True
+            self._restore_allowed = False
+        self._clear_for_generation(generation)
+        with self._lock:
+            if generation != self._generation:
+                # The clear may have blocked while a newer connect/disconnect
+                # ran; this request is stale and must not reset newer state.
+                raise _session_changed()
+            # Safe to allow restoring again: this generation's old file was
+            # just removed and only a confirmed save from this same connect can
+            # provide a new one.
+            self._remember_revoked = False
+            self._restore_allowed = True
+            return generation
 
     def _ensure_current(self, generation: int) -> None:
         with self._lock:
@@ -1148,8 +1488,19 @@ class CollaborationProxy(LibraryProxyMixin):
             if generation != self._generation:
                 return
             self._generation += 1
+            generation = self._generation
             self._token = None
             self._teacher = None
+            self._restore_epoch = generation
+            self._remember_revoked = True
+            self._restore_allowed = False
+            self._restore_note = None
+            self._restore_retry_at = float("inf")
+        # The service rejected this bearer: it must not be retried on the next
+        # launch either, and an in-flight save from the old generation removes
+        # whatever it wrote.  A clear that waited past a newer connect cancels
+        # instead of deleting that newer credential.
+        self._clear_for_generation(generation)
 
     def _validate(
         self, generation: int, model: type[BaseModel], payload: Any
@@ -1190,6 +1541,7 @@ class CollaborationProxy(LibraryProxyMixin):
         payload: dict[str, Any] | None,
         *,
         extra_headers: dict[str, str] | None = None,
+        timeout_seconds: float | None = None,
     ) -> Any:
         self._require_configured()
         assert self._origin is not None
@@ -1228,8 +1580,13 @@ class CollaborationProxy(LibraryProxyMixin):
             method=method,
         )
         self._ensure_current(generation)
+        timeout = (
+            REQUEST_TIMEOUT_SECONDS
+            if timeout_seconds is None
+            else timeout_seconds
+        )
         try:
-            with _OPENER.open(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
+            with _OPENER.open(request, timeout=timeout) as response:
                 self._ensure_current(generation)
                 status_code = response.status
                 content_type = response.headers.get_content_type()
@@ -1434,7 +1791,9 @@ def _packaged_collaboration_origin(
     return True, origin, "COLLABORATION_READY", None
 
 
-def create_collaboration_proxy() -> CollaborationProxy:
+def create_collaboration_proxy(
+    *, remembered_store_factory: Callable[[str], Any] | None = None
+) -> CollaborationProxy:
     """Build the process-memory proxy; this performs no network request."""
     packaged, origin, code, message = _packaged_collaboration_origin()
     if packaged:
@@ -1445,8 +1804,13 @@ def create_collaboration_proxy() -> CollaborationProxy:
                 message or "在线协作服务地址配置不合法，请联系部署方"
             )
             return proxy
-        return CollaborationProxy(origin)
-    return CollaborationProxy(os.environ.get("APP_COLLABORATION_API_ORIGIN"))
+        return CollaborationProxy(
+            origin, remembered_store_factory=remembered_store_factory
+        )
+    return CollaborationProxy(
+        os.environ.get("APP_COLLABORATION_API_ORIGIN"),
+        remembered_store_factory=remembered_store_factory,
+    )
 
 
 def _proxy(request: Request) -> CollaborationProxy:

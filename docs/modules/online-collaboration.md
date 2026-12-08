@@ -20,7 +20,8 @@
 - `POST /api/collaboration/redeem` 兑换管理员签发的 `join` 或 `recovery` 一次性码。兑换只绑定教师与园所身份，不自动选班；恢复码直接读取仍然有效的原班。
 - 教师身份来自已认证会话。`GET /api/collaboration/me`、`GET /api/collaboration/classes`、`GET /api/collaboration/me/class`、`PUT /api/collaboration/me/class` 和 `DELETE /api/collaboration/me/class` 用于读取身份、列出班级、读取当前成员关系、自主选班和退出当前班。
 - 同园同班按稳定班级 ID 自动配对；`GET /api/collaboration/classmates` 只返回同一班级的可见搭班信息。不得通过同名班级跨班取配置。
-- 两类码、教师 token 和管理员会话只在受控 HTTPS 请求和进程会话内使用；页面不保存真实凭据。
+- 加入码、恢复码和管理员会话不随桌面档案保存。桌面页面不保存教师凭据。首次连接或兑换成功后，Windows 客户端在独立凭据目录中用当前用户的 DPAPI 保护教师凭据，按协作服务和本地档案隔离。凭据不进入业务数据库、导出文件或档案备份。
+- 重新打开同一档案，首次查询协作状态时向原服务核对教师、园所身份。核对成功后显示已连接，当前班级以服务端为准。临时断网时保留重试机会。主动断开、凭据失效或清空账号后清除对应记录。旧版退出后未保留登录状态的教师，升级后需重新连接一次。切换预览与正式服务、换机或更换 Windows 用户时需重新连接。[12 月 8 日复验](../bootstrap/desktop-feedback-20261208-review.md)
 
 ## 班级游戏配置
 

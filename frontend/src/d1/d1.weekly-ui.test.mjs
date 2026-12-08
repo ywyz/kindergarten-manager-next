@@ -41,6 +41,11 @@ assert.match(plans.script, /api\.create\(/)
 assert.match(plans.script, /createUnknown/)
 assert.match(plans.script, /queryCreate/)
 assert.match(plans.script, /retryCreate/)
+// The term/week label and its week input keep their full text at narrow
+// desktop widths; the whole control wraps instead of shrinking the input.
+assert.match(plans.source, /white-space: nowrap/)
+assert.match(plans.source, /\.filters :deep\(\.week-jump\) \{[\s\S]*?min-width: 9rem/)
+assert.match(plans.source, /\.filters :deep\(\.week-jump\) \{[\s\S]*?flex: 0 0 9rem/)
 ok('plans view compiles and keeps exact open/busy API with unknown create recovery')
 
 const editor = compileView('WeeklyPlanEditorView.vue')
@@ -1566,9 +1571,11 @@ for (const [code, message, noticePattern] of [
   const tick = () => new Promise((resolve) => setTimeout(resolve, 0))
   harness.runMounted()
   await tick()
-  assert.equal(listCalls[0].term_id, undefined)
+  // Opens on the context's current term, not on the all-terms filter.
+  assert.equal(state.termId.value, 'tA')
+  assert.equal(listCalls[0].term_id, 'tA')
   assert.equal(listCalls[0].week_number, undefined)
-  assert.equal(state.weekOptions.value.length, 0)
+  assert.equal(state.weekOptions.value.length, 22)
   assert.equal(state.weekNumber.value, '')
 
   state.termId.value = 'tA'
@@ -1578,6 +1585,34 @@ for (const [code, message, noticePattern] of [
   assert.equal(listCalls.at(-1).term_id, 'tA')
   assert.equal(listCalls.at(-1).week_number, undefined)
   assert.equal(state.weekOptions.value.length, 22)
+
+  // Typing a week number and pressing Enter jumps directly; an out-of-range
+  // number is refused with a visible notice and does not change the cursor.
+  state.weekJump.value = '5'
+  state.jumpToWeek()
+  await tick()
+  assert.equal(state.weekNumber.value, 5)
+  assert.equal(listCalls.at(-1).week_number, 5)
+  state.weekJump.value = '999'
+  state.jumpToWeek()
+  assert.match(state.weekNotice.value, /超出该学期范围/)
+  assert.equal(state.weekNumber.value, 5)
+  state.weekJump.value = 'abc'
+  state.jumpToWeek()
+  assert.match(state.weekNotice.value, /正整数/)
+  assert.equal(state.weekNumber.value, 5)
+
+  // Clearing to "全部学期" stays cleared; the mount default is applied once.
+  state.termId.value = ''
+  state.onTermChange()
+  await tick()
+  await state.loadTerms()
+  await tick()
+  assert.equal(state.termId.value, '')
+  assert.equal(listCalls.at(-1).term_id, undefined)
+  state.termId.value = 'tA'
+  state.onTermChange()
+  await tick()
 
   responses.push({ items: [summary('a2', 'tA', 2)], next_cursor: 'cursor-a2' })
   state.weekNumber.value = 2

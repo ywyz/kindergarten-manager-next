@@ -17,7 +17,15 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { apiGet, apiPost, ApiError, pathSegment } from '../client'
 import { queryAiReceipt, receiptMessage, isIndeterminate } from '../operations'
-import { alignProcess, inlineDiff, type ProcessCompareRow } from '../process-compare'
+import {
+  alignProcess,
+  inlineDiff,
+  parseProcessRevisionInstruction,
+  processTargetRedline,
+  type DiffSegment,
+  type ProcessCompareRow,
+  type ProcessTarget,
+} from '../process-compare'
 import type { SaveOutcome } from '../leave'
 import type {
   AdoptionPreview,
@@ -89,7 +97,13 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'update:open', value: boolean): void
-  (e: 'adopted', result: AdoptionResult, epochAtAdopt: number, origin: CandidateAdoptionOrigin): void
+  (
+    e: 'adopted',
+    result: AdoptionResult,
+    epochAtAdopt: number,
+    origin: CandidateAdoptionOrigin,
+    explicit?: { baseline: string; target: ProcessTarget } | null,
+  ): void
   (e: 'draft-active', active: boolean): void
   (e: 'open-candidate', candidateId: string): void
   (e: 'open-regenerated', candidateId: string, taskType: TaskType, targetSection?: OtherSection | null): void
@@ -165,6 +179,8 @@ const regenerateQuerying = ref(false)
 const splitForm = ref<SplitEditForm | null>(null)
 const splitEditProcess = ref(false)
 const adaptForm = ref('')
+/** An explicit one-step adapt preview shows one process; edit is opt-in. */
+const adaptEditProcess = ref(false)
 const otherForm = ref<OtherEditForm | null>(null)
 const reflectionForm = ref('')
 const selected = ref<string[]>([])
@@ -234,6 +250,40 @@ const adaptProcessRows = computed<ProcessCompareRow[]>(() => {
   const after = adaptForm.value || (typeof previewAfter === 'string' ? previewAfter : '')
   if (!before && !after) return []
   return alignProcess(before, after)
+})
+/**
+ * The explicit target comes from the frozen task input, not from the editable
+ * candidate. A legacy/free adapt task has no prefix and keeps the existing
+ * side-by-side review unchanged.
+ */
+const explicitProcessInstruction = computed(() => {
+  if (taskType.value !== 'daily_process_adapt') return null
+  const excerpt = candidate.value?.source?.source_excerpt
+  const value = excerpt && typeof excerpt.revision_instruction === 'string'
+    ? excerpt.revision_instruction
+    : ''
+  return parseProcessRevisionInstruction(value)
+})
+const explicitProcessTarget = computed(() => explicitProcessInstruction.value?.target ?? null)
+const explicitProcessBaseline = computed(() => {
+  if (!explicitProcessTarget.value) return ''
+  const previewBefore = preview.value
+    ? (preview.value.before as Record<string, unknown>).process
+    : undefined
+  return typeof previewBefore === 'string'
+    ? previewBefore
+    : sourceExcerpt.value?.value ?? ''
+})
+/** Explicit one-step result: one current process, changed row(s) red as a whole. */
+const explicitProcessDiff = computed<DiffSegment[]>(() => {
+  if (!explicitProcessTarget.value) return []
+  const previewAfter = preview.value
+    ? (preview.value.after as Record<string, unknown>).process
+    : undefined
+  const before = explicitProcessBaseline.value
+  const after = adaptForm.value || (typeof previewAfter === 'string' ? previewAfter : '')
+  if (!before && !after) return []
+  return processTargetRedline(before, after, explicitProcessTarget.value)
 })
 /** Split review compares the generated original process with the one adapt
  * result/teacher edit that will be adopted, without a separate preview click. */
@@ -329,6 +379,7 @@ function resetForms(): void {
   splitForm.value = null
   splitEditProcess.value = false
   adaptForm.value = ''
+  adaptEditProcess.value = false
   otherForm.value = null
   reflectionForm.value = ''
   if (current.task_type === 'daily_lesson_split') {
@@ -720,7 +771,16 @@ function applyAdoptResult(result: AdoptionResult, context: PendingAdopt): void {
   resultText.value = result.changed
     ? `已采用并保存（内容版本 v${result.content_version}）`
     : '内容与候选一致：未产生新内容版本'
-  emit('adopted', result, context.epochAtAdopt, context.origin)
+  const target = explicitProcessTarget.value
+  emit(
+    'adopted',
+    result,
+    context.epochAtAdopt,
+    context.origin,
+    target
+      ? { baseline: explicitProcessBaseline.value, target }
+      : null,
+  )
 }
 
 /** Read-only receipt query for a lost adopt response (R07). */
@@ -1138,6 +1198,12 @@ onMounted(() => {
     reflectionForm: () => reflectionForm.value,
     previewLines: () => previewLines.value,
     processRows: () => adaptProcessRows.value,
+    explicitProcessTarget: () => explicitProcessTarget.value,
+    explicitProcessDiff: () => explicitProcessDiff.value,
+    adaptEditProcess: () => adaptEditProcess.value,
+    setAdaptEditProcess: (value: boolean) => {
+      adaptEditProcess.value = value
+    },
     requestPreview: () => requestPreview(),
     adopt: () => adopt(),
     queryPendingAdopt: () => queryPendingAdopt(),
@@ -1361,7 +1427,38 @@ onBeforeUnmount(() => {
 
       <!-- Adapt: only the process (the real input is shown above, read-only). -->
       <template v-else-if="taskType === 'daily_process_adapt'">
-        <div class="field"><label>调整后的活动过程</label><el-input v-model="adaptForm" type="textarea" :rows="6" :disabled="!editable" /></div>
+        <template v-if="explicitProcessTarget">
+          <div class="field" data-d1="adapt-process-single">
+            <div class="split-process-head">
+              <label>
+                调整后的活动过程（只显示一份；红色为本次{{ explicitProcessTarget.mode === 'insert' ? '新增' : '修改' }}的环节）
+              </label>
+              <el-button
+                size="small"
+                text
+                data-d1="adapt-process-edit"
+                :disabled="!editable"
+                @click="adaptEditProcess = !adaptEditProcess"
+              >
+                {{ adaptEditProcess ? '完成编辑' : '编辑过程' }}
+              </el-button>
+            </div>
+            <el-input
+              v-if="adaptEditProcess"
+              v-model="adaptForm"
+              type="textarea"
+              :rows="10"
+              :disabled="!editable"
+              data-d1="adapt-process-single-input"
+            />
+            <pre v-else class="block adapt-process-single-pre" data-d1="adapt-process-single-preview"><span
+              v-for="(segment, index) in explicitProcessDiff"
+              :key="`ap-${index}`"
+              :class="{ 'diff-changed': segment.changed }"
+            >{{ segment.text }}</span></pre>
+          </div>
+        </template>
+        <div v-else class="field"><label>调整后的活动过程</label><el-input v-model="adaptForm" type="textarea" :rows="6" :disabled="!editable" /></div>
       </template>
 
       <!-- #27: the only editable output is the reflection body. -->
@@ -1487,7 +1584,7 @@ onBeforeUnmount(() => {
       <el-alert v-if="resultText" type="success" :closable="false" class="section" data-d1="candidate-adopted" :title="resultText" />
 
       <div
-        v-if="adaptProcessRows.length"
+        v-if="adaptProcessRows.length && !explicitProcessTarget"
         class="preview-block"
         data-d1="process-compare"
       >
@@ -1686,6 +1783,15 @@ onBeforeUnmount(() => {
 }
 .split-process-before {
   max-height: 260px;
+}
+.split-process-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.adapt-process-single-pre {
+  max-height: 300px;
 }
 .split-diff {
   margin-top: 12px;

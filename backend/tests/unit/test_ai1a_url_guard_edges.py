@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import traceback
 import unittest
 from unittest import mock
@@ -167,7 +168,7 @@ class S2GuardExceptionTest(unittest.TestCase):
 
         code = subprocess.run(
             [
-                os.path.join(os.path.dirname(__file__), "..", "..", ".venv", "bin", "python"),
+                sys.executable,
                 "-c",
                 "import tests.integration.ai1a_guard as g;"
                 " assert not g.INTEGRATION_ENABLED;"

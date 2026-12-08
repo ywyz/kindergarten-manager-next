@@ -1494,8 +1494,8 @@ async function testSplitProcessServedCandidateBaseline() {
   assert.equal(
     segments.filter((node) => !String(node.props.class ?? '').includes('diff-changed'))
       .map(nodeText).join(''),
-    '1. 猜一猜\n2. 试一试\n3. 说一说',
-    'the unchanged original steps stay normal',
+    '1. 猜一猜\n2. 试一试\n3. 说一说\n',
+    'the unchanged original steps and their separator stay normal',
   )
   assert.equal(byD1(root, 'read-split-baseline'), null, 'no baseline copy is rendered')
   assert.equal(byD1(root, 'split-adapt-inline'), null, 'no comparison panel is rendered')

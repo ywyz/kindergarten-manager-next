@@ -31,7 +31,11 @@ from tests.local.support import (
     query_scalar,
 )
 from tests.local.test_d2_w4_api import W4ApiCase
-from tests.local.test_d2_w4_candidates import OTHER_CANDIDATE, SPLIT_CANDIDATE
+from tests.local.test_d2_w4_candidates import (
+    DEFAULT_RAW,
+    OTHER_CANDIDATE,
+    SPLIT_CANDIDATE,
+)
 
 
 class D3HistoryCase(W4ApiCase):
@@ -491,7 +495,15 @@ class D3HistoryCase(W4ApiCase):
             split_a, preview["preview_token"], request_id=str(uuid.uuid4())
         )
         self.assertEqual(status, 200, adopted)
-        self.save_content(plan_id, 2, self.plan_content(plan_id)["adopted_content"], raw="v3")
+        # Keep the raw lesson faithful to the adopted split source.  The test
+        # is about the candidate-capable current version, not an unrelated raw
+        # text that the split contract must reject.
+        self.save_content(
+            plan_id,
+            2,
+            self.plan_content(plan_id)["adopted_content"],
+            raw=DEFAULT_RAW,
+        )
         status, restore_preview = self.preview_restore(2, 3)
         self.assertEqual(status, 200, restore_preview)
         split_b = self.generate(plan_id, "daily_lesson_split", SPLIT_CANDIDATE)
@@ -1091,6 +1103,10 @@ class D3HistoryCase(W4ApiCase):
                     (LOCAL_VERSION_TABLE,),
                 )
             ]
+            # Copy bundles first: the baseline CHECK accepts only the three
+            # original daily task types, so the personal prompt tables must be
+            # filtered against the rows that were actually accepted.
+            tables.sort(key=lambda name: (name != "local_prompt_bundles", name))
             for table in tables:
                 old_columns = [
                     row[1]
@@ -1104,12 +1120,16 @@ class D3HistoryCase(W4ApiCase):
                     continue
                 columns = ", ".join(f'"{column}"' for column in old_columns)
                 where = ""
-                if table in (
-                    "local_prompt_bundles",
+                if table == "local_prompt_bundles":
+                    where = " WHERE task_type LIKE 'daily_%'"
+                elif table in (
                     "local_personal_prompt_versions",
                     "local_personal_prompt_heads",
                 ):
-                    where = " WHERE task_type LIKE 'daily_%'"
+                    where = (
+                        " WHERE task_type IN "
+                        "(SELECT DISTINCT task_type FROM local_prompt_bundles)"
+                    )
                 connection.execute(
                     f'INSERT OR IGNORE INTO "{table}" ({columns}) '
                     f'SELECT {columns} FROM src."{table}"{where}'
@@ -1166,7 +1186,31 @@ class D3HistoryCase(W4ApiCase):
             "FROM local_prompt_bundles WHERE task_type LIKE 'daily_%' "
             "ORDER BY task_type,contract_version,default_revision",
         )
-        self.assertEqual(copied_daily_bundles, source_daily_bundles)
+        # The 0004 snapshot predates daily_reflection_generate, so its CHECK
+        # refuses those later bundles.  Every copyable source row must still
+        # match exactly; only the post-baseline reflection rows may be absent.
+        def bundle_keys(rows):
+            return {
+                (
+                    row["task_type"],
+                    row["contract_version"],
+                    row["default_revision"],
+                    row["bundle_hash"],
+                )
+                for row in rows
+            }
+
+        source_keys = bundle_keys(source_daily_bundles)
+        copied_keys = bundle_keys(copied_daily_bundles)
+        self.assertEqual(
+            copied_keys,
+            {key for key in source_keys if key[0] != "daily_reflection_generate"},
+        )
+        missing_keys = source_keys - copied_keys
+        self.assertEqual(
+            {key[0] for key in missing_keys}, {"daily_reflection_generate"}
+        )
+        self.assertEqual(len(missing_keys), 3)
 
         command.upgrade(alembic_config(old_db), "head")
 

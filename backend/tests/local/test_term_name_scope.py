@@ -586,17 +586,33 @@ class TermNameScopeTests(LocalTestCase):
         self._listening("升级前倾听")
         self.runtime.dispose()
 
+        # Build the real pre-feature baseline in a scratch database.  The
+        # current database was created at head, so its post-0020 tables must
+        # all be removed before replaying the migration chain; otherwise the
+        # first later migration fails with "table ... already exists".
+        baseline_path = self.tmp_root / "pre-feature-baseline.db"
+        command.upgrade(alembic_config(baseline_path), _PRE_FEATURE_REVISION)
+
+        def table_names(path):
+            conn = sqlite3.connect(str(path))
+            try:
+                return {
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT name FROM sqlite_master "
+                        "WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+                    )
+                }
+            finally:
+                conn.close()
+
+        baseline_tables = table_names(baseline_path)
         connection = sqlite3.connect(str(self.runtime.db_path))
         try:
-            # Rewind to the pre-0021 state: drop every table created after
-            # that revision so the re-upgrade replays the real chain.
-            connection.execute("DROP TABLE local_term_name_changes")
-            connection.execute(
-                "DROP TABLE local_listening_record_versions"
-            )
-            connection.execute(
-                "DROP TABLE local_curriculum_deliberation_versions"
-            )
+            connection.execute("PRAGMA foreign_keys=OFF")
+            for table in sorted(table_names(self.runtime.db_path) - baseline_tables):
+                quoted = table.replace('"', '""')
+                connection.execute(f'DROP TABLE "{quoted}"')
             connection.execute(
                 "UPDATE local_alembic_version SET version_num = ?",
                 (_PRE_FEATURE_REVISION,),

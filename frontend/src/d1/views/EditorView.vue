@@ -110,7 +110,16 @@ import LibraryBrowserDialog from './LibraryBrowserDialog.vue'
 import LibraryShareDialog from './LibraryShareDialog.vue'
 import { splitEditFromRaw } from '../ai'
 import { cloneUndoDocument, undoSnapshotEquals } from '../document-undo'
-import { inlineDiff } from '../process-compare'
+import {
+  buildProcessRevisionInstruction,
+  matchProcessUnitIndex,
+  parseProcessRevisionInstruction,
+  processDisplayRedline,
+  processTargetRedline,
+  processUnitLabel,
+  splitProcessUnits,
+  type ProcessTarget,
+} from '../process-compare'
 import type { HistoryRestoreResult } from '../types'
 
 const props = defineProps<{
@@ -297,6 +306,12 @@ interface SplitAdoptPending {
   edited: Record<string, unknown>
   epochAtAdopt: number
 }
+const splitExplicitDisplay = ref<{
+  planId: string
+  splitCandidateId: string
+  baseline: string
+  target: ProcessTarget
+} | null>(null)
 const splitAdoptPending = ref<SplitAdoptPending | null>(null)
 const splitAdoptBusy = ref(false)
 const splitAdoptError = ref('')
@@ -325,6 +340,18 @@ const genericAdaptAuto = ref<{
 } | null>(null)
 const genericAdaptFillBusy = ref(false)
 const genericAdaptHandled = new Set<string>()
+/**
+ * The last explicit one-step adapt result. While the live process still equals
+ * that result, the one-copy redline compares against the exact input process
+ * of this request, so only the generated unit is red. A manual edit or another
+ * result ends this local display context and the normal split baseline returns.
+ */
+const explicitProcessDisplay = ref<{
+  planId: string
+  process: string
+  baseline: string
+  target: ProcessTarget
+} | null>(null)
 /** The four independent other-activity generation entries. */
 const SECTION_AI: Array<{
   key: OtherSection
@@ -854,6 +881,16 @@ function applyPlan(
   // An applied fill is now the saved baseline; a pending result stays visible
   // so the teacher can still make the explicit recovery decision.
   if (otherGenerated.value?.state === 'applied') otherGenerated.value = null
+  const explicit = explicitProcessDisplay.value
+  if (
+    explicit
+    && (
+      explicit.planId !== next.id
+      || explicit.process !== (next.content.adopted_content.group_activity?.process ?? '')
+    )
+  ) {
+    explicitProcessDisplay.value = null
+  }
   phase.value = 'ready'
   resetDailyUndo()
 }
@@ -1092,6 +1129,7 @@ function startDraft(): void {
   form.value = emptyContentForm()
   rawLessonPlan.value = ''
   otherGenerated.value = null
+  explicitProcessDisplay.value = null
   baseline.value = null
   draftActive.value = true
   draftBaseline.value = {
@@ -2130,9 +2168,17 @@ const splitProcessBaseline = computed(() => {
 const splitProcessSegments = computed(() => {
   const current = form.value.group_activity.process
   if (!current.trim()) return []
-  const baseline = splitProcessBaseline.value
+  const explicit = explicitProcessDisplay.value
+  const activeExplicit = explicit
+    && explicit.planId === plan.value?.id
+    && explicit.process === current
+    ? explicit
+    : null
+  const baseline = activeExplicit ? activeExplicit.baseline : splitProcessBaseline.value
   if (!baseline || baseline === current) return [{ text: current, changed: false }]
-  return inlineDiff(baseline, current).after
+  return activeExplicit
+    ? processTargetRedline(baseline, current, activeExplicit.target)
+    : processDisplayRedline(baseline, current)
 })
 
 const splitProcessHasChanges = computed(
@@ -3634,11 +3680,26 @@ async function fillGenericAdaptCandidate(task: AiTask): Promise<void> {
       genericAdaptAuto.value = null
       return
     }
+    const nextProcess = detail.raw_candidate.process
+    const excerpt = detail.source.source_excerpt
+    const revision = typeof excerpt.revision_instruction === 'string'
+      ? excerpt.revision_instruction
+      : ''
+    const sourceProcess = typeof excerpt.process === 'string' ? excerpt.process : ''
+    const explicit = parseProcessRevisionInstruction(revision)
+    explicitProcessDisplay.value = explicit && sourceProcess.trim() !== ''
+      ? {
+          planId,
+          process: nextProcess,
+          baseline: sourceProcess,
+          target: explicit.target,
+        }
+      : null
     form.value = {
       ...form.value,
       group_activity: {
         ...form.value.group_activity,
-        process: detail.raw_candidate.process,
+        process: nextProcess,
       },
     }
     editEpoch.value += 1
@@ -3859,6 +3920,7 @@ async function retrySplitAdapt(): Promise<void> {
     }
     return
   }
+  splitExplicitDisplay.value = null
   splitFlow.value = {
     ...flow,
     status: 'pending',
@@ -3930,6 +3992,7 @@ async function reviseSplitAdaptInline(instruction: string): Promise<void> {
     ElMessage.warning('请填写具体修改要求')
     return
   }
+  const explicit = parseProcessRevisionInstruction(instruction)
   splitReviseBusy = true
   try {
     const isCurrent = (): boolean =>
@@ -3960,6 +4023,14 @@ async function reviseSplitAdaptInline(instruction: string): Promise<void> {
     }
     const current = splitFlow.value
     if (!current || current.splitCandidateId !== flow.splitCandidateId) return
+    splitExplicitDisplay.value = explicit
+      ? {
+          planId: flow.planId,
+          splitCandidateId: flow.splitCandidateId,
+          baseline: flow.originalProcess ?? form.value.group_activity.process,
+          target: explicit.target,
+        }
+      : null
     splitFlow.value = {
       ...current,
       adaptTaskId: accepted.id,
@@ -4030,6 +4101,19 @@ async function applySplitAdoptionResult(
       flow.process = serverGroup.process
       flow.message = `已采用并保存适龄结果（内容版本 v${result.content_version}）`
     }
+    const splitExplicit = splitExplicitDisplay.value
+    explicitProcessDisplay.value = splitExplicit
+      && splitExplicit.planId === pending.planId
+      && splitExplicit.splitCandidateId === pending.candidateId
+      && serverGroup.process.trim() !== ''
+      ? {
+          planId: pending.planId,
+          process: serverGroup.process,
+          baseline: splitExplicit.baseline,
+          target: splitExplicit.target,
+        }
+      : null
+    splitExplicitDisplay.value = null
     focusLayoutSection('group')
     splitAdoptPending.value = null
     splitAdoptError.value = ''
@@ -4190,6 +4274,7 @@ function cancelSplitAdaptInline(): void {
   flow.cancelled = true
   flow.applied = false
   flow.process = undefined
+  splitExplicitDisplay.value = null
   focusLayoutSection('group')
   ElMessage.info('已取消适龄修改，保留拆分原过程')
 }
@@ -4203,6 +4288,7 @@ async function onCandidateAdopted(
   result: AdoptionResult,
   epochAtAdopt: number,
   origin?: CandidateAdoptionOrigin,
+  explicit?: { baseline: string; target: ProcessTarget } | null,
 ): Promise<void> {
   candidateOpen.value = false
   candidateDraftActive.value = false
@@ -4214,6 +4300,15 @@ async function onCandidateAdopted(
     if (!plan.value || plan.value.id !== targetPlan || server.id !== targetPlan) return
     if (editEpoch.value === epochAtAdopt) {
       applyPlan(server)
+      const adoptedProcess = server.content.adopted_content.group_activity?.process ?? ''
+      explicitProcessDisplay.value = explicit && adoptedProcess.trim() !== ''
+        ? {
+            planId: targetPlan,
+            process: adoptedProcess,
+            baseline: explicit.baseline,
+            target: explicit.target,
+          }
+        : null
       if (origin?.taskType === 'daily_lesson_split') {
         splitFlow.value = null
         // Adoption has already written and reloaded the plan; move the
@@ -4391,6 +4486,108 @@ const MODIFY_AI: Partial<Record<DailyLayoutSectionKey, ModifyAiMeta>> = {
 
 const modifyAiMeta = computed(() => MODIFY_AI[modifySection.value] ?? null)
 
+type ModifyProcessMode = 'free' | 'modify' | 'insert'
+const modifyProcessMode = ref<ModifyProcessMode>('free')
+const modifyProcessIndex = ref<number | null>(null)
+const modifyProcessAnchor = ref('')
+
+/**
+ * The split review that can still start a linked adapt task from its original
+ * split candidate. When it owns the dialog, the selectable units must come from
+ * that same original process, not from an adapted preview that the backend will
+ * not use as the patch source.
+ */
+const splitProcessReviseFlow = computed(() => {
+  const flow = splitFlow.value
+  if (
+    !flow
+    || !plan.value
+    || !flow.autoFilled
+    || flow.cancelled
+    || flow.applied
+    || flow.planId !== plan.value.id
+    || plan.value.current_content_version !== flow.contentVersion
+    || (
+      flow.sourceRawLesson !== undefined
+      && (plan.value.content.raw_lesson_plan ?? '') !== flow.sourceRawLesson
+    )
+  ) return null
+  return flow
+})
+
+/** The exact process the next explicit request will be based on. */
+const modifyProcessBaseline = computed(() => {
+  if (modifySection.value !== 'group') return ''
+  const flow = splitProcessReviseFlow.value
+  if (flow) {
+    return flow.originalProcess && flow.originalProcess.trim() !== ''
+      ? flow.originalProcess
+      : form.value.group_activity.process
+  }
+  return form.value.group_activity.process
+})
+const modifyProcessBaselineLabel = computed(() =>
+  splitProcessReviseFlow.value
+    ? '拆分原过程（尚未采用的适龄流程按此基准定位）'
+    : '当前过程（保存后按此基准定位）',
+)
+const modifyProcessUnits = computed(() => splitProcessUnits(modifyProcessBaseline.value))
+const modifyProcessTarget = computed<ProcessTarget | null>(() => {
+  if (modifySection.value !== 'group' || modifyProcessMode.value === 'free') return null
+  const index = modifyProcessIndex.value
+  if (index === null) return null
+  if (modifyProcessMode.value === 'insert' && index === 0) {
+    return { mode: 'insert', index: 0 }
+  }
+  if (!modifyProcessUnits.value.some((unit) => unit.index === index)) return null
+  return { mode: modifyProcessMode.value, index }
+})
+
+function resetModifyProcessTarget(): void {
+  modifyProcessMode.value = 'free'
+  modifyProcessIndex.value = null
+  modifyProcessAnchor.value = ''
+}
+
+function modifyInsertLabel(index: number): string {
+  if (index === 0) return '放在最前'
+  const unit = modifyProcessUnits.value.find((item) => item.index === index)
+  return unit
+    ? `放在第 ${index} 环节之后${unit.title ? `（${unit.title}）` : ''}`
+    : `放在第 ${index} 环节之后`
+}
+
+watch(modifySection, (section) => {
+  if (section !== 'group') resetModifyProcessTarget()
+})
+
+watch(modifyProcessMode, (mode) => {
+  if (mode === 'free') {
+    modifyProcessIndex.value = null
+    modifyProcessAnchor.value = ''
+    return
+  }
+  modifyProcessIndex.value = mode === 'insert' ? 0 : null
+  modifyProcessAnchor.value = ''
+})
+
+watch(modifyProcessIndex, (index) => {
+  const unit = modifyProcessUnits.value.find((item) => item.index === index)
+  modifyProcessAnchor.value = unit?.body ?? ''
+})
+
+/** Keep a selected unit attached to the same baseline text when it moves. */
+watch(modifyProcessUnits, (units) => {
+  if (modifyProcessMode.value === 'free') return
+  if (modifyProcessMode.value === 'insert' && modifyProcessIndex.value === 0) return
+  const matched = matchProcessUnitIndex(units, modifyProcessAnchor.value)
+  if (matched === null) {
+    resetModifyProcessTarget()
+    return
+  }
+  if (modifyProcessIndex.value !== matched) modifyProcessIndex.value = matched
+})
+
 function morningGroupsText(): string {
   return form.value.morning_games
     .map((group) => {
@@ -4443,7 +4640,7 @@ const modifySectionText = computed(() => {
         ['准备', activity.preparation],
         ['重点', activity.key_points],
         ['难点', activity.difficult_points],
-        ['过程', activity.process],
+        ['过程', modifyProcessBaseline.value || activity.process],
       ]
       return entries
         .filter(([, value]) => value.trim() !== '')
@@ -4472,8 +4669,9 @@ const modifySectionText = computed(() => {
 
 function openModifySection(): void {
   if (props.frozen) return
-  // Keep the last requirement so a failed/unknown generation can be retried
-  // without retyping; the teacher can still replace it before submitting.
+  // Keep both the last requirement and an explicit process target so a
+  // failed/unknown generation can be retried without changing its meaning; the
+  // target watcher still rebinds or clears it when the baseline text changes.
   modifyOpen.value = true
 }
 
@@ -4492,7 +4690,16 @@ function submitModifyEdit(): void {
 async function submitModifyRequest(): Promise<void> {
   const meta = modifyAiMeta.value
   if (!meta || !plan.value || props.frozen) return
-  const instruction = modifyInstruction.value.trim()
+  const requirement = modifyInstruction.value.trim()
+  let instruction = requirement
+  if (meta.kind === 'adapt' && modifyProcessMode.value !== 'free') {
+    const target = modifyProcessTarget.value
+    if (!target) {
+      ElMessage.warning('请选择要修改或新增的过程环节')
+      return
+    }
+    instruction = buildProcessRevisionInstruction(target, requirement)
+  }
   if (meta.kind === 'reflection' && reflectionMaterials.value.trim() === '') {
     modifyOpen.value = false
     focusLayoutSection('reflection')
@@ -6442,6 +6649,56 @@ onBeforeUnmount(() => {
           />
         </el-select>
       </div>
+      <div
+        v-if="modifySection === 'group' && modifyProcessUnits.length"
+        class="modify-process-target"
+        data-d1="modify-process-target"
+      >
+        <div class="field">
+          <label>过程处理范围</label>
+          <el-select v-model="modifyProcessMode" data-d1="modify-process-mode">
+            <el-option label="整段过程（自由输入）" value="free" />
+            <el-option label="修改一个一级环节" value="modify" />
+            <el-option label="新增一个一级环节" value="insert" />
+          </el-select>
+        </div>
+        <div v-if="modifyProcessMode === 'modify'" class="field">
+          <label>要修改的环节</label>
+          <el-select
+            v-model="modifyProcessIndex"
+            placeholder="请选择环节"
+            data-d1="modify-process-unit"
+          >
+            <el-option
+              v-for="unit in modifyProcessUnits"
+              :key="`modify-${unit.index}`"
+              :label="processUnitLabel(unit)"
+              :value="unit.index"
+              :data-d1="`modify-process-unit-${unit.index}`"
+            />
+          </el-select>
+        </div>
+        <div v-else-if="modifyProcessMode === 'insert'" class="field">
+          <label>新增位置</label>
+          <el-select
+            v-model="modifyProcessIndex"
+            placeholder="请选择插入位置"
+            data-d1="modify-process-unit"
+          >
+            <el-option label="放在最前" :value="0" data-d1="modify-process-unit-0" />
+            <el-option
+              v-for="unit in modifyProcessUnits"
+              :key="`insert-${unit.index}`"
+              :label="modifyInsertLabel(unit.index)"
+              :value="unit.index"
+              :data-d1="`modify-process-unit-${unit.index}`"
+            />
+          </el-select>
+        </div>
+        <p class="muted" data-d1="modify-process-basis">
+          当前定位基准：{{ modifyProcessBaselineLabel }}。显式选择时只向供应商发送该环节、要求、年级和必要索引；其他环节与原文基线仅留在本机。
+        </p>
+      </div>
       <div class="read-field">
         <span class="read-label">当前栏目内容（只读）</span>
         <pre class="read-pre" data-d1="modify-current">{{ modifySectionText || '（未填写）' }}</pre>
@@ -6825,6 +7082,16 @@ onBeforeUnmount(() => {
 }
 .modify-section-list .el-button {
   margin-left: 0;
+}
+.modify-process-target {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px dashed var(--kgm-border);
+  border-radius: 6px;
+}
+.modify-process-target .muted {
+  margin: 8px 0 0;
+  line-height: 1.5;
 }
 .daily-pane {
   padding: 18px 20px;

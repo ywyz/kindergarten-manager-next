@@ -10,6 +10,29 @@
 
 export type ProcessChange = 'unchanged' | 'modified' | 'added' | 'removed'
 
+export type ProcessTargetMode = 'modify' | 'insert'
+
+export interface ProcessTarget {
+  mode: ProcessTargetMode
+  /** First-level unit number from 1; insert also accepts 0 for "before the first". */
+  index: number
+}
+
+export interface ProcessUnit {
+  index: number
+  number: string
+  title: string
+  body: string
+  raw: string
+  start: number
+  end: number
+}
+
+export interface ProcessRevisionInstruction {
+  target: ProcessTarget
+  requirement: string
+}
+
 export interface ProcessStep {
   number: string | null
   body: string
@@ -26,8 +49,13 @@ export interface ProcessCompareRow {
   change: ProcessChange
 }
 
-const NUMBER_RE = /^[ \t\u3000]*(?:[（(]\d{1,3}[)）]|\d{1,3}(?:[、)）]|[.．](?!\d)))[ \t\u3000]*/
-const NUMBER_STRICT_RE = /^[ \t\u3000]*(?:[（(](\d{1,3})[)）]|(\d{1,3})(?:[、)）]|[.．](?!\d)))[ \t\u3000]*/
+const PROCESS_NUMBER = '[0-9一二三四五六七八九十百]{1,4}'
+const NUMBER_RE = new RegExp(
+  `^[ \\t\\u3000]*(?:[（(]${PROCESS_NUMBER}[)）]|${PROCESS_NUMBER}(?:[、)）]|[.．](?!\\d)))[ \\t\\u3000]*`,
+)
+const NUMBER_STRICT_RE = new RegExp(
+  `^[ \\t\\u3000]*(?:[（(](${PROCESS_NUMBER})[)）]|(${PROCESS_NUMBER})(?:[、)）]|[.．](?!\\d)))[ \\t\\u3000]*`,
+)
 
 function numbered(line: string): string | null {
   const match = NUMBER_STRICT_RE.exec(line)
@@ -59,6 +87,134 @@ export function splitProcessSteps(text: string): ProcessStep[] {
     steps.push({ number: starts[i].number, body, raw })
   }
   return steps
+}
+
+/**
+ * Teacher-facing first-level process units for one explicit revision.
+ *
+ * A Chinese line-start ordinal (一、二、…) is always the first level; its inner
+ * 1. / 2. / （1） lines remain children of that unit. Only when no Chinese
+ * ordinal exists do same-level Arabic line-start numbers become the first
+ * level. If neither exists, the whole non-empty process is one unit. Leading
+ * unnumbered text before Arabic steps is not a selectable stage; text between
+ * numbered steps belongs to the preceding step (usually 师：/幼：/小结).
+ * This mirrors the backend process_stages contract for the same instruction.
+ */
+const CN_TOP_RE = /^[ \t\u3000]*([一二三四五六七八九十百]+)(?:[、)）]|[.．](?!\d))[ \t\u3000]*/
+const AR_TOP_RE = /^[ \t\u3000]*(\d{1,3})(?:[.．](?!\d)|[、)）])[ \t\u3000]*/
+
+interface ProcessLine {
+  line: string
+  start: number
+  end: number
+}
+
+function processLines(text: string): ProcessLine[] {
+  const lines: ProcessLine[] = []
+  let start = 0
+  while (start <= text.length) {
+    const newline = text.indexOf('\n', start)
+    const end = newline < 0 ? text.length : newline
+    lines.push({ line: text.slice(start, end), start, end })
+    if (newline < 0) break
+    start = newline + 1
+  }
+  return lines
+}
+
+function processUnit(
+  text: string,
+  start: number,
+  end: number,
+  number: string,
+  index: number,
+): ProcessUnit | null {
+  const raw = text.slice(start, end).replace(/^\n+|\n+$/g, '').trimEnd()
+  if (!raw.trim()) return null
+  const withoutNumber = CN_TOP_RE.test(raw)
+    ? raw.replace(CN_TOP_RE, '')
+    : raw.replace(AR_TOP_RE, '')
+  const body = withoutNumber.trim()
+  if (!body) return null
+  const title = body.split('\n').map((line) => line.trim()).find((line) => line !== '') ?? ''
+  return { index, number, title, body, raw, start, end }
+}
+
+export function splitProcessUnits(text: string): ProcessUnit[] {
+  if (!text || !text.trim()) return []
+  const lines = processLines(text)
+  const chinese = lines
+    .map((line) => ({ ...line, match: CN_TOP_RE.exec(line.line) }))
+    .filter((line) => line.match !== null)
+  const units: ProcessUnit[] = []
+  const push = (start: number, end: number, number: string): void => {
+    const unit = processUnit(text, start, end, number, units.length + 1)
+    if (unit) units.push(unit)
+  }
+  if (chinese.length > 0) {
+    chinese.forEach((line, position) => {
+      const end = position + 1 < chinese.length ? chinese[position + 1].start : text.length
+      push(line.start, end, line.match?.[1] ?? '')
+    })
+    return units
+  }
+  const arabic = lines
+    .map((line) => ({ ...line, match: AR_TOP_RE.exec(line.line) }))
+    .filter((line) => line.match !== null)
+  if (arabic.length === 0) {
+    const unit = processUnit(text, 0, text.length, '', 1)
+    return unit ? [unit] : []
+  }
+  arabic.forEach((line, position) => {
+    const end = position + 1 < arabic.length ? arabic[position + 1].start : text.length
+    push(line.start, end, line.match?.[1] ?? '')
+  })
+  return units
+}
+
+export function processUnitLabel(unit: ProcessUnit): string {
+  const title = unit.title.trim()
+  return title ? `第 ${unit.index} 环节：${title}` : `第 ${unit.index} 环节`
+}
+
+/** Relocate a previously selected unit by its exact body in the current units. */
+export function matchProcessUnitIndex(units: ProcessUnit[], anchor: string): number | null {
+  const needle = normalize(anchor)
+  if (!needle) return null
+  const matches = units.filter(
+    (unit) => normalize(unit.raw) === needle || normalize(unit.body) === needle,
+  )
+  return matches.length === 1 ? matches[0].index : null
+}
+
+const PROCESS_TARGET_PREFIX_RE = /^[ \t\u3000]*【[ \t\u3000]*(修改|新增)[ \t\u3000]*环节[ \t\u3000]*[:：][ \t\u3000]*(\d{1,3})[ \t\u3000]*】[ \t\u3000]*/
+
+export function buildProcessRevisionInstruction(
+  target: ProcessTarget | null | undefined,
+  requirement: string,
+): string {
+  const text = requirement.trim()
+  if (!target) return text
+  const mode = target.mode === 'insert' ? '新增' : '修改'
+  const index = Number.isFinite(target.index) ? Math.trunc(target.index) : 0
+  if (target.mode === 'modify' && index < 1) return text
+  return `【${mode}环节:${Math.max(0, index)}】${text}`
+}
+
+export function parseProcessRevisionInstruction(
+  value: string,
+): ProcessRevisionInstruction | null {
+  const match = PROCESS_TARGET_PREFIX_RE.exec(value)
+  if (!match) return null
+  const index = Number(match[2])
+  const mode: ProcessTargetMode = match[1] === '新增' ? 'insert' : 'modify'
+  if (!Number.isInteger(index) || index < 0 || (mode === 'modify' && index < 1)) {
+    return null
+  }
+  return {
+    target: { mode, index },
+    requirement: value.slice(match[0].length).trim(),
+  }
 }
 
 function paragraphs(lines: string[]): ProcessStep[] {
@@ -471,6 +627,178 @@ export function inlineDiff(
     }
   }
   return diffByLines(before, after)
+}
+
+/**
+ * One-copy daily-process redline.
+ *
+ * The teacher sees the current process once. A changed or inserted step is red
+ * as a whole row; unchanged rows stay normal even when their number moved.
+ * Removed baseline rows are never rendered. Every byte of the current process
+ * outside the changed rows is preserved, so blank lines, CRLF and inner
+ * 师：/幼： dialogue look exactly like the saved candidate.
+ */
+export function processRedline(beforeText: string, afterText: string): DiffSegment[] {
+  if (afterText === '') return []
+  if (!beforeText.trim() || beforeText === afterText) {
+    return [{ text: afterText, changed: false }]
+  }
+  const rows = alignProcess(beforeText, afterText)
+  if (rows.length === 0) return [{ text: afterText, changed: false }]
+  const segments: DiffSegment[] = []
+  let cursor = 0
+  let located = true
+  const locate = (raw: string): { start: number; text: string } | null => {
+    const variants = [raw]
+    if (raw.includes('\n')) {
+      variants.push(raw.replace(/\n/g, '\r\n'), raw.replace(/\n/g, '\r'))
+    }
+    for (const variant of variants) {
+      const start = afterText.indexOf(variant, cursor)
+      if (start >= 0) return { start, text: variant }
+    }
+    for (const variant of variants) {
+      const start = afterText.indexOf(variant)
+      if (start >= 0) return { start, text: variant }
+    }
+    return null
+  }
+  for (const row of rows) {
+    if (row.after === null) continue
+    const match = locate(row.after)
+    if (!match) {
+      located = false
+      break
+    }
+    if (match.start > cursor) {
+      pushSegment(segments, afterText.slice(cursor, match.start), false)
+    }
+    pushSegment(
+      segments,
+      match.text,
+      row.change === 'modified' || row.change === 'added',
+    )
+    cursor = match.start + match.text.length
+  }
+  if (!located) return inlineDiff(beforeText, afterText).after
+  if (cursor < afterText.length) {
+    pushSegment(segments, afterText.slice(cursor), false)
+  }
+  return segments.length > 0 ? segments : [{ text: afterText, changed: false }]
+}
+
+/**
+ * Explicit one-unit redline: the selected first-level unit is red as a whole
+ * (including its child steps and 师：/幼： lines), while every other unit keeps
+ * the normal color even when numbering advanced. Falls back to the general
+ * row redline when the frozen target no longer maps to this text.
+ */
+export function processTargetRedline(
+  beforeText: string,
+  afterText: string,
+  target: ProcessTarget | null | undefined,
+): DiffSegment[] {
+  if (!target) return processRedline(beforeText, afterText)
+  const beforeUnits = splitProcessUnits(beforeText)
+  const afterUnits = splitProcessUnits(afterText)
+  if (
+    target.mode === 'insert'
+    && beforeUnits.length === 1
+    && afterUnits.length === 1
+    && beforeUnits[0].number === ''
+  ) {
+    // The backend's whole-process insert keeps both paragraphs in one
+    // unnumbered stage; a character diff is the only honest single-unit view.
+    return processDisplayRedline(beforeText, afterText)
+  }
+  const selected = target.mode === 'insert' ? target.index + 1 : target.index
+  if (selected < 1 || selected > afterUnits.length) {
+    return processRedline(beforeText, afterText)
+  }
+  if (target.mode === 'insert' && afterUnits.length <= beforeUnits.length) {
+    return processRedline(beforeText, afterText)
+  }
+  const beforeUnit = beforeUnits[selected - 1]
+  const afterUnit = afterUnits[selected - 1]
+  if (
+    target.mode === 'modify'
+    && beforeUnit
+    && normalize(beforeUnit.body) === normalize(afterUnit.body)
+  ) {
+    return normalize(beforeText) === normalize(afterText)
+      ? [{ text: afterText, changed: false }]
+      : processRedline(beforeText, afterText)
+  }
+  // Use the parser's own offsets, never indexOf: identical repeated stage or
+  // child text must not redirect the red block to an earlier occurrence.
+  const start = afterUnit.start
+  const end = start + afterUnit.raw.length
+  if (afterText.slice(start, end) !== afterUnit.raw) {
+    return processRedline(beforeText, afterText)
+  }
+  const segments: DiffSegment[] = []
+  if (start > 0) pushSegment(segments, afterText.slice(0, start), false)
+  pushSegment(segments, afterUnit.raw, true)
+  if (end < afterText.length) pushSegment(segments, afterText.slice(end), false)
+  return segments
+}
+
+/**
+ * Reopen/legacy insertion fallback: detect exactly one added first-level unit
+ * without requiring the original instruction. Renumbered existing units stay
+ * normal. Ambiguous duplicate-stage cases fall through to the character diff
+ * instead of guessing an occurrence.
+ */
+export function processInsertAwareRedline(
+  beforeText: string,
+  afterText: string,
+): DiffSegment[] | null {
+  const before = splitProcessUnits(beforeText)
+  const after = splitProcessUnits(afterText)
+  if (before.length === 0 || after.length !== before.length + 1) return null
+  const beforeKeys = before.map((unit) => normalize(unit.body))
+  const afterKeys = after.map((unit) => normalize(unit.body))
+  const candidates: number[] = []
+  for (let inserted = 0; inserted < afterKeys.length; inserted += 1) {
+    let matches = true
+    let left = 0
+    for (let right = 0; right < afterKeys.length; right += 1) {
+      if (right === inserted) continue
+      if (afterKeys[right] !== beforeKeys[left]) {
+        matches = false
+        break
+      }
+      left += 1
+    }
+    if (matches && left === beforeKeys.length) candidates.push(inserted)
+  }
+  if (candidates.length !== 1) return null
+  const unit = after[candidates[0]]
+  const start = unit.start
+  const end = start + unit.raw.length
+  if (afterText.slice(start, end) !== unit.raw) return null
+  const segments: DiffSegment[] = []
+  if (start > 0) pushSegment(segments, afterText.slice(0, start), false)
+  pushSegment(segments, unit.raw, true)
+  if (end < afterText.length) pushSegment(segments, afterText.slice(end), false)
+  return segments
+}
+
+/**
+ * The normal one-copy display entry. Explicit targets keep the whole first-level
+ * unit red; an unambiguous saved insertion marks only the new unit so numbering
+ * reflow never turns red; every ordinary edit keeps the original character-level
+ * comparison semantics.
+ */
+export function processDisplayRedline(
+  beforeText: string,
+  afterText: string,
+  target: ProcessTarget | null | undefined = null,
+): DiffSegment[] {
+  if (target) return processTargetRedline(beforeText, afterText, target)
+  const inserted = processInsertAwareRedline(beforeText, afterText)
+  if (inserted) return inserted
+  return inlineDiff(beforeText, afterText).after
 }
 
 function pushSegment(target: DiffSegment[], text: string, changed: boolean): void {

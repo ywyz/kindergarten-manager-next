@@ -446,6 +446,9 @@ class LocalRuntime:
         # Set when the package prompt-bundle sync fails at startup: only the AI
         # prompt endpoints consult it, so the manual path stays fully usable.
         self.prompt_sync_error: str | None = None
+        # Best-effort startup repair for persisted calendars written while the
+        # pinned library did not yet cover 2027.  It never blocks launch.
+        self.calendar_repair_error: str | None = None
         # Installed by the app factory: after a restore swaps the database
         # family, the verified prompt-package cache must be checked and
         # re-applied to the restored heads.  The callback records its own
@@ -966,6 +969,7 @@ class LocalRuntime:
             )
             self._engine = engine
             self._inspection = inspection
+            self._repair_calendar_2027_best_effort()
             self._invalidate_weekly_attempts()
             self._sync_prompt_bundles_best_effort()
             return inspection
@@ -982,6 +986,25 @@ class LocalRuntime:
             self._inspection = None
             self._release_lock()
             raise
+
+    def _repair_calendar_2027_best_effort(self) -> None:
+        """Fill the official 2027 gap in existing data without blocking launch.
+
+        The repair is a no-op for a registered test provider, an unavailable
+        real library, other uncovered years, or an already repaired database.
+        A failure is recorded and leaves the original data untouched (the
+        repair runs in one transaction); normal reads and the version-specific
+        "calendar data not ready" response keep working.
+        """
+        from app.local import calendar_repair
+
+        self.calendar_repair_error = None
+        try:
+            calendar_repair.repair_current_calendars(self)
+        except Exception as exc:  # noqa: BLE001 - repair must never block startup
+            self.calendar_repair_error = getattr(
+                exc, "code", "CALENDAR_REPAIR_UNAVAILABLE"
+            )
 
     def _invalidate_weekly_attempts(self) -> None:
         """New launch: interrupted native attempts become indeterminate."""
@@ -1120,6 +1143,7 @@ class LocalRuntime:
             # the old generation's launch_id.
             self.launch_id = None
             self._rotate_weekly_tokens()
+            self._repair_calendar_2027_best_effort()
             self._invalidate_weekly_attempts()
             self._sync_prompt_bundles_best_effort()
             hook = self.prompt_package_restore_hook

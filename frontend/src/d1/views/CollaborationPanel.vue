@@ -698,7 +698,7 @@ async function redeemWithCode(): Promise<void> {
       redeemNotice.value =
         `首次加入码已确认教师与园所「${boundSchool}」。请从下方本园班级目录自主选择班级；不会按名称自动选班，也不会改变本机园所和班级。`
     }
-    noticeText.value = '一次性码只在本机内存中提交；兑换成功后已清除输入，不写入本地数据库或浏览器存储'
+    noticeText.value = '一次性码只在本机内存中提交；兑换成功后已清除输入。为便于下次打开自动重新核实，本机会以 Windows 当前用户加密保存该登录凭据，不写入本地数据库和浏览器存储'
   } catch (err) {
     if (!current(epoch)) return
     handleError(

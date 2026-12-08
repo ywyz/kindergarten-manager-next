@@ -265,7 +265,9 @@ class DiagnosticsStoreTests(unittest.TestCase):
             store._events.append(  # noqa: SLF001
                 {
                     "event_type": "local_backup",
-                    "time": "2026-11-24T00:00:00Z",
+                    "time": datetime.now(timezone.utc).strftime(
+                        "%Y-%m-%dT%H:%M:%SZ"
+                    ),
                     "result": "ok",
                     "error_code": None,
                 }

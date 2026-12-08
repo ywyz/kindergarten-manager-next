@@ -65,6 +65,58 @@ _WORD_BULLET_RE = re.compile(
     r"^[ \t\u3000]*(?:[\uf06c\uf0d8][ \t\u3000]*)+",
     re.MULTILINE,
 )
+# Word copies use U+F06C for top-level lesson stages in 活动过程 and U+F0D8
+# for nested suggestions.  The process formatter converts the former to
+# 一、二、… (only when the source has no Chinese level one yet) and drops the
+# latter as decoration, so the editor can select real stages.
+_WORD_TOP_BULLET_RE = re.compile(
+    r"^[ \t\u3000]*\uf06c[ \t\u3000]*", re.MULTILINE
+)
+_WORD_SUB_BULLET_RE = re.compile(
+    r"^[ \t\u3000]*\uf0d8[ \t\u3000]*", re.MULTILINE
+)
+# Additional decorative glyphs sometimes prefix the post-process sections.
+_WORD_SECTION_DECORATION_RE = re.compile(
+    r"^[ \t\u3000]*(?:[\ue000-\uf8ff◆◇■□●○★☆▲△▶►✓✔•·※]+[ \t\u3000]*)+"
+)
+_WORD_COPYRIGHT_STRONG_RE = re.compile(
+    r"(?:版权|原创出品|未经|授权|转载|©|\(c\)|本内容为)"
+)
+_WORD_PUBLICATION_RE = re.compile(
+    r"(?:出版|发行|主编|编委|基金|项目|机构|中心|学院|学校)"
+)
+_WORD_LEADING_PUNCT_RE = re.compile(
+    r"^[ \t\u3000]*[，。、；：！？,.!?;:）)\]】》]"
+)
+_WORD_QUESTION_LABEL_RE = re.compile(
+    r"^[ \t\u3000]*(?:——|—|--)?[ \t\u3000]*"
+    r"(?:师幼提问|教师提问|提问)"
+    r"[ \t\u3000]*(?:[（(][^）)\n]{0,16}[）)])?[ \t\u3000]*[:：][ \t\u3000]*"
+    r"(?P<body>.*)$"
+)
+_WORD_QUESTION_ANSWER_RE = re.compile(
+    r"^(?P<question>.*?)[（(](?P<answer>[^（）()]+)[）)]\s*$"
+)
+_WORD_PRESET_ANSWER_PREFIX_RE = re.compile(
+    r"^(?:预设回答|预设回应|预设|回答|应答)[ \t\u3000]*[:：][ \t\u3000]*"
+)
+_WORD_DIRECT_SPEECH_RE = re.compile(
+    r"^[ \t\u3000]*(?:——|—|--)[ \t\u3000]*(?P<body>.*)$"
+)
+_WORD_DIRECT_NON_SPEECH_RE = re.compile(
+    r"^(?:活动建议|活动延伸|温馨提示|小结|总结|说明|提示|要求|规则|玩法|注意)"
+    r"(?:[ \t\u3000]*[:：]|[ \t\u3000]*$)"
+)
+_WORD_ANSWER_PREFIX_RE = re.compile(
+    r"^(?:预设回答|预设回应|预设|幼儿回答|幼儿|孩子|小朋友|回答|答|幼)"
+    r"[ \t\u3000]*[:：]?[ \t\u3000]*"
+)
+# Teacher actions / labels that must never be emitted as a child answer.
+_WORD_NON_ANSWER_MARKER_RE = re.compile(
+    r"(?:重点|难点|目标|准备|建议|提示|说明|备注|注意|"
+    r"教师|老师|出示|拿出|播放|指导|引导|示范|操作|观看|观察|"
+    r"倾听|记录|布置|发放|整理|收起)"
+)
 _WORD_SPLIT_HEADINGS = (
     "活动目标",
     "活动重难点",
@@ -95,14 +147,45 @@ _WORD_EXTRA_SECTION_LABEL_RE = re.compile(
 )
 # Only a confidently recognizable grade/domain line is treated as metadata.
 # This keeps an extra factual preamble line from being silently dropped.
-_WORD_GRADE_TOKENS = ("托班", "小班", "中班", "大班", "混龄", "学前", "幼小衔接")
-_WORD_DOMAIN_TOKENS = ("健康", "语言", "社会", "科学", "艺术")
+_WORD_GRADE_TOKENS = (
+    "托班",
+    "小班",
+    "中班",
+    "大班",
+    "混龄",
+    "学前",
+    "幼小衔接",
+)
+_WORD_DOMAIN_TOKENS = (
+    "健康",
+    "语言",
+    "社会",
+    "科学",
+    "艺术",
+    "美术",
+    "音乐",
+    "体育",
+    "数学",
+    "英语",
+    "综合",
+    "主题",
+    "绘本",
+)
+# Sections that follow 活动过程 in a complete lesson plan.  They are not part
+# of the process field; the raw lesson keeps them untouched.
+_WORD_POST_PROCESS_SECTION_RE = re.compile(
+    r"^[ \t\u3000]*(?:温馨提示|活动延伸|延伸活动|区域活动|日常活动|"
+    r"活动反思|教学反思|课后反思|活动评价|效果分析|设计意图|注意事项|"
+    r"环境创设|家园共育|附录|附件)[ \t\u3000]*(?:[:：].*)?$"
+)
 _WORD_METADATA_SEPARATOR_RE = re.compile(
     r"[ \t\u3000&＆、,，/／+＋（）()]+"
 )
 _WORD_KEY_LABEL_RE = re.compile(r"^重点[ \t\u3000]*[:：][ \t\u3000]*")
 _WORD_DIFFICULT_LABEL_RE = re.compile(r"^难点[ \t\u3000]*[:：][ \t\u3000]*")
-_WORD_ROLE_LABEL_RE = re.compile(r"^(?:师|幼|教师|幼儿|师幼)[ \t\u3000]*[:：]")
+_WORD_ROLE_LABEL_RE = re.compile(
+    r"^(师|幼|教师|幼儿|师幼|小朋友|孩子)[ \t\u3000]*[:：]"
+)
 _WORD_LINE_LABEL_RE = re.compile(r"^([^:：\n]{1,24})[ \t\u3000]*[:：]")
 # Numeric/unit/letter characters and private-use symbols are fact-bearing.
 # The two known line-start Word bullets are removed before this check; any
@@ -111,6 +194,58 @@ _WORD_LINE_LABEL_RE = re.compile(r"^([^:：\n]{1,24})[ \t\u3000]*[:：]")
 _SENSITIVE_RE = re.compile(
     r"[0-9０-９A-Za-z一二三四五六七八九十百千万两"
     r"厘米毫米分秒时岁个张把块条只片次遍组人\ue000-\uf8ff]"
+)
+# Unit/letter marks keep material and measurement wording stable, but Chinese
+# numeral characters alone are excluded: "一起" is ordinary dialogue, while
+# "两片" is still caught by the quantity token check below.
+_FACT_MARK_RE = re.compile(
+    r"[0-9０-９A-Za-z厘米毫米分秒时岁个张把块条只片次遍组人\ue000-\uf8ff]"
+)
+# A real Word lesson often writes dialogue as "——师幼提问（预设回答）：…"
+# or "教师：… / 幼儿：…".  The speaker label and the preset marker are
+# formatting, not lesson facts: the final process may split the same speech
+# into separate "师：/幼：" lines.  Normalising only these line-start labels
+# keeps every spoken word, material and number in the comparison while
+# accepting the required hierarchy.
+_SPLIT_DIALOGUE_LABEL_RE = re.compile(
+    r"^[ \t\u3000]*(?:(?:——|—|--)[ \t\u3000]*)?"
+    r"(?:师幼提问|师幼问答|教师提问|幼儿回答|预设回答|预设回应|预设|"
+    r"提问|追问|师|教师|幼|幼儿|师幼|小朋友|孩子|活动小结|小结|总结)"
+    r"[ \t\u3000]*(?:[（(][^）)\n]{0,12}[）)])?[ \t\u3000]*[:：][ \t\u3000]*",
+    re.MULTILINE,
+)
+_SPLIT_PRESET_MARK_RE = re.compile(
+    r"[（(][ \t\u3000]*(?:预设|预设回答|预设回应|回答|应答)[ \t\u3000]*[）)]"
+)
+_SPLIT_DASH_PREFIX_RE = re.compile(
+    r"^[ \t\u3000]*(?:——|—|--)+[ \t\u3000]*", re.MULTILINE
+)
+# Key-fact tokens for the formatting-tolerant long-field fallback.  Only
+# digits (with an optional unit) and Latin runs are compared here; common
+# Chinese numeral characters such as 一起 are dialogue wording, not a key fact.
+_KEY_FACT_RE = re.compile(
+    r"\d{1,3}[ \t\u3000]*(?:厘米|毫米|分钟|小时|公斤|千克|毫升|米|分|秒|时|岁|"
+    r"个|张|把|块|条|只|片|次|遍|组|人)?"
+    r"|[A-Za-z]+"
+)
+# A Chinese quantity ("两片", "三张") is fact-bearing, while the same numeral
+# character inside ordinary dialogue ("一起", "第一") is not.
+_CN_QUANTITY_RE = re.compile(
+    r"[一二三四五六七八九十百千万两]+[ \t\u3000]*"
+    r"(?:厘米|毫米|分钟|小时|公斤|千克|毫升|米|分|秒|时|岁|天|年|月|周|日|"
+    r"个|张|把|块|条|只|片|次|遍|组|人|种|类|份|杯|盒|双|对|排|行|层|步|圈|"
+    r"节|页|道|题|声)"
+)
+_FORMAT_FACT_RE = re.compile(
+    rf"(?:{_KEY_FACT_RE.pattern})|(?:{_CN_QUANTITY_RE.pattern})"
+)
+# Explicit single-stage operation convention shared with the editor:
+# "【修改环节:N】要求" replaces top-level stage N, "【新增环节:N】要求"
+# inserts after stage N (0 = before the first stage).  Free-form instructions
+# without this prefix keep the existing whole-process patch flow.
+_EXPLICIT_ADAPT_RE = re.compile(
+    r"^[ \t\u3000]*【[ \t\u3000]*(修改|新增)[ \t\u3000]*环节"
+    r"[ \t\u3000]*[:：][ \t\u3000]*(\d{1,3})[ \t\u3000]*】[ \t\u3000]*"
 )
 
 
@@ -125,6 +260,46 @@ def _normalize_structural_numbers(text: str) -> str:
 
 def _sensitive(text: str) -> str:
     return "".join(_SENSITIVE_RE.findall(_normalize_structural_numbers(text)))
+
+
+def _is_subsequence(needle: str, haystack: str) -> bool:
+    if not needle:
+        return True
+    iterator = iter(haystack)
+    return all(character in iterator for character in needle)
+
+
+def _format_facts(text: str) -> list[str]:
+    return [
+        match.group(0)
+        for match in _FORMAT_FACT_RE.finditer(_CLEANUP_DROP.sub("", text))
+    ]
+
+
+def _fact_marks(text: str) -> str:
+    return "".join(_FACT_MARK_RE.findall(_normalize_structural_numbers(text)))
+
+
+def _normalize_split_dialogue(text: str) -> str:
+    """Drop only speaker/preset/summary labels used by the lesson template."""
+    if not isinstance(text, str) or not text:
+        return text
+    normalized = _SPLIT_PRESET_MARK_RE.sub("", text)
+    normalized = _SPLIT_DIALOGUE_LABEL_RE.sub("", normalized)
+    return _SPLIT_DASH_PREFIX_RE.sub("", normalized)
+
+
+def _split_word_bullets_view(
+    text: str, *, tolerant: bool, stage_bullets: bool
+) -> str:
+    if not tolerant:
+        return _strip_known_word_bullets(text)
+    if stage_bullets:
+        text = _WORD_TOP_BULLET_RE.sub("@1@", text)
+    else:
+        text = _WORD_TOP_BULLET_RE.sub("", text)
+    text = _WORD_SUB_BULLET_RE.sub("", text)
+    return _WORD_SECTION_DECORATION_RE.sub("", text)
 
 
 
@@ -665,6 +840,11 @@ ADAPT_PATCH_SCHEMA = {
 }
 
 _PATCH_KEYS = frozenset({"operation", "step_index", "after_step_index", "text"})
+_EXPLICIT_ROLE_MARKER_RE = re.compile(
+    r"^([ \t\u3000]*)(教师|幼儿|师|幼)[ \t\u3000]*[（(][ \t\u3000]*"
+    r"(?:预设回应|预设回答|预设)[ \t\u3000]*[）)][ \t\u3000]*[:：]",
+    re.MULTILINE,
+)
 _CN_DIGITS = "零一二三四五六七八九"
 
 
@@ -697,10 +877,409 @@ def _strip_leading_step_number(text: str) -> str:
     return text.strip()
 
 
+@dataclass(frozen=True)
+class ExplicitAdaptInstruction:
+    operation: str  # replace / insert
+    stage_index: int  # replace: 1-based; insert: 0..stage_count
+    requirement: str
+
+
+@dataclass(frozen=True)
+class ProcessStage:
+    index: int
+    span: _Span | None
+    start: int
+    prefix_end: int
+    content_end: int
+    end: int
+    prefix: str
+    body: str
+    title: str
+    mode: str  # cn / ar / whole
+
+
+def _stage_identity(stage: ProcessStage) -> str:
+    return stage.body.replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
+def process_stages(text: str) -> list[ProcessStage]:
+    """Top-level 环节 for the explicit editor convention.
+
+    Prefer line-start Chinese 一、二、… stages.  With no Chinese level one, use
+    line-start Arabic 1. 2. 3. stages.  A wholly unnumbered non-empty process
+    is one stage.  Child numbers (1./（1）) inside a Chinese stage stay part of
+    that stage and never become separate selectable stages.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return []
+    spans = _split_spans(text)
+    chinese = [
+        span
+        for span in spans
+        if span.level == 1 and _has_chinese_number_text(span.number)
+    ]
+    mode = "cn"
+    chosen = chinese
+    if not chosen:
+        arabic = [
+            span
+            for span in spans
+            if span.level == 1 and span.number is not None and span.number.isdigit()
+        ]
+        if arabic:
+            mode = "ar"
+            chosen = arabic
+    if not chosen:
+        content_end = len(text.rstrip())
+        if content_end <= 0 or not text[:content_end].strip():
+            return []
+        body = text[:content_end]
+        title = next(
+            (line.strip() for line in body.splitlines() if line.strip()), ""
+        )
+        return [
+            ProcessStage(
+                1,
+                None,
+                0,
+                0,
+                content_end,
+                len(text),
+                "",
+                body,
+                title,
+                "whole",
+            )
+        ]
+    stages: list[ProcessStage] = []
+    for position, span in enumerate(chosen):
+        end = chosen[position + 1].start if position + 1 < len(chosen) else len(text)
+        segment = text[span.start : end]
+        content_end = span.start + len(segment.rstrip())
+        body = text[span.prefix_end : content_end]
+        title = next(
+            (line.strip() for line in body.splitlines() if line.strip()), ""
+        )
+        stages.append(
+            ProcessStage(
+                position + 1,
+                span,
+                span.start,
+                span.prefix_end,
+                content_end,
+                end,
+                span.prefix,
+                body,
+                title,
+                mode,
+            )
+        )
+    return stages
+
+
+def parse_explicit_adapt_instruction(
+    instruction: object,
+) -> ExplicitAdaptInstruction | None:
+    if not isinstance(instruction, str) or not instruction.strip():
+        return None
+    text = instruction.lstrip(" \t\u3000")
+    match = _EXPLICIT_ADAPT_RE.match(text)
+    if match is None:
+        if text.startswith("【修改环节") or text.startswith("【新增环节"):
+            raise DailyProcessContractError(
+                "显式环节前缀格式不正确：请使用【修改环节:N】或【新增环节:N】"
+            )
+        return None
+    operation = "replace" if match.group(1) == "修改" else "insert"
+    index = int(match.group(2))
+    requirement = text[match.end() :].strip()
+    if requirement.startswith("【修改环节") or requirement.startswith("【新增环节"):
+        raise DailyProcessContractError("一次只能显式选择一个环节")
+    if operation == "replace" and index < 1:
+        raise DailyProcessContractError("【修改环节:N】的 N 必须从 1 开始")
+    return ExplicitAdaptInstruction(operation, index, requirement)
+
+
+def resolve_explicit_adapt_target(
+    process: str, explicit: ExplicitAdaptInstruction
+) -> tuple[list[ProcessStage], ProcessStage | None]:
+    """Return all stages and the replace target / insert anchor."""
+    stages = process_stages(process)
+    if not stages:
+        raise DailyProcessContractError("活动过程为空，无法定位显式环节")
+    if explicit.operation == "replace":
+        if not 1 <= explicit.stage_index <= len(stages):
+            raise DailyProcessContractError(
+                f"【修改环节:{explicit.stage_index}】超出活动过程的一级环节数量"
+            )
+        return stages, stages[explicit.stage_index - 1]
+    if not 0 <= explicit.stage_index <= len(stages):
+        raise DailyProcessContractError(
+            f"【新增环节:{explicit.stage_index}】超出可插入位置"
+        )
+    anchor = stages[explicit.stage_index - 1] if explicit.stage_index > 0 else None
+    return stages, anchor
+
+
+def explicit_adapt_wire_payload(
+    payload: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Reduced provider payload: only the selected stage/anchor plus request.
+
+    Other stages and the original baseline never leave this machine.
+    """
+    explicit = parse_explicit_adapt_instruction(payload.get("revision_instruction"))
+    if explicit is None:
+        return None
+    process = payload.get("process_source")
+    stages, target = resolve_explicit_adapt_target(str(process or ""), explicit)
+    wire: dict[str, Any] = {
+        "grade": payload.get("grade") or "middle",
+        "revision_instruction": explicit.requirement,
+        "explicit_stage": True,
+        "stage_count": len(stages),
+    }
+    if explicit.operation == "replace":
+        assert target is not None
+        wire["operation"] = "replace"
+        wire["step_index"] = explicit.stage_index
+        wire["target_step"] = _stage_identity(target)
+    else:
+        wire["operation"] = "insert"
+        wire["after_step_index"] = explicit.stage_index
+        if target is not None:
+            wire["anchor_step"] = target.title
+        if explicit.stage_index < len(stages):
+            wire["next_step"] = stages[explicit.stage_index].title
+    return wire
+
+
+_CN_STAGE_LINE_RE = re.compile(
+    r"^[ \t\u3000]*[一二三四五六七八九十百]+[、)）]"
+)
+
+
+def _reject_extra_stage_numbers(text: str, mode: str) -> None:
+    if mode != "cn":
+        return
+    for line in text.splitlines():
+        if _CN_STAGE_LINE_RE.match(line):
+            raise DailyProcessContractError(
+                "显式修改只能返回一个一级环节，不能包含其他一级编号"
+            )
+
+
+def _normalize_explicit_role_markers(text: str) -> str:
+    """Normalize preset role markers in explicit patch text only.
+
+    Examples: ``幼（预设）：五片。`` → ``幼：五片。`` and
+    ``教师(预设回答): 继续。`` → ``师： 继续。``.  Only a line-start role
+    followed immediately by a preset parenthesis and a colon is changed; body
+    text, indentation, newlines, teacher-action parentheses and natural
+    language parentheses stay untouched.
+    """
+
+    def replace(match: re.Match[str]) -> str:
+        indent, role = match.group(1), match.group(2)
+        normalized = "师" if role in ("师", "教师") else "幼"
+        return indent + normalized + "："
+
+    return _EXPLICIT_ROLE_MARKER_RE.sub(replace, text)
+
+
+def _explicit_body(text: str, newline: str, mode: str) -> str:
+    body = _strip_leading_step_number(
+        _normalize_explicit_role_markers(text).lstrip("\r\n \t\u3000")
+    )
+    if not body:
+        raise DailyProcessContractError("显式环节补丁的 text 不能为空")
+    _reject_extra_stage_numbers(body, mode)
+    return _normalize_body_newlines(body, newline)
+
+
+def validate_explicit_adapt_change(
+    saved_process: str,
+    candidate_process: str,
+    explicit: ExplicitAdaptInstruction,
+) -> None:
+    """Exactly one whole top-level stage replaced or inserted."""
+    saved = process_stages(saved_process)
+    final = process_stages(candidate_process)
+    if not saved or not final:
+        raise DailyProcessContractError("活动过程结构无法安全识别，请交教师核对")
+    if explicit.operation == "replace":
+        if len(saved) != len(final):
+            raise DailyProcessContractError("显式修改不得删除或新增其他环节")
+        target = explicit.stage_index
+        if not 1 <= target <= len(saved):
+            raise DailyProcessContractError("【修改环节:N】超出活动过程的一级环节数量")
+        if _stage_identity(final[target - 1]) == _stage_identity(saved[target - 1]):
+            raise DailyProcessContractError("显式修改没有产生变化，请重试或检查要求")
+        for index in range(len(saved)):
+            if index == target - 1:
+                continue
+            if _stage_identity(saved[index]) != _stage_identity(final[index]):
+                raise DailyProcessContractError("显式修改不得改动其他活动环节")
+    else:
+        if saved[0].mode == "whole":
+            if len(saved) != 1:
+                raise DailyProcessContractError("活动过程结构无法安全识别，请交教师核对")
+            if explicit.stage_index not in (0, 1):
+                raise DailyProcessContractError("【新增环节:N】超出可插入位置")
+            core = saved_process.strip()
+            if not core:
+                raise DailyProcessContractError("教师已保存过程为空，无法新增环节")
+            if explicit.stage_index == 0:
+                position = candidate_process.rfind(core)
+                if position < 0 or candidate_process[position:].strip() != core:
+                    raise DailyProcessContractError("显式新增不得改动原有的无编号过程")
+                new_body = candidate_process[:position].strip()
+                final_steps = [
+                    ProcessStep("1", new_body, new_body),
+                    ProcessStep("2", core, core),
+                ]
+            else:
+                position = candidate_process.find(core)
+                if position < 0 or candidate_process[:position].strip():
+                    raise DailyProcessContractError("显式新增不得改动原有的无编号过程")
+                new_body = candidate_process[position + len(core) :].strip()
+                final_steps = [
+                    ProcessStep("1", core, core),
+                    ProcessStep("2", new_body, new_body),
+                ]
+            if not new_body:
+                raise DailyProcessContractError("显式新增的环节不能为空")
+            validate_adapt_dependencies(
+                [ProcessStep("1", core, core)], final_steps
+            )
+            return
+        if len(final) != len(saved) + 1:
+            raise DailyProcessContractError("显式新增必须且只能增加一个一级环节")
+        anchor = explicit.stage_index
+        if not 0 <= anchor <= len(saved):
+            raise DailyProcessContractError("【新增环节:N】超出可插入位置")
+        if not _stage_identity(final[anchor]).strip():
+            raise DailyProcessContractError("显式新增的环节不能为空")
+        for index in range(anchor):
+            if _stage_identity(saved[index]) != _stage_identity(final[index]):
+                raise DailyProcessContractError("显式新增不得改动前面的活动环节")
+        for index in range(anchor, len(saved)):
+            if _stage_identity(saved[index]) != _stage_identity(final[index + 1]):
+                raise DailyProcessContractError("显式新增不得改动其他活动环节")
+    saved_steps = [
+        ProcessStep(str(stage.index), stage.body, stage.body) for stage in saved
+    ]
+    final_steps = [
+        ProcessStep(str(stage.index), stage.body, stage.body) for stage in final
+    ]
+    validate_adapt_dependencies(saved_steps, final_steps)
+
+
+def _expand_explicit_patch(
+    candidate: dict[str, Any],
+    saved_process: str,
+    explicit: ExplicitAdaptInstruction,
+) -> dict[str, str]:
+    if set(candidate) - _PATCH_KEYS:
+        raise DailyProcessContractError("年龄适配补丁包含额外字段")
+    stages = process_stages(saved_process)
+    if not stages:
+        raise DailyProcessContractError("教师已保存过程为空，无法应用显式环节补丁")
+    newline = _newline_for(saved_process)
+    operation = candidate.get("operation")
+    if operation != explicit.operation:
+        raise DailyProcessContractError(
+            "显式操作返回的 operation 与教师选择的修改/新增不一致"
+        )
+    if operation == "no_change":
+        raise DailyProcessContractError("显式操作不得返回 no_change")
+    if operation == "replace":
+        if set(candidate) != {"operation", "step_index", "text"}:
+            raise DailyProcessContractError("显式 replace 补丁字段不完整或包含额外字段")
+        index = candidate.get("step_index")
+        if index != explicit.stage_index:
+            raise DailyProcessContractError("显式 replace 返回了不同的环节索引")
+        text = candidate.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise DailyProcessContractError("显式 replace 的 text 不能为空")
+        stage = stages[explicit.stage_index - 1]
+        body = _explicit_body(text, newline, stage.mode)
+        new_stage = (
+            _replace_number(stage.prefix, stage.index) + body
+            if stage.prefix
+            else body
+        )
+        if stage.mode == "whole":
+            leading = saved_process[
+                : len(saved_process) - len(saved_process.lstrip())
+            ]
+            trailing = saved_process[len(saved_process.rstrip()) :]
+            final = leading + new_stage + trailing
+        else:
+            gap = saved_process[stage.content_end : stage.end]
+            final = (
+                saved_process[: stage.start]
+                + new_stage
+                + gap
+                + saved_process[stage.end :]
+            )
+    elif operation == "insert":
+        if set(candidate) != {"operation", "after_step_index", "text"}:
+            raise DailyProcessContractError("显式 insert 补丁字段不完整或包含额外字段")
+        index = candidate.get("after_step_index")
+        if index != explicit.stage_index:
+            raise DailyProcessContractError("显式 insert 返回了不同的插入锚点")
+        text = candidate.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise DailyProcessContractError("显式 insert 的 text 不能为空")
+        body = _explicit_body(text, newline, stages[0].mode)
+        if stages[0].mode == "whole":
+            if explicit.stage_index == 0:
+                final = body + newline + saved_process
+            else:
+                content_end = stages[0].content_end
+                final = (
+                    saved_process[:content_end]
+                    + newline
+                    + body
+                    + saved_process[content_end:]
+                )
+        elif explicit.stage_index == 0:
+            style = stages[0]
+            new_stage = _replace_number(style.prefix, 1) + body
+            renumber = [
+                (stage.span, stage.index + 1)
+                for stage in stages
+                if stage.span is not None
+            ]
+            renamed = _apply_prefix_renumber(saved_process, renumber)
+            final = new_stage + newline + renamed
+        else:
+            anchor = stages[explicit.stage_index - 1]
+            style = anchor
+            new_number = explicit.stage_index + 1
+            new_stage = _replace_number(style.prefix, new_number) + body
+            renumber = [
+                (stage.span, stage.index + 1)
+                for stage in stages[explicit.stage_index :]
+                if stage.span is not None
+            ]
+            renamed = _apply_prefix_renumber(saved_process, renumber)
+            insert_at = anchor.content_end
+            final = (
+                renamed[:insert_at] + newline + new_stage + renamed[insert_at:]
+            )
+    else:
+        raise DailyProcessContractError("未知的显式环节 operation")
+    validate_explicit_adapt_change(saved_process, final, explicit)
+    return {"process": final}
+
+
 def expand_adapt_patch(
     candidate: Any,
     saved_process: str,
     baseline_process: str | None = None,
+    revision_instruction: str | ExplicitAdaptInstruction | None = None,
 ) -> dict[str, str]:
     """Expand the local one-step adapt patch into the existing ``{process}``.
 
@@ -708,7 +1287,22 @@ def expand_adapt_patch(
     new provider protocol is exactly one of ``replace`` / ``insert`` /
     ``no_change`` with no extra keys; all other source steps are copied from the
     teacher's saved process, then the existing one-step validator is applied.
+
+    When the teacher used the explicit ``【修改环节:N】`` / ``【新增环节:N】``
+    convention, the patch is a whole top-level 环节: the other stages are
+    rebuilt byte-for-byte from the saved process and only the selected stage is
+    replaced or inserted.  A no_change or a different index is a failure, never
+    a successful rewrite.
     """
+    explicit = (
+        revision_instruction
+        if isinstance(revision_instruction, ExplicitAdaptInstruction)
+        else parse_explicit_adapt_instruction(revision_instruction)
+    )
+    if explicit is not None:
+        if not isinstance(candidate, dict):
+            raise DailyProcessContractError("年龄适配候选必须是 JSON 对象")
+        return _expand_explicit_patch(candidate, saved_process, explicit)
     if not isinstance(candidate, dict):
         raise DailyProcessContractError("年龄适配候选必须是 JSON 对象")
     if "operation" not in candidate:
@@ -856,6 +1450,249 @@ def _strip_known_word_bullets(text: str) -> str:
     return _WORD_BULLET_RE.sub("", text)
 
 
+def _strip_word_section_decorations(text: str) -> str:
+    """Remove known Word/section glyphs for heading and tail detection."""
+    return _WORD_SECTION_DECORATION_RE.sub("", text)
+
+
+def _word_is_publication_line(line: str) -> bool:
+    content = _strip_word_section_decorations(line).strip()
+    if not content:
+        return False
+    if _WORD_COPYRIGHT_STRONG_RE.search(content):
+        return True
+    if re.search(r"[。！？!?]", content) is not None:
+        return False
+    leading = len(line) - len(line.lstrip(" \t\u3000"))
+    if leading >= 2:
+        return True
+    return len(_WORD_PUBLICATION_RE.findall(content)) >= 2
+
+
+def _word_preamble_fields(preamble: list[str]) -> tuple[str, str, list[str]] | None:
+    """Separate a short title/metadata from a copyright/publication preamble.
+
+    A copied Word lesson may start with a copyright notice and a right-aligned
+    publisher/fund signature before the short lesson title.  Such lines are
+    dropped from the extracted fields (the raw lesson is never modified) only
+    when the leading block contains a clear copyright marker.  Without that
+    marker the old one/two-line preamble protection still refuses extraction.
+    """
+    lines = [line for line in preamble if line.strip()]
+    if not lines:
+        return None
+    metadata = ""
+    prefix: list[str] = []
+    while lines:
+        if not metadata and _word_is_metadata(
+            _strip_word_section_decorations(lines[-1]).strip()
+        ):
+            metadata = lines.pop()
+            continue
+        if _word_is_publication_line(lines[-1]):
+            prefix.append(lines.pop())
+            continue
+        break
+    if not lines:
+        return None
+    theme_line = lines.pop()
+    theme = _strip_word_section_decorations(theme_line).lstrip("\ufeff").strip()
+    if not theme or len(theme.encode("utf-8")) > 256:
+        return None
+    if _WORD_COPYRIGHT_STRONG_RE.search(theme) or _WORD_PUBLICATION_RE.search(theme):
+        return None
+    prefix.extend(lines)
+    if prefix and not any(
+        _WORD_COPYRIGHT_STRONG_RE.search(line) for line in prefix
+    ):
+        return None
+    return theme, metadata, prefix
+
+
+def _split_direct_speech_answer(body: str) -> tuple[str, str] | None:
+    """Split direct teacher speech + a trailing full-width child answer.
+
+    Only a question (？/? before the parenthesis) or an explicit answer marker
+    (幼儿/回答/预设回答…) is accepted.  Teacher actions and unrelated notes in
+    parentheses stay in the 师： line, so no child answer is invented.
+    """
+    match = re.match(
+        r"^(?P<question>.+?)[（(](?P<answer>[^（）()]{1,40})[）)]\s*$",
+        body,
+    )
+    if match is None:
+        return None
+    question = match.group("question").strip()
+    answer = match.group("answer").strip()
+    if not question or not answer:
+        return None
+    marker = _WORD_ANSWER_PREFIX_RE.match(answer)
+    if marker is not None:
+        answer = answer[marker.end() :].strip()
+        if not answer:
+            return None
+    if _WORD_NON_ANSWER_MARKER_RE.search(answer) is not None:
+        return None
+    if marker is None and re.search(
+        r"(?:[？?]|(?:吗|呢|什么|怎么|哪|几|多少|是不是|有没有)[ \t\u3000]*$)",
+        question,
+    ) is None:
+        return None
+    return question, answer
+
+
+def _format_word_process(lines: list[str]) -> str:
+    """Turn Word top-level bullets into Chinese stages and normalise dialogue.
+
+    U+F06C at a line start is the real top-level stage marker in a copied Word
+    process; U+F0D8 is a nested suggestion.  When the process already uses
+    Chinese 一、二、…, the bullets stay decoration and are removed.  A line
+    beginning with “——” is direct teacher speech (it may contain two or three
+    questions and one trailing full-width child answer); it becomes a separate
+    师： line, with 幼： only when the trailing parenthesis is clearly an answer.
+    A “小结：” line stays its own line.  No new teaching facts are added.
+    """
+    text = "".join(lines)
+    has_chinese_stage = (
+        re.search(
+            r"^[ \t\u3000]*[一二三四五六七八九十百]+[、)）]", text, re.MULTILINE
+        )
+        is not None
+    )
+    if has_chinese_stage:
+        text = _WORD_TOP_BULLET_RE.sub("", text)
+    else:
+        counter = 0
+
+        def replace_stage(match: re.Match[str]) -> str:
+            nonlocal counter
+            counter += 1
+            return _chinese_number(counter) + "、"
+
+        text = _WORD_TOP_BULLET_RE.sub(replace_stage, text)
+    text = _WORD_SUB_BULLET_RE.sub("", text)
+    text = _strip_known_word_bullets(text)
+    # A copied line may contain "师：… 幼：…" or "… 小结：…" in one paragraph;
+    # the required output puts each speaker/summary on its own line.
+    text = re.sub(
+        r"[ \t\u3000]+(?=(?:师|教师|幼|幼儿|小结)[ \t\u3000]*[:：])",
+        "\n",
+        text,
+    )
+    output: list[str] = []
+    for line in text.split("\n"):
+        content = line.strip()
+        if not content:
+            output.append("")
+            continue
+        question = _WORD_QUESTION_LABEL_RE.match(content)
+        if question is not None:
+            label = content[: question.start("body")]
+            body = question.group("body").strip()
+            answer = _WORD_QUESTION_ANSWER_RE.match(body)
+            if (
+                answer is not None
+                and any(marker in label for marker in ("预设回答", "预设回应", "回答"))
+            ):
+                spoken = answer.group("question").strip()
+                reply = _WORD_PRESET_ANSWER_PREFIX_RE.sub(
+                    "", answer.group("answer").strip()
+                )
+                if spoken and reply:
+                    output.extend(["师：" + spoken, "幼：" + reply])
+                    continue
+            output.append("师：" + body if body else "师：")
+            continue
+        direct = _WORD_DIRECT_SPEECH_RE.match(content)
+        if direct is not None:
+            body = direct.group("body").strip()
+            if not body:
+                continue
+            if _WORD_DIRECT_NON_SPEECH_RE.match(body) is None:
+                split = _split_direct_speech_answer(body)
+                if split is not None:
+                    output.extend(["师：" + split[0], "幼：" + split[1]])
+                    continue
+                output.append("师：" + body)
+                continue
+            content = body
+        role = _WORD_ROLE_LABEL_RE.match(content)
+        if role is not None:
+            name = role.group(1)
+            normalized = (
+                "师"
+                if name in ("师", "教师")
+                else "幼"
+                if name in ("幼", "幼儿", "小朋友", "孩子")
+                else "师幼"
+            )
+            output.append(normalized + "：" + content[role.end() :].strip())
+            continue
+        output.append(content)
+    return "\n".join(output).strip()
+
+
+def _word_process_top_bullets_are_stages(raw_lesson: str) -> bool:
+    """True when 活动过程 uses U+F06C top-level bullets instead of 一、/1."""
+    if not isinstance(raw_lesson, str):
+        return False
+    text, _newline = _normalize_word_newlines(raw_lesson)
+    in_process = False
+    has_bullet = False
+    for line in text.split("\n"):
+        content = _strip_word_section_decorations(line).strip()
+        heading = _WORD_HEADING_RE.match(content)
+        if heading is not None:
+            if heading[1] == "活动过程":
+                in_process = True
+                continue
+            if in_process:
+                break
+            continue
+        if not in_process:
+            continue
+        if _WORD_POST_PROCESS_SECTION_RE.match(content) is not None:
+            break
+        if (
+            re.match(r"^[ \t\u3000]*[一二三四五六七八九十百]+[、)）]", line)
+            is not None
+        ):
+            return False
+        if _WORD_TOP_BULLET_RE.match(line) is not None:
+            has_bullet = True
+    return has_bullet
+
+
+def _word_process_section_text(raw_lesson: str) -> str:
+    """The raw 活动过程 section only, excluding preamble and tail sections."""
+    if not isinstance(raw_lesson, str):
+        return ""
+    text, _newline = _normalize_word_newlines(raw_lesson)
+    lines = text.splitlines(keepends=True)
+    found = _word_split_headings(lines)
+    if found is None:
+        return ""
+    headings, extra_index = found
+    process_position = next(
+        (
+            position
+            for position, (_index, label) in enumerate(headings)
+            if label == "活动过程"
+        ),
+        None,
+    )
+    if process_position is None:
+        return ""
+    start = headings[process_position][0] + 1
+    if process_position + 1 < len(headings):
+        end = headings[process_position + 1][0]
+    else:
+        end = len(lines)
+    if extra_index is not None and extra_index > start:
+        end = min(end, extra_index)
+    return "".join(lines[start:end])
+
+
 def _word_section_text(lines: list[str]) -> str:
     return _strip_known_word_bullets("".join(lines)).strip()
 
@@ -872,17 +1709,49 @@ def _word_is_metadata(line: str) -> bool:
     for part in parts:
         if part in _WORD_GRADE_TOKENS:
             grades += 1
-        elif part in _WORD_DOMAIN_TOKENS:
+            continue
+        if part in _WORD_DOMAIN_TOKENS:
             domains += 1
-        else:
-            return False
+            continue
+        # "中班美术" without a space is still one grade + one domain.
+        matched = False
+        for grade in _WORD_GRADE_TOKENS:
+            if part.startswith(grade):
+                tail = part[len(grade) :]
+                if tail in _WORD_DOMAIN_TOKENS:
+                    grades += 1
+                    domains += 1
+                    matched = True
+                    break
+        if matched:
+            continue
+        return False
     return grades == 1 or (grades == 0 and domains >= 2)
 
 
+def _normalize_word_newlines(raw_lesson: str) -> tuple[str, str]:
+    newline = "\r\n" if "\r\n" in raw_lesson else "\n"
+    text = raw_lesson.replace("\r\n", "\n").replace("\r", "\n")
+    text = re.sub(r"[\v\f\u0085\u2028\u2029]", "\n", text)
+    text = text.replace("\u00a0", " ").replace("\u200b", "")
+    # A hard line break sometimes lands just before punctuation.  The
+    # punctuation belongs to the preceding sentence, not to a new process
+    # line; joining it keeps stage sentences and 1./师/幼/小结 boundaries
+    # meaningful.
+    merged: list[str] = []
+    for line in text.split("\n"):
+        if merged and _WORD_LEADING_PUNCT_RE.match(line):
+            merged[-1] = merged[-1].rstrip() + line.lstrip(" \t\u3000")
+        else:
+            merged.append(line)
+    return "\n".join(merged), newline
+
+
 def _word_key_difficult(text: str) -> tuple[str, str] | None:
-    """Split one 活动重难点 block into key/difficult values without labels."""
+    """Split a 活动重难点 block; an unlabeled two-line block is key/difficult."""
     key_points: str | None = None
     difficult_points: str | None = None
+    unlabeled: list[str] = []
     for line in text.splitlines():
         content = _strip_known_word_bullets(line).strip()
         if not content:
@@ -891,19 +1760,27 @@ def _word_key_difficult(text: str) -> tuple[str, str] | None:
         if key_match is not None:
             if key_points is not None:
                 return None
-            key_points = content[key_match.end():].strip()
+            key_points = content[key_match.end() :].strip()
             continue
         difficult_match = _WORD_DIFFICULT_LABEL_RE.match(content)
         if difficult_match is not None:
             if difficult_points is not None:
                 return None
-            difficult_points = content[difficult_match.end():].strip()
+            difficult_points = content[difficult_match.end() :].strip()
             continue
-        # An unlabeled item or a second heading makes this block ambiguous.
-        return None
-    if key_points is None or difficult_points is None:
-        return None
-    return key_points, difficult_points
+        unlabeled.append(content)
+    if key_points is not None or difficult_points is not None:
+        if unlabeled:
+            # A second unexplained item could belong to either label.
+            return None
+        return key_points or "", difficult_points or ""
+    if len(unlabeled) == 1:
+        return unlabeled[0], ""
+    if len(unlabeled) == 2:
+        return unlabeled[0], unlabeled[1]
+    if not unlabeled:
+        return "", ""
+    return None
 
 
 def _word_labels_allowed(text: str, heading: str) -> bool:
@@ -914,35 +1791,75 @@ def _word_labels_allowed(text: str, heading: str) -> bool:
             continue
         if _WORD_ROLE_LABEL_RE.match(content) is not None:
             continue
+        if _SPLIT_DIALOGUE_LABEL_RE.match(content) is not None:
+            continue
         label_match = _WORD_LINE_LABEL_RE.match(content)
         if label_match is None:
             continue
         label = label_match[1].strip()
-        if heading == "活动重难点" and label in ("重点", "难点"):
+        if heading in ("活动重难点", "活动重点", "活动难点") and label in (
+            "重点",
+            "难点",
+        ):
             continue
         if heading == "活动准备" and label.endswith("准备"):
             continue
-        if heading == "活动过程" and (
-            label.endswith("建议") or label.endswith("小结")
+        if heading == "活动目标" and label.endswith(
+            ("目标", "认知", "技能", "情感", "能力")
         ):
             continue
+        if heading == "活动过程":
+            if _WORD_EXTRA_SECTION_LABEL_RE.match(content) is not None:
+                return False
+            if label.endswith(
+                (
+                    "建议",
+                    "小结",
+                    "总结",
+                    "提问",
+                    "回答",
+                    "回应",
+                    "预设",
+                    "指导",
+                    "提示",
+                    "要求",
+                    "规则",
+                    "玩法",
+                    "观察",
+                    "操作",
+                )
+            ):
+                continue
         return False
     return True
 
 
-def _word_split_headings(lines: list[str]) -> list[tuple[int, str]] | None:
+def _word_split_headings(
+    lines: list[str],
+) -> tuple[list[tuple[int, str]], int | None] | None:
+    """Find the template headings and the first post-process section."""
     headings: list[tuple[int, str]] = []
+    seen: set[str] = set()
+    extra_index: int | None = None
+    allowed = set(_WORD_SPLIT_HEADINGS) | {"活动重点", "活动难点"}
     for index, line in enumerate(lines):
-        stripped = line.strip()
+        stripped = _strip_word_section_decorations(line).strip()
+        if not stripped:
+            continue
         heading = _WORD_HEADING_RE.match(stripped)
         if heading is not None:
-            if heading[1] not in _WORD_SPLIT_HEADINGS:
+            label = heading[1]
+            if label not in allowed or label in seen:
                 return None
-            headings.append((index, heading[1]))
+            seen.add(label)
+            headings.append((index, label))
             continue
+        if _WORD_POST_PROCESS_SECTION_RE.match(stripped) is not None:
+            extra_index = index
+            break
         if _WORD_HEADING_PREFIX_RE.match(stripped) is not None:
             return None
-        without_bullets = _strip_known_word_bullets(line).strip()
+        without_bullets = _strip_word_section_decorations(line).strip()
         unnumbered = _NUMBER_RE.sub("", without_bullets).strip()
         # A heading hidden after a bullet/number or written as Markdown is not
         # the unambiguous plain Word template this extractor accepts.
@@ -951,6 +1868,12 @@ def _word_split_headings(lines: list[str]) -> list[tuple[int, str]] | None:
         if _WORD_HEADING_PREFIX_RE.match(unnumbered) is not None:
             return None
         if _EXTRA_SPLIT_SECTION_RE.match(unnumbered) is not None:
+            if "活动过程" in seen and unnumbered.strip() in (
+                "小结",
+                "总结",
+                "活动小结",
+            ):
+                continue
             return None
         section_title = re.sub(
             r"[【】\[\]*_'\"“”‘’《》（）()]", "", unnumbered
@@ -958,56 +1881,93 @@ def _word_split_headings(lines: list[str]) -> list[tuple[int, str]] | None:
         if _WORD_HEADING_RE.match(section_title) is not None:
             return None
         if _EXTRA_SPLIT_SECTION_RE.fullmatch(section_title) is not None:
+            if "活动过程" in seen and section_title in (
+                "小结",
+                "总结",
+                "活动小结",
+            ):
+                continue
             return None
         if _WORD_EXTRA_SECTION_LABEL_RE.match(section_title) is not None:
             return None
         if unnumbered.startswith(("#", "```", "**", "__")):
             return None
-    return headings
+    if not {"活动目标", "活动准备", "活动过程"} <= seen:
+        return None
+    if "活动重难点" in seen and ({"活动重点", "活动难点"} & seen):
+        return None
+    if extra_index is not None:
+        # A next lesson after the extra sections would make the boundary
+        # ambiguous; do not silently extract only the first copy.
+        for line in lines[extra_index + 1 :]:
+            content = _strip_known_word_bullets(line).strip()
+            if not content:
+                continue
+            if (
+                _WORD_HEADING_RE.match(content) is not None
+                or _WORD_HEADING_PREFIX_RE.match(content) is not None
+            ):
+                return None
+    return headings, extra_index
 
 
 def _extract_word_split_fields(raw_lesson: str) -> dict[str, str] | None:
-    """Extract the plain Word lesson template with four unique headings.
+    """Extract the plain Word lesson template without inventing content.
 
     The template has the lesson name on the first line, an optional grade/domain
-    metadata line, then 活动目标 / 活动重难点 / 活动准备 / 活动过程.  Values
-    keep every line (including suggestions and summaries); only the known Word
-    bullet decoration is removed and 重点/难点 labels are split into fields.
+    metadata line, then 活动目标 / optional 活动重难点 (or 活动重点 + 活动难点) /
+    活动准备 / 活动过程.  Values keep every line (including suggestions,
+    summaries and dialogue); only the known Word bullet decoration is removed.
+    Post-process sections such as 温馨提示 / 活动延伸 / 区域活动 / 日常活动 are
+    not folded into 活动过程.  A missing key/difficult point is legitimate and
+    is returned as an empty string, allowing a grounded model summary.
     """
-    lines = raw_lesson.splitlines(keepends=True)
-    headings = _word_split_headings(lines)
-    if headings is None or len(headings) != 4:
+    text, newline = _normalize_word_newlines(raw_lesson)
+    lines = text.splitlines(keepends=True)
+    found = _word_split_headings(lines)
+    if found is None:
         return None
-    labels = [label for _index, label in headings]
-    if set(labels) != set(_WORD_SPLIT_HEADINGS):
+    headings, extra_index = found
+    preamble = [line for line in lines[: headings[0][0]] if line.strip()]
+    parsed_preamble = _word_preamble_fields(preamble)
+    if parsed_preamble is None:
         return None
-    preamble = [line.strip() for line in lines[: headings[0][0]] if line.strip()]
-    if not preamble or len(preamble) > 2:
-        return None
-    theme = _strip_known_word_bullets(preamble[0]).lstrip("\ufeff").strip()
-    if not theme or len(theme.encode("utf-8")) > 256:
-        return None
-    if len(preamble) == 2 and not _word_is_metadata(preamble[1]):
-        return None
+    theme, _metadata, _prefix = parsed_preamble
     contents: dict[str, str] = {}
     for position, (index, label) in enumerate(headings):
         end = headings[position + 1][0] if position + 1 < len(headings) else len(lines)
-        contents[label] = _word_section_text(lines[index + 1 : end])
-    for label in _WORD_SPLIT_HEADINGS:
-        if not _word_labels_allowed(contents[label], label):
+        if label == "活动过程" and extra_index is not None and extra_index > index:
+            end = min(end, extra_index)
+        if label == "活动过程":
+            contents[label] = _format_word_process(lines[index + 1 : end])
+        else:
+            contents[label] = _word_section_text(lines[index + 1 : end])
+    for label, value in contents.items():
+        if not _word_labels_allowed(value, label):
             return None
-    key_difficult = _word_key_difficult(contents["活动重难点"])
-    if key_difficult is None:
-        return None
-    key_points, difficult_points = key_difficult
-    return {
+    key_points = contents.get("活动重点", "")
+    difficult_points = contents.get("活动难点", "")
+    combined = contents.get("活动重难点")
+    if combined is not None:
+        parsed = _word_key_difficult(combined)
+        if parsed is None:
+            return None
+        combined_key, combined_difficult = parsed
+        key_points = key_points or combined_key
+        difficult_points = difficult_points or combined_difficult
+    fields = {
         "theme": theme,
-        "objectives": contents["活动目标"],
-        "preparation": contents["活动准备"],
+        "objectives": contents.get("活动目标", ""),
+        "preparation": contents.get("活动准备", ""),
         "key_points": key_points,
         "difficult_points": difficult_points,
-        "process": contents["活动过程"],
+        "process": contents.get("活动过程", ""),
     }
+    if newline != "\n":
+        fields = {
+            key: value.replace("\n", newline) for key, value in fields.items()
+        }
+    return fields
 
 
 def extract_labeled_split_fields(raw_lesson: str) -> dict[str, str] | None:
@@ -1015,9 +1975,9 @@ def extract_labeled_split_fields(raw_lesson: str) -> dict[str, str] | None:
 
     Only new split generation uses this; historical candidates and teacher
     edits never pass through it.  The colon-labeled legacy form is tried first;
-    the plain Word template with 活动重难点 is a narrow second form.
-    Missing/repeated/nested/unknown headings fall back to the existing model
-    extraction and fidelity checks.
+    the plain Word template (with optional 活动重难点 / 活动重点 / 活动难点) is a
+    narrow second form.  Missing/repeated/nested/unknown headings fall back to
+    the existing model extraction and fidelity checks.
     """
     if not isinstance(raw_lesson, str):
         return None
@@ -1055,7 +2015,9 @@ def extract_labeled_split_fields(raw_lesson: str) -> dict[str, str] | None:
     return fields
 
 
-def validate_split_cleanup(raw_lesson: str, fields: list[str]) -> None:
+def validate_split_cleanup(
+    raw_lesson: str, fields: list[str], *, tolerant: bool = False
+) -> None:
     """Field-by-field split extraction check (order-independent).
 
     Structural numbering at the start of a line may be normalized between
@@ -1063,21 +2025,42 @@ def validate_split_cleanup(raw_lesson: str, fields: list[str]) -> None:
     long as the level and order are preserved.  Known formatting-only Word
     bullets are ignored on both sides at line starts.  Body digits, units,
     letters, facts and step order still have to match.
+
+    ``tolerant`` is used only for the 活动过程 field: dialogue labels, line
+    reflow and a reasonable preset answer are accepted as long as the source
+    coverage and key-fact sequence still match.  Objectives, preparation and
+    key/difficult points always use the strict material/unit check.
     """
     if not isinstance(raw_lesson, str) or not raw_lesson.strip():
         raise DailyProcessContractError("原始教案为空，无法校验拆分清理")
     # Compare the same structural boundary on both sides: “活动目标：1. …”
     # in the source and “1. …” at the start of an extracted field.  This is a
     # comparison view only; neither the teacher's source nor candidate changes.
+    stage_bullets = tolerant and _word_process_top_bullets_are_stages(raw_lesson)
+    comparison_raw = raw_lesson
+    if tolerant:
+        process_section = _word_process_section_text(raw_lesson)
+        if process_section.strip():
+            comparison_raw = process_section
     raw_for_runs = _normalize_structural_numbers(
-        _strip_known_word_bullets(_SPLIT_HEADING_RE.sub(r"\1\n", raw_lesson))
+        _normalize_split_dialogue(
+            _split_word_bullets_view(
+                _SPLIT_HEADING_RE.sub(r"\1\n", comparison_raw),
+                tolerant=tolerant,
+                stage_bullets=stage_bullets,
+            )
+        )
     )
     raw_norm = _CLEANUP_DROP.sub("", raw_for_runs)
     for value in fields:
         if not isinstance(value, str) or not value.strip():
             continue
         value_for_runs = _normalize_structural_numbers(
-            _strip_known_word_bullets(value)
+            _normalize_split_dialogue(
+                _split_word_bullets_view(
+                    value, tolerant=tolerant, stage_bullets=stage_bullets
+                )
+            )
         )
         norm = _CLEANUP_DROP.sub("", value_for_runs)
         if not norm:
@@ -1096,44 +2079,300 @@ def validate_split_cleanup(raw_lesson: str, fields: list[str]) -> None:
                 raise DailyProcessContractError(
                     "拆分字段缺少原文依据：只允许明显错字、标点和误入字母清理，请交教师核对"
                 )
-            if _sensitive(norm) != _sensitive(window):
+            facts_match = _format_facts(norm) == _format_facts(window)
+            if not tolerant:
+                facts_match = facts_match and (
+                    _fact_marks(norm) == _fact_marks(window)
+                )
+            if not facts_match:
                 raise DailyProcessContractError(
                     "拆分字段的数字、单位或事实与原文不一致，交教师核对"
                 )
         else:
+            # Fast path for a field that is still an exact source window.
             anchor = min(64, len(norm))
             position = raw_norm.find(norm[:anchor])
-            if position < 0:
-                matcher = difflib.SequenceMatcher(None, norm, raw_norm, autojunk=False)
-                match = matcher.find_longest_match(0, len(norm), 0, len(raw_norm))
-                if match.size < max(8, min(24, len(norm) // 10)):
-                    raise DailyProcessContractError(
-                        "拆分字段缺少原文依据：只允许明显错字、标点和误入字母清理，请交教师核对"
-                    )
-                position = max(0, match.b - match.a)
-            window = raw_norm[position : position + len(norm) + 16]
-            prefix = 0
-            while (
-                prefix < len(norm)
-                and prefix < len(window)
-                and norm[prefix] == window[prefix]
-            ):
-                prefix += 1
-            suffix = 0
-            while (
-                suffix < len(norm) - prefix
-                and suffix < len(window) - prefix
-                and norm[len(norm) - 1 - suffix] == window[len(window) - 1 - suffix]
-            ):
-                suffix += 1
-            if prefix + suffix < len(norm) - 4:
+            if position >= 0:
+                window = raw_norm[position : position + len(norm) + 16]
+                prefix = 0
+                while (
+                    prefix < len(norm)
+                    and prefix < len(window)
+                    and norm[prefix] == window[prefix]
+                ):
+                    prefix += 1
+                suffix = 0
+                while (
+                    suffix < len(norm) - prefix
+                    and suffix < len(window) - prefix
+                    and norm[len(norm) - 1 - suffix]
+                    == window[len(window) - 1 - suffix]
+                ):
+                    suffix += 1
+                if prefix + suffix >= len(norm) - 4:
+                    if tolerant:
+                        if _format_facts(norm) == _format_facts(
+                            window[: len(norm)]
+                        ):
+                            continue
+                    elif _sensitive(norm) == _sensitive(window[: len(norm)]):
+                        continue
+            # The required hierarchy may split the same source speech into
+            # several lines, add 师/幼 markers and a short preset answer.  After
+            # those formatting labels are removed, most of the field must still
+            # be matched in source order, and the source span between the first
+            # and last match may not contain a silently omitted step.  This
+            # keeps reordering, deletion and a different lesson rejected.
+            matcher = difflib.SequenceMatcher(None, norm, raw_norm, autojunk=False)
+            blocks = [
+                block for block in matcher.get_matching_blocks() if block.size
+            ]
+            matched = sum(block.size for block in blocks)
+            coverage = matched / len(norm) if norm else 0.0
+            if blocks:
+                first = blocks[0].b
+                last = blocks[-1].b + blocks[-1].size
+                span = last - first
+            else:
+                first = last = 0
+                span = 0
+            raw_coverage = matched / span if span else 0.0
+            if coverage < 0.8 or raw_coverage < 0.9:
                 raise DailyProcessContractError(
                     "拆分字段缺少原文依据：只允许明显错字、标点和误入字母清理，请交教师核对"
                 )
-            if _sensitive(norm) != _sensitive(window[: len(norm)]):
+            if _format_facts(norm) != _format_facts(raw_norm[first:last]):
                 raise DailyProcessContractError(
                     "拆分字段的数字、单位或事实与原文不一致，交教师核对"
                 )
+            if not tolerant and _fact_marks(norm) != _fact_marks(
+                raw_norm[first:last]
+            ):
+                raise DailyProcessContractError(
+                    "拆分字段的数字、单位或事实与原文不一致，交教师核对"
+                )
+
+
+def _has_chinese_number_text(number: str | None) -> bool:
+    return bool(number) and any(
+        character in "一二三四五六七八九十百" for character in number
+    )
+
+
+def raw_has_explicit_key_difficult(raw_lesson: str) -> bool:
+    """True when the source itself states a key/difficult point.
+
+    A missing 活动重难点 section is normal in the Word template, and an
+    unlabeled two-line 重难点 block may be summarised.  Only an explicit
+    "重点：/难点：" value or a separate 活动重点/活动难点 heading with content
+    makes the fields source-bound.
+    """
+    if not isinstance(raw_lesson, str) or not raw_lesson.strip():
+        return False
+    if re.search(
+        r"^[ \t\u3000]*(?:活动重点|活动难点|重点|难点)[ \t\u3000]*[:：][ \t\u3000]*\S",
+        raw_lesson,
+        re.MULTILINE,
+    ):
+        return True
+    lines = raw_lesson.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    current: str | None = None
+    for line in lines:
+        content = _strip_known_word_bullets(line).strip()
+        if not content:
+            continue
+        heading = _WORD_HEADING_RE.match(content)
+        if heading is not None:
+            current = heading[1]
+            continue
+        if current in ("活动重点", "活动难点"):
+            return True
+        if current == "活动重难点":
+            key = _WORD_KEY_LABEL_RE.match(content)
+            difficult = _WORD_DIFFICULT_LABEL_RE.match(content)
+            if (key is not None and content[key.end() :].strip()) or (
+                difficult is not None and content[difficult.end() :].strip()
+            ):
+                return True
+    return False
+
+
+def validate_inferred_points(raw_lesson: str, values: list[str]) -> None:
+    """Allow a source-grounded summary when the lesson has no 重点/难点.
+
+    The summary may use new wording, but it cannot introduce a number, unit,
+    letter or a run of unrelated lesson material.  Sensitive characters must
+    keep their source order and the character-bigram overlap must stay high
+    enough to reject a different lesson's key points.
+    """
+    if not isinstance(raw_lesson, str) or not raw_lesson.strip():
+        raise DailyProcessContractError("原始教案为空，无法校验重点难点")
+    raw_for_runs = _normalize_split_dialogue(
+        _strip_known_word_bullets(raw_lesson)
+    )
+    raw_content = _content(raw_for_runs)
+    raw_sensitive = _sensitive(raw_for_runs)
+    raw_bigrams = {
+        raw_content[index : index + 2]
+        for index in range(max(0, len(raw_content) - 1))
+    }
+    for value in values:
+        if not isinstance(value, str) or not value.strip():
+            continue
+        value_for_runs = _normalize_split_dialogue(value)
+        for run in re.findall(r"[A-Za-z0-9]+", value_for_runs):
+            if run not in raw_for_runs:
+                raise DailyProcessContractError(
+                    "归纳的重点难点包含原文没有的字母或数字，交教师核对"
+                )
+        if not _is_subsequence(_sensitive(value_for_runs), raw_sensitive):
+            raise DailyProcessContractError(
+                "归纳的重点难点数字、单位或事实与原文不一致，交教师核对"
+            )
+        content = _content(value_for_runs)
+        if len(content) < 2:
+            continue
+        if len(content) >= 4:
+            bigrams = {
+                content[index : index + 2]
+                for index in range(len(content) - 1)
+            }
+            overlap = len(bigrams & raw_bigrams) / len(bigrams)
+            if overlap < 0.35:
+                raise DailyProcessContractError(
+                    "归纳的重点难点缺少原文依据，交教师核对"
+                )
+        elif any(character not in raw_content for character in content):
+            raise DailyProcessContractError(
+                "归纳的重点难点缺少原文依据，交教师核对"
+            )
+
+
+def _word_role_count(text: str, role: str) -> int:
+    if role == "幼":
+        pattern = r"^[ \t\u3000]*(?:幼|幼儿)[ \t\u3000]*[:：]"
+    else:
+        pattern = r"^[ \t\u3000]*(?:师|教师)[ \t\u3000]*[:：]"
+    return len(re.findall(pattern, text, re.MULTILINE))
+
+
+def _has_required_process_hierarchy(text: str) -> bool:
+    stages = process_stages(text)
+    if not stages or stages[0].mode != "cn":
+        return False
+    if re.search(
+        r"^[ \t\u3000]*(?:师|教师|幼|幼儿)[ \t\u3000]*[:：]",
+        text,
+        re.MULTILINE,
+    ) is None:
+        return False
+    return (
+        re.search(
+            r"^[ \t\u3000]*(?:\d{1,3}[.．](?!\d)|[（(]\d{1,3}[)）])",
+            text,
+            re.MULTILINE,
+        )
+        is not None
+    )
+
+
+def merge_split_source_fields(
+    source_fields: dict[str, str],
+    candidate: dict[str, Any],
+    raw_lesson: str,
+) -> dict[str, Any]:
+    """Prefer source-bound fields, but do not let the source erase formatting.
+
+    Theme/objectives/preparation stay exact source excerpts.  A missing
+    key/difficult point may be a grounded summary.  The process may keep the
+    provider's hierarchy/dialogue formatting when it is source-faithful and
+    actually adds the required 师/幼 hierarchy; otherwise the exact source
+    process wins.  Other lessons, invented material and reordered steps still
+    fail the normal fidelity gate.
+    """
+    group = candidate.get("group_activity")
+    group = group if isinstance(group, dict) else {}
+    merged = {key: value for key, value in source_fields.items()}
+    for key in ("key_points", "difficult_points"):
+        candidate_value = group.get(key)
+        if (
+            not str(merged.get(key) or "").strip()
+            and isinstance(candidate_value, str)
+            and candidate_value.strip()
+        ):
+            try:
+                validate_inferred_points(raw_lesson, [candidate_value])
+            except DailyProcessContractError:
+                continue
+            merged[key] = candidate_value
+    source_process = str(merged.get("process") or "")
+    candidate_process = group.get("process")
+    if (
+        isinstance(candidate_process, str)
+        and candidate_process.strip()
+        and source_process.strip()
+        and _has_required_process_hierarchy(candidate_process)
+        and len(process_stages(source_process)) == len(process_stages(candidate_process))
+        and _word_role_count(candidate_process, "师")
+        >= _word_role_count(source_process, "师")
+        and _word_role_count(candidate_process, "幼")
+        >= _word_role_count(source_process, "幼")
+    ):
+        try:
+            validate_split_cleanup(
+                raw_lesson, [candidate_process], tolerant=True
+            )
+            validate_split_process_boundary(raw_lesson, candidate_process)
+        except DailyProcessContractError:
+            pass
+        else:
+            merged["process"] = candidate_process
+    return {"group_activity": merged}
+
+
+def validate_split_process_boundary(raw_lesson: str, process: str) -> None:
+    """Reject a process field that swallowed post-process sections.
+
+    The raw lesson keeps 温馨提示 / 活动延伸 / 区域活动 / 日常活动 etc., but they
+    are not 活动过程.  If the provider process contains a distinctive line from
+    after that boundary, the split is not an acceptable process extraction.
+    """
+    if not isinstance(raw_lesson, str) or not isinstance(process, str):
+        return
+    text, _newline = _normalize_word_newlines(raw_lesson)
+    lines = text.split("\n")
+    process_heading: int | None = None
+    for index, line in enumerate(lines):
+        content = _strip_word_section_decorations(line).strip()
+        heading = _WORD_HEADING_RE.match(content)
+        if heading is not None and heading[1] == "活动过程":
+            process_heading = index
+            break
+    if process_heading is None:
+        return
+    boundary: int | None = None
+    for index in range(process_heading + 1, len(lines)):
+        content = _strip_word_section_decorations(lines[index]).strip()
+        if not content:
+            continue
+        if _WORD_POST_PROCESS_SECTION_RE.match(content) is not None:
+            boundary = index
+            break
+    if boundary is None:
+        return
+    candidate_lines = {
+        _strip_word_section_decorations(line).strip()
+        for line in process.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        if line.strip()
+    }
+    for line in lines[boundary:]:
+        content = _strip_word_section_decorations(line).strip()
+        if len(content) < 4:
+            continue
+        if content in candidate_lines:
+            raise DailyProcessContractError(
+                "活动过程包含原文活动过程之外的栏目内容，交教师核对"
+            )
 
 
 def validate_adapt_change(

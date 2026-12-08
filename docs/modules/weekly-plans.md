@@ -1,5 +1,11 @@
 # 周计划 Contract
 
+## 2026-12-08 跨年备课与周次跳转
+
+打开周计划列表时优先选中今天所在的学期。可切换学期、选择全部周次或在周次框输入数字后按回车。数字指所选学期的教学周次，跨年后连续计算。输入无效或超出范围时显示提示，保留当前选择。
+
+锁定的节假日库只覆盖到 2026 年。工作台、日计划和周计划共用[国务院办公厅公布的 2027 年放假调休安排](https://chinajob.mohrss.gov.cn/h5/c/2026-11-09/635850.shtml)。例如 1 月 1 日至 3 日休息，1 月 4 日至 8 日可备课，1 月 31 日为调休上班日。园所已有的日期调整继续生效。尚未公布安排的年份仍提示日历未就绪。
+
 Q1–Q6 已实施。手工周计划的指定验收见[另机收口](../bootstrap/desktop-weekly-target-test-closeout.md)。游戏、所选栏目及材料由教师分别发起。原 Q5/Q6 的采用、Word 及恢复验证范围见[Q5/Q6 实施核查](../bootstrap/desktop-weekly-ai-review.md)及[Q5/Q6 目标机核查](../bootstrap/desktop-weekly-ai-windows11-target-review.md)。
 
 状态：Architecture v2 有效 Contract，依据[ADR 0004](../adr/0004-local-desktop-architecture-proposal.md)。2026-11-01 用户已确认 Q1–Q6，[产品规格](../specs/desktop-weekly-plan.md)已定稿，[首片工程](../specs/desktop-weekly-plan-engineering.md)已落实Q1–Q4。历史准备轮（2026-11-02）只准备[Q5/Q6工程合同](../specs/desktop-weekly-ai-engineering.md)、[假供应商矩阵](../specs/desktop-weekly-ai-validation.md)和分工，当时未实现或调用真实AI；后续实施与验证见上段。[另机收口](../bootstrap/desktop-weekly-target-test-closeout.md)的限定目标／指定Word及教师整体接受保持原范围。
@@ -85,3 +91,5 @@ Q1–Q6 已实施。手工周计划的指定验收见[另机收口](../bootstrap
 既有[材料实施规格](../specs/weekly-materials-implementation.md)、[协同索引](../specs/ai-capabilities-implementation.md)及旧验收记录保留原身份。与本 Contract 冲突的全班汇总、负责人接管、中央执行及触发规则须先改写，新输入按已确认Q5／Q6及工程合同适配，不能直接执行旧规格。
 
 2026-11-02：周计划Q1–Q4及明暗首片已完成限定源码、原生保存／确认、Word页检和备份恢复核查，实际范围见[实施核查](../bootstrap/desktop-weekly-plan-review.md)；新Windows候选与修复包分别见[候选核查](../bootstrap/desktop-weekly-windows11-review.md)和[另机收口](../bootstrap/desktop-weekly-target-test-closeout.md)，限定目标／指定Word及教师整体接受已完成。当时 Q5/Q6 进入文档准备，后续实现与目标机证据见篇首。
+
+旧学期只补正式节假日库未覆盖的 2027 年日期。系统追加一份日历修订，保留园所例外。只有教学日状态发生变化的周计划才追加当前草稿，历史草稿和确认版本继续保留。再次启动不会反复生成修订。[跨年旧库复验](../bootstrap/desktop-feedback-20261208-review.md)

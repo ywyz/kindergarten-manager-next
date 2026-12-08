@@ -37,7 +37,10 @@ let createTerminal = false
 const terms = ref<LocalTermContext[]>([])
 const termId = ref('')
 const weekNumber = ref<number | ''>('')
+const weekJump = ref('')
+const weekNotice = ref('')
 const savedWeekNumbers = ref<number[]>([])
+let defaultTermApplied = false
 const cursor = ref<string | null>(null)
 const items = ref<Array<WeeklyPlanSummary & { facts?: WeeklyFacts }>>([])
 const loading = ref(false)
@@ -74,7 +77,15 @@ async function loadTerms(): Promise<void> {
   try {
     const context = await apiGet<LocalContext>('/api/local/context')
     terms.value = context.terms
-    if (!createTermId.value) createTermId.value = context.term?.id ?? ''
+    // The record list opens on today's term, but never overrides a later
+    // manual choice (including clearing the filter back to all terms).
+    if (!defaultTermApplied) {
+      defaultTermApplied = true
+      if (!termId.value) termId.value = context.term?.id ?? ''
+    }
+    if (!createTermId.value) {
+      createTermId.value = context.term?.id ?? terms.value[0]?.id ?? ''
+    }
   } catch (error) {
     loadError.value = projectWeeklyError(error).message
   }
@@ -94,10 +105,45 @@ function selectedWeekFilter(): number | undefined {
 }
 function onTermChange(): void {
   weekNumber.value = ''
+  weekJump.value = ''
+  weekNotice.value = ''
   savedWeekNumbers.value = []
   void load(true)
 }
 function onWeekChange(): void {
+  weekJump.value = ''
+  weekNotice.value = ''
+  void load(true)
+}
+function jumpToWeek(): void {
+  const raw = weekJump.value.trim()
+  if (!raw) {
+    weekNotice.value = ''
+    return
+  }
+  if (!/^\d+$/.test(raw)) {
+    weekNotice.value = '请输入正整数周次'
+    return
+  }
+  const target = Number(raw)
+  if (!Number.isSafeInteger(target) || target < 1) {
+    weekNotice.value = '请输入正整数周次'
+    return
+  }
+  if (!selectedTerm.value) {
+    weekNotice.value = '请先选择学期'
+    return
+  }
+  const term = selectedTerm.value
+  const maxWeek = weeklyTermWeekOptions(term.start_date, term.end_date).length
+  const knownWeeks = new Set(weekOptions.value)
+  if (target > maxWeek && !knownWeeks.has(target)) {
+    weekNotice.value = `第 ${target} 周超出该学期范围（共 ${maxWeek} 周）`
+    return
+  }
+  weekNotice.value = ''
+  weekJump.value = ''
+  weekNumber.value = target
   void load(true)
 }
 
@@ -418,9 +464,19 @@ onMounted(async () => { await loadTerms(); await load(true) })
           <el-option label="全部周次" value="" />
           <el-option v-for="week in weekOptions" :key="week" :label="`第 ${week} 周`" :value="week" />
         </el-select>
+        <el-input
+          v-model="weekJump"
+          class="week-jump"
+          data-d1="weekly-week-jump"
+          inputmode="numeric"
+          placeholder="输入周次回车"
+          :disabled="disabled || !termId"
+          @keyup.enter="jumpToWeek"
+        />
           </label>
         </div>
 
+        <el-alert v-if="weekNotice" :title="weekNotice" type="warning" :closable="false" data-d1="weekly-week-notice" />
         <el-alert v-if="loadError" :title="loadError" type="error" :closable="false" />
 
     <div v-loading="loading" class="list">
@@ -554,12 +610,29 @@ onMounted(async () => { await loadTerms(); await load(true) })
 .action-bar .el-button { min-height: 42px; }
 .filters {
   display: flex;
-  gap: 1rem;
+  gap: 0.75rem 1rem;
   flex-wrap: wrap;
   margin: 0.9rem 0;
 }
-.filters label { display: flex; align-items: center; gap: 0.5rem; font-size: 0.85rem; color: var(--kgm-muted); }
-.filters :deep(.el-select) { min-width: 12rem; }
+/* Keep each label actionable as one unit; when space is tight the whole
+ * term/week control wraps to the next row instead of clipping its text or
+ * shrinking the week input until its placeholder is cut off. */
+.filters label {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
+  white-space: nowrap;
+  font-size: 0.85rem;
+  color: var(--kgm-muted);
+}
+.filters :deep(.el-select) { min-width: 12rem; flex: 0 0 12rem; }
+.filters :deep(.week-jump) {
+  width: 9rem;
+  min-width: 9rem;
+  flex: 0 0 9rem;
+}
 /*
  * Page-level actions live in their own right rail, never in the flow that
  * holds the week cards: the previous in-flow "新建周计划" bar overlapped the

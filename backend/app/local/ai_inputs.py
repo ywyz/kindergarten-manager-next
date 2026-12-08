@@ -41,7 +41,12 @@ from typing import Any, Callable, Mapping
 
 from sqlalchemy.orm import Session
 
-from app.daily_process_contract import normalize_daily_candidate
+from app.daily_process_contract import (
+    DailyProcessContractError,
+    normalize_daily_candidate,
+    parse_explicit_adapt_instruction,
+    resolve_explicit_adapt_target,
+)
 from app.local.ai_provenance import resolve_baseline
 from app.local.errors import (
     LocalAiInputEmpty,
@@ -639,6 +644,17 @@ def project_input(
             task_type, _strip_ids(dict(candidate.raw_candidate_json or {}))
         )
         payload["base_candidate"] = base_candidate
+    if task_type == "daily_process_adapt" and effective_revision_instruction is not None:
+        try:
+            explicit = parse_explicit_adapt_instruction(
+                effective_revision_instruction
+            )
+            if explicit is not None:
+                resolve_explicit_adapt_target(
+                    str(payload.get("process_source") or ""), explicit
+                )
+        except DailyProcessContractError as exc:
+            raise LocalValidationError(str(exc)) from None
     clean = _validated(task_type, payload)
     business = business_dependency_view(dependencies)
     dependencies = dict(dependencies)

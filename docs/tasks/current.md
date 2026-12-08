@@ -1,5 +1,9 @@
 # 当前任务
 
+## 2026-12-08 教师反馈与 Windows 签名预览
+
+在 `fix/desktop-feedback-20261208` 上核对正式版 1.0.2 的 Word 教案拆分、单个环节调整、跨年备课、周次跳转和在线协作重连。验收通过后快进开发分支，仅发布预览版。正式版继续使用 1.0.2。[问题、复验与限制](../bootstrap/desktop-feedback-20261208-review.md)
+
 ## 2026-12-07 Windows 1.0.2 正式版
 
 [正式版发行页面](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.2) · [下载完整安装程序](https://github.com/ywyz/kindergarten-manager-next/releases/download/v1.0.2/KGNext-Windows-x64-Setup.exe) · [复验记录和限制](../bootstrap/desktop-release-1.0.2.md)

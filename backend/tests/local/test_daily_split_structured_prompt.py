@@ -35,6 +35,41 @@ class DailySplitStructuredPromptTests(unittest.TestCase):
         self.assertEqual(system["task_type"], "daily_lesson_split")
         self.assertEqual(system["output_contract"], prompt_bundles._SPLIT_OUTPUT_SCHEMA)
 
+    def test_split_system_prompt_requires_the_fixed_process_hierarchy(self):
+        system = json.loads(
+            ai_task_service._render_system_text(
+                "daily_lesson_split",
+                1,
+                prompt_bundles._SPLIT_OUTPUT_SCHEMA,
+                prompt_bundles._SPLIT_GUIDANCE_R2,
+            )
+        )
+        text = "\n".join(system["instructions"])
+        self.assertIn("一、环节标题", text)
+        self.assertIn("1. 子步骤", text)
+        self.assertIn("师：", text)
+        self.assertIn("幼：", text)
+        self.assertIn("小结：", text)
+        self.assertIn("预设", text)
+        self.assertIn("优先于个人旧指导", text)
+        self.assertIn("U+F06C", text)
+        self.assertIn("U+F0D8", text)
+        self.assertNotIn("拆分保留原文编号形式和层级", text)
+
+    def test_adapt_system_prompt_distinguishes_explicit_stage_patch(self):
+        system = json.loads(
+            ai_task_service._render_system_text(
+                "daily_process_adapt", 1, {}, {}
+            )
+        )
+        text = "\n".join(system["instructions"])
+        self.assertIn("operation=replace", text)
+        self.assertIn("operation=insert", text)
+        self.assertIn("step_index 必须原样返回", text)
+        self.assertIn("after_step_index 必须原样返回", text)
+        self.assertIn("不得返回 no_change", text)
+        self.assertIn("其他环节和拆分基准只在本机保留", text)
+
     def test_split_request_uses_one_json_mode_flag(self):
         body = ai_transport.build_request(
             model="synthetic-model",

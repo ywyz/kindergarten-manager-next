@@ -9,8 +9,14 @@ from app.daily_process_contract import (
     DailyProcessContractError,
     expand_adapt_patch,
     extract_labeled_split_fields,
+    merge_split_source_fields,
+    parse_explicit_adapt_instruction,
+    process_stages,
+    raw_has_explicit_key_difficult,
+    validate_inferred_points,
     validate_adapt_change,
     validate_split_cleanup,
+    validate_split_process_boundary,
 )
 from app.services.word_export_mapping import diff_process
 
@@ -826,7 +832,7 @@ class WordSplitTemplateTests(unittest.TestCase):
             [
                 "一、展示：看一看。",
                 "1.展示2张图。",
-                "——猜猜看。",
+                "师：猜猜看。",
                 "活动建议：每次邀请2—3组。",
                 "小结：有的叶片细长。",
                 "二、分组找不同。",
@@ -865,7 +871,7 @@ class WordSplitTemplateTests(unittest.TestCase):
             "活动过程\n"
             "一、展示：看一看。\n"
             "1.展示2张图。\n"
-            "——猜猜看。\n"
+            "师：猜猜看。\n"
             f"{d}活动建议：每次邀请2—3组。\n"
             "小结：有的叶片细长。\n"
             "二、分组找不同。\n"
@@ -883,7 +889,7 @@ class WordSplitTemplateTests(unittest.TestCase):
         )
         fields = extract_labeled_split_fields(raw)
         expected_process = (
-            "一、展示：看一看。\n1.展示2张图。\n——猜猜看。\n"
+            "一、展示：看一看。\n1.展示2张图。\n师：猜猜看。\n"
             "活动建议：每次邀请2—3组。\n小结：有的叶片细长。\n"
             "二、分组找不同。\n1.每人拿1片。\n活动建议：先摸一摸。\n"
             "2.和同伴比一比。\n小结：分享发现。\n"
@@ -1008,6 +1014,634 @@ class WordSplitTemplateTests(unittest.TestCase):
         self.assertIn(suggestion, fields["process"])
         self.assertIn(summary, fields["process"])
         validate_split_cleanup(raw, list(fields.values()))
+
+
+class RealWordStructureTests(unittest.TestCase):
+    """Synthetic 2026-12-08 report structure: no 重难点, 美术 domain, extras."""
+
+    B = "\uf06c\t"
+
+    def build(self, *, newline="\n", metadata="中班 美术&科学", separate_points=False):
+        b = self.B
+        lines = [
+            "美术活动：树叶拼贴",
+            metadata,
+            "",
+            "活动目标",
+            f"{b}能观察树叶的形状和颜色。",
+            f"{b}尝试用树叶拼贴图案。",
+            f"{b}愿意介绍自己的作品。",
+            "",
+        ]
+        if separate_points:
+            lines.extend(
+                [
+                    "活动重点",
+                    f"{b}观察树叶的形状。",
+                    "活动难点",
+                    f"{b}用完整的话介绍作品。",
+                    "",
+                ]
+            )
+        lines.extend(
+            [
+                "活动准备",
+                "课件准备：《树叶拼贴》PPT。",
+                "材料准备：各种树叶、胶棒、卡纸。",
+                "",
+                "活动过程",
+                "一、导入",
+                "1.出示树叶。",
+                "——师幼提问（预设回答）：树叶像什么？",
+                "小结：树叶有不同形状。",
+                "活动建议：引导幼儿观察叶脉。",
+                "二、创作",
+                "1.选择树叶。",
+                "师：你想拼什么？",
+                "幼：我想拼小鱼。",
+                "2.粘贴。",
+                "",
+                "温馨提示",
+                "活动后及时洗手。",
+                "活动延伸",
+                "区域活动：美工区继续拼贴。",
+                "日常活动",
+                "散步时观察树叶。",
+            ]
+        )
+        return newline.join(lines) + newline
+
+    def expected_process(self, *, newline="\n"):
+        return newline.join(
+            [
+                "一、导入",
+                "1.出示树叶。",
+                "师：树叶像什么？",
+                "小结：树叶有不同形状。",
+                "活动建议：引导幼儿观察叶脉。",
+                "二、创作",
+                "1.选择树叶。",
+                "师：你想拼什么？",
+                "幼：我想拼小鱼。",
+                "2.粘贴。",
+            ]
+        )
+
+    def test_missing_key_difficult_and_post_sections_are_extracted_cleanly(self):
+        for newline in ("\n", "\r\n"):
+            with self.subTest(newline=repr(newline)):
+                raw = self.build(newline=newline)
+                fields = extract_labeled_split_fields(raw)
+                self.assertIsNotNone(fields)
+                self.assertEqual(fields["theme"], "美术活动：树叶拼贴")
+                self.assertEqual(fields["key_points"], "")
+                self.assertEqual(fields["difficult_points"], "")
+                self.assertEqual(
+                    fields["objectives"],
+                    newline.join(
+                        [
+                            "能观察树叶的形状和颜色。",
+                            "尝试用树叶拼贴图案。",
+                            "愿意介绍自己的作品。",
+                        ]
+                    ),
+                )
+                self.assertEqual(
+                    fields["preparation"],
+                    newline.join(
+                        [
+                            "课件准备：《树叶拼贴》PPT。",
+                            "材料准备：各种树叶、胶棒、卡纸。",
+                        ]
+                    ),
+                )
+                self.assertEqual(fields["process"], self.expected_process(newline=newline))
+                self.assertNotIn("温馨提示", fields["process"])
+                self.assertNotIn("活动延伸", fields["process"])
+                self.assertNotIn("区域活动", fields["process"])
+                self.assertNotIn("日常活动", fields["process"])
+                validate_split_cleanup(raw, list(fields.values()))
+                validate_split_process_boundary(raw, fields["process"])
+
+    def test_standalone_summary_label_stays_in_process(self):
+        raw = self.build().replace(
+            "小结：树叶有不同形状。", "小结\n树叶有不同形状。"
+        )
+        fields = extract_labeled_split_fields(raw)
+        self.assertIsNotNone(fields)
+        self.assertIn("小结\n树叶有不同形状。", fields["process"])
+        validate_split_cleanup(raw, list(fields.values()))
+
+    def test_metadata_variants_and_hard_line_breaks_are_robust(self):
+        for metadata in ("中班 美术&科学", "中班美术&科学", "中班 美术"):
+            with self.subTest(metadata=metadata):
+                raw = self.build(metadata=metadata)
+                self.assertIsNotNone(extract_labeled_split_fields(raw))
+        hard = self.build().replace("\n", "\v")
+        fields = extract_labeled_split_fields(hard)
+        self.assertIsNotNone(fields)
+        self.assertEqual(fields["process"], self.expected_process())
+        self.assertNotIn("\v", fields["process"])
+
+    def test_separate_key_and_difficult_headings_are_source_bound(self):
+        raw = self.build(separate_points=True)
+        fields = extract_labeled_split_fields(raw)
+        self.assertIsNotNone(fields)
+        self.assertEqual(fields["key_points"], "观察树叶的形状。")
+        self.assertEqual(fields["difficult_points"], "用完整的话介绍作品。")
+        self.assertTrue(raw_has_explicit_key_difficult(raw))
+        validate_split_cleanup(raw, list(fields.values()))
+
+    def test_missing_points_allow_a_grounded_summary_but_not_new_facts(self):
+        raw = self.build()
+        self.assertFalse(raw_has_explicit_key_difficult(raw))
+        validate_inferred_points(
+            raw, ["观察树叶形状并用完整的话介绍作品。"]
+        )
+        with self.assertRaises(DailyProcessContractError):
+            validate_inferred_points(raw, ["练习单脚跳10次并测量2米距离。"])
+        with self.assertRaises(DailyProcessContractError):
+            validate_inferred_points(raw, ["大班音乐活动：学唱新歌。"])
+        with self.assertRaises(DailyProcessContractError):
+            validate_inferred_points(raw, ["观察花朵的颜色。"])
+
+    def test_provider_hierarchy_is_kept_but_extra_sections_are_not(self):
+        raw = self.build()
+        source = extract_labeled_split_fields(raw)
+        process = "\n".join(
+            [
+                "一、导入",
+                "1.出示树叶。",
+                "师：树叶像什么？",
+                "幼：像小船。",
+                "小结：树叶有不同形状。",
+                "活动建议：引导幼儿观察叶脉。",
+                "二、创作",
+                "1.选择树叶。",
+                "师：你想拼什么？",
+                "幼：我想拼小鱼。",
+                "2.粘贴。",
+            ]
+        )
+        candidate = {"group_activity": dict(source, process=process)}
+        merged = merge_split_source_fields(source, candidate, raw)
+        self.assertEqual(merged["group_activity"]["process"], process)
+        validate_split_cleanup(raw, [process], tolerant=True)
+        swallowed = process + "\n温馨提示\n活动后及时洗手。"
+        with self.assertRaises(DailyProcessContractError):
+            validate_split_process_boundary(raw, swallowed)
+        merged = merge_split_source_fields(
+            source,
+            {"group_activity": dict(source, process=swallowed)},
+            raw,
+        )
+        self.assertEqual(merged["group_activity"]["process"], source["process"])
+
+    def test_formatted_dialogue_is_tolerated_but_key_numbers_still_fail(self):
+        raw = self.build().replace(
+            "材料准备：各种树叶、胶棒、卡纸。",
+            "材料准备：各种树叶、胶棒、4张卡纸。",
+        ).replace("1.出示树叶。", "1.出示3张树叶。")
+        fields = extract_labeled_split_fields(raw)
+        self.assertIsNotNone(fields)
+        process = (
+            "一、导入\n1.出示3张树叶。\n师：树叶像什么？\n幼：像小船。\n"
+            "小结：树叶有不同形状。\n活动建议：引导幼儿观察叶脉。\n"
+            "二、创作\n1.选择树叶。\n师：你想拼什么？\n幼：我们一起拼小鱼吧。\n2.粘贴。"
+        )
+        validate_split_cleanup(raw, [process], tolerant=True)
+        changed = process.replace("3张", "4张")
+        with self.assertRaises(DailyProcessContractError):
+            validate_split_cleanup(raw, [changed], tolerant=True)
+
+    def test_provider_process_omitting_a_step_or_reordering_is_rejected(self):
+        raw = self.build()
+        source = extract_labeled_split_fields(raw)
+        omitted = source["process"].replace("活动建议：引导幼儿观察叶脉。\n", "")
+        with self.assertRaises(DailyProcessContractError):
+            validate_split_cleanup(raw, [omitted], tolerant=True)
+        reordered = "\n".join(
+            source["process"].split("\n")[5:] + source["process"].split("\n")[:5]
+        )
+        with self.assertRaises(DailyProcessContractError):
+            validate_split_cleanup(raw, [reordered], tolerant=True)
+        with self.assertRaises(DailyProcessContractError):
+            validate_split_cleanup(
+                raw,
+                ["一、导入\n师：大班音乐活动开始。\n二、唱歌\n幼：啦啦啦。"],
+                tolerant=True,
+            )
+
+
+class CopyrightPreambleBulletProcessTests(unittest.TestCase):
+    """Synthetic real-copy layout: copyright preamble + U+F06C top stages."""
+
+    B = "\uf06c\t"
+    D = "\uf0d8\t"
+
+    def build(self, *, copyright_line=True, hard_break=False):
+        b, d = self.B, self.D
+        first = "先请幼儿观察树叶的形状和颜色，说一说自己看到了什么。"
+        if hard_break:
+            first = "先请幼儿观察树叶的形状和颜色\n，说一说自己看到了什么。"
+        lines = [
+            "",
+            "本内容为【演示机构】原创出品，仅供教学参考，未经授权不得复制、转载或用于其他商业用途。",
+            "　　　　　　演示出版中心 演示教育基金项目",
+            "",
+            "秋天的树叶",
+            "中班 美术&科学",
+            "",
+            "活动目标",
+            f"{b}能观察树叶的形状和颜色。",
+            f"{b}尝试用树叶拼贴图案。",
+            f"{b}愿意介绍自己的作品。",
+            "",
+            "活动准备",
+            f"{b}课件准备：《树叶拼贴》PPT。",
+            f"{b}材料准备：各种树叶、胶棒、卡纸。",
+            "",
+            "活动过程",
+            f"{b}{first}",
+            "——树叶像什么？（像小船。）",
+            "——叶子是什么颜色的？它像什么？（黄色，像小船。）",
+            "——数一数，它有几条纹路？（五条。）",
+            "——我们一起看一看。",
+            "——（出示树叶）请小朋友看一看。",
+            "——树叶像什么？（教师出示树叶）",
+            "——树叶像什么？（重点观察）",
+            "小结：树叶有不同形状。",
+            f"{d}活动建议：引导幼儿观察叶脉。",
+            f"{b}再请幼儿选择喜欢的树叶，尝试拼贴一个图案。",
+            "——你想拼什么？（我想拼小鱼。）",
+            "小结：每个作品都不一样。",
+            f"{b}然后请幼儿介绍自己的作品，说一说用了哪些树叶。",
+            "1. 先想好要拼的图案。",
+            "2. 选择合适的树叶。",
+            "1）先摆一摆。",
+            "2）再贴一贴。",
+            "3. 和同伴说一说。",
+            f"{d}活动建议：提醒幼儿胶棒不要涂太多。",
+            f"{b}最后把材料送回原处，和同伴一起整理桌面。",
+            "小结：材料回到原处，桌面干干净净。",
+            "",
+            "温馨提示",
+            "活动后及时洗手。",
+            "活动延伸",
+            "◆区域活动",
+            "美工区继续拼贴。",
+            "日常活动",
+            "散步时观察树叶。",
+        ]
+        if not copyright_line:
+            lines[1] = "仅供教学参考。"
+        return "\n".join(lines) + "\n"
+
+    def fields(self, **kwargs):
+        parsed = extract_labeled_split_fields(self.build(**kwargs))
+        self.assertIsNotNone(parsed)
+        return parsed
+
+    def test_copyright_preamble_is_skipped_and_top_bullets_become_stages(self):
+        raw = self.build()
+        fields = self.fields()
+        self.assertEqual(fields["theme"], "秋天的树叶")
+        self.assertEqual(fields["key_points"], "")
+        self.assertEqual(fields["difficult_points"], "")
+        self.assertEqual(
+            fields["objectives"],
+            "能观察树叶的形状和颜色。\n尝试用树叶拼贴图案。\n愿意介绍自己的作品。",
+        )
+        self.assertEqual(
+            fields["preparation"],
+            "课件准备：《树叶拼贴》PPT。\n材料准备：各种树叶、胶棒、卡纸。",
+        )
+        process = fields["process"]
+        self.assertTrue(process.startswith("一、先请幼儿观察树叶"))
+        for marker in ("二、再请幼儿", "三、然后请幼儿", "四、最后把材料"):
+            self.assertIn(marker, process)
+        self.assertIn("师：树叶像什么？", process)
+        self.assertIn("幼：像小船。", process)
+        self.assertIn("师：叶子是什么颜色的？它像什么？", process)
+        self.assertIn("幼：黄色，像小船。", process)
+        self.assertIn("师：数一数，它有几条纹路？", process)
+        self.assertIn("幼：五条。", process)
+        self.assertIn("师：我们一起看一看。", process)
+        self.assertIn("师：（出示树叶）请小朋友看一看。", process)
+        self.assertIn("师：树叶像什么？（教师出示树叶）", process)
+        self.assertIn("师：树叶像什么？（重点观察）", process)
+        self.assertNotIn("幼：出示树叶", process)
+        self.assertNotIn("幼：教师出示树叶", process)
+        self.assertNotIn("幼：重点观察", process)
+        self.assertIn("小结：树叶有不同形状。", process)
+        self.assertIn("1. 先想好要拼的图案。", process)
+        self.assertIn("1）先摆一摆。", process)
+        self.assertIn("活动建议：引导幼儿观察叶脉。", process)
+        for tail in ("温馨提示", "活动延伸", "区域活动", "日常活动"):
+            self.assertNotIn(tail, process)
+        stages = process_stages(process)
+        self.assertEqual(len(stages), 4)
+        self.assertTrue(stages[0].title.startswith("先请幼儿观察树叶"))
+        self.assertTrue(stages[1].title.startswith("再请幼儿选择"))
+        self.assertTrue(stages[2].title.startswith("然后请幼儿介绍"))
+        self.assertTrue(stages[3].title.startswith("最后把材料"))
+        validate_split_cleanup(raw, [fields["objectives"], fields["preparation"]])
+        validate_split_cleanup(raw, [process], tolerant=True)
+        validate_split_process_boundary(raw, process)
+
+    def test_hard_break_before_punctuation_is_joined(self):
+        fields = self.fields(hard_break=True)
+        process = fields["process"]
+        self.assertIn(
+            "先请幼儿观察树叶的形状和颜色，说一说自己看到了什么。",
+            process,
+        )
+        self.assertFalse(
+            any(line.lstrip().startswith("，") for line in process.splitlines())
+        )
+
+    def test_multi_line_preamble_without_copyright_marker_still_abstains(self):
+        self.assertIsNone(extract_labeled_split_fields(self.build(copyright_line=False)))
+
+    def test_model_formatting_is_kept_and_omission_is_rejected(self):
+        raw = self.build()
+        source = self.fields()
+        candidate_process = source["process"].replace("\n", "\n\n")
+        merged = merge_split_source_fields(
+            source,
+            {"group_activity": dict(source, process=candidate_process)},
+            raw,
+        )
+        self.assertEqual(merged["group_activity"]["process"], candidate_process)
+        without_child = "\n".join(
+            line
+            for line in source["process"].splitlines()
+            if not line.startswith(("幼：", "幼儿："))
+        )
+        merged = merge_split_source_fields(
+            source,
+            {"group_activity": dict(source, process=without_child)},
+            raw,
+        )
+        self.assertEqual(merged["group_activity"]["process"], source["process"])
+        without_teacher = source["process"].replace("师：我们一起看一看。\n", "")
+        merged = merge_split_source_fields(
+            source,
+            {"group_activity": dict(source, process=without_teacher)},
+            raw,
+        )
+        self.assertEqual(merged["group_activity"]["process"], source["process"])
+        omitted = source["process"].replace("1）先摆一摆。\n", "")
+        with self.assertRaises(DailyProcessContractError):
+            validate_split_cleanup(raw, [omitted], tolerant=True)
+
+    def test_explicit_stage_three_keeps_the_other_three_stages(self):
+        source = self.fields()
+        saved = source["process"]
+        stages = process_stages(saved)
+        self.assertEqual(len(stages), 4)
+        target = stages[2]
+        out = expand_adapt_patch(
+            {
+                "operation": "replace",
+                "step_index": 3,
+                "text": target.body + "\n师：请和同伴说一说你的作品。",
+            },
+            saved,
+            saved,
+            parse_explicit_adapt_instruction("【修改环节:3】补充介绍"),
+        )
+        final_stages = process_stages(out["process"])
+        self.assertEqual(len(final_stages), 4)
+        for index in (0, 1, 3):
+            self.assertEqual(final_stages[index].body, stages[index].body)
+        self.assertIn("师：请和同伴说一说你的作品。", out["process"])
+
+
+class ExplicitStepSelectionTests(unittest.TestCase):
+    SAVED = (
+        "一、导入\n1.出示树叶。\n"
+        "二、创作\n1.选择树叶。\n2.粘贴。\n"
+        "三、整理\n1.收材料。"
+    )
+
+    def parse(self, text):
+        parsed = parse_explicit_adapt_instruction(text)
+        self.assertIsNotNone(parsed)
+        return parsed
+
+    def test_stage_index_uses_chinese_level_one_then_arabic_then_whole(self):
+        self.assertEqual(
+            [stage.title for stage in process_stages(self.SAVED)],
+            ["导入", "创作", "整理"],
+        )
+        arabic = "1. 导入\n（1）看\n2. 探索\n（1）做"
+        self.assertEqual(
+            [stage.title for stage in process_stages(arabic)], ["导入", "探索"]
+        )
+        whole = "观察树叶。\n师：像什么？\n幼：像小船。"
+        stages = process_stages(whole)
+        self.assertEqual(len(stages), 1)
+        self.assertEqual(stages[0].mode, "whole")
+
+    def test_explicit_prefix_parsing_and_shape(self):
+        replace = self.parse("【修改环节:2】把创作改成合作拼贴")
+        self.assertEqual((replace.operation, replace.stage_index), ("replace", 2))
+        self.assertEqual(replace.requirement, "把创作改成合作拼贴")
+        insert = self.parse("【新增环节：0】 先做准备")
+        self.assertEqual((insert.operation, insert.stage_index), ("insert", 0))
+        self.assertEqual(insert.requirement, "先做准备")
+        self.assertIsNone(parse_explicit_adapt_instruction("把创作改一下"))
+        with self.assertRaises(DailyProcessContractError):
+            parse_explicit_adapt_instruction("【修改环节:0】无效")
+        with self.assertRaises(DailyProcessContractError):
+            parse_explicit_adapt_instruction("【修改环节:X】无效")
+
+    def test_replace_one_stage_preserves_other_bytes_and_gaps(self):
+        saved = "一、导入\r\n\r\n二、创作\r\n1.选择树叶。\r\n2.粘贴。\r\n\r\n三、整理\r\n"
+        out = expand_adapt_patch(
+            {
+                "operation": "replace",
+                "step_index": 2,
+                "text": "创作\r\n1.两人合作拼贴。\r\n师：先商量再贴。",
+            },
+            saved,
+            saved,
+            self.parse("【修改环节:2】改成合作"),
+        )
+        expected = (
+            "一、导入\r\n\r\n二、创作\r\n1.两人合作拼贴。\r\n师：先商量再贴。\r\n\r\n"
+            "三、整理\r\n"
+        )
+        self.assertEqual(out["process"], expected)
+        self.assertNotIn("\n", out["process"].replace("\r\n", ""))
+
+    def test_insert_renumbers_following_stages_without_red(self):
+        from app.services.word_export_mapping import diff_process
+
+        out = expand_adapt_patch(
+            {
+                "operation": "insert",
+                "after_step_index": 1,
+                "text": "观察\n1.摸一摸树叶。\n师：什么感觉？\n幼：滑滑的。",
+            },
+            self.SAVED,
+            self.SAVED,
+            self.parse("【新增环节:1】增加观察"),
+        )
+        expected = (
+            "一、导入\n1.出示树叶。\n"
+            "二、观察\n1.摸一摸树叶。\n师：什么感觉？\n幼：滑滑的。\n"
+            "三、创作\n1.选择树叶。\n2.粘贴。\n"
+            "四、整理\n1.收材料。"
+        )
+        self.assertEqual(out["process"], expected)
+        runs = diff_process(self.SAVED, out["process"], step_aware=True)
+        red = "".join(run["text"] for run in runs["runs"] if run["red"])
+        plain = "".join(run["text"] for run in runs["runs"] if not run["red"])
+        self.assertIn("观察", red)
+        self.assertNotIn("三、创作", red)
+        self.assertNotIn("四、整理", red)
+        self.assertIn("四、整理", plain)
+
+    def test_insert_at_zero_and_whole_unnumbered_process(self):
+        out = expand_adapt_patch(
+            {"operation": "insert", "after_step_index": 0, "text": "准备\n1.排队。"},
+            self.SAVED,
+            self.SAVED,
+            self.parse("【新增环节:0】先准备"),
+        )
+        self.assertTrue(out["process"].startswith("一、准备\n1.排队。\n二、导入"))
+        whole = "观察树叶。\n师：像什么？\n幼：像小船。"
+        out = expand_adapt_patch(
+            {"operation": "insert", "after_step_index": 1, "text": "整理\n1.收材料。"},
+            whole,
+            whole,
+            self.parse("【新增环节:1】整理"),
+        )
+        self.assertEqual(
+            out["process"], whole + "\n整理\n1.收材料。"
+        )
+
+    def test_explicit_replace_normalizes_preset_role_markers_only(self):
+        out = expand_adapt_patch(
+            {
+                "operation": "replace",
+                "step_index": 2,
+                "text": (
+                    "创作\n"
+                    "幼（预设）：五片。\n"
+                    "师（预设回应）：说得好。\n"
+                    "教师(预设回答): 继续。\n"
+                    "幼儿 （ 预设 ） ： 再看。\n"
+                    "  幼(预设)：缩进保留。\n"
+                    "师（出示图片）：看这里。\n"
+                    "师：请看（预设）图片。"
+                ),
+            },
+            self.SAVED,
+            self.SAVED,
+            self.parse("【修改环节:2】规范角色"),
+        )
+        process = out["process"]
+        self.assertIn("幼：五片。", process)
+        self.assertIn("师：说得好。", process)
+        self.assertIn("师： 继续。", process)
+        self.assertIn("幼： 再看。", process)
+        self.assertIn("  幼：缩进保留。", process)
+        self.assertIn("师（出示图片）：看这里。", process)
+        self.assertIn("师：请看（预设）图片。", process)
+        self.assertNotIn("幼（预设）", process)
+        self.assertNotIn("师（预设回应）", process)
+        self.assertNotIn("教师(预设回答)", process)
+        stages = process_stages(process)
+        saved_stages = process_stages(self.SAVED)
+        self.assertEqual(len(stages), len(saved_stages))
+        for index in (0, 2):
+            self.assertEqual(stages[index].body, saved_stages[index].body)
+
+    def test_explicit_insert_normalizes_preset_role_markers(self):
+        out = expand_adapt_patch(
+            {
+                "operation": "insert",
+                "after_step_index": 1,
+                "text": "观察\n幼（预设）：五片。\n师（预设回应）：很好。",
+            },
+            self.SAVED,
+            self.SAVED,
+            self.parse("【新增环节:1】增加观察"),
+        )
+        process = out["process"]
+        self.assertIn("二、观察\n幼：五片。\n师：很好。", process)
+        self.assertIn("三、创作", process)
+        self.assertIn("四、整理", process)
+        self.assertNotIn("幼（预设）", process)
+
+    def test_no_change_wrong_index_and_identical_replace_are_failures(self):
+        cases = [
+            ({"operation": "no_change"}, "【修改环节:2】改"),
+            ({"operation": "replace", "step_index": 1, "text": "x"}, "【修改环节:2】改"),
+            ({"operation": "insert", "after_step_index": 2, "text": "x"}, "【新增环节:1】加"),
+            (
+                {"operation": "replace", "step_index": 2, "text": "创作\n1.选择树叶。\n2.粘贴。"},
+                "【修改环节:2】改",
+            ),
+        ]
+        for candidate, instruction in cases:
+            with self.subTest(candidate=candidate):
+                with self.assertRaises(DailyProcessContractError):
+                    expand_adapt_patch(
+                        candidate, self.SAVED, self.SAVED, self.parse(instruction)
+                    )
+
+    def test_explicit_wire_sends_only_target_and_has_matching_size(self):
+        import json
+
+        from app.local import ai_task_service, ai_transport
+
+        payload = {
+            "process_source": self.SAVED,
+            "grade": "middle",
+            "split_baseline_process": self.SAVED,
+            "revision_instruction": "【修改环节:2】改成合作拼贴",
+        }
+        wire = ai_task_service.adapt_wire_payload(payload)
+        serialized = json.dumps(wire, ensure_ascii=False, separators=(",", ":"))
+        self.assertNotIn("process_source", wire)
+        self.assertNotIn("split_baseline_process", wire)
+        self.assertNotIn("一、导入", serialized)
+        self.assertEqual(wire["step_index"], 2)
+        self.assertEqual(
+            wire["target_step"], "创作\n1.选择树叶。\n2.粘贴。"
+        )
+        self.assertNotIn("adapt_steps", wire)
+        size = ai_task_service.serialized_request_bytes(
+            task_type="daily_process_adapt",
+            contract_version=1,
+            output_schema={},
+            guidance={},
+            payload=payload,
+            model="m",
+        )
+        body = ai_transport.build_request(
+            model="m",
+            system_text=ai_task_service._render_system_text(
+                "daily_process_adapt", 1, {}, {}
+            ),
+            user_text=serialized,
+            json_mode=True,
+        )
+        self.assertEqual(size, len(body))
+        insert = {
+            **payload,
+            "revision_instruction": "【新增环节:1】增加观察",
+        }
+        wire = ai_task_service.adapt_wire_payload(insert)
+        insert_text = json.dumps(wire, ensure_ascii=False)
+        self.assertEqual(wire["after_step_index"], 1)
+        self.assertEqual(wire["anchor_step"], "导入")
+        self.assertEqual(wire["next_step"], "创作")
+        self.assertNotIn("二、创作", insert_text)
 
 
 class ModelRuleTests(unittest.TestCase):

@@ -292,9 +292,9 @@ function ok(name) {
   assert.match(
     editor,
     /data-d1="read-group-process"[\s\S]{0,200}v-for="\(segment, index\) in splitProcessSegments"/,
-    'the one process renders inlineDiff(baseline, current).after',
+    'the one process renders processRedline(baseline, current)',
   )
-  assert.match(editor, /return inlineDiff\(baseline, current\)\.after/)
+  assert.match(editor, /processDisplayRedline\(baseline, current\)/)
   assert.match(editor, /data-d1="split-adapt-accept"/)
   assert.match(editor, /data-d1="split-adapt-modify"/)
   assert.match(editor, /data-d1="split-adapt-cancel"/)
@@ -306,7 +306,7 @@ function ok(name) {
   const candidate = read('views/CandidatePreview.vue')
   assert.match(candidate, /sourceExcerpt\.value\?\.value/)
   assert.match(candidate, /adaptForm\.value/)
-  assert.match(candidate, /v-if="adaptProcessRows\.length"/)
+  assert.match(candidate, /v-if="adaptProcessRows\.length[^"]*"/)
   assert.match(candidate, /process-row\.is-modified/)
   const inline = read('ai-inline-progress.vue')
   assert.match(inline, /HIDE_AFTER_MS = 10_000/)
