@@ -68,7 +68,7 @@ class DailySplitStructuredPromptTests(unittest.TestCase):
         self.assertIn("step_index 必须原样返回", text)
         self.assertIn("after_step_index 必须原样返回", text)
         self.assertIn("不得返回 no_change", text)
-        self.assertIn("其他环节和拆分基准只在本机保留", text)
+        self.assertIn("其他环节和拆分基准由本机保留", text)
 
     def test_split_request_uses_one_json_mode_flag(self):
         body = ai_transport.build_request(

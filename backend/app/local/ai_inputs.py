@@ -114,6 +114,18 @@ _REFLECTION_FIELDS = (
     "process",
 )
 
+# 2026-12-09 adapt tasks send the whole collective activity as context.  The
+# order is fixed so the dependency hash is stable.
+_ADAPT_ACTIVITY_FIELDS = _REFLECTION_FIELDS
+
+
+def _adapt_activity(group: Any) -> dict[str, str]:
+    source = group if isinstance(group, dict) else {}
+    return {
+        key: source[key] if isinstance(source.get(key), str) else ""
+        for key in _ADAPT_ACTIVITY_FIELDS
+    }
+
 HolidayProvider = Callable[[date], "tuple[bool, str | None]"]
 
 
@@ -348,8 +360,14 @@ def project_input(
     implementation_materials: str | None = None,
     target_section: str | None = None,
     source_candidate_id: str | None = None,
+    include_adapt_activity: bool = True,
 ) -> ProjectedInput:
-    """Build the immutable input projection for one task submission."""
+    """Build the immutable input projection for one task submission.
+
+    ``include_adapt_activity=False`` is only used when re-projecting a
+    historical adapt input that predates the 2026-12-09 six-column context;
+    its payload and dependency hash stay byte-for-byte compatible.
+    """
     if task_type not in TASK_TYPES:
         raise LocalValidationError("不支持的日任务类型")
     grade = _require_grade(target_grade)
@@ -422,6 +440,7 @@ def project_input(
             )
             if source_projected.dependency_hash != source_input.dependency_hash:
                 raise LocalValidationError("拆分来源候选的真实来源已变化")
+            activity = _adapt_activity(source_group)
             payload = {
                 "process_source": source_process,
                 "grade": grade,
@@ -440,6 +459,10 @@ def project_input(
                 },
                 "pre_adoption_split": True,
             }
+            if include_adapt_activity:
+                payload["activity"] = activity
+                dependencies["activity"] = activity
+                dependencies["adapt_protocol"] = "stage_v2"
             if revision_instruction is not None:
                 payload["revision_instruction"] = revision_instruction
                 dependencies["revision_instruction"] = revision_instruction
@@ -455,12 +478,24 @@ def project_input(
             dumped = parse_adopted_content(content.adopted_content).model_dump(
                 exclude_none=True
             )
-            process = (dumped.get("group_activity") or {}).get("process")
+            group = dumped.get("group_activity") or {}
+            process = group.get("process")
             process = _require_non_empty(process, "活动过程")
             baseline_candidate_id, baseline = _baseline_reference(
                 session, plan, content
             )
             payload = {"process_source": process, "grade": grade}
+            dependencies = {
+                "process_source": process,
+                "grade": grade,
+                "baseline_candidate_id": baseline_candidate_id,
+                "split_baseline": baseline,
+            }
+            if include_adapt_activity:
+                activity = _adapt_activity(group)
+                payload["activity"] = activity
+                dependencies["activity"] = activity
+                dependencies["adapt_protocol"] = "stage_v2"
             baseline_process = (
                 baseline.get("group_activity_process")
                 if isinstance(baseline, dict)
@@ -468,12 +503,6 @@ def project_input(
             )
             if isinstance(baseline_process, str) and baseline_process.strip():
                 payload["split_baseline_process"] = baseline_process
-            dependencies = {
-                "process_source": process,
-                "grade": grade,
-                "baseline_candidate_id": baseline_candidate_id,
-                "split_baseline": baseline,
-            }
             if revision_instruction is not None:
                 payload["revision_instruction"] = revision_instruction
                 dependencies["revision_instruction"] = revision_instruction
@@ -491,6 +520,11 @@ def project_input(
                     raise LocalValidationError("原候选不属于当前计划或任务类型")
                 raw = dict(candidate.raw_candidate_json or {})
                 raw_process = raw.get("process")
+                if not isinstance(raw_process, str):
+                    group = raw.get("group_activity")
+                    raw_process = (
+                        group.get("process") if isinstance(group, dict) else None
+                    )
                 if not isinstance(raw_process, str) or raw_process.strip() == "":
                     raise LocalValidationError("原候选正文不可用")
                 base_process = raw_process
@@ -742,6 +776,10 @@ def dependency_matches(
             implementation_materials=payload.get("implementation_materials"),
             target_section=dependencies.get("target_section"),
             source_candidate_id=dependencies.get("source_split_candidate_id"),
+            include_adapt_activity=(
+                input_row.task_type != "daily_process_adapt"
+                or "activity" in payload
+            ),
         )
 
     except (LocalValidationError, LocalStorageError, CandidateInvalid, ValueError):

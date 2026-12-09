@@ -130,7 +130,11 @@ class HttpFlowTests(W4ApiCase):
         )
 
         # Adapt (generated after the split adoption, on the new version).
-        adapt_id = self.generate(self.plan["id"], "daily_process_adapt", ADAPT_CANDIDATE)
+        adapt_id = self.generate(
+            self.plan["id"],
+            "daily_process_adapt",
+            {"operation": "replace", "step_index": 2, "text": "观察\n师：看看树叶。"},
+        )
         status, preview = self.preview_http(
             adapt_id, ["group_activity.process"], ADAPT_CANDIDATE
         )

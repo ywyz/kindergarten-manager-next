@@ -70,9 +70,9 @@ export const TASK_TYPE_LABELS: Record<string, string> = {
 
 export const TASK_TYPE_HINTS: Record<TaskType, string> = {
   daily_lesson_split:
-    '只按原文拆出集体活动六字段；采用并保存后，自动按本次拆分的目标年级接续一次过程适龄调整。',
+    '发送冻结的原文全文，由模型整理六栏并直接交教师审核；采用并保存后，自动按本次拆分的目标年级接续一次过程适龄调整。',
   daily_process_adapt:
-    '拆分采用后会自动接续，也可按需手动发起；仅调整过程中的一个环节。结果需比较并采用，保存后 Word 对照拆分基准标红实际修改。',
+    '拆分采用后会自动接续，也可按需手动发起；仅调整一个一级环节。结果需比较并采用，保存后 Word 对照拆分基准标红实际修改；模型判断已适合时显示无需调整。',
   daily_other_activities:
     '使用本班已保存的场地配置；晨间重点填写一个游戏名，室内和下午户外各列两个区域、选一个重点区域。目标、指导和支持策略照常生成，填入草稿后核对保存。',
   daily_reflection_generate:
@@ -422,10 +422,23 @@ export function buildSplitCandidate(edit: SplitEditForm): Record<string, unknown
   }
 }
 
+/**
+ * Read DTO: new adapt candidates keep the merged final text in
+ * ``group_activity.process``; legacy candidates keep ``process``. This is only
+ * for displaying/reviewing the candidate.
+ */
 export function adaptEditFromRaw(raw: Record<string, unknown>): string {
+  const group = asRecord(raw.group_activity)
+  if (typeof group.process === 'string') return asString(group.process)
   return asString(raw.process)
 }
 
+/**
+ * Adoption DTO: ``preview-adoption`` / ``adopt`` keep the historical
+ * ``{"process": "..."}`` edit shape for every adapt candidate, including new
+ * candidates whose immutable raw body uses ``group_activity.process`` plus
+ * top-level ``process_change``. Do not send the candidate read shape here.
+ */
 export function buildAdaptCandidate(process: string): Record<string, unknown> {
   return { process }
 }

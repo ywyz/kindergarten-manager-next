@@ -307,8 +307,10 @@ class PromptReadTests(PromptCase):
 
     def test_initial_seed_keeps_remote_identity_and_reflection_r2(self):
         seed = prompt_bundles.initial_prompt_seed()
-        self.assertEqual(seed["daily_lesson_split"]["default_revision"], 2)
-        self.assertEqual(seed["daily_process_adapt"]["default_revision"], 3)
+        self.assertEqual(seed["daily_lesson_split"]["contract_version"], 2)
+        self.assertEqual(seed["daily_lesson_split"]["default_revision"], 1)
+        self.assertEqual(seed["daily_process_adapt"]["contract_version"], 2)
+        self.assertEqual(seed["daily_process_adapt"]["default_revision"], 1)
         self.assertEqual(seed["daily_other_activities"]["default_revision"], 3)
         # r3 only changes the reflection wording/voice; r1/r2 stay frozen.
         self.assertEqual(seed["daily_reflection_generate"]["default_revision"], 3)
@@ -484,7 +486,7 @@ class PromptReadTests(PromptCase):
     def test_get_prompt_is_read_only(self):
         out = self.prompt("daily_lesson_split")
         self.assertEqual(out["personal_revision"], 1)
-        self.assertEqual(out["contract_version"], 1)
+        self.assertEqual(out["contract_version"], 2)
         self.assertFalse(out["adaptation_required"])
         self.assertEqual(
             sorted(out["guidance"].keys()),
@@ -538,41 +540,41 @@ class PromptEditTests(PromptCase):
         guidance = dict(_task_bundle("daily_lesson_split")["guidance_defaults_json"])
         guidance["theme"] = ""
         out = self.edit(
-            "daily_lesson_split", guidance, expected=1, contract=1
+            "daily_lesson_split", guidance, expected=1, contract=2
         )
         self.assertEqual(out["personal_revision"], 2)
         self.assertEqual(out["guidance"]["theme"], "")
         self.assertEqual(self.revision_of("daily_lesson_split"), 2)
         # Same content again is a no-op (no bump).
-        same = self.edit("daily_lesson_split", guidance, expected=2, contract=1)
+        same = self.edit("daily_lesson_split", guidance, expected=2, contract=2)
         self.assertEqual(same["personal_revision"], 2)
 
     def test_8000_boundary_and_missing_or_unknown_field(self):
         guidance = dict(_task_bundle("daily_lesson_split")["guidance_defaults_json"])
         guidance["process"] = "x" * 8000
-        out = self.edit("daily_lesson_split", guidance, expected=1, contract=1)
+        out = self.edit("daily_lesson_split", guidance, expected=1, contract=2)
         self.assertEqual(len(out["guidance"]["process"]), 8000)
 
         too_long = dict(guidance)
         too_long["process"] = "x" * 8001
         with self.assertRaises(LocalError) as ctx:
-            self.edit("daily_lesson_split", too_long, expected=2, contract=1)
+            self.edit("daily_lesson_split", too_long, expected=2, contract=2)
         self.assertEqual(ctx.exception.code, "VALIDATION_ERROR")
 
         missing = dict(guidance)
         missing.pop("theme")
         with self.assertRaises(LocalError):
-            self.edit("daily_lesson_split", missing, expected=2, contract=1)
+            self.edit("daily_lesson_split", missing, expected=2, contract=2)
         extra = dict(guidance)
         extra["reflection"] = "x"
         with self.assertRaises(LocalError):
-            self.edit("daily_lesson_split", extra, expected=2, contract=1)
+            self.edit("daily_lesson_split", extra, expected=2, contract=2)
 
     def test_stale_expected_revision_conflict(self):
         guidance = dict(_task_bundle("daily_lesson_split")["guidance_defaults_json"])
         guidance["theme"] = "新主题"
         with self.assertRaises(LocalError) as ctx:
-            self.edit("daily_lesson_split", guidance, expected=5, contract=1)
+            self.edit("daily_lesson_split", guidance, expected=5, contract=2)
         self.assertEqual(ctx.exception.code, "PROMPT_VERSION_CONFLICT")
         self.assertEqual(ctx.exception.details["personal_revision"], 1)
 
@@ -691,19 +693,19 @@ class PromptAcceptRejectTests(PromptCase):
         finally:
             session.close()
 
-    def test_accept_r2_while_r3_published_only_selected_fields(self):
+    def test_accept_r2_while_r5_published_only_selected_fields(self):
         # Keep a custom process in the personal version, then accept only the
-        # r2 theme while r3 is the current default. The unselected process must
-        # survive and r3 stays pending.
+        # r2 theme while r5 is the current default. The unselected process must
+        # survive and r5 stays pending.
         custom = dict(_task_bundle("daily_lesson_split")["guidance_defaults_json"])
         custom["process"] = "教师自定义过程\n不得被默认覆盖"
         custom["theme"] = "教师自定义主题"
-        self.edit("daily_lesson_split", custom, expected=1, contract=1)
+        self.edit("daily_lesson_split", custom, expected=1, contract=2)
         self.sync(
-            [make_bundle("daily_lesson_split", 1, 3, text={"theme": "r3 主题"})]
+            [make_bundle("daily_lesson_split", 2, 5, text={"theme": "r5 主题"})]
         )
         out = self.prompt("daily_lesson_split")
-        self.assertEqual(out["latest_default_revision"], 3)
+        self.assertEqual(out["latest_default_revision"], 5)
         self.assertEqual(out["personal_revision"], 2)
         session = self.session()
         try:
@@ -711,19 +713,19 @@ class PromptAcceptRejectTests(PromptCase):
                 session,
                 task_type="daily_lesson_split",
                 expected_personal_revision=2,
-                target_contract_version=1,
-                target_default_revision=2,
+                target_contract_version=2,
+                target_default_revision=1,
                 selected_fields=["theme"],
                 request_id=str(uuid.uuid4()),
             )
         finally:
             session.close()
-        r2 = _bundle_at("daily_lesson_split", 1, 2)["guidance_defaults_json"]
+        r2 = _bundle_at("daily_lesson_split", 2, 1)["guidance_defaults_json"]
         self.assertEqual(accepted["guidance"]["theme"], r2["theme"])
-        self.assertEqual(accepted["based_default_revision"], 2)
+        self.assertEqual(accepted["based_default_revision"], 1)
         self.assertEqual(accepted["personal_revision"], 3)
-        # r3 is still pending: the later default is neither applied nor rejected.
-        self.assertEqual(accepted["latest_default_revision"], 3)
+        # r5 is still pending: the later default is neither applied nor rejected.
+        self.assertEqual(accepted["latest_default_revision"], 5)
         self.assertIsNone(accepted["rejected_default_revision"])
         self.assertEqual(accepted["guidance"]["process"], custom["process"])
 
@@ -764,14 +766,14 @@ class PromptAcceptRejectTests(PromptCase):
             session.close()
 
     def test_reject_records_exact_revision_and_is_idempotent(self):
-        self.sync([make_bundle("daily_lesson_split", 1, 10, text={"theme": "r10"})])
+        self.sync([make_bundle("daily_lesson_split", 2, 10, text={"theme": "r10"})])
         session = self.session()
         try:
             rejected = prompt_service.reject_default(
                 session,
                 task_type="daily_lesson_split",
                 expected_personal_revision=1,
-                target_contract_version=1,
+                target_contract_version=2,
                 target_default_revision=10,
                 request_id=str(uuid.uuid4()),
             )
@@ -786,7 +788,7 @@ class PromptAcceptRejectTests(PromptCase):
                 session,
                 task_type="daily_lesson_split",
                 expected_personal_revision=2,
-                target_contract_version=1,
+                target_contract_version=2,
                 target_default_revision=10,
                 request_id=str(uuid.uuid4()),
             )
@@ -800,41 +802,41 @@ class PromptContractTests(PromptCase):
         self.sync(
             [
                 make_bundle(
-                    "daily_lesson_split",
+                    "daily_other_activities",
                     2,
                     1,
-                    drop_fields=("difficult_points",),
+                    drop_fields=("afternoon_outdoor",),
                 )
             ]
         )
 
     def test_required_upgrade_keeps_text_and_orphans_removed_field(self):
         self._publish_contract_2_drop_difficult()
-        out = self.prompt("daily_lesson_split")
+        out = self.prompt("daily_other_activities")
         self.assertTrue(out["adaptation_required"])
         self.assertEqual(out["required_contract_version"], 2)
         self.assertEqual(out["contract_version"], 1)
         # Removed field is queryable as orphaned with the current text.
         self.assertIn(
-            "difficult_points",
+            "afternoon_outdoor",
             out["orphaned_guidance"],
         )
 
     def test_normal_edit_stays_old_contract_and_adapt_clears(self):
         self._publish_contract_2_drop_difficult()
-        old_guidance = dict(_task_bundle("daily_lesson_split")["guidance_defaults_json"])
-        old_guidance["theme"] = "旧契约修改"
+        old_guidance = dict(_task_bundle("daily_other_activities")["guidance_defaults_json"])
+        old_guidance["morning_talk"] = "旧契约修改"
         edited = self.edit(
-            "daily_lesson_split", old_guidance, expected=1, contract=1
+            "daily_other_activities", old_guidance, expected=1, contract=1
         )
         self.assertTrue(edited["adaptation_required"])
         self.assertEqual(edited["contract_version"], 1)
-        self.assertEqual(edited["guidance"]["theme"], "旧契约修改")
+        self.assertEqual(edited["guidance"]["morning_talk"], "旧契约修改")
 
         # A normal edit that pretends to be the required contract is refused.
         with self.assertRaises(LocalError) as ctx:
             self.edit(
-                "daily_lesson_split", old_guidance, expected=2, contract=2
+                "daily_other_activities", old_guidance, expected=2, contract=2
             )
         self.assertEqual(ctx.exception.code, "PROMPT_ADAPTATION_REQUIRED")
 
@@ -844,14 +846,14 @@ class PromptContractTests(PromptCase):
             bundle = prompt_bundles._normalize_manifest(
                 [
                     make_bundle(
-                        "daily_lesson_split", 2, 1, drop_fields=("difficult_points",)
+                        "daily_other_activities", 2, 1, drop_fields=("afternoon_outdoor",)
                     )
                 ]
-            )[(("daily_lesson_split"), 2, 1)]
+            )[(("daily_other_activities"), 2, 1)]
             new_guidance = dict(bundle["guidance_defaults_json"])
             adapted = prompt_service.adapt_prompt(
                 session,
-                task_type="daily_lesson_split",
+                task_type="daily_other_activities",
                 expected_personal_revision=2,
                 target_contract_version=2,
                 target_default_revision=1,
@@ -862,8 +864,8 @@ class PromptContractTests(PromptCase):
             session.close()
         self.assertFalse(adapted["adaptation_required"])
         self.assertEqual(adapted["contract_version"], 2)
-        self.assertEqual(adapted["guidance"]["theme"], new_guidance["theme"])
-        self.assertIn("difficult_points", adapted["orphaned_guidance"])
+        self.assertEqual(adapted["guidance"]["morning_talk"], new_guidance["morning_talk"])
+        self.assertIn("afternoon_outdoor", adapted["orphaned_guidance"])
 
     def test_adapt_target_must_be_current_required(self):
         session = self.session()
@@ -871,7 +873,7 @@ class PromptContractTests(PromptCase):
             with self.assertRaises(LocalError) as ctx:
                 prompt_service.adapt_prompt(
                     session,
-                    task_type="daily_lesson_split",
+                    task_type="daily_other_activities",
                     expected_personal_revision=1,
                     target_contract_version=2,
                     target_default_revision=1,
@@ -884,28 +886,28 @@ class PromptContractTests(PromptCase):
 
     def test_repeated_contract_evolution_keeps_latest_orphan_text(self):
         # c1 -> edit theme T1
-        guidance = dict(_task_bundle("daily_lesson_split")["guidance_defaults_json"])
-        guidance["theme"] = "T1"
-        self.edit("daily_lesson_split", guidance, expected=1, contract=1)
+        guidance = dict(_task_bundle("daily_other_activities")["guidance_defaults_json"])
+        guidance["morning_talk"] = "T1"
+        self.edit("daily_other_activities", guidance, expected=1, contract=1)
         # c2 removes theme -> orphaned T1
         self.sync(
             [
                 make_bundle(
-                    "daily_lesson_split", 2, 1, drop_fields=("theme",)
+                    "daily_other_activities", 2, 1, drop_fields=("morning_talk",)
                 )
             ]
         )
-        out = self.prompt("daily_lesson_split")
-        self.assertEqual(out["orphaned_guidance"]["theme"], "T1")
+        out = self.prompt("daily_other_activities")
+        self.assertEqual(out["orphaned_guidance"]["morning_talk"], "T1")
         # adapt to c2
         c2 = prompt_bundles._normalize_manifest(
-            [make_bundle("daily_lesson_split", 2, 1, drop_fields=("theme",))]
-        )["daily_lesson_split", 2, 1]
+            [make_bundle("daily_other_activities", 2, 1, drop_fields=("morning_talk",))]
+        )["daily_other_activities", 2, 1]
         session = self.session()
         try:
             prompt_service.adapt_prompt(
                 session,
-                task_type="daily_lesson_split",
+                task_type="daily_other_activities",
                 expected_personal_revision=2,
                 target_contract_version=2,
                 target_default_revision=1,
@@ -915,42 +917,44 @@ class PromptContractTests(PromptCase):
         finally:
             session.close()
         # c3 re-adds theme (same six fields) -> adapt back
-        self.sync([make_bundle("daily_lesson_split", 3, 1)])
+        self.sync([make_bundle("daily_other_activities", 3, 1)])
         session = self.session()
         try:
             prompt_service.adapt_prompt(
                 session,
-                task_type="daily_lesson_split",
+                task_type="daily_other_activities",
                 expected_personal_revision=3,
                 target_contract_version=3,
                 target_default_revision=1,
-                guidance=dict(_task_bundle("daily_lesson_split")["guidance_defaults_json"]),
+                guidance=dict(_task_bundle("daily_other_activities")["guidance_defaults_json"]),
                 request_id=str(uuid.uuid4()),
             )
         finally:
             session.close()
         # edit theme to the latest teacher text T2
-        latest = dict(_task_bundle("daily_lesson_split")["guidance_defaults_json"])
-        latest["theme"] = "T2"
-        self.edit("daily_lesson_split", latest, expected=4, contract=3)
+        latest = dict(_task_bundle("daily_other_activities")["guidance_defaults_json"])
+        latest["morning_talk"] = "T2"
+        self.edit("daily_other_activities", latest, expected=4, contract=3)
         # c4 removes theme again -> orphaned must be T2, not the stale T1
-        self.sync([make_bundle("daily_lesson_split", 4, 1, drop_fields=("theme",))])
-        out = self.prompt("daily_lesson_split")
-        self.assertEqual(out["orphaned_guidance"]["theme"], "T2")
+        self.sync([make_bundle("daily_other_activities", 4, 1, drop_fields=("morning_talk",))])
+        out = self.prompt("daily_other_activities")
+        self.assertEqual(out["orphaned_guidance"]["morning_talk"], "T2")
 
     def test_same_contract_shape_change_is_refused(self):
         with self.assertRaises(LocalError) as ctx:
             self.sync(
                 [
                     make_bundle(
-                        "daily_lesson_split", 1, 3, drop_fields=("theme",)
+                        "daily_other_activities", 1, 4, drop_fields=("morning_talk",)
                     )
                 ]
             )
         self.assertEqual(ctx.exception.code, "VALIDATION_ERROR")
 
     def test_same_key_different_hash_conflict_leaves_state(self):
-        bad = make_bundle("daily_lesson_split", 1, 1, text={"theme": "different"})
+        bad = make_bundle(
+            "daily_other_activities", 1, 1, text={"morning_talk": "different"}
+        )
         with self.assertRaises(LocalError) as ctx:
             self.sync([bad])
         self.assertEqual(ctx.exception.code, "PROMPT_BUNDLE_CONFLICT")
@@ -959,12 +963,12 @@ class PromptContractTests(PromptCase):
             query_scalar(
                 self.db,
                 "SELECT bundle_hash FROM local_prompt_bundles "
-                "WHERE task_type='daily_lesson_split' AND contract_version=1 "
+                "WHERE task_type='daily_other_activities' AND contract_version=1 "
                 "AND default_revision=1",
             ),
-            _bundle_at("daily_lesson_split", 1, 1)["bundle_hash"],
+            _bundle_at("daily_other_activities", 1, 1)["bundle_hash"],
         )
-        self.assertEqual(self.revision_of("daily_lesson_split"), 1)
+        self.assertEqual(self.revision_of("daily_other_activities"), 1)
 
 
 class PromptReceiptTests(PromptCase):
@@ -976,12 +980,12 @@ class PromptReceiptTests(PromptCase):
         guidance = self._valid_guidance()
         guidance["theme"] = "receipt"
         first = self.edit(
-            "daily_lesson_split", guidance, expected=1, contract=1, request_id=rid
+            "daily_lesson_split", guidance, expected=1, contract=2, request_id=rid
         )
         self.assertEqual(first["personal_revision"], 2)
         # Same request id again with a now-stale expected revision replays.
         replay = self.edit(
-            "daily_lesson_split", guidance, expected=1, contract=1, request_id=rid
+            "daily_lesson_split", guidance, expected=1, contract=2, request_id=rid
         )
         self.assertEqual(replay["personal_revision"], 2)
         # The receipt is globally readable.
@@ -994,13 +998,13 @@ class PromptReceiptTests(PromptCase):
         guidance = self._valid_guidance()
         guidance["theme"] = "one"
         self.edit(
-            "daily_lesson_split", guidance, expected=1, contract=1, request_id=rid
+            "daily_lesson_split", guidance, expected=1, contract=2, request_id=rid
         )
         other = self._valid_guidance()
         other["theme"] = "two"
         with self.assertRaises(LocalError) as ctx:
             self.edit(
-                "daily_lesson_split", other, expected=2, contract=1, request_id=rid
+                "daily_lesson_split", other, expected=2, contract=2, request_id=rid
             )
         self.assertEqual(ctx.exception.code, "AI_REQUEST_CONFLICT")
 
@@ -1025,7 +1029,7 @@ class PromptReceiptTests(PromptCase):
             session.close()
         with self.assertRaises(LocalError) as ctx:
             self.edit(
-                "daily_lesson_split", self._valid_guidance(), expected=1, contract=1,
+                "daily_lesson_split", self._valid_guidance(), expected=1, contract=2,
                 request_id=rid,
             )
         self.assertEqual(ctx.exception.code, "AI_REQUEST_CONFLICT")
@@ -1043,7 +1047,7 @@ class PromptReceiptTests(PromptCase):
         ):
             with self.assertRaises(LocalStorageError):
                 self.edit(
-                    "daily_lesson_split", guidance, expected=1, contract=1
+                    "daily_lesson_split", guidance, expected=1, contract=2
                 )
         self.assertEqual(self.revision_of("daily_lesson_split"), 1)
         self.assertEqual(
@@ -1185,8 +1189,8 @@ class FreshArchiveSyncTests(LocalTestCase):
             self.assertEqual(status, 201, body)
             status, prompt = client.get("/api/local/ai/prompts/daily_lesson_split")
             self.assertEqual(status, 200, prompt)
-            self.assertEqual(prompt["based_default_revision"], 2)
-            self.assertEqual(prompt["latest_default_revision"], 2)
+            self.assertEqual(prompt["based_default_revision"], 1)
+            self.assertEqual(prompt["latest_default_revision"], 1)
             self.assertEqual(
                 prompt["guidance"]["theme"],
                 _task_bundle("daily_lesson_split")["guidance_defaults_json"]["theme"],

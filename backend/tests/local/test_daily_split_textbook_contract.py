@@ -648,9 +648,11 @@ class TextbookSplitValidationTests(unittest.TestCase):
         )
         validate_split_cleanup(BASIC, [candidate_process], tolerant=True)
 
-    def test_final_generation_gate_accepts_merged_source_and_rejects_hallucination(self):
+    def test_final_generation_gate_no_longer_rejects_by_source_difference(self):
+        # 2026-12-09: the split gate keeps structural JSON/schema validation
+        # only.  A reflowed, renumbered or otherwise differing review draft is
+        # accepted; the teacher compares it with the original.
         from app.local import ai_task_service
-        from app.local.prompt_bundles import CandidateInvalid
 
         source = self.source()
         sloppy = {
@@ -660,21 +662,15 @@ class TextbookSplitValidationTests(unittest.TestCase):
             )
         }
         merged = merge_split_source_fields(source, sloppy, BASIC)
-        ai_task_service.validate_daily_candidate_contract(
-            "daily_lesson_split", merged, {"raw_lesson_plan": BASIC}, {}
-        )
-        with self.assertRaises(CandidateInvalid):
+        for candidate, raw in (
+            (merged, BASIC),
+            (sloppy, BASIC),
+            (merged, BASIC + "\n" + OTHER),
+        ):
             ai_task_service.validate_daily_candidate_contract(
                 "daily_lesson_split",
-                sloppy,
-                {"raw_lesson_plan": BASIC},
-                {},
-            )
-        with self.assertRaises(CandidateInvalid):
-            ai_task_service.validate_daily_candidate_contract(
-                "daily_lesson_split",
-                merged,
-                {"raw_lesson_plan": BASIC + "\n" + OTHER},
+                candidate,
+                {"raw_lesson_plan": raw},
                 {},
             )
 

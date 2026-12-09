@@ -39,6 +39,16 @@ export interface ProcessStep {
   raw: string
 }
 
+export type ProcessChangeOperation = 'no_change' | 'replace' | 'insert'
+
+export interface ProcessChangeMeta {
+  operation: ProcessChangeOperation
+  /** 1-based first-level unit index for replace. */
+  stepIndex: number | null
+  /** 0-based insertion anchor for insert; 0 means before the first unit. */
+  afterStepIndex: number | null
+}
+
 export interface ProcessCompareRow {
   key: string
   label: string
@@ -806,4 +816,56 @@ function pushSegment(target: DiffSegment[], text: string, changed: boolean): voi
   const last = target[target.length - 1]
   if (last && last.changed === changed) last.text += text
   else target.push({ text, changed })
+}
+
+export function parseProcessChange(value: unknown): ProcessChangeMeta | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  const source = value as Record<string, unknown>
+  const operation = source.operation
+  if (operation === 'no_change') {
+    return { operation, stepIndex: null, afterStepIndex: null }
+  }
+  if (operation === 'replace') {
+    const index = source.step_index
+    if (typeof index === 'number' && Number.isInteger(index) && index >= 1) {
+      return { operation, stepIndex: index, afterStepIndex: null }
+    }
+    return null
+  }
+  if (operation === 'insert') {
+    const index = source.after_step_index
+    if (typeof index === 'number' && Number.isInteger(index) && index >= 0) {
+      return { operation, stepIndex: null, afterStepIndex: index }
+    }
+    return null
+  }
+  return null
+}
+
+export function processTargetFromChange(
+  change: ProcessChangeMeta | null | undefined,
+): ProcessTarget | null {
+  if (!change) return null
+  if (change.operation === 'replace' && change.stepIndex !== null) {
+    return { mode: 'modify', index: change.stepIndex }
+  }
+  if (change.operation === 'insert' && change.afterStepIndex !== null) {
+    return { mode: 'insert', index: change.afterStepIndex }
+  }
+  return null
+}
+
+export function processChangeRedline(
+  beforeText: string,
+  afterText: string,
+  change: ProcessChangeMeta | null | undefined,
+): DiffSegment[] {
+  if (afterText === '') return []
+  if (!change) return processDisplayRedline(beforeText, afterText)
+  if (change.operation === 'no_change') {
+    return [{ text: afterText, changed: false }]
+  }
+  const target = processTargetFromChange(change)
+  if (!target) return processDisplayRedline(beforeText, afterText)
+  return processTargetRedline(beforeText, afterText, target)
 }

@@ -50,6 +50,7 @@ from app.local.models import (
     LocalDailyPlanContent,
 )
 from app.local.prompt_bundles import (
+    DAILY_REVIEW_CONTRACT_VERSION,
     PACKAGE_CONTRACT_VERSION,
     TASK_TYPES,
     CandidateInvalid,
@@ -62,9 +63,16 @@ _BASELINE_KEYS = frozenset({BASELINE_KEY})
 
 _SPLIT_TASK_TYPE = "daily_lesson_split"
 
-# This build only ships the frozen v1 contract; candidate bodies pinned to a
-# contract outside this set are historical (readable, not re-schema-checked).
+# Only the 2026-12-09 split/adapt candidates may use the independent v2 review
+# contract; every other daily candidate keeps the frozen v1 identity.
 _SUPPORTED_CONTRACT_VERSIONS = (PACKAGE_CONTRACT_VERSION,)
+_DAILY_REVIEW_CONTRACT_VERSIONS = (
+    PACKAGE_CONTRACT_VERSION,
+    DAILY_REVIEW_CONTRACT_VERSION,
+)
+_DAILY_REVIEW_TASK_TYPES = frozenset(
+    {"daily_lesson_split", "daily_process_adapt"}
+)
 
 
 def _digest(value: Any) -> str:
@@ -132,7 +140,12 @@ def validate_candidate_body(candidate: LocalAICandidate) -> dict[str, Any]:
         raise LocalStorageError("候选内容损坏")
     if _digest(raw) != candidate.candidate_hash:
         raise LocalStorageError("候选摘要与内容不一致")
-    if candidate.contract_version in _SUPPORTED_CONTRACT_VERSIONS:
+    supported = (
+        _DAILY_REVIEW_CONTRACT_VERSIONS
+        if candidate.task_type in _DAILY_REVIEW_TASK_TYPES
+        else _SUPPORTED_CONTRACT_VERSIONS
+    )
+    if candidate.contract_version in supported:
         try:
             normalized = validate_candidate(candidate.task_type, raw)
         except CandidateInvalid:

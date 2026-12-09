@@ -186,8 +186,8 @@ class SubmissionTests(TaskCase):
     def test_contract_unsupported_refused(self):
         self.configure_ai()
         plan = self.make_plan()
-        # Register a contract 2 bundle + personal version and point the head at
-        # it: this build only supports v1 and must refuse the AI operation.
+        # Register an unsupported contract 3 bundle + personal version and
+        # point the head at it: split/adapt only support v1/v2.
         from app.local.base import utc_now as _now
         from app.local.models import (
             LocalPersonalPromptHead,
@@ -200,7 +200,7 @@ class SubmissionTests(TaskCase):
 
         bundle = LocalPromptBundle(
             task_type="daily_lesson_split",
-            contract_version=2,
+            contract_version=3,
             default_revision=1,
             input_schema_json=_json.loads(row["input_schema_json"])
             if isinstance(row["input_schema_json"], str)
@@ -224,7 +224,7 @@ class SubmissionTests(TaskCase):
                 profile_id=self.profile_id(),
                 task_type="daily_lesson_split",
                 revision=head.current_revision + 1,
-                contract_version=2,
+                contract_version=3,
                 based_default_revision=1,
                 guidance_json=dict(bundle.guidance_defaults_json),
                 action="adapt",
@@ -233,7 +233,7 @@ class SubmissionTests(TaskCase):
         )
         self.session.flush()
         head.current_revision += 1
-        head.required_contract_version = 2
+        head.required_contract_version = 3
         head.latest_default_revision = 1
         self.session.commit()
         with self.assertRaises(LocalAiContractUnsupported):
@@ -1138,8 +1138,17 @@ class TaskContractGateTests(unittest.TestCase):
         self.assertFalse(
             ai_task_service._supports_task_contract("weekly_key_week_focus", 2)
         )
-        self.assertFalse(
+        self.assertTrue(
             ai_task_service._supports_task_contract("daily_lesson_split", 2)
+        )
+        self.assertTrue(
+            ai_task_service._supports_task_contract("daily_process_adapt", 2)
+        )
+        self.assertFalse(
+            ai_task_service._supports_task_contract("daily_other_activities", 2)
+        )
+        self.assertFalse(
+            ai_task_service._supports_task_contract("daily_reflection_generate", 2)
         )
         self.assertFalse(
             ai_task_service._supports_task_contract("game_observation_generate", 2)

@@ -137,9 +137,14 @@ PACKAGE_CONTRACT_VERSION = 1
 # literals and hashes unchanged is required for existing archives.
 PACKAGE_DEFAULT_REVISION = 1
 PACKAGE_LATEST_DEFAULT_REVISION = 2
-# The adapt task gets a teacher-talk content revision without changing split or
-# other activities; never bump the shared latest/revision constants for this.
-PACKAGE_ADAPT_DEFAULT_REVISION = 3
+# 2026-12-09: the new split/adapt prompts ship as an independent contract
+# identity, not as new default revisions inside contract 1.  Contract 1 is
+# shared with signed packages installed by earlier builds (including their
+# split r3 / adapt r4 rows), so reusing a (task, contract, revision) key there
+# can never be made collision-free by choosing another small revision number.
+# Historical contract-1 rows stay untouched; new tasks use this contract.
+DAILY_REVIEW_CONTRACT_VERSION = 2
+DAILY_REVIEW_DEFAULT_REVISION = 1
 # Other-activities r3 only tightens the post-group-games wording; the output
 # schema and every other board stay identical to r2.
 PACKAGE_OTHER_DEFAULT_REVISION = 3
@@ -282,6 +287,20 @@ _ADAPT_GUIDANCE_R2 = {
 }
 _ADAPT_GUIDANCE_R3 = {
     "process": "根据班级年级调整输入活动过程的年龄适宜性，保留活动主题和主要教学意图，可调整表达、步骤和难度。返回完整的调整后过程；按实际步骤真实换行并以“1. ”、“2. ”、“3. ”依次编号，数量按实际，不强行凑三条。每个环节都要写出教师可直接说的具体话语：在关键处包含引导语、提问和教师的预设回应或支持语，简短自然、衔接操作、适合目标年龄；补充教师话语时保持目标年级适宜的活动难度，不因话语增加认知或表达要求。即使无需年龄适宜性调整，也保留原教学内容、整理编号和换行，并为每个环节补齐教师可直接说的具体话语。回应可写成条件式建议，不虚构已经发生的课堂事实或幼儿实际回答，不要求扩成全程逐字稿。结果供教师比较和选择。",
+}
+# 2026-12-09: the adapt task now sees the whole collective activity and returns
+# one local patch instead of a full rewritten process.  The model text mirrors
+# the product prompt; the local expander keeps every other stage byte-for-byte.
+_ADAPT_GUIDANCE_R4 = {
+    "process": "阅读活动六栏、适用年级和系统给出的一级环节位置。先判断活动过程是否适合该年龄。已经适合时只返回 {\"operation\":\"no_change\"}。确需调整时，选最有价值的一处：替换用 replace 和 step_index，插入用 insert 和 after_step_index（0 表示最前），text 写完整的新环节正文。一级环节从 1 起算，保留其余环节，只返回 JSON。每个新增或替换的环节写出教师可直接说的具体话语，简短自然、衔接操作、适合目标年龄；不虚构已经发生的课堂事实或幼儿实际回答。",
+}
+_SPLIT_GUIDANCE_R3 = {
+    "theme": "整理集体活动的活动主题名称。优先使用原文已有的主题或活动名称；原文没有单列时，可根据目标、准备或过程归纳一个简短明确的主题。主题是短单值，不编号，不超过 256 UTF-8 字节。",
+    "objectives": "整理活动目标。先纠正上下文能确定的明显错别字，保留原有教学意图和条目顺序；有多条时每条使用真实换行，并以“1. ”、“2. ”、“3. ”依次编号，数量按实际，不强行凑数。",
+    "preparation": "整理活动准备。保留原文的材料名称、数量、经验和物质准备及先后关系；先纠正上下文能确定的明显错别字；有多条时每条使用真实换行并依次编号，数量按实际，不强行凑数。",
+    "key_points": "整理活动重点。原文已写重点时按原意整理并保留关键内容；原文没有单列重点时，依据本课活动和目标归纳一点，不引入无关内容。",
+    "difficult_points": "整理活动难点。原文已写难点时按原意整理并保留关键内容；原文没有单列难点时，依据本课活动和目标归纳一点，不引入无关内容。",
+    "process": "整理活动过程。保留活动的材料、数量、教学动作和先后顺序；先纠正上下文能确定的明显错别字。用“一、”“二、”分一级环节，用“1.”“2.”分子步骤，师幼话语和小结按需分行。原文没有的内容不要编造。",
 }
 _OTHER_INPUT_SCHEMA = {
     "$schema": _JSON_SCHEMA_DRAFT,
@@ -1135,7 +1154,27 @@ PROMPT_BUNDLE_MANIFEST: tuple[dict, ...] = (
         _ADAPT_INPUT_SCHEMA,
         _ADAPT_OUTPUT_SCHEMA,
         _ADAPT_GUIDANCE_R3,
-        default_revision=PACKAGE_ADAPT_DEFAULT_REVISION,
+        default_revision=3,
+    ),
+    # 2026-12-09 new contract identity: independent of every contract-1
+    # signed-package revision.  The schemas and guidance field sets are the
+    # same as v1, so a same-shape profile can be migrated locally without
+    # losing its explicit personal text.
+    _bundle(
+        "daily_lesson_split",
+        _SPLIT_INPUT_SCHEMA,
+        _SPLIT_OUTPUT_SCHEMA,
+        _SPLIT_GUIDANCE_R3,
+        contract_version=DAILY_REVIEW_CONTRACT_VERSION,
+        default_revision=DAILY_REVIEW_DEFAULT_REVISION,
+    ),
+    _bundle(
+        "daily_process_adapt",
+        _ADAPT_INPUT_SCHEMA,
+        _ADAPT_OUTPUT_SCHEMA,
+        _ADAPT_GUIDANCE_R4,
+        contract_version=DAILY_REVIEW_CONTRACT_VERSION,
+        default_revision=DAILY_REVIEW_DEFAULT_REVISION,
     ),
     _bundle(
         "daily_other_activities",
@@ -1482,8 +1521,55 @@ class SplitCandidate(_StrictModel):
     group_activity: _SplitGroupActivity
 
 
-class AdaptCandidate(_StrictModel):
+class _AdaptProcessChange(_StrictModel):
+    """UI-facing operation metadata of one local adapt patch (no material)."""
+
+    operation: Literal["replace", "insert", "no_change"]
+    step_index: StrictInt | None = None
+    after_step_index: StrictInt | None = None
+
+    @model_validator(mode="after")
+    def _validate_operation(self) -> "_AdaptProcessChange":
+        if self.operation == "no_change":
+            if self.step_index is not None or self.after_step_index is not None:
+                raise ValueError("no_change 不得携带索引")
+        elif self.operation == "replace":
+            if (
+                self.step_index is None
+                or self.step_index < 1
+                or self.after_step_index is not None
+            ):
+                raise ValueError("replace 必须只携带从 1 起的 step_index")
+        else:
+            if (
+                self.after_step_index is None
+                or self.after_step_index < 0
+                or self.step_index is not None
+            ):
+                raise ValueError("insert 必须只携带从 0 起的 after_step_index")
+        return self
+
+
+class _AdaptGroupActivity(_StrictModel):
     process: StrictStr = Field(..., max_length=MAX_STRING_CHARS)
+
+
+class AdaptCandidate(_StrictModel):
+    # Historical adapt candidates store only the final process.  New candidates
+    # (2026-12-09) also expose the one operation that produced it.
+    process: StrictStr | None = Field(default=None, max_length=MAX_STRING_CHARS)
+    process_change: _AdaptProcessChange | None = None
+    group_activity: _AdaptGroupActivity | None = None
+
+    @model_validator(mode="after")
+    def _shape(self) -> "AdaptCandidate":
+        if self.process is not None:
+            if self.process_change is not None or self.group_activity is not None:
+                raise ValueError("process 不能与 process_change/group_activity 同时出现")
+            return self
+        if self.process_change is None or self.group_activity is None:
+            raise ValueError("候选必须提供 process 或 process_change+group_activity")
+        return self
 
 
 class ReflectionCandidate(_StrictModel):
@@ -1608,9 +1694,27 @@ class SplitInput(_InputModel):
     base_candidate: SplitCandidate | None = None
 
 
+class _AdaptActivity(_InputModel):
+    """The six collective-activity fields sent with a 2026-12-09 adapt task.
+
+    The frozen bundle input schema still describes the historical
+    ``process_source``/``grade`` shape; this optional runtime context lets new
+    requests carry the whole activity without changing the frozen identity.
+    Historical inputs omit it and keep their original payload/hash.
+    """
+
+    theme: StrictStr | None = None
+    objectives: StrictStr | None = None
+    preparation: StrictStr | None = None
+    key_points: StrictStr | None = None
+    difficult_points: StrictStr | None = None
+    process: StrictStr | None = None
+
+
 class AdaptInput(_InputModel):
     process_source: StrictStr
     grade: Literal["small", "middle", "large"]
+    activity: _AdaptActivity | None = None
     # #20 regeneration: the server-verified current candidate process and the
     # teacher's direction. Both are optional so historical inputs stay valid.
     base_candidate_process: StrictStr | None = None
@@ -2402,8 +2506,6 @@ def _auto_advance_default_only(
                 continue
             if version.rejected_default_revision is not None:
                 continue
-            if version.based_default_revision >= latest:
-                continue
             old_bundle = session.get(
                 LocalPromptBundle,
                 (
@@ -2559,6 +2661,80 @@ def revert_default_only_to_builtin(
         rollback(session)
         raise
     return reverted
+
+
+def _migrate_same_shape_personal_prompt(
+    session: Session,
+    head: LocalPersonalPromptHead,
+    *,
+    required: int,
+    latest: int,
+    now,
+) -> bool:
+    """Carry one personal prompt version onto an independent new contract.
+
+    Only used for the 2026-12-09 daily split/adapt contract 1 -> 2 move, whose
+    input/output schema and guidance field set are identical.  A pure initialized
+    default takes the new contract's default text; explicit personal text is
+    preserved byte-for-byte.  Historical versions and in-flight execution pins
+    are never changed.
+    """
+    if head.task_type not in ("daily_lesson_split", "daily_process_adapt"):
+        return False
+    version = session.get(
+        LocalPersonalPromptVersion,
+        (head.profile_id, head.task_type, head.current_revision),
+    )
+    if version is None:
+        raise LocalStorageError("个人指导头缺少当前版本")
+    if version.contract_version != head.required_contract_version:
+        return False
+    new_bundle = session.get(
+        LocalPromptBundle, (head.task_type, required, latest)
+    )
+    if new_bundle is None:
+        raise LocalStorageError("新合同默认指导缺失")
+    old_bundle = session.get(
+        LocalPromptBundle,
+        (
+            head.task_type,
+            version.contract_version,
+            version.based_default_revision,
+        ),
+    )
+    pure_default = (
+        version.action == "initial"
+        and version.rejected_default_revision is None
+        and old_bundle is not None
+        and dict(version.guidance_json or {})
+        == dict(old_bundle.guidance_defaults_json or {})
+    )
+    guidance = (
+        dict(new_bundle.guidance_defaults_json)
+        if pure_default
+        else dict(version.guidance_json or {})
+    )
+    revision = head.current_revision + 1
+    session.add(
+        LocalPersonalPromptVersion(
+            profile_id=head.profile_id,
+            task_type=head.task_type,
+            revision=revision,
+            contract_version=required,
+            based_default_revision=latest,
+            guidance_json=guidance,
+            orphaned_guidance_json=(
+                dict(version.orphaned_guidance_json)
+                if version.orphaned_guidance_json
+                else None
+            ),
+            action="initial" if pure_default else version.action,
+            rejected_default_revision=None,
+            created_at=now,
+        )
+    )
+    head.current_revision = revision
+    return True
 
 
 def sync_prompt_bundles(
@@ -2725,6 +2901,23 @@ def sync_prompt_bundles(
                 # exists, and the package service re-verifies its cache.
                 continue
             if decision == "update":
+                if (
+                    head.required_contract_version < required
+                    and contract_shapes.get(
+                        (head.task_type, head.required_contract_version)
+                    )
+                    == contract_shapes.get((head.task_type, required))
+                ):
+                    # Same schema/field shape: carry the personal text to the
+                    # independent new contract so an upgrade never blocks AI
+                    # and an untouched default immediately uses the new text.
+                    _migrate_same_shape_personal_prompt(
+                        session,
+                        head,
+                        required=required,
+                        latest=latest,
+                        now=now,
+                    )
                 head.required_contract_version = required
                 head.latest_default_revision = latest
                 head.updated_at = now
@@ -2766,7 +2959,8 @@ __all__ = [
     "PACKAGE_CONTRACT_VERSION",
     "PACKAGE_DEFAULT_REVISION",
     "PACKAGE_LATEST_DEFAULT_REVISION",
-    "PACKAGE_ADAPT_DEFAULT_REVISION",
+    "DAILY_REVIEW_CONTRACT_VERSION",
+    "DAILY_REVIEW_DEFAULT_REVISION",
     "PACKAGE_OTHER_DEFAULT_REVISION",
     "PACKAGE_OBSERVATION_DEFAULT_REVISION",
     "PACKAGE_REFLECTION_DEFAULT_REVISION",

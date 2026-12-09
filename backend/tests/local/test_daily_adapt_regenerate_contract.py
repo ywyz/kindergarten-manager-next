@@ -33,7 +33,9 @@ class FakeSession:
         return self.row
 
 
-def project(session, *, base=None, instruction=None, with_baseline=True):
+def project(
+    session, *, base=None, instruction=None, with_baseline=True, activity=True
+):
     plan = SimpleNamespace(id="p1")
     content = SimpleNamespace(
         version=4,
@@ -53,11 +55,16 @@ def project(session, *, base=None, instruction=None, with_baseline=True):
             target_grade="middle",
             base_candidate_id=base,
             revision_instruction=instruction,
+            include_adapt_activity=activity,
         )
 
 class AdaptRegenerateContractTests(unittest.TestCase):
     def test_historical_adapt_input_keeps_original_bytes(self):
-        projected = project(FakeSession(candidate_row()), with_baseline=False)
+        projected = project(
+            FakeSession(candidate_row()),
+            with_baseline=False,
+            activity=False,
+        )
         self.assertEqual(projected.payload, {"process_source": SAVED, "grade": "middle"})
         self.assertEqual(
             set(projected.dependencies),
@@ -66,6 +73,26 @@ class AdaptRegenerateContractTests(unittest.TestCase):
         self.assertEqual(
             json.dumps(projected.payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
             '{"grade":"middle","process_source":"1. 导入\\n师：早上好\\n2. 观察"}',
+        )
+
+    def test_new_adapt_input_carries_six_columns(self):
+        projected = project(FakeSession(candidate_row()), with_baseline=False)
+        self.assertEqual(projected.payload["process_source"], SAVED)
+        self.assertEqual(
+            projected.payload["activity"],
+            {
+                "theme": "",
+                "objectives": "",
+                "preparation": "",
+                "key_points": "",
+                "difficult_points": "",
+                "process": SAVED,
+            },
+        )
+        self.assertIn("activity", projected.dependencies)
+        self.assertEqual(
+            prompt_bundles.validate_input("daily_process_adapt", projected.payload),
+            projected.payload,
         )
 
     def test_regeneration_carries_saved_candidate_and_instruction(self):
@@ -110,7 +137,23 @@ class AdaptRegenerateContractTests(unittest.TestCase):
             for item in prompt_bundles.PROMPT_BUNDLE_MANIFEST
             if item["task_type"] == "daily_process_adapt"
         }
-        self.assertEqual(actual, expected)
+        # The frozen contract-1 identities never move; the 2026-12-09 prompt
+        # uses a separate contract 2 / default 1 identity.
+        for key, digest in expected.items():
+            self.assertEqual(actual[key], digest)
+        self.assertIn(("daily_process_adapt", 2, 1), actual)
+        self.assertEqual(
+            prompt_bundles.initial_prompt_seed()["daily_process_adapt"][
+                "contract_version"
+            ],
+            2,
+        )
+        self.assertEqual(
+            prompt_bundles.initial_prompt_seed()["daily_process_adapt"][
+                "default_revision"
+            ],
+            1,
+        )
         self.assertEqual(
             prompt_bundles.validate_input(
                 "daily_process_adapt", {"process_source": "saved", "grade": "middle"}

@@ -133,8 +133,13 @@ function between(source, startToken, endToken, needle, label) {
   )
   assert.match(
     editorSource,
-    /<pre v-if="form\.group_activity\.process\.trim\(\)" class="read-pre" data-d1="read-group-process"/,
-    'the process keeps its existing pre-wrap read block',
+    /<pre v-if="splitProcessSegments\.length" class="read-pre" data-d1="read-group-process"/,
+    'the one process keeps its existing pre-wrap read block',
+  )
+  assert.match(
+    processBlock,
+    /<p v-else class="read-value">（未填写）<\/p>/,
+    'an empty process keeps its explicit placeholder',
   )
   assert.doesNotMatch(
     processBlock,

@@ -268,17 +268,42 @@ class SplitHeadingRegressionTests(W4Case):
         self.assertEqual(content["adopted_content"]["group_activity"], self.candidate["group_activity"])
         self.assertEqual(content["split_baseline"][BASELINE_KEY], self.candidate["group_activity"]["process"])
 
+    def test_changed_quantity_and_omitted_stage_reach_teacher_review(self):
+        # 2026-12-09: a model result that differs from the pasted source is a
+        # review draft, not a source-mismatch failure.  It is neither rejected
+        # nor backfilled from the raw text's labelled sections.
+        candidate = json.loads(json.dumps(self.candidate))
+        candidate["group_activity"]["preparation"] = (
+            candidate["group_activity"]["preparation"].replace("3张", "4张")
+        )
+        candidate["group_activity"]["process"] = "一、导入\n师：看看材料并说一说。"
+        candidate_id = self.generate(
+            self.plan["id"], "daily_lesson_split", candidate
+        )
+        detail = ai_candidates.get_candidate(
+            self.session, plan_id=self.plan["id"], candidate_id=candidate_id
+        )
+        self.assertEqual(detail["raw_candidate"], candidate)
+        preview = self.preview(
+            self.plan["id"], candidate_id, ["group_activity"], candidate
+        )
+        self.adopt(self.plan["id"], candidate_id, preview["preview_token"])
+        content = self.plan_content(self.plan["id"])
+        self.assertEqual(content["raw_lesson_plan"], self.raw)
+        self.assertEqual(
+            content["adopted_content"]["group_activity"], candidate["group_activity"]
+        )
+        self.assertEqual(
+            content["split_baseline"][BASELINE_KEY],
+            candidate["group_activity"]["process"],
+        )
+
     def test_invalid_response_reasons_keep_metadata_without_retry_or_candidate(self):
         from app.local import ai_transport
 
-        # A nonempty preface makes the six-section extraction ambiguous. The
-        # original source-fidelity failure must remain classified and visible.
         self.raw = "教案摘录（合成前言）\n" + self.raw
         self.plan = self.make_plan(plan_date=date(2026, 9, 3), raw=self.raw)
-        mismatch = json.loads(json.dumps(self.candidate))
-        mismatch["group_activity"]["preparation"] = mismatch["group_activity"]["preparation"].replace("3张", "4张")
         cases = [
-            ("split_source_mismatch", {"kind": "success", "candidate_text": json.dumps(mismatch)}),
             ("candidate_contract_invalid", {"kind": "success", "candidate_text": '{"group_activity":{}}'}),
             ("reasoning_only", {"kind": "output_invalid", "detail": ai_transport.DETAIL["reasoning_only"]}),
             ("output_length", {"kind": "output_invalid", "detail": ai_transport.DETAIL["output_length"]}),
@@ -415,7 +440,11 @@ class LabeledSplitCorrectionTests(W4Case):
             self.session, plan_id=self.plan["id"], candidate_id=candidate_id,
         )
 
-    def test_numbering_fact_rewrites_and_omitted_steps_persist_as_exact_source(self):
+    def test_model_numbering_fact_and_omission_differences_reach_review(self):
+        # 2026-12-09: the model result is the review draft.  Numbering
+        # normalisation, a changed material quantity and an omitted stage are
+        # preserved exactly for the teacher; the raw lesson is never rewritten
+        # and the candidate is never backfilled from labelled source sections.
         process = self.source_fields["process"]
         numbered = process.replace("一、", "1. ").replace("二、", "2. ").replace("三、", "3. ")
         rewritten = process.replace("3张", "4张").replace("50cm", "50米").replace("不要", "可以")
@@ -429,23 +458,23 @@ class LabeledSplitCorrectionTests(W4Case):
                     model_candidate["group_activity"]["preparation"] = "4张卡纸和50米绳子。"
                 candidate_id = self.generate(self.plan["id"], "daily_lesson_split", model_candidate)
                 detail = self.detail(candidate_id)
-                self.assertEqual(detail["raw_candidate"], self.expected)
+                self.assertEqual(detail["raw_candidate"], model_candidate)
                 row = query_rows(
                     self.db, "SELECT raw_candidate_json, candidate_hash FROM local_ai_candidates WHERE id=?",
                     (candidate_id,),
                 )[0]
-                self.assertEqual(json.loads(row["raw_candidate_json"]), self.expected)
+                self.assertEqual(json.loads(row["raw_candidate_json"]), model_candidate)
                 self.assertEqual(
                     row["candidate_hash"],
-                    hashlib.sha256(canonical_json(self.expected).encode("utf-8")).hexdigest(),
+                    hashlib.sha256(canonical_json(model_candidate).encode("utf-8")).hexdigest(),
                 )
         self.assertEqual(self.plan_content(self.plan["id"])["raw_lesson_plan"], self.raw)
         self.assertEqual(self.plan_content(self.plan["id"])["adopted_content"], DEFAULT_ADOPTED)
 
     def test_corrected_candidate_baseline_and_teacher_edits_stay_separate(self):
+        model_candidate = self.candidate_with_process("1. 完全不同的模型活动。")
         candidate_id = self.generate(
-            self.plan["id"], "daily_lesson_split",
-            self.candidate_with_process("1. 完全不同的模型活动。"),
+            self.plan["id"], "daily_lesson_split", model_candidate
         )
         edited = self.candidate_with_process(
             self.source_fields["process"].replace("说说颜色。", "请找出红色的叶子。")
@@ -454,31 +483,34 @@ class LabeledSplitCorrectionTests(W4Case):
         self.adopt(self.plan["id"], candidate_id, preview["preview_token"])
         content = self.plan_content(self.plan["id"])
         self.assertEqual(content["adopted_content"]["group_activity"], edited["group_activity"])
-        self.assertEqual(content["split_baseline"][BASELINE_KEY], self.source_fields["process"])
-        self.assertEqual(self.detail(candidate_id)["raw_candidate"], self.expected)
+        # The baseline is the generated model result, never the teacher edit
+        # and never a backfilled source excerpt.
+        self.assertEqual(
+            content["split_baseline"][BASELINE_KEY],
+            model_candidate["group_activity"]["process"],
+        )
+        self.assertEqual(self.detail(candidate_id)["raw_candidate"], model_candidate)
         manual = json.loads(json.dumps(content["adopted_content"]))
         manual["group_activity"]["process"] += "\n教师手工补充记录。"
         self.save_content(self.plan["id"], self.content_version(self.plan["id"]), manual, raw=self.raw)
         content = self.plan_content(self.plan["id"])
         self.assertEqual(content["adopted_content"], manual)
-        self.assertEqual(content["split_baseline"][BASELINE_KEY], self.source_fields["process"])
+        self.assertEqual(
+            content["split_baseline"][BASELINE_KEY],
+            model_candidate["group_activity"]["process"],
+        )
         self.assertEqual(content["raw_lesson_plan"], self.raw)
 
-    def test_existing_candidate_reads_and_adoption_do_not_reextract_source(self):
+    def test_existing_candidate_reads_and_adoption_keep_their_own_process(self):
         old_process = self.source_fields["process"].replace("一、", "1. ").replace("二、", "2. ").replace("三、", "3. ")
         old_candidate = self.candidate_with_process(old_process)
-        # Reconstruct a historical result with the previous equivalent-number
-        # validation, bypassing only the new generation-time extraction.
-        with mock.patch.object(ai_task_service, "extract_labeled_split_fields", return_value=None):
-            candidate_id = self.generate(self.plan["id"], "daily_lesson_split", old_candidate)
-        with mock.patch.object(
-            ai_task_service, "extract_labeled_split_fields",
-            side_effect=AssertionError("historical reads/adoption must not extract again"),
-        ):
-            self.assertEqual(self.detail(candidate_id)["raw_candidate"], old_candidate)
-            preview = self.preview(self.plan["id"], candidate_id, ["group_activity"], old_candidate)
-            self.adopt(self.plan["id"], candidate_id, preview["preview_token"])
-            content = self.plan_content(self.plan["id"])
+        candidate_id = self.generate(
+            self.plan["id"], "daily_lesson_split", old_candidate
+        )
+        self.assertEqual(self.detail(candidate_id)["raw_candidate"], old_candidate)
+        preview = self.preview(self.plan["id"], candidate_id, ["group_activity"], old_candidate)
+        self.adopt(self.plan["id"], candidate_id, preview["preview_token"])
+        content = self.plan_content(self.plan["id"])
         self.assertEqual(content["split_baseline"][BASELINE_KEY], old_process)
         self.assertEqual(content["adopted_content"]["group_activity"], old_candidate["group_activity"])
 
@@ -492,9 +524,10 @@ class LabeledSplitCorrectionTests(W4Case):
         self.assertTrue(ai_task_service.commit_dispatch_mark(self.session, claim, utc_now()))
         latest_raw = self.raw.replace("比较树叶", "认识花朵").replace("3张", "8张")
         self.save_content(self.plan["id"], 1, DEFAULT_ADOPTED, raw=latest_raw)
+        model_candidate = self.candidate_with_process("1. 模型改写内容。")
         self.assertTrue(ai_task_service.finalize_success(
             self.session, claim,
-            {"kind": "success", "candidate_text": json.dumps(self.candidate_with_process("1. 模型改写内容。"))},
+            {"kind": "success", "candidate_text": json.dumps(model_candidate)},
             utc_now(),
         ))
         candidate_id = query_scalar(
@@ -502,7 +535,7 @@ class LabeledSplitCorrectionTests(W4Case):
         )
         self.assertIsNotNone(candidate_id)
         detail = self.detail(candidate_id)
-        self.assertEqual(detail["raw_candidate"], self.expected)
+        self.assertEqual(detail["raw_candidate"], model_candidate)
         self.assertEqual(detail["adoption_state"], "source_changed")
         frozen = json.loads(query_scalar(
             self.db, "SELECT payload_json FROM local_ai_inputs WHERE id=?", (claim.input_id,),
@@ -510,7 +543,7 @@ class LabeledSplitCorrectionTests(W4Case):
         self.assertEqual(frozen["raw_lesson_plan"], self.raw)
         self.assertEqual(self.plan_content(self.plan["id"])["raw_lesson_plan"], latest_raw)
         with self.assertRaises(LocalAiSourceChanged):
-            self.preview(self.plan["id"], candidate_id, ["group_activity"], self.expected)
+            self.preview(self.plan["id"], candidate_id, ["group_activity"], model_candidate)
 
 
 class CandidateReadTests(W4Case):
@@ -773,8 +806,17 @@ class AdoptFlowTests(W4Case):
         self.adopt(self.plan["id"], split_id, preview["preview_token"])
         baseline = self.plan_content(self.plan["id"])["split_baseline"]
 
-        adapt_id = self.generate(self.plan["id"], "daily_process_adapt", ADAPT_CANDIDATE)
-        preview2 = self.preview(self.plan["id"], adapt_id, ["group_activity.process"], ADAPT_CANDIDATE)
+        adapt_id = self.generate(
+            self.plan["id"],
+            "daily_process_adapt",
+            {"operation": "replace", "step_index": 2, "text": "观察\n师：看看树叶。"},
+        )
+        preview2 = self.preview(
+            self.plan["id"],
+            adapt_id,
+            ["group_activity.process"],
+            ADAPT_CANDIDATE,
+        )
         self.adopt(self.plan["id"], adapt_id, preview2["preview_token"])
         content = self.plan_content(self.plan["id"])
         self.assertEqual(content["version"], 3)
@@ -806,11 +848,21 @@ class AdoptFlowTests(W4Case):
         self.assertEqual(
             detail["raw_candidate"],
             {
-                "process": (
-                    "1. 导入\n2. 观察\n师：看看树叶。"
-                )
+                "process_change": {"operation": "replace", "step_index": 2},
+                "group_activity": {
+                    "process": "1. 导入\n2. 观察\n师：看看树叶。"
+                },
             },
         )
+        # The adoption edit contract stays compatible with the historical
+        # {process} shape; only the stored candidate exposes the metadata.
+        preview2 = self.preview(
+            self.plan["id"],
+            adapt_id,
+            ["group_activity.process"],
+            {"process": "1. 导入\n2. 观察\n师：看看树叶。"},
+        )
+        self.adopt(self.plan["id"], adapt_id, preview2["preview_token"])
 
     def test_other_activities_replaces_selected_boards_only(self):
         candidate_id = self.generate(
@@ -1101,7 +1153,7 @@ class AdoptFlowTests(W4Case):
 
         bundle = LocalPromptBundle(
             task_type="daily_lesson_split",
-            contract_version=2,
+            contract_version=3,
             default_revision=1,
             input_schema_json=_as_obj(row["input_schema_json"]),
             output_schema_json=_as_obj(row["output_schema_json"]),
@@ -1118,7 +1170,7 @@ class AdoptFlowTests(W4Case):
                 profile_id=profile_id,
                 task_type="daily_lesson_split",
                 revision=head.current_revision + 1,
-                contract_version=2,
+                contract_version=3,
                 based_default_revision=1,
                 guidance_json=dict(bundle.guidance_defaults_json),
                 action="adapt",
@@ -1127,7 +1179,7 @@ class AdoptFlowTests(W4Case):
         )
         self.session.flush()
         head.current_revision += 1
-        head.required_contract_version = 2
+        head.required_contract_version = 3
         head.latest_default_revision = 1
         self.session.commit()
         self.session.expire_all()

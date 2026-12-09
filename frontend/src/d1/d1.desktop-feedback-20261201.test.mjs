@@ -89,12 +89,17 @@ ok('all touched desktop SFCs parse and compile')
   assert.match(source, /fillGenericAdaptCandidate/)
   assert.match(source, /const genericAdaptAuto = ref</)
   assert.match(source, /genericAdaptAuto\.value = \{[\s\S]*?taskId: task\.id/)
-  assert.match(source, /splitAutoAdoptHandled/)
-  assert.match(source, /await adoptSplitAdaptInline\(\)/)
-  assert.match(
-    source,
-    /!current\.historical && !splitAutoAdoptHandled\.has\(current\.splitCandidateId\)/,
+  assert.doesNotMatch(source, /splitAutoAdoptHandled/)
+  const adaptStart = source.indexOf('async function onAdaptUpdated')
+  const adaptEnd = source.indexOf('async function querySplitAdaptTask', adaptStart)
+  const adaptBlock = source.slice(adaptStart, adaptEnd)
+  assert.doesNotMatch(
+    adaptBlock,
+    /adoptSplitAdaptInline\(\)/,
+    'a generated split/adapt result is never adopted silently',
   )
+  assert.match(source, /data-d1="split-adapt-accept"/)
+  assert.match(source, /同意修改/)
   assert.match(
     source,
     /const task = await aiTaskPanelRef\.value\?\.trigger\?\.\('daily_process_adapt'/,

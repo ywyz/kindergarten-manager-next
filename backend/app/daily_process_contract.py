@@ -480,6 +480,29 @@ def adapt_step_index(process: str) -> list[dict[str, Any]]:
     return result
 
 
+def adapt_stage_index(process: str) -> list[dict[str, Any]]:
+    """Stable provider-facing index of top-level 环节 for a 2026-12-09 adapt.
+
+    The new product contract locates one *一级环节* (Chinese/Arabic/whole
+    process), so this index must match :func:`process_stages`, not every
+    numbered sub-step.  Duplicate stage text therefore still has distinct
+    positions; the model never chooses by text.
+    """
+    stages = process_stages(process)
+    result: list[dict[str, Any]] = []
+    for stage in stages:
+        lines = [line for line in stage.body.splitlines() if line.strip()]
+        result.append(
+            {
+                "index": stage.index,
+                "level": 1,
+                "title": stage.title[:40],
+                "has_children": len(lines) > 1,
+            }
+        )
+    return result
+
+
 def _reject_embedded_step_numbers(text: str) -> None:
     for line in text.splitlines():
         if _NUMBER_RE.match(line):
@@ -852,7 +875,11 @@ def normalize_daily_candidate(task_type: str, candidate: dict) -> dict:
             )
         return normalized
     if task_type == "daily_process_adapt":
-        _normalize_fields(normalized, ("process",))
+        group = normalized.get("group_activity")
+        if isinstance(group, dict):
+            _normalize_fields(group, ("process",))
+        else:
+            _normalize_fields(normalized, ("process",))
         return normalized
     if task_type == "daily_reflection_generate":
         _normalize_fields(normalized, ("reflection",))
@@ -1282,6 +1309,8 @@ def _expand_explicit_patch(
         index = candidate.get("step_index")
         if index != explicit.stage_index:
             raise DailyProcessContractError("显式 replace 返回了不同的环节索引")
+        if not 1 <= explicit.stage_index <= len(stages):
+            raise DailyProcessContractError("replace 的 step_index 越界")
         text = candidate.get("text")
         if not isinstance(text, str) or not text.strip():
             raise DailyProcessContractError("显式 replace 的 text 不能为空")
@@ -1356,6 +1385,89 @@ def _expand_explicit_patch(
         raise DailyProcessContractError("未知的显式环节 operation")
     validate_explicit_adapt_change(saved_process, final, explicit)
     return {"process": final}
+
+
+def expand_adapt_stage_patch(
+    candidate: Any,
+    saved_process: str,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Expand a 2026-12-09 top-level-stage patch and keep its UI metadata.
+
+    Returns ``(candidate, process_change)``.  A historical full-process
+    ``{"process": ...}`` is returned unchanged with ``process_change=None`` so
+    old candidates/generators remain readable.  New patches are exactly one of
+    ``replace`` / ``insert`` / ``no_change``; the local expander copies every
+    other stage byte-for-byte, renumbers only later stages, and the returned
+    metadata contains only the actual operation and 1-based index.
+    """
+    if not isinstance(candidate, dict):
+        raise DailyProcessContractError("年龄适配候选必须是 JSON 对象")
+    if "operation" not in candidate:
+        return candidate, None
+    if set(candidate) - _PATCH_KEYS:
+        raise DailyProcessContractError("年龄适配补丁包含额外字段")
+    operation = candidate.get("operation")
+    if operation not in ("replace", "insert", "no_change"):
+        raise DailyProcessContractError("未知的年龄适配补丁 operation")
+    if operation == "no_change":
+        if set(candidate) != {"operation"}:
+            raise DailyProcessContractError("no_change 不得携带索引或文字")
+        return (
+            {
+                "process_change": {"operation": "no_change"},
+                "group_activity": {"process": saved_process},
+            },
+            {"operation": "no_change"},
+        )
+    text = candidate.get("text")
+    if not isinstance(text, str) or not text.strip():
+        raise DailyProcessContractError("年龄适配补丁的 text 不能为空")
+    if operation == "replace":
+        index = candidate.get("step_index")
+        if (
+            not isinstance(index, int)
+            or isinstance(index, bool)
+            or index < 1
+        ):
+            raise DailyProcessContractError("replace 的 step_index 必须从 1 起")
+        explicit = ExplicitAdaptInstruction("replace", index, "")
+        change = {"operation": "replace", "step_index": index}
+    else:
+        index = candidate.get("after_step_index")
+        if (
+            not isinstance(index, int)
+            or isinstance(index, bool)
+            or index < 0
+        ):
+            raise DailyProcessContractError(
+                "insert 的 after_step_index 必须从 0 起"
+            )
+        explicit = ExplicitAdaptInstruction("insert", index, "")
+        change = {"operation": "insert", "after_step_index": index}
+    # Raise the existing safe bounds error before the expander indexes stages.
+    stages, target = resolve_explicit_adapt_target(saved_process, explicit)
+    if operation == "replace":
+        assert target is not None
+        body = _explicit_body(text, _newline_for(saved_process), target.mode)
+        if body.strip() == _stage_identity(target).strip():
+            # The model returned the same second/other stage text.  This is a
+            # semantic no-change, not a red replacement; the UI must not mark
+            # unchanged content.
+            return (
+                {
+                    "process_change": {"operation": "no_change"},
+                    "group_activity": {"process": saved_process},
+                },
+                {"operation": "no_change"},
+            )
+    final = _expand_explicit_patch(candidate, saved_process, explicit)
+    return (
+        {
+            "process_change": change,
+            "group_activity": {"process": final["process"]},
+        },
+        change,
+    )
 
 
 def expand_adapt_patch(

@@ -722,12 +722,13 @@ class RealTlsExecutorTests(ExecutorCase):
         outer = json.loads(body.decode("utf-8"))
         self.assertEqual(outer["messages"][0]["role"], "system")
         system = json.loads(outer["messages"][0]["content"])
-        self.assertEqual(system["contract_version"], 1)
+        self.assertEqual(system["contract_version"], 2)
         self.assertIn("output_contract", system)
         self.assertIn("guidance", system)
         instructions = "\n".join(system["instructions"])
         self.assertIn("真实换行", instructions)
-        self.assertIn("只整理已有条目的编号和换行", instructions)
+        self.assertIn("先纠正上下文能确定的明显错别字", instructions)
+        self.assertIn("重点和难点分别判断", instructions)
         # Metadata persisted from the provider are whitelisted values.
         usage = query_scalar(
             self.db,

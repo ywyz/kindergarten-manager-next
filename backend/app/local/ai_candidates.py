@@ -32,11 +32,11 @@ from sqlalchemy.orm import Session
 from app.local import ai_inputs
 from app.local.ai_provenance import load_candidate_for_plan, require_candidate_chain
 from app.local.ai_task_service import (
-    SUPPORTED_CONTRACT_VERSIONS,
     _decode_cursor,
     _encode_cursor,
     _load_plan_and_content,
     _profile_id,
+    supported_contract_versions,
 )
 from app.local.errors import (
     LocalAiNotFound,
@@ -106,7 +106,9 @@ def contract_adoptable(
     session: Session, profile_id: str, candidate: LocalAICandidate
 ) -> bool:
     """True only when the candidate's contract is the current required one."""
-    if candidate.contract_version not in SUPPORTED_CONTRACT_VERSIONS:
+    if candidate.contract_version not in supported_contract_versions(
+        candidate.task_type
+    ):
         return False
     required = required_contract_version(session, profile_id, candidate.task_type)
     return required is not None and candidate.contract_version == required
@@ -182,6 +184,10 @@ def source_change_details(
             ),
             target_section=deps.get("target_section"),
             source_candidate_id=deps.get("source_split_candidate_id"),
+            include_adapt_activity=(
+                input_row.task_type != "daily_process_adapt"
+                or "activity" in payload
+            ),
         )
     except Exception:  # noqa: BLE001 - any projection failure is a safe hint only
         return {"changed_fields": ["source"]}

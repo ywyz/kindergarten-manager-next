@@ -43,7 +43,11 @@ from app.local.daily_plan_service import (
     _validate_stored_content,
     section_has_content,
 )
-from app.local.prompt_bundles import PACKAGE_CONTRACT_VERSION, canonical_json
+from app.local.prompt_bundles import (
+    DAILY_REVIEW_CONTRACT_VERSION,
+    PACKAGE_CONTRACT_VERSION,
+    canonical_json,
+)
 from app.local.tx import begin_immediate, is_unique_violation, read_scope, rollback
 from app.local.errors import (
     LocalHistoryNotFound,
@@ -142,7 +146,8 @@ def _validate_history_content(
     if candidate is None:
         raise LocalStorageError("历史基准候选缺失")
     if (
-        candidate.contract_version != PACKAGE_CONTRACT_VERSION
+        candidate.contract_version
+        not in (PACKAGE_CONTRACT_VERSION, DAILY_REVIEW_CONTRACT_VERSION)
         or candidate.schema_version != PACKAGE_CONTRACT_VERSION
     ):
         raise LocalStorageError("历史基准候选契约或格式不受支持")

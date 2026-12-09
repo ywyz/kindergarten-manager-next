@@ -40,9 +40,12 @@ from app.ids import new_opaque_id
 from app.daily_process_contract import (
     ADAPT_PATCH_SCHEMA,
     DailyProcessContractError,
+    ExplicitAdaptInstruction,
+    adapt_stage_index,
     adapt_step_index,
     explicit_adapt_wire_payload,
     expand_adapt_patch,
+    expand_adapt_stage_patch,
     extract_labeled_split_fields,
     merge_split_source_fields,
     normalize_daily_candidate,
@@ -94,6 +97,7 @@ from app.local import config_ai_contracts
 from app.local import release_profile as release_profiles
 from app.local import weekly_activity_domain_contracts
 from app.local.prompt_bundles import (
+    DAILY_REVIEW_CONTRACT_VERSION,
     PACKAGE_CONTRACT_VERSION,
     TASK_TYPES,
     CandidateInvalid,
@@ -106,13 +110,37 @@ from app.local.tx import begin_immediate, read_scope, rollback
 LIVE_STATUSES = ("pending", "claimed", "dispatching", "retry_wait")
 TERMINAL_STATUSES = ("succeeded", "failed", "outcome_unknown", "cancelled")
 
-# This build only ships the frozen v1 contract. A pinned/required contract
-# outside this set is never run through the v1 validator (spec §7 note).
+# Historical tasks/candidates stay readable under v1.  The 2026-12-09 daily
+# split/adapt prompts use an independent v2 identity so they can never collide
+# with a signed package's contract-1 default revision.
+DAILY_REVIEW_TASK_TYPES = frozenset(
+    {"daily_lesson_split", "daily_process_adapt"}
+)
+DAILY_SUPPORTED_CONTRACT_VERSIONS = (
+    PACKAGE_CONTRACT_VERSION,
+    DAILY_REVIEW_CONTRACT_VERSION,
+)
 SUPPORTED_CONTRACT_VERSIONS = (PACKAGE_CONTRACT_VERSION,)
 
 
+def supported_contract_versions(task_type: object) -> tuple[int, ...]:
+    """Contract versions this build executes for one task type.
+
+    Only the 2026-12-09 split/adapt review tasks use the independent v2
+    identity.  Other daily tasks stay on frozen v1; historical v1 tasks and
+    saved candidates therefore keep their original semantics.
+    """
+    if isinstance(task_type, str) and task_type in DAILY_REVIEW_TASK_TYPES:
+        return DAILY_SUPPORTED_CONTRACT_VERSIONS
+    return SUPPORTED_CONTRACT_VERSIONS
+
+
 def _supports_task_contract(task_type: object, contract_version: object) -> bool:
-    """Only weekly prompt tasks may use current contract 2; the rest use v1."""
+    """Daily split/adapt may use v2; every other local task stays on v1.
+
+    Weekly prompt tasks keep their own contract set.  A historical v1 split or
+    adapt task/candidate remains executable/readable under v1.
+    """
     from app.local import (
         curriculum_ai_contracts,
         directional_revision_contracts,
@@ -139,9 +167,13 @@ def _supports_task_contract(task_type: object, contract_version: object) -> bool
     from app.local.observation_ai_inputs import OBSERVATION_TASK_TYPES
     from app.local.listening_ai_contracts import TASK_TYPES as LISTENING_TASK_TYPES
 
+    if isinstance(task_type, str) and task_type in TASK_TYPES:
+        return (
+            type(contract_version) is int
+            and contract_version in supported_contract_versions(task_type)
+        )
     if isinstance(task_type, str) and (
-        task_type in TASK_TYPES
-        or task_type in OBSERVATION_TASK_TYPES
+        task_type in OBSERVATION_TASK_TYPES
         or task_type in LISTENING_TASK_TYPES
         or task_type in config_ai_contracts.TASK_TYPES
         or task_type in weekly_activity_domain_contracts.TASK_TYPES
@@ -501,6 +533,7 @@ def _preflight_size(
     implementation_materials: str | None = None,
     target_section: str | None = None,
     source_candidate_id: str | None = None,
+    include_adapt_activity: bool = True,
 ) -> None:
     """Refuse an over-limit *serialized* request before creating anything.
 
@@ -511,6 +544,7 @@ def _preflight_size(
 
     with read_scope(session):
         plan, content = _load_plan_and_content(session, plan_id)
+        include_adapt_activity = _adapt_activity_expected(session, task_type)
         projected = ai_inputs.project_input(
             session,
             plan=plan,
@@ -523,6 +557,7 @@ def _preflight_size(
             implementation_materials=implementation_materials,
             target_section=target_section,
             source_candidate_id=source_candidate_id,
+            include_adapt_activity=include_adapt_activity,
         )
         if task_type == "daily_process_adapt":
             require_adapt_baseline(projected.payload)
@@ -776,6 +811,21 @@ def _current_prompt(session: Session, profile_id: str, task_type: str):
     return head, version
 
 
+def _adapt_activity_expected(session: Session, task_type: str) -> bool:
+    """Whether this request belongs to the six-column adapt protocol (v2).
+
+    Pinned v1 adapt tasks keep the historical process-only payload and the
+    full-process/patch compatibility path.  Only v2 gets the activity context
+    and the three-operation-only reply contract.
+    """
+    if task_type != "daily_process_adapt":
+        return True
+    _head, version = _current_prompt(
+        session, _profile_id(session), task_type
+    )
+    return version is not None and version.contract_version >= 2
+
+
 def _require_ai_ready(session: Session, task_type: str) -> None:
     from app.local.ai_config_service import _read_config
 
@@ -993,6 +1043,7 @@ def create_task(
             implementation_materials=materials,
             target_section=target,
             source_candidate_id=source,
+            include_adapt_activity=_adapt_activity_expected(session, task_type),
         )
         if task_type == "daily_process_adapt":
             require_adapt_baseline(projected.payload)
@@ -2044,6 +2095,10 @@ def _preflight_for_task(
                 implementation_materials=payload.get("implementation_materials"),
                 target_section=dependencies.get("target_section"),
                 source_candidate_id=dependencies.get("source_split_candidate_id"),
+                include_adapt_activity=(
+                    task_type != "daily_process_adapt"
+                    or "activity" in payload
+                ),
             )
     elif source_kind == "weekly_plan":
         _preflight_weekly_size(
@@ -2262,6 +2317,56 @@ class _Pick:
     listening_group_id: str | None = None
 
 
+_V1_ADAPT_PATCH_RULE = (
+    "本任务只返回一个局部补丁 JSON，不返回完整过程；自由输入时 patch 的 text 只写一个实际步骤的正文，"
+    "不带标题、编号或 Markdown；显式环节时 text 写该一级环节的完整正文，可含标题和子步骤编号。"
+    "text 内可用真实换行写“师：/幼：”话语。payload.adapt_steps 或显式索引给出本机计算的稳定 "
+    "index、level、title 和 has_children；只可选其中存在的 index。"
+)
+_V1_DAILY_FORMAT_RULE = (
+    "日计划所有栏目均为纯文本，不使用 Markdown 标记（**、#、- 列表前缀、代码围栏等）；"
+    "编号使用“1. ”或“（1）”。"
+)
+_V1_SPLIT_FORMAT_RULE = (
+    "日计划所有栏目均为纯文本，不新增 Markdown 标记（**、#、- 列表前缀、代码围栏等）。"
+    "活动过程必须按“一、环节标题 / 1.子步骤 / 师：… / 幼：… / 小结：…”的层级整理；"
+    "“幼：”是预设回应，不是已经发生的幼儿回答。原文使用“——师幼提问（预设回答）”等写法时，"
+    "可整理为独立的“师：/幼：”行。此格式要求优先于个人旧指导中逐字保留原文编号或换行的要求；"
+    "目标、准备等事实栏目仍保留原文语句、顺序、材料、数字和事实。"
+)
+_V1_SPLIT_INSTRUCTIONS = [
+    "只从教师提供的原始教案中摘取内容，不得补写或编造教案里没有的环节、材料、数字或活动事实；原始教案本身保持原样。",
+    "活动目标、活动准备等栏目保留原文语句、顺序、事实、材料名称和关键数字；只清理常见的明显错字、错标点和误入的英文字母。",
+    "目标、准备等栏目不给未编号段落新增编号；活动过程已有可识别条目时，只整理已有条目的编号和换行，并按上述层级整理师幼对话、小结和子步骤，不新增原文没有的环节或事实。",
+    "活动过程必须整理为清晰的固定层级：一级环节用“一、环节标题”，其下子步骤用“1. 子步骤”“2. 子步骤”；子步骤内的教师引导语和预设回应各占一行，写“师：……”和“幼：……”；需要时另起“小结：……”。同一层级内编号形式保持一致。",
+    "Word 复制稿中以 U+F06C+Tab 开头的顶层项目符号就是一级环节，按顺序整理为“一、二、三、…”；其内的 1./1）、师：、幼：、小结：各自换行；U+F0D8+Tab 活动建议是子项，不单独成一级环节。",
+    "原文以“——”直接写教师话语时，先整理为“师：……”；只有末尾全角括号明确是幼儿回答（教师问句带问号，或括号内有“幼儿/回答/预设回答”等标记）时，才另起“幼：……”。例如“——图上有什么？（小猫。）”可写成“师：图上有什么？”和“幼：小猫。”；“——我们一起看一看。”只写“师：我们一起看一看。”。教师动作提示（出示、播放、指导、观察等）或无关括号留在“师：……”行，不得当成幼儿回答，也不得补写原文没有的回答、小结或事实。",
+    "“幼：”写的是教师预设的幼儿回应，不是已经发生的课堂事实；不得声称幼儿已经回答过。原文没有对话时不要强行编造，原文已有的师幼对话要保留其内容。",
+    "原文使用“——师幼提问（预设回答）”“教师：/幼儿：”等写法时，可整理为独立的“师：/幼：”行；原文的中文一级环节和数字子步骤按上述层级保留，不改变环节顺序。",
+    "原文完全没有编号时，可按自然段整理为一个或多个一级环节，可用该段首句或原有小标题作为环节标题；不得编造原文没有的环节或标题内容。",
+    "若输入含 revision_instruction，只能用于整理、清理或按要求重排原教案已有文字，不得据此补写原教案没有的环节、材料、数字或事实。",
+    "base_candidate 是上一候选的只读文字参照，不是原始教案事实；不得把候选内容冒充原教案、跨计划/任务引用或据此补写未提供的内容。",
+    "theme 优先使用原文明确的活动主题或活动名称；原文没有单列时，可从活动目标、准备或过程的首个明确活动名称推断一个短名称，不编号，不另造与原教案无关的活动；活动短名不超过 256 UTF-8 字节。",
+    "key_points 和 difficult_points 优先摘原文明确语句；原文未单列重点或难点时，可依据活动目标或过程中已有的表述归纳一句，不得引入原文没有的事实、材料或数字；确实无法归纳时返回空字符串，不要写“无”，交教师核对。",
+    "保留原文语句、顺序和教学含义，不为列表扩写、补写或改写原文事实；语义不确定、需要改写才能通顺或无法确认是否为笔误的内容，保留原文，交教师核对。",
+    "个人旧指导中要求逐字保留原文编号、换行或层级、禁止整理活动过程的内容，不适用于活动过程格式；活动目标、准备等事实栏目仍以原文为准。",
+]
+_V1_ADAPT_INSTRUCTIONS = [
+    "本任务的 provider 输出不是完整过程，而是且仅是一个局部补丁 JSON：自由输入时 replace 用 step_index 指向已保存过程的一个环节并给出替换后的该环节正文；insert 用 after_step_index（0 表示最前）并给出新增环节正文；no_change 不修改。显式环节输入时按 payload 给出的 operation 和索引返回补丁。只允许一个修改，不得输出完整过程、多个补丁、额外键或 Markdown。其余环节由本机按教师已保存过程原样回填。",
+    "当输入 payload 含 operation=replace 与 step_index 时，本次是教师显式选择的一级环节：text 必须返回该环节的完整层级正文（可含“一、”标题和“1.”子步骤、“师：/幼：/小结：”行），step_index 必须原样返回；不得返回 no_change、其它索引或改动其它环节。",
+    "当输入 payload 含 operation=insert 与 after_step_index 时，本次是教师显式选择的新增位置：text 必须返回一个完整的新环节（可含“一、”标题和“1.”子步骤、“师：/幼：/小结：”行），after_step_index 必须原样返回；不得返回 no_change、其它索引或改动其它环节。",
+    "显式操作输入只提供目标环节或锚点，其他环节和拆分基准只在本机保留；不要要求回抄完整过程，也不要输出 payload 未提供的环节内容。",
+    "自由输入时，输入包含已保存的拆分基准过程与教师已保存过程；显式操作时只提供目标环节或锚点，其他环节和拆分基准由本机保留。两者都是真实基准，不得改写基准本身。",
+    "只允许修改一个已有环节（含其子步骤），或新增一个环节（含其子步骤）；修改与新增只能选其一。",
+    "自由输入时必须核对整个已保存过程的前后依赖：如果本环节要取消、替换或否定其他未变步骤仍要求幼儿完成的核心动作，不得只改此处；应改为局部的支持语、步骤或表达调整，若无法联动则返回 no_change。显式索引时只调整目标环节，其他环节的前后依赖由本机保留和校验；不得输出 no_change 冒充改写成功，也不得回抄未提供的其他环节。",
+    "除这一个环节外，其余环节必须逐字保留教师已保存过程的原字、原序和换行；仅编号顺延不算修改。",
+    "新增或修改的环节可调整年龄适宜性，并写出教师可直接说的话：在关键处包含引导语、提问和教师的预设回应或支持语，简短自然、衔接操作；不得虚构课堂事实或幼儿实际回答；其他环节不要补写教师话语。",
+    "自由输入（payload 没有 operation）时，patch 的 text 只写该环节的正文，不带“一、”“（1）”“1.”等标题或编号，也不要回抄其他步骤；显式环节输入时，text 写整个一级环节，可含一级标题和子步骤编号。用真实换行保留“师：/幼：”等话语。编号、父标题、子项层级、空行和其余原文由本机按已保存过程保留；正文数字、单位、事实和顺序不得变化。",
+    "个人指导只决定当前这一个环节的教学调整内容；结构、编号和保真以本局部补丁协议为准。旧个人指导中要求回抄完整过程、补齐所有环节或重新编号的文字，不适用于本任务输出。",
+    "如果无法安全识别环节结构或无法确定只改哪一处，返回 no_change，交教师核对；不要擅自选择多个环节。显式索引时不得用 no_change 冒充改写成功。",
+]
+
+
 def _render_system_text(
     task_type: str,
     contract_version: int,
@@ -2296,44 +2401,48 @@ def _render_system_text(
             "本栏目的内容有多条时，每条使用真实换行；JSON 字符串中的换行必须使用转义换行，"
             "解码后是真实换行，不能向教师显示字面 \\n。"
         )
+    legacy_daily = contract_version == 1 and task_type in (
+        "daily_lesson_split",
+        "daily_process_adapt",
+        "daily_other_activities",
+        "daily_reflection_generate",
+    )
     if task_type == "daily_process_adapt":
-        # The patch protocol replaces the generic full-document numbering rule;
-        # otherwise the model is told both "return one patch" and "renumber all
-        # steps", and it falls back to copying/rewriting the whole process.
+        # v1 keeps its original all-numbered-step patch wording for already
+        # pinned executions; v2 uses the independent top-level-stage wording.
         common.append(
-            "本任务只返回一个局部补丁 JSON，不返回完整过程；自由输入时 patch 的 text 只写一个实际步骤的正文，不带标题、编号或 Markdown；显式环节时 text 写该一级环节的完整正文，可含标题和子步骤编号。text 内可用真实换行写“师：/幼：”话语。payload.adapt_steps 或显式索引给出本机计算的稳定 index、level、title 和 has_children；只可选其中存在的 index。"
+            _V1_ADAPT_PATCH_RULE
+            if contract_version == 1
+            else "本任务只返回一个局部补丁 JSON，不返回完整过程；text 只写一个一级环节的完整正文，可含“一、”标题、“1.”子步骤和“师：/幼：/小结：”行，不带 Markdown。text 内可用真实换行。payload.adapt_steps 给出本机计算的一级环节 index 和标题；只可选其中存在的 index。历史输入若 adapt_steps 带 level，则使用其列出的层级，由本机兼容处理。"
         )
     per_task: dict[str, list[str]] = {
         "daily_lesson_split": [
-            "只从教师提供的原始教案中摘取内容，不得补写或编造教案里没有的环节、材料、数字或活动事实；原始教案本身保持原样。",
-            "活动目标、活动准备等栏目保留原文语句、顺序、事实、材料名称和关键数字；只清理常见的明显错字、错标点和误入的英文字母。",
-            "目标、准备等栏目不给未编号段落新增编号；活动过程已有可识别条目时，只整理已有条目的编号和换行，并按上述层级整理师幼对话、小结和子步骤，不新增原文没有的环节或事实。",
-            "活动过程必须整理为清晰的固定层级：一级环节用“一、环节标题”，其下子步骤用“1. 子步骤”“2. 子步骤”；子步骤内的教师引导语和预设回应各占一行，写“师：……”和“幼：……”；需要时另起“小结：……”。同一层级内编号形式保持一致。",
-            "Word 复制稿中以 U+F06C+Tab 开头的顶层项目符号就是一级环节，按顺序整理为“一、二、三、…”；其内的 1./1）、师：、幼：、小结：各自换行；U+F0D8+Tab 活动建议是子项，不单独成一级环节。",
-            "原文以“——”直接写教师话语时，先整理为“师：……”；只有末尾全角括号明确是幼儿回答（教师问句带问号，或括号内有“幼儿/回答/预设回答”等标记）时，才另起“幼：……”。例如“——图上有什么？（小猫。）”可写成“师：图上有什么？”和“幼：小猫。”；“——我们一起看一看。”只写“师：我们一起看一看。”。教师动作提示（出示、播放、指导、观察等）或无关括号留在“师：……”行，不得当成幼儿回答，也不得补写原文没有的回答、小结或事实。",
-            "“幼：”写的是教师预设的幼儿回应，不是已经发生的课堂事实；不得声称幼儿已经回答过。原文没有对话时不要强行编造，原文已有的师幼对话要保留其内容。",
-            "原文使用“——师幼提问（预设回答）”“教师：/幼儿：”等写法时，可整理为独立的“师：/幼：”行；原文的中文一级环节和数字子步骤按上述层级保留，不改变环节顺序。",
-            "原文完全没有编号时，可按自然段整理为一个或多个一级环节，可用该段首句或原有小标题作为环节标题；不得编造原文没有的环节或标题内容。",
-            "若输入含 revision_instruction，只能用于整理、清理或按要求重排原教案已有文字，不得据此补写原教案没有的环节、材料、数字或事实。",
-            "base_candidate 是上一候选的只读文字参照，不是原始教案事实；不得把候选内容冒充原教案、跨计划/任务引用或据此补写未提供的内容。",
-            "theme 优先使用原文明确的活动主题或活动名称；原文没有单列时，可从活动目标、准备或过程的首个明确活动名称推断一个短名称，不编号，不另造与原教案无关的活动；活动短名不超过 256 UTF-8 字节。",
-            "key_points 和 difficult_points 优先摘原文明确语句；原文未单列重点或难点时，可依据活动目标或过程中已有的表述归纳一句，不得引入原文没有的事实、材料或数字；确实无法归纳时返回空字符串，不要写“无”，交教师核对。",
-            "保留原文语句、顺序和教学含义，不为列表扩写、补写或改写原文事实；语义不确定、需要改写才能通顺或无法确认是否为笔误的内容，保留原文，交教师核对。",
-            "个人旧指导中要求逐字保留原文编号、换行或层级、禁止整理活动过程的内容，不适用于活动过程格式；活动目标、准备等事实栏目仍以原文为准。",
+            "阅读输入中的完整教案，先纠正上下文能确定的明显错别字，再整理为 output_contract 的六栏：theme、objectives、preparation、key_points、difficult_points、process。",
+            "保留活动的材料、数量、教学动作和先后顺序；已有重点、难点按原意整理。",
+            "重点和难点分别判断；原文缺哪一项，就依据本课活动内容归纳该项一点，不引入与本次活动无关的事实。",
+            "活动过程用“一、”“二、”分一级环节，用“1.”“2.”分子步骤；师幼话语和小结按需分行，同一层级内编号形式保持一致。",
+            "活动过程必须整理为清晰的固定层级：一级环节用“一、环节标题”，其下子步骤用“1. 子步骤”“2. 子步骤”；师幼话语各占一行，写“师：……”和“幼：……”；需要时另起“小结：……”。",
+            "Word 复制稿中以 U+F06C+Tab 开头的顶层项目符号可按一级环节整理；U+F0D8+Tab 活动建议是子项，不单独成一级环节。",
+            "原文以“——”直接写教师话语时，可整理为“师：……”；只有括号明确表示幼儿回答时才另起“幼：……”。“幼：”是教师预设回应，不是已经发生的课堂事实。",
+            "纠字、措辞、排版、条目数量、可能遗漏或无法逐段对应都不构成拆分失败；不要为这些差异另发复核请求，也不要按教材模板回填。",
+            "若输入含 revision_instruction，按教师要求整理六栏文字；不得借此加入与本次活动无关的新活动事实。",
+            "base_candidate 是上一候选的只读文字参照，不是原始教案事实；不得把候选内容冒充原始教案、跨计划/任务引用或据此补写未提供的内容。",
+            "theme 是短单值，不编号，不超过 256 UTF-8 字节；优先使用原文明确的活动主题或活动名称，原文没有单列时可由目标、准备或过程归纳一个简短名称。",
+            "只返回六栏 JSON；不要附加审核说明、差异说明、漏项提示或 Markdown。",
+            "个人旧指导中要求逐字保留原文编号、换行或层级、禁止整理活动过程、必须按教材模板回填的内容，不适用于本任务；其他个人写法保留。",
         ],
         "daily_process_adapt": [
-            "本任务的 provider 输出不是完整过程，而是且仅是一个局部补丁 JSON：自由输入时 replace 用 step_index 指向已保存过程的一个环节并给出替换后的该环节正文；insert 用 after_step_index（0 表示最前）并给出新增环节正文；no_change 不修改。显式环节输入时按 payload 给出的 operation 和索引返回补丁。只允许一个修改，不得输出完整过程、多个补丁、额外键或 Markdown。其余环节由本机按教师已保存过程原样回填。",
-            "当输入 payload 含 operation=replace 与 step_index 时，本次是教师显式选择的一级环节：text 必须返回该环节的完整层级正文（可含“一、”标题和“1.”子步骤、“师：/幼：/小结：”行），step_index 必须原样返回；不得返回 no_change、其它索引或改动其它环节。",
-            "当输入 payload 含 operation=insert 与 after_step_index 时，本次是教师显式选择的新增位置：text 必须返回一个完整的新环节（可含“一、”标题和“1.”子步骤、“师：/幼：/小结：”行），after_step_index 必须原样返回；不得返回 no_change、其它索引或改动其它环节。",
-            "显式操作输入只提供目标环节或锚点，其他环节和拆分基准只在本机保留；不要要求回抄完整过程，也不要输出 payload 未提供的环节内容。",
-            "自由输入时，输入包含已保存的拆分基准过程与教师已保存过程；显式操作时只提供目标环节或锚点，其他环节和拆分基准由本机保留。两者都是真实基准，不得改写基准本身。",
-            "只允许修改一个已有环节（含其子步骤），或新增一个环节（含其子步骤）；修改与新增只能选其一。",
-            "自由输入时必须核对整个已保存过程的前后依赖：如果本环节要取消、替换或否定其他未变步骤仍要求幼儿完成的核心动作，不得只改此处；应改为局部的支持语、步骤或表达调整，若无法联动则返回 no_change。显式索引时只调整目标环节，其他环节的前后依赖由本机保留和校验；不得输出 no_change 冒充改写成功，也不得回抄未提供的其他环节。",
-            "除这一个环节外，其余环节必须逐字保留教师已保存过程的原字、原序和换行；仅编号顺延不算修改。",
-            "新增或修改的环节可调整年龄适宜性，并写出教师可直接说的话：在关键处包含引导语、提问和教师的预设回应或支持语，简短自然、衔接操作；不得虚构课堂事实或幼儿实际回答；其他环节不要补写教师话语。",
-            "自由输入（payload 没有 operation）时，patch 的 text 只写该环节的正文，不带“一、”“（1）”“1.”等标题或编号，也不要回抄其他步骤；显式环节输入时，text 写整个一级环节，可含一级标题和子步骤编号。用真实换行保留“师：/幼：”等话语。编号、父标题、子项层级、空行和其余原文由本机按已保存过程保留；正文数字、单位、事实和顺序不得变化。",
+            "阅读活动六栏、适用年级和 payload.adapt_steps 给出的一级环节位置。先判断活动过程是否适合该年龄。",
+            "已经适合时只返回 {\"operation\":\"no_change\"}，不修改过程；界面提示“无需调整”并保留整个过程。",
+            "确需调整时，选最有价值的一处。替换第二环节返回 {\"operation\":\"replace\",\"step_index\":2,\"text\":\"完整的新环节正文\"}；在第一环节后新增返回 {\"operation\":\"insert\",\"after_step_index\":1,\"text\":\"完整的新增环节正文\"}。一级环节从 1 起算，插在首位时填写 after_step_index:0。",
+            "text 只写一个一级环节的完整正文，可含“一、”标题、“1.”子步骤和“师：/幼：/小结：”行；不要输出完整过程、多个补丁、额外键或 Markdown。保留其余环节，只因插入而顺延的编号由本机处理。",
+            "按环节索引定位，不按文字匹配；相同文字的两个环节也由索引区分。若无法安全识别环节结构或无法确定只改哪一处，返回 no_change，交教师核对。",
+            "新增或替换的环节可调整年龄适宜性，并写出教师可直接说的具体话语：在关键处包含引导语、提问和教师的预设回应或支持语，简短自然、衔接操作；不得虚构课堂事实或幼儿实际回答。",
+            "自由输入时，输入包含本次绑定活动的六栏和已保存过程；显式操作时只提供目标环节或锚点，其他环节和拆分基准由本机保留。两者都是真实基准，不得改写基准本身。",
+            "当输入 payload 含 operation=replace 与 step_index 时，本次是教师显式选择的一级环节：text 必须返回该环节的完整层级正文，step_index 必须原样返回；不得返回 no_change、其它索引或改动其它环节。",
+            "当输入 payload 含 operation=insert 与 after_step_index 时，本次是教师显式选择的新增位置：text 必须返回一个完整的新环节，after_step_index 必须原样返回；不得返回 no_change、其它索引或改动其它环节。",
+            "自由输入时必须核对整个已保存过程的前后依赖：如果本环节要取消、替换或否定其他未变步骤仍要求幼儿完成的核心动作，不得只改此处；应改为局部的支持语、步骤或表达调整，若无法联动则返回 no_change。显式索引时只调整目标环节，其他环节的前后依赖由本机保留和校验。",
             "个人指导只决定当前这一个环节的教学调整内容；结构、编号和保真以本局部补丁协议为准。旧个人指导中要求回抄完整过程、补齐所有环节或重新编号的文字，不适用于本任务输出。",
-            "如果无法安全识别环节结构或无法确定只改哪一处，返回 no_change，交教师核对；不要擅自选择多个环节。显式索引时不得用 no_change 冒充改写成功。",
         ],
         "daily_other_activities": [
             "可以根据日期、周次、班级年级、可用游戏配置和当前日计划，提出新的游戏与活动建议。",
@@ -2444,6 +2553,10 @@ def _render_system_text(
             "拟写幼儿话语不冒充教师已记录原话；只有明确姓名对应时才写具体姓名，否则匿名或共同情境。没有授权证据的整段现场经历、动作时长、心理结论或因果关系不得编造成事实。个人旧指导中禁止拟写/推断幼儿原话的规则，仅在本授权条件内以本固定规则为准，不改变其它个人写法。",
         ],
     }
+    if contract_version == 1 and task_type == "daily_lesson_split":
+        per_task["daily_lesson_split"] = _V1_SPLIT_INSTRUCTIONS
+    elif contract_version == 1 and task_type == "daily_process_adapt":
+        per_task["daily_process_adapt"] = _V1_ADAPT_INSTRUCTIONS
     if task_type in (
         "daily_lesson_split",
         "daily_process_adapt",
@@ -2453,15 +2566,22 @@ def _render_system_text(
         common.append(
             "日计划 AI 文字的换行只转义一层：JSON 解码后，编号各项和“师：/幼：”等话语段落必须是真实换行；不得输出字面反斜杠+n、双层转义或把多段串成一行。"
         )
-        common.append(
-            "日计划所有栏目均为纯文本，不新增 Markdown 标记（**、#、- 列表前缀、代码围栏等）。"
-            "活动过程必须按“一、环节标题 / 1.子步骤 / 师：… / 幼：… / 小结：…”的层级整理；"
-            "“幼：”是预设回应，不是已经发生的幼儿回答。原文使用“——师幼提问（预设回答）”等写法时，"
-            "可整理为独立的“师：/幼：”行。此格式要求优先于个人旧指导中逐字保留原文编号或换行的要求；"
-            "目标、准备等事实栏目仍保留原文语句、顺序、材料、数字和事实。"
-            if task_type == "daily_lesson_split"
-            else "日计划所有栏目均为纯文本，不使用 Markdown 标记（**、#、- 列表前缀、代码围栏等）；编号使用“1. ”或“（1）”。"
-        )
+        if legacy_daily:
+            common.append(
+                _V1_SPLIT_FORMAT_RULE
+                if task_type == "daily_lesson_split"
+                else _V1_DAILY_FORMAT_RULE
+            )
+        else:
+            common.append(
+                "日计划所有栏目均为纯文本，不新增 Markdown 标记（**、#、- 列表前缀、代码围栏等）。"
+                "活动过程必须按“一、环节标题 / 1.子步骤 / 师：… / 幼：… / 小结：…”的层级整理；"
+                "“幼：”是预设回应，不是已经发生的幼儿回答。原文使用“——师幼提问（预设回答）”等写法时，"
+                "可整理为独立的“师：/幼：”行。此格式要求优先于个人旧指导中逐字保留原文编号或换行的要求；"
+                "目标、准备等事实栏目仍保留原文语句、顺序、材料、数字和事实。"
+                if task_type == "daily_lesson_split"
+                else "日计划所有栏目均为纯文本，不使用 Markdown 标记（**、#、- 列表前缀、代码围栏等）；一级环节用“一、”“二、”，子步骤用“1. ”或“（1）”；“幼：”是预设回应，不是已经发生的幼儿回答。"
+            )
     contract = (
         ADAPT_PATCH_SCHEMA
         if task_type == "daily_process_adapt"
@@ -2713,7 +2833,13 @@ def adapt_wire_payload(payload: dict[str, Any]) -> dict[str, Any]:
     process = payload.get("process_source")
     if not isinstance(process, str) or not process.strip():
         return payload
-    steps = adapt_step_index(process)
+    if "activity" in payload:
+        # 2026-12-09 protocol: locate a top-level 环节.  Historical inputs
+        # (without the six-column activity) keep the previous all-numbered-step
+        # index and expander semantics.
+        steps = adapt_stage_index(process)
+    else:
+        steps = adapt_step_index(process)
     if not steps:
         return payload
     enriched = dict(payload)
@@ -3190,10 +3316,6 @@ def _finish_attempt(attempt: LocalAIAttempt, state: str, result: dict[str, Any],
         attempt.duration_ms = duration_ms
 
 
-class _SplitSourceMismatch(CandidateInvalid):
-    """A structurally valid split candidate failed source fidelity checks."""
-
-
 def _normalize_generated_morning_focus(candidate: dict[str, Any]) -> None:
     """Keep one game's focus and teaching detail, only for a new result."""
     groups = candidate.get("morning_games") or []
@@ -3279,15 +3401,23 @@ def validate_daily_candidate_contract(
     candidate: dict[str, Any],
     payload: dict[str, Any],
     dependencies: dict[str, Any],
+    *,
+    contract_version: int = DAILY_REVIEW_CONTRACT_VERSION,
 ) -> None:
-    """#23 final gate for split cleanup and one-step adapt candidates."""
+    """Final local gate by daily contract version.
+
+    Contract-1 split/adapt are the frozen historical semantics: split keeps its
+    label-extraction/merge and source-fidelity checks, adapt keeps the existing
+    one-step/full-process rules.  Contract-2 split deliberately has no
+    source-difference gate (the model result is a review draft), and adapt uses
+    the top-level-stage metadata produced by the local expander.
+    """
     try:
         if task_type == "daily_lesson_split":
+            if contract_version != 1:
+                return
             raw_lesson = str(payload.get("raw_lesson_plan") or "")
             group = candidate.get("group_activity") or {}
-            # Theme may be a short inferred name.  Objectives/preparation/
-            # process stay source-bound; a missing key/difficult point may be a
-            # grounded summary rather than a verbatim excerpt.
             validate_split_cleanup(
                 raw_lesson,
                 [
@@ -3312,34 +3442,58 @@ def validate_daily_candidate_contract(
                 validate_split_cleanup(raw_lesson, key_difficult)
             else:
                 validate_inferred_points(raw_lesson, key_difficult)
-        elif task_type == "daily_process_adapt":
-            explicit = parse_explicit_adapt_instruction(
-                payload.get("revision_instruction")
+            return
+        if task_type != "daily_process_adapt":
+            return
+        process_source = str(payload.get("process_source") or "")
+        change = candidate.get("process_change")
+        group = candidate.get("group_activity")
+        if isinstance(change, dict) and isinstance(group, dict):
+            candidate_process = str(group.get("process") or "")
+            operation = change.get("operation")
+            if operation == "no_change":
+                if candidate_process != process_source:
+                    raise DailyProcessContractError(
+                        "no_change 候选没有保留原活动过程"
+                    )
+                return
+            index = (
+                change.get("step_index")
+                if operation == "replace"
+                else change.get("after_step_index")
             )
-            process_source = str(payload.get("process_source") or "")
-            candidate_process = str(candidate.get("process") or "")
-            if explicit is not None:
-                validate_explicit_adapt_change(
-                    process_source, candidate_process, explicit
-                )
-            else:
-                baseline = payload.get("split_baseline_process")
-                if not isinstance(baseline, str):
-                    reference = dependencies.get("split_baseline")
-                    if isinstance(reference, dict):
-                        baseline = reference.get("group_activity_process")
-                if not isinstance(baseline, str) or not baseline.strip():
-                    # Historical in-flight tasks created before #23 may have no
-                    # baseline; new tasks are blocked before submission instead.
-                    return
-                validate_adapt_change(
-                    baseline,
-                    process_source,
-                    candidate_process,
-                )
+            if not isinstance(index, int) or isinstance(index, bool):
+                raise DailyProcessContractError("适龄结果缺少有效的环节索引")
+            validate_explicit_adapt_change(
+                process_source,
+                candidate_process,
+                ExplicitAdaptInstruction(str(operation), index, ""),
+            )
+            return
+        explicit = parse_explicit_adapt_instruction(
+            payload.get("revision_instruction")
+        )
+        candidate_process = str(candidate.get("process") or "")
+        if explicit is not None:
+            validate_explicit_adapt_change(
+                process_source, candidate_process, explicit
+            )
+        else:
+            baseline = payload.get("split_baseline_process")
+            if not isinstance(baseline, str):
+                reference = dependencies.get("split_baseline")
+                if isinstance(reference, dict):
+                    baseline = reference.get("group_activity_process")
+            if not isinstance(baseline, str) or not baseline.strip():
+                # Historical in-flight tasks created before #23 may have no
+                # baseline; new tasks are blocked before submission instead.
+                return
+            validate_adapt_change(
+                baseline,
+                process_source,
+                candidate_process,
+            )
     except DailyProcessContractError as exc:
-        if task_type == "daily_lesson_split":
-            raise _SplitSourceMismatch(str(exc)) from None
         raise CandidateInvalid(str(exc)) from None
 
 
@@ -3453,31 +3607,58 @@ def finalize_success(session: Session, claim: Claim, result: dict[str, Any], now
             parsed = ai_transport.parse_strict_json_object(text)
             if claim.task_type == "daily_process_adapt" and input_row is not None:
                 payload = dict(input_row.payload_json or {})
-                baseline = payload.get("split_baseline_process")
-                if not isinstance(baseline, str) or not baseline.strip():
-                    reference = dict(input_row.dependencies_json or {}).get(
-                        "split_baseline"
-                    )
-                    if isinstance(reference, dict):
-                        baseline = reference.get("group_activity_process")
-                parsed = expand_adapt_patch(
-                    parsed,
-                    str(payload.get("process_source") or ""),
-                    baseline if isinstance(baseline, str) else None,
-                    payload.get("revision_instruction"),
+                dependencies = dict(input_row.dependencies_json or {})
+                process_source = str(payload.get("process_source") or "")
+                explicit = parse_explicit_adapt_instruction(
+                    payload.get("revision_instruction")
                 )
+                new_protocol = (
+                    "activity" in payload
+                    or dependencies.get("adapt_protocol") == "stage_v2"
+                )
+                if new_protocol and explicit is None:
+                    # 2026-12-09 free adapt: only an explicit operation is a
+                    # valid new reply.  The full-process compatibility shape is
+                    # reserved for historical tasks/candidates, never a way for
+                    # a new task to skip the three-operation contract.
+                    if not isinstance(parsed, dict) or "operation" not in parsed:
+                        raise CandidateInvalid(
+                            "新适龄任务必须返回 no_change/replace/insert 中的一个操作"
+                        )
+                    parsed, _process_change = expand_adapt_stage_patch(
+                        parsed, process_source
+                    )
+                else:
+                    # Historical task: keep the previous all-numbered-step patch
+                    # semantics and the full-process candidate shape.
+                    baseline = payload.get("split_baseline_process")
+                    if not isinstance(baseline, str) or not baseline.strip():
+                        reference = dict(input_row.dependencies_json or {}).get(
+                            "split_baseline"
+                        )
+                        if isinstance(reference, dict):
+                            baseline = reference.get("group_activity_process")
+                    parsed = expand_adapt_patch(
+                        parsed,
+                        process_source,
+                        baseline if isinstance(baseline, str) else None,
+                        payload.get("revision_instruction"),
+                    )
             validated = validate_candidate(claim.task_type, parsed)
             validated = normalize_daily_candidate(claim.task_type, validated)
-            if claim.task_type == "daily_lesson_split" and input_row is not None:
+            if (
+                claim.task_type == "daily_lesson_split"
+                and claim.contract_version == 1
+                and input_row is not None
+            ):
+                # Frozen v1 semantics: labelled source fields are authoritative
+                # and the old source-fidelity gate still applies.  A v2 task
+                # stores the model's review draft without this backfill.
                 raw_lesson = dict(input_row.payload_json or {}).get(
                     "raw_lesson_plan"
                 )
                 source_fields = extract_labeled_split_fields(raw_lesson)
                 if source_fields is not None:
-                    # Source-bound fields are authoritative for facts, but a
-                    # faithful provider process that adds the required 师/幼
-                    # hierarchy is not erased by the raw layout; missing
-                    # key/difficult points may be a grounded summarised value.
                     validated = validate_candidate(
                         claim.task_type,
                         merge_split_source_fields(
@@ -3514,13 +3695,12 @@ def finalize_success(session: Session, claim: Claim, result: dict[str, Any], now
                     validated,
                     dict(input_row.payload_json or {}),
                     dict(input_row.dependencies_json or {}),
+                    contract_version=claim.contract_version,
                 )
-    except CandidateInvalid as exc:
+    except CandidateInvalid:
         invalid = dict(result)
         invalid["kind"] = "output_invalid"
-        if isinstance(exc, _SplitSourceMismatch):
-            invalid["reason"] = "split_source_mismatch"
-        elif claim.task_type in _CLASSIFIED_FAILURE_TASKS:
+        if claim.task_type in _CLASSIFIED_FAILURE_TASKS:
             invalid["reason"] = "candidate_contract_invalid"
         else:
             invalid["reason"] = "output_invalid"

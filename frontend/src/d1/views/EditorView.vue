@@ -108,16 +108,20 @@ import CandidatePreview from './CandidatePreview.vue'
 import HistoryPanel from './HistoryPanel.vue'
 import LibraryBrowserDialog from './LibraryBrowserDialog.vue'
 import LibraryShareDialog from './LibraryShareDialog.vue'
-import { splitEditFromRaw } from '../ai'
+import { adaptEditFromRaw, splitEditFromRaw } from '../ai'
+import { candidateProcessChange } from '../daily-process-change'
 import { cloneUndoDocument, undoSnapshotEquals } from '../document-undo'
 import {
   buildProcessRevisionInstruction,
   matchProcessUnitIndex,
   parseProcessRevisionInstruction,
+  processChangeRedline,
   processDisplayRedline,
+  processTargetFromChange,
   processTargetRedline,
   processUnitLabel,
   splitProcessUnits,
+  type ProcessChangeMeta,
   type ProcessTarget,
 } from '../process-compare'
 import type { HistoryRestoreResult } from '../types'
@@ -280,7 +284,11 @@ const splitFlow = ref<{
   adaptTaskId?: string
   status: 'pending' | 'ready' | 'failed' | 'unknown'
   process?: string
+  /** New adapt-result operation/index metadata; absent for old candidates. */
+  processChange?: ProcessChangeMeta | null
   originalProcess?: string
+  /** Live process when a linked revision/retry started, for single-copy review. */
+  reviewSource?: string
   sourceGroup?: {
     theme: string
     objectives: string
@@ -296,6 +304,8 @@ const splitFlow = ref<{
   applied?: boolean
   appliedVersion?: number
   cancelled?: boolean
+  /** The current candidate can no longer be adopted for this draft. */
+  adoptionBlocked?: boolean
 } | null>(null)
 interface SplitAdoptPending {
   requestId: string
@@ -305,6 +315,8 @@ interface SplitAdoptPending {
   token: string
   edited: Record<string, unknown>
   epochAtAdopt: number
+  /** ``draft`` = explicit save of the reviewed split; ``adapt`` = 同意修改. */
+  reviewKind?: 'draft' | 'adapt'
 }
 const splitExplicitDisplay = ref<{
   planId: string
@@ -316,7 +328,6 @@ const splitAdoptPending = ref<SplitAdoptPending | null>(null)
 const splitAdoptBusy = ref(false)
 const splitAdoptError = ref('')
 let splitAdoptInFlight: Promise<void> | null = null
-const splitAutoAdoptHandled = new Set<string>()
 const splitStartGuard = ref<{
   planId: string
   version: number
@@ -350,7 +361,9 @@ const explicitProcessDisplay = ref<{
   planId: string
   process: string
   baseline: string
-  target: ProcessTarget
+  target: ProcessTarget | null
+  /** New candidate metadata; the display then uses the exact unit index. */
+  change?: ProcessChangeMeta | null
 } | null>(null)
 /** The four independent other-activity generation entries. */
 const SECTION_AI: Array<{
@@ -554,7 +567,7 @@ async function autoSaveInlineEdits(): Promise<void> {
   if (!inlineEditing.value || !dirty.value) return
   if (props.frozen || !canEdit.value || historyRestoreBlocked.value) return
   inlineSaveState.value = 'saving'
-  const outcome = await saveCurrent()
+  const outcome = await saveCurrent({ adoptReviewedSplit: true })
   inlineSaveState.value = outcome === 'saved' || outcome === 'unchanged'
     ? 'saved'
     : 'failed'
@@ -567,11 +580,31 @@ function onInlineInput(): void {
     void autoSaveInlineEdits()
   }, 2500)
 }
+/**
+ * Opening the direct process editor must show the same text the reading page
+ * shows. A ready in-memory adapt result becomes the local draft here (still no
+ * SQLite write); canceling the split review restores the original below.
+ */
+function materializeReviewedProcess(): void {
+  const reviewed = activeReviewedProcess.value
+  if (!reviewed) return
+  if (form.value.group_activity.process === reviewed.text) return
+  form.value = {
+    ...form.value,
+    group_activity: {
+      ...form.value.group_activity,
+      process: reviewed.text,
+    },
+  }
+  editEpoch.value += 1
+}
+
 function startInlineEdit(section: DailyLayoutSectionKey): void {
   if (inlineInputDisabled.value) return
   if (inlineEditing.value && inlineEditing.value !== section) {
     void finishInlineEdit(false)
   }
+  if (section === 'group') materializeReviewedProcess()
   inlineEditing.value = section
   layoutSection.value = section
   inlineSaveState.value = 'idle'
@@ -750,6 +783,12 @@ function openLayoutEditor(section: DailyLayoutSectionKey = layoutSection.value):
     rawLessonPlan.value,
     reflectionMaterials.value,
   )
+  if (section === 'group') {
+    // The modal uses a copy; start it from the same reviewed text the reading
+    // page shows, without changing the live draft when the dialog is canceled.
+    const reviewed = activeReviewedProcess.value
+    if (reviewed) layoutDraft.value.form.group_activity.process = reviewed.text
+  }
   layoutBaselineSignature.value = dailyLayoutDraftSignature(layoutDraft.value, section)
   layoutStale.value = false
   layoutComposing.value = false
@@ -1347,7 +1386,16 @@ async function waitIndeterminate(planId: string, expectedVersion: number, submit
 
 // -- save --------------------------------------------------------------------
 
-async function saveCurrent(): Promise<SaveOutcome> {
+interface SaveOptions {
+  /**
+   * True only for the explicit 保存 button or ending an inline direct edit.
+   * Candidate/history/AI/leave pre-saves keep false so nothing is adopted
+   * before the teacher's save decision.
+   */
+  adoptReviewedSplit?: boolean
+}
+
+async function saveCurrent(options: SaveOptions = {}): Promise<SaveOutcome> {
   if (historyRestoreBlocked.value) {
     // The restore is the only write allowed until it is confirmed/unknown
     // resolution; never race a PATCH against it.
@@ -1358,7 +1406,12 @@ async function saveCurrent(): Promise<SaveOutcome> {
   if (splitAdoptInFlight) await splitAdoptInFlight
   if (inFlight) {
     const result = await inFlight
-    return result.status
+    if (!options.adoptReviewedSplit) return result.status
+    if (result.status !== 'saved' && result.status !== 'unchanged') {
+      return result.status
+    }
+    // A shared background save just completed; the teacher's explicit save
+    // still needs to establish the reviewed split baseline below.
   }
   if (draftCreateUnknown.value || draftRecoveryBusy.value) return 'indeterminate'
   if (!draftActive.value && (!plan.value || !baseline.value)) return 'failed'
@@ -1370,12 +1423,17 @@ async function saveCurrent(): Promise<SaveOutcome> {
     // (or the explicit conflict/resubmit flow) resolves this state (R2).
     return 'indeterminate'
   }
+  if (splitAdoptPending.value) {
+    // A split adoption may already have committed. Never PATCH over it until
+    // the original receipt is queried.
+    return 'indeterminate'
+  }
   // The in-flight slot is claimed *before* waiting for the composition: a
   // "clean" page can still be composing the last characters, and the dirty
   // check must happen only after the final text reached the model (R15).
   // Claiming the slot first also means two saves share one wait and one
   // PATCH instead of double-submitting after settlement.
-  const promise = runGuardedSave()
+  const promise = runGuardedSave(options)
   inFlight = promise
   try {
     return (await promise).status
@@ -1384,10 +1442,17 @@ async function saveCurrent(): Promise<SaveOutcome> {
   }
 }
 
-async function runGuardedSave(): Promise<SaveResult> {
+async function runGuardedSave(options: SaveOptions = {}): Promise<SaveResult> {
   await settleComposition()
-  if (!dirty.value) return { status: 'unchanged' }
-  return performSave()
+  if (!dirty.value) {
+    // An explicit save on an untouched reviewed split still adopts it so the
+    // immutable baseline/provenance is created. Autosave only runs when dirty.
+    if (options.adoptReviewedSplit && reviewedSplitDraft()) {
+      return performSave(options)
+    }
+    return { status: 'unchanged' }
+  }
+  return performSave(options)
 }
 
 async function performCreate(): Promise<SaveResult> {
@@ -1482,8 +1547,28 @@ async function performCreate(): Promise<SaveResult> {
   }
 }
 
-async function performSave(): Promise<SaveResult> {
+async function performSave(options: SaveOptions = {}): Promise<SaveResult> {
   if (draftActive.value) return performCreate()
+  if (!plan.value || !baseline.value) return { status: 'failed' }
+  if (options.adoptReviewedSplit) {
+    const flow = reviewedSplitDraft()
+    if (flow) {
+      const outcome = await adoptReviewedSplitDraft(flow)
+      if (outcome === 'conflict') return { status: 'conflict' }
+      if (outcome === 'indeterminate') {
+        return { status: 'indeterminate', message: splitAdoptError.value || undefined }
+      }
+      if (outcome === 'adopted' && !dirty.value) {
+        return { status: 'saved', version: plan.value.current_content_version }
+      }
+      // A fallback or additional edited columns continue with a normal save;
+      // the reviewed split adoption already advanced the baseline when it ran.
+    }
+  }
+  return performPlainSave()
+}
+
+async function performPlainSave(): Promise<SaveResult> {
   if (!plan.value || !baseline.value) return { status: 'failed' }
   const current = plan.value!
   const expectedVersion = current.current_content_version
@@ -1585,7 +1670,7 @@ async function manualSave(): Promise<void> {
     ElMessage.warning('请先确定或取消当前栏目的编辑，再保存日计划')
     return
   }
-  const result = await saveCurrent()
+  const result = await saveCurrent({ adoptReviewedSplit: true })
   switch (result) {
     case 'saved':
       ElMessage.success('保存成功')
@@ -2161,11 +2246,81 @@ const splitProcessBaseline = computed(() => {
 })
 
 /**
+ * 2026-12-09: when the live split flow owns the current process, the backend
+ * process_change metadata identifies the exact replaced/inserted first-level
+ * unit. Only that unit is red; numbering shifts and identical-text units are
+ * not guessed from the text. A later teacher edit ends this display context.
+ */
+const splitProcessChange = computed<ProcessChangeMeta | null>(() => {
+  const flow = splitFlow.value
+  const currentPlan = plan.value
+  if (!flow || flow.historical || flow.cancelled || !flow.processChange) return null
+  if (!currentPlan || flow.planId !== currentPlan.id) return null
+  if (
+    flow.sourceRawLesson !== undefined
+    && (currentPlan.content.raw_lesson_plan ?? '') !== flow.sourceRawLesson
+  ) return null
+  const source = flow.sourceGroup
+  const group = form.value.group_activity
+  const flowOwnsGroup = !!source
+    && group.theme === source.theme
+    && group.objectives === source.objectives
+    && group.preparation === source.preparation
+    && group.key_points === source.key_points
+    && group.difficult_points === source.difficult_points
+  if (!flowOwnsGroup) return null
+  const expected = flow.process ?? flow.originalProcess
+  return typeof expected === 'string' && group.process === expected
+    ? flow.processChange
+    : null
+})
+
+/**
+ * 2026-12-09 single-process review: a ready adapt result waits in memory and is
+ * shown through the one main process while the draft still holds the split
+ * original. A local process edit, cancel or adoption ends this display context;
+ * nothing is written to SQLite before the teacher's explicit decision.
+ */
+const activeReviewedProcess = computed<{
+  flow: NonNullable<typeof splitFlow.value>
+  text: string
+} | null>(() => {
+  const flow = splitFlow.value
+  const currentPlan = plan.value
+  if (!flow || !currentPlan || flow.status !== 'ready') return null
+  if (!flow.autoFilled || flow.historical || flow.cancelled || flow.applied) return null
+  if (flow.planId !== currentPlan.id) return null
+  if (currentPlan.current_content_version < flow.contentVersion) return null
+  if (flow.sourceRawLesson !== undefined) {
+    if ((currentPlan.content.raw_lesson_plan ?? '') !== flow.sourceRawLesson) return null
+    if (normalizeRaw(rawLessonPlan.value) !== normalizeRaw(flow.sourceRawLesson)) return null
+  }
+  if (librarySources.value.group_activity) return null
+  if (typeof flow.process !== 'string' || !flow.process.trim()) return null
+  if (typeof flow.originalProcess !== 'string' || !flow.originalProcess.trim()) return null
+  const live = form.value.group_activity.process
+  // The review text replaces the untouched split original, the same reviewed
+  // text after an editor was opened, or the prior live process a linked
+  // revision was started from.
+  const wasReviewSource = flow.reviewSource !== undefined && live === flow.reviewSource
+  if (live !== flow.originalProcess && live !== flow.process && !wasReviewSource) return null
+  return { flow, text: flow.process }
+})
+/**
  * Only the CURRENT process is rendered; changed/inserted current segments are
  * red against the frozen split baseline. Deleted baseline text is never shown
  * inline, and a missing/equal baseline stays ordinary read-only text.
  */
 const splitProcessSegments = computed(() => {
+  const reviewed = activeReviewedProcess.value
+  if (reviewed) {
+    const before = reviewed.flow.originalProcess ?? ''
+    const after = reviewed.text
+    if (before === after) return [{ text: after, changed: false }]
+    return reviewed.flow.processChange
+      ? processChangeRedline(before, after, reviewed.flow.processChange)
+      : processDisplayRedline(before, after)
+  }
   const current = form.value.group_activity.process
   if (!current.trim()) return []
   const explicit = explicitProcessDisplay.value
@@ -2177,13 +2332,18 @@ const splitProcessSegments = computed(() => {
   const baseline = activeExplicit ? activeExplicit.baseline : splitProcessBaseline.value
   if (!baseline || baseline === current) return [{ text: current, changed: false }]
   return activeExplicit
-    ? processTargetRedline(baseline, current, activeExplicit.target)
-    : processDisplayRedline(baseline, current)
+    ? (activeExplicit.change
+      ? processChangeRedline(baseline, current, activeExplicit.change)
+      : processTargetRedline(baseline, current, activeExplicit.target))
+    : splitProcessChange.value
+      ? processChangeRedline(baseline, current, splitProcessChange.value)
+      : processDisplayRedline(baseline, current)
 })
 
 const splitProcessHasChanges = computed(
   () => splitProcessSegments.value.some((segment) => segment.changed),
 )
+
 
 /** Keep compact progress/actions only while the split result still needs them. */
 const splitProcessStatusVisible = computed(() => {
@@ -2260,16 +2420,27 @@ const splitReviewStale = computed(() => {
     flow.sourceRawLesson !== undefined
     && (plan.value.content.raw_lesson_plan ?? '') !== flow.sourceRawLesson
   ) return true
-  const expected = flow.applied
-    ? { ...flow.sourceGroup, process: flow.process ?? flow.sourceGroup.process }
-    : flow.sourceGroup
-  if (!sameSplitGroup(form.value.group_activity, expected)) return true
+  const originalProcess = flow.sourceGroup.process
+  const liveProcess = form.value.group_activity.process
+  const reviewProcess = flow.process ?? originalProcess
+  // The single reading process may show the split original or the in-memory
+  // review result; both are acceptable until a local process edit.
+  const wasReviewSource = flow.reviewSource !== undefined && liveProcess === flow.reviewSource
+  if (liveProcess !== originalProcess && liveProcess !== reviewProcess && !wasReviewSource) return true
+  if (!sameSplitGroup(form.value.group_activity, {
+    ...flow.sourceGroup,
+    process: liveProcess,
+  })) return true
   const version = plan.value.current_content_version
   // The untouched v1 server body may legitimately have no group at all; the
   // split draft is local-only until adoption/save.
   if (version === flow.contentVersion) return false
   if (version < flow.contentVersion) return true
-  return !sameSplitGroup(splitReviewServerGroup.value, expected)
+  if (sameSplitGroup(splitReviewServerGroup.value, flow.sourceGroup)) return false
+  return !sameSplitGroup(splitReviewServerGroup.value, {
+    ...flow.sourceGroup,
+    process: reviewProcess,
+  })
 })
 
 /**
@@ -2303,10 +2474,10 @@ const splitCancelStale = computed(() => {
     flow.sourceRawLesson !== undefined
     && (plan.value.content.raw_lesson_plan ?? '') !== flow.sourceRawLesson
   ) return true
-  const expectedProcess = flow.applied
-    ? (flow.process ?? '')
-    : flow.sourceGroup.process
-  return form.value.group_activity.process !== expectedProcess
+  const acceptable = [flow.sourceGroup.process]
+  if (flow.process !== undefined) acceptable.push(flow.process)
+  if (flow.reviewSource !== undefined) acceptable.push(flow.reviewSource)
+  return !acceptable.includes(form.value.group_activity.process)
 })
 
 /** Document head line: class/grade from the plan (or the local context for a draft). */
@@ -3673,39 +3844,60 @@ async function fillGenericAdaptCandidate(task: AiTask): Promise<void> {
       || detail.adoption_state !== 'eligible'
       || (detail.source.content_version !== null
         && detail.source.content_version !== origin.version)
-      || typeof detail.raw_candidate.process !== 'string'
-      || !detail.raw_candidate.process.trim()
+      || adaptEditFromRaw(detail.raw_candidate).trim() === ''
     ) {
       ElMessage.warning('生成结果与本次修改或保存版本不一致：未填入草稿，请重新生成')
       genericAdaptAuto.value = null
       return
     }
-    const nextProcess = detail.raw_candidate.process
+    const nextProcess = adaptEditFromRaw(detail.raw_candidate)
+    const change = candidateProcessChange(detail)
     const excerpt = detail.source.source_excerpt
     const revision = typeof excerpt.revision_instruction === 'string'
       ? excerpt.revision_instruction
       : ''
     const sourceProcess = typeof excerpt.process === 'string' ? excerpt.process : ''
     const explicit = parseProcessRevisionInstruction(revision)
-    explicitProcessDisplay.value = explicit && sourceProcess.trim() !== ''
-      ? {
-          planId,
-          process: nextProcess,
-          baseline: sourceProcess,
-          target: explicit.target,
-        }
-      : null
-    form.value = {
-      ...form.value,
-      group_activity: {
-        ...form.value.group_activity,
-        process: nextProcess,
-      },
+    if (change) {
+      explicitProcessDisplay.value = sourceProcess.trim() !== ''
+        ? {
+            planId,
+            process: nextProcess,
+            baseline: sourceProcess,
+            target: processTargetFromChange(change),
+            change,
+          }
+        : null
+    } else {
+      explicitProcessDisplay.value = explicit && sourceProcess.trim() !== ''
+        ? {
+            planId,
+            process: nextProcess,
+            baseline: sourceProcess,
+            target: explicit.target,
+            change: null,
+          }
+        : null
     }
-    editEpoch.value += 1
+    const noChange = change?.operation === 'no_change'
+    const sameProcess = form.value.group_activity.process === nextProcess
+    if (!(noChange && sameProcess)) {
+      form.value = {
+        ...form.value,
+        group_activity: {
+          ...form.value.group_activity,
+          process: nextProcess,
+        },
+      }
+      editEpoch.value += 1
+    }
     focusLayoutSection('group')
     genericAdaptAuto.value = null
-    ElMessage.success('修改结果已自动填入集体活动草稿；请核对后保存')
+    if (noChange) {
+      ElMessage.info('模型判断当前过程已适合目标年级：无需调整，整个过程保留')
+    } else {
+      ElMessage.success('修改结果已自动填入集体活动草稿；请核对后保存')
+    }
   } catch (err) {
     if (!editorAlive) return
     ElMessage.warning(
@@ -3726,6 +3918,9 @@ async function onAdaptUpdated(task: AiTask): Promise<void> {
     return
   }
   const flow = splitFlow.value
+  // The split draft is already adopted/saved; a late linked adapt result must
+  // not reopen its review or report a stale source failure.
+  if (flow?.applied) return
   if (
     !flow
     || task.task_type !== 'daily_process_adapt'
@@ -3798,10 +3993,10 @@ async function onAdaptUpdated(task: AiTask): Promise<void> {
     const sourceCandidate =
       detail.source.dependencies.source_split_candidate_id
       ?? detail.source.source_excerpt.source_split_candidate_id
-    const process = detail.raw_candidate.process
+    const process = adaptEditFromRaw(detail.raw_candidate)
+    const processChange = candidateProcessChange(detail)
     if (
       sourceCandidate !== current.splitCandidateId
-      || typeof process !== 'string'
       || process.trim() === ''
     ) {
       splitFlow.value = {
@@ -3811,41 +4006,19 @@ async function onAdaptUpdated(task: AiTask): Promise<void> {
       }
       return
     }
+    if (processChange) splitExplicitDisplay.value = null
     splitFlow.value = {
       ...current,
       status: 'ready',
       process,
-      message: '已按拆分原过程自动接续一次适龄调整。',
+      processChange: processChange ?? null,
+      message: processChange?.operation === 'no_change'
+        ? '无需调整：当前过程已适合目标年级。'
+        : '已按拆分原过程自动接续一次适龄调整；请核对后点击「同意修改」。',
     }
-    // 2026-12-01: a successful teacher-initiated split/adapt chain is applied
-    // to the correct draft automatically. The existing adoption path still
-    // writes the confirmed version and keeps the normal source/version guards;
-    // a mid-generation edit leaves the review for an explicit choice.
-    if (!current.historical && !splitAutoAdoptHandled.has(current.splitCandidateId)) {
-      splitAutoAdoptHandled.add(current.splitCandidateId)
-      await nextTick()
-      if (
-        editorAlive
-        && splitFlow.value?.splitCandidateId === current.splitCandidateId
-        && splitFlow.value.status === 'ready'
-        && !splitFlow.value.cancelled
-        && !splitFlow.value.applied
-      ) {
-        await adoptSplitAdaptInline()
-        if (
-          splitFlow.value?.splitCandidateId === current.splitCandidateId
-          && splitFlow.value.status === 'ready'
-          && !splitFlow.value.applied
-          && !splitFlow.value.cancelled
-        ) {
-          splitFlow.value = {
-            ...splitFlow.value,
-            message:
-              '适龄结果已生成，但期间有新的编辑或操作状态变化：未自动覆盖，请核对后手动同意。',
-          }
-        }
-      }
-    }
+    // 2026-12-09: the reviewed result is shown in the split status as a
+    // read-only preview. The live draft keeps the split original until the
+    // teacher explicitly clicks 同意修改; a mid-wait edit is never overwritten.
   } catch (err) {
     if (seq !== splitAdaptLoadSeq) return
     const current = splitFlow.value
@@ -3926,6 +4099,8 @@ async function retrySplitAdapt(): Promise<void> {
     status: 'pending',
     adaptTaskId: undefined,
     process: undefined,
+    processChange: null,
+    reviewSource: flow.process ?? form.value.group_activity.process,
     message: '正在重新按拆分原过程生成适龄过程…',
   }
   const isCurrent = (): boolean =>
@@ -4035,6 +4210,7 @@ async function reviseSplitAdaptInline(instruction: string): Promise<void> {
       ...current,
       adaptTaskId: accepted.id,
       status: 'pending',
+      reviewSource: current.process ?? form.value.group_activity.process,
       message: '正在按原拆分基准应用修改要求…',
     }
     await onAdaptUpdated(accepted)
@@ -4048,6 +4224,234 @@ function splitEditedCandidate(flow: NonNullable<typeof splitFlow.value>): Record
   return {
     group_activity: { ...flow.sourceGroup, process: flow.process },
   }
+}
+
+/**
+ * The draft that came from a live split candidate and has not yet been saved
+ * through its preview-adoption/adopt flow. Only an explicit 保存 or ending a
+ * direct inline edit passes ``adoptReviewedSplit``; candidate/history/AI/leave
+ * pre-saves never adopt on their own.
+ */
+function reviewedSplitDraft(): NonNullable<typeof splitFlow.value> | null {
+  const flow = splitFlow.value
+  const current = plan.value
+  if (!flow || !current || draftActive.value) return null
+  if (!flow.autoFilled || flow.historical || flow.cancelled || flow.applied) return null
+  if (flow.adoptionBlocked || splitAdoptPending.value || splitAdoptBusy.value) return null
+  if (flow.planId !== current.id) return null
+  // A background plain save may already have advanced the plan; the split
+  // input is still the same raw lesson, so an explicit save can adopt at the
+  // newer version. Never adopt a draft older than the observed current version.
+  if (current.current_content_version < flow.contentVersion) return null
+  if (
+    flow.sourceRawLesson !== undefined
+    && (
+      (current.content.raw_lesson_plan ?? '') !== flow.sourceRawLesson
+      || normalizeRaw(rawLessonPlan.value) !== normalizeRaw(flow.sourceRawLesson)
+    )
+  ) return null
+  if (!flow.sourceGroup) return null
+  // A library import replaced the collective activity; keep its own provenance.
+  if (librarySources.value.group_activity) return null
+  return flow
+}
+
+function formSplitGroup(): SplitGroupFields {
+  const group = form.value.group_activity
+  return {
+    theme: group.theme,
+    objectives: group.objectives,
+    preparation: group.preparation,
+    key_points: group.key_points,
+    difficult_points: group.difficult_points,
+    process: group.process,
+  }
+}
+
+function reviewedGroup(): SplitGroupFields {
+  const group = formSplitGroup()
+  const reviewed = activeReviewedProcess.value
+  // Save exactly the process the teacher sees in the single reading block.
+  return { ...group, process: reviewed ? reviewed.text : group.process }
+}
+
+/** A candidate-level adoption failure: the teacher's text still saves plainly. */
+function reviewedSplitAdoptionFallback(
+  flow: NonNullable<typeof splitFlow.value>,
+  message: string,
+  block = false,
+): 'fallback' {
+  if (block) flow.adoptionBlocked = true
+  splitAdoptError.value = message
+  ElMessage.warning(message)
+  return 'fallback'
+}
+
+/**
+ * Adopt the original split candidate with the teacher's current complete six
+ * fields. The comparison is re-taken if the teacher types while it is in
+ * flight, so the adopt never commits a snapshot they no longer see. Other
+ * sections stay live; the caller then performs a plain save for them.
+ */
+async function adoptReviewedSplitDraft(
+  flow: NonNullable<typeof splitFlow.value>,
+): Promise<'adopted' | 'fallback' | 'conflict' | 'indeterminate'> {
+  if (!plan.value || plan.value.id !== flow.planId) return 'fallback'
+  const planId = flow.planId
+  const candidateId = flow.splitCandidateId
+  splitAdoptError.value = ''
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const expectedVersion = plan.value.current_content_version
+    const formGroup = formSplitGroup()
+    const group = reviewedGroup()
+    const edited = { group_activity: { ...group } }
+    const epochBefore = editEpoch.value
+    splitAdoptBusy.value = true
+    try {
+      const preview = await apiPost<AdoptionPreview>(
+        `/api/daily-plans/${pathSegment(planId)}/ai-candidates/${pathSegment(candidateId)}/preview-adoption`,
+        {
+          expected_content_version: expectedVersion,
+          selected_targets: ['group_activity'],
+          edited_candidate: edited,
+        },
+      )
+      if (!editorAlive || !plan.value || plan.value.id !== planId) return 'fallback'
+      if (plan.value.current_content_version !== expectedVersion) {
+        await enterConflict(planId, expectedVersion)
+        return 'conflict'
+      }
+      if (
+        editEpoch.value !== epochBefore
+        || !sameSplitGroup(form.value.group_activity, formGroup)
+      ) {
+        // The teacher typed during the comparison; prefer their newer text and
+        // take one fresh comparison, never the stale snapshot.
+        continue
+      }
+      return await submitReviewedSplitAdoption(flow, {
+        planId,
+        candidateId,
+        expectedVersion,
+        token: preview.preview_token,
+        edited,
+        epochAtAdopt: epochBefore,
+      })
+    } catch (err) {
+      return await handleReviewedSplitPreviewError(flow, err, planId, expectedVersion)
+    } finally {
+      splitAdoptBusy.value = false
+    }
+  }
+  return reviewedSplitAdoptionFallback(flow,
+    '采用前输入仍在变化：本次按普通保存处理，可再次保存以建立拆分基准。')
+}
+
+async function submitReviewedSplitAdoption(
+  flow: NonNullable<typeof splitFlow.value>,
+  reviewed: {
+    planId: string
+    candidateId: string
+    expectedVersion: number
+    token: string
+    edited: Record<string, unknown>
+    epochAtAdopt: number
+  },
+): Promise<'adopted' | 'fallback' | 'conflict' | 'indeterminate'> {
+  const pending: SplitAdoptPending = {
+    requestId: crypto.randomUUID(),
+    planId: reviewed.planId,
+    candidateId: reviewed.candidateId,
+    expectedVersion: reviewed.expectedVersion,
+    token: reviewed.token,
+    edited: reviewed.edited,
+    epochAtAdopt: reviewed.epochAtAdopt,
+    reviewKind: 'draft',
+  }
+  splitAdoptPending.value = pending
+  try {
+    const result = await apiPost<AdoptionResult>(
+      `/api/daily-plans/${pathSegment(pending.planId)}/ai-candidates/${pathSegment(pending.candidateId)}/adopt`,
+      {
+        request_id: pending.requestId,
+        expected_content_version: pending.expectedVersion,
+        preview_token: pending.token,
+      },
+    )
+    await applySplitAdoptionResult(result, pending)
+  } catch (err) {
+    if (isIndeterminate(err)) {
+      splitAdoptError.value =
+        '拆分采用结果未确认：已保留原请求，不会自动重试；请查询原回执'
+      return 'indeterminate'
+    }
+    splitAdoptPending.value = null
+    if (err instanceof ApiError && (err.code === 'VERSION_CONFLICT' || err.status === 409)) {
+      await enterConflict(pending.planId, pending.expectedVersion)
+      return 'conflict'
+    }
+    if (err instanceof ApiError && err.code === 'AI_SOURCE_CHANGED') {
+      return reviewedSplitAdoptionFallback(flow,
+        '原文或生成输入已变化：本次未建立拆分基准，已按普通保存保留教师文字；如仍需基准请重新拆分。',
+        true)
+    }
+    if (err instanceof ApiError && err.code === 'AI_TARGET_CHANGED') {
+      return reviewedSplitAdoptionFallback(flow,
+        '拆分候选的待替换字段已变化：本次按普通保存处理，未建立拆分基准。',
+        true)
+    }
+    if (err instanceof ApiError && err.code === 'AI_PREVIEW_EXPIRED') {
+      return reviewedSplitAdoptionFallback(flow,
+        '拆分采用比较已失效：本次按普通保存处理，可再次保存重试。')
+    }
+    if (err instanceof ApiError && err.code === 'AI_CONTRACT_OBSOLETE') {
+      return reviewedSplitAdoptionFallback(flow,
+        '拆分候选使用的指导契约已过期：本次按普通保存处理，未建立拆分基准。',
+        true)
+    }
+    return reviewedSplitAdoptionFallback(flow,
+      err instanceof ApiError
+        ? `拆分采用未完成：${err.message}；本次按普通保存处理。`
+        : '拆分采用未完成：本次按普通保存处理。')
+  }
+  if (phase.value === 'conflict') return 'conflict'
+  if (splitAdoptPending.value) {
+    // The adopt was submitted but the new version could not be read.
+    return 'indeterminate'
+  }
+  if (splitAdoptError.value) return 'fallback'
+  return 'adopted'
+}
+
+async function handleReviewedSplitPreviewError(
+  flow: NonNullable<typeof splitFlow.value>,
+  err: unknown,
+  planId: string,
+  expectedVersion: number,
+): Promise<'fallback' | 'conflict'> {
+  if (err instanceof ApiError && (err.code === 'VERSION_CONFLICT' || err.status === 409)) {
+    await enterConflict(planId, expectedVersion)
+    return 'conflict'
+  }
+  if (err instanceof ApiError && err.code === 'AI_SOURCE_CHANGED') {
+    return reviewedSplitAdoptionFallback(flow,
+      '原文或生成输入已变化：本次未建立拆分基准，已按普通保存保留教师文字；如仍需基准请重新拆分。',
+      true)
+  }
+  if (err instanceof ApiError && err.code === 'AI_TARGET_CHANGED') {
+    return reviewedSplitAdoptionFallback(flow,
+      '拆分候选的待替换字段已变化：本次按普通保存处理，未建立拆分基准。',
+      true)
+  }
+  if (err instanceof ApiError && err.code === 'AI_CONTRACT_OBSOLETE') {
+    return reviewedSplitAdoptionFallback(flow,
+      '拆分候选使用的指导契约已过期：本次按普通保存处理，未建立拆分基准。',
+      true)
+  }
+  return reviewedSplitAdoptionFallback(flow,
+    err instanceof ApiError
+      ? `拆分采用比较失败：${err.message}；本次按普通保存处理。`
+      : '拆分采用比较失败：本次按普通保存处理。')
 }
 
 async function applySplitAdoptionResult(
@@ -4080,9 +4484,10 @@ async function applySplitAdoptionResult(
         attemptedVersion: pending.expectedVersion,
         server,
       }
+      const adoptionLabel = pending.reviewKind === 'draft' ? '拆分采用' : '适龄采用'
       conflictNotice.value = editEpoch.value !== pending.epochAtAdopt
-        ? '适龄采用已保存到服务端，但提交后编辑区又有新输入：未自动改写，请比较后处理。'
-        : '适龄采用已保存到服务端，但当前编辑区已有更新：未自动改写，请比较后处理。'
+        ? `${adoptionLabel}已保存到服务端，但提交后编辑区又有新输入：未自动改写，请比较后处理。`
+        : `${adoptionLabel}已保存到服务端，但当前编辑区已有更新：未自动改写，请比较后处理。`
       phase.value = 'conflict'
       splitAdoptPending.value = null
       return
@@ -4099,7 +4504,14 @@ async function applySplitAdoptionResult(
       flow.appliedVersion = result.content_version
       flow.sourceGroup = { ...serverGroup }
       flow.process = serverGroup.process
-      flow.message = `已采用并保存适龄结果（内容版本 v${result.content_version}）`
+      // A saved reviewed draft uses the teacher's six fields, not a pending
+      // adapt result; its change metadata must not color a later process edit.
+      if (pending.reviewKind === 'draft') flow.processChange = null
+      flow.message = pending.reviewKind === 'draft'
+        ? `已采用拆分并保存（内容版本 v${result.content_version}）；已建立拆分来源与初始基准。`
+        : flow.processChange?.operation === 'no_change'
+          ? `已采用并保存（内容版本 v${result.content_version}）；适龄结果无需调整。`
+          : `已采用并保存适龄结果（内容版本 v${result.content_version}）`
     }
     const splitExplicit = splitExplicitDisplay.value
     explicitProcessDisplay.value = splitExplicit
@@ -4117,7 +4529,9 @@ async function applySplitAdoptionResult(
     focusLayoutSection('group')
     splitAdoptPending.value = null
     splitAdoptError.value = ''
-    ElMessage.success(`已采用并保存适龄结果（内容版本 v${result.content_version}）`)
+    ElMessage.success(pending.reviewKind === 'draft'
+      ? `已采用拆分并保存（内容版本 v${result.content_version}）`
+      : `已采用并保存适龄结果（内容版本 v${result.content_version}）`)
     scheduleAutoShare(server)
   } catch (err) {
     splitAdoptError.value = err instanceof ApiError
@@ -4172,6 +4586,7 @@ async function performSplitAdaptAdoption(): Promise<void> {
     || !flow.process
     || flow.cancelled
     || flow.applied
+    || flow.adoptionBlocked
     || splitReviewStale.value
     || splitAdoptPending.value
     || splitAdoptBusy.value
@@ -4213,6 +4628,7 @@ async function performSplitAdaptAdoption(): Promise<void> {
       token: preview.preview_token,
       edited,
       epochAtAdopt: captureEpoch(),
+      reviewKind: 'adapt',
     }
     splitAdoptPending.value = pending
     const result = await apiPost<AdoptionResult>(
@@ -4274,6 +4690,7 @@ function cancelSplitAdaptInline(): void {
   flow.cancelled = true
   flow.applied = false
   flow.process = undefined
+  flow.processChange = null
   splitExplicitDisplay.value = null
   focusLayoutSection('group')
   ElMessage.info('已取消适龄修改，保留拆分原过程')
@@ -4289,6 +4706,7 @@ async function onCandidateAdopted(
   epochAtAdopt: number,
   origin?: CandidateAdoptionOrigin,
   explicit?: { baseline: string; target: ProcessTarget } | null,
+  change?: { meta: ProcessChangeMeta; baseline: string } | null,
 ): Promise<void> {
   candidateOpen.value = false
   candidateDraftActive.value = false
@@ -4308,7 +4726,15 @@ async function onCandidateAdopted(
             baseline: explicit.baseline,
             target: explicit.target,
           }
-        : null
+        : change && adoptedProcess.trim() !== ''
+          ? {
+              planId: targetPlan,
+              process: adoptedProcess,
+              baseline: change.baseline,
+              target: processTargetFromChange(change.meta),
+              change: change.meta,
+            }
+          : null
       if (origin?.taskType === 'daily_lesson_split') {
         splitFlow.value = null
         // Adoption has already written and reloaded the plan; move the
@@ -4879,7 +5305,8 @@ const bridge: EditorBridge = {
     dirty.value ||
     draftCreateUnknown.value !== null ||
     indeterminate.value !== null ||
-    conflict.value !== null,
+    conflict.value !== null ||
+    splitAdoptPending.value !== null,
   identity: () => (editorKey.value ? `${editorKey.value}:${editEpoch.value}` : 'none'),
   settle: () => settleComposition(),
   saveCurrent: async () => {
@@ -5046,8 +5473,13 @@ onMounted(() => {
     openReflectionCandidate: () => openReflectionCandidate(),
     blockingDraft: () => bridge.blockingDraft?.() ?? null,
     openCandidate: (id: string) => openCandidate(id),
-    onCandidateAdopted: (result: AdoptionResult, epoch: number, origin?: CandidateAdoptionOrigin) =>
-      onCandidateAdopted(result, epoch, origin),
+    onCandidateAdopted: (
+      result: AdoptionResult,
+      epoch: number,
+      origin?: CandidateAdoptionOrigin,
+      explicit?: { baseline: string; target: ProcessTarget } | null,
+      change?: { meta: ProcessChangeMeta; baseline: string } | null,
+    ) => onCandidateAdopted(result, epoch, origin, explicit, change),
     onCandidateDraft: (active: boolean) => onCandidateDraft(active),
     openHistory: () => openHistory(),
     historyOpen: () => historyOpen.value,
@@ -5134,6 +5566,8 @@ onMounted(() => {
     railSplitLabel: () => (hasRaw.value ? '拆分教案并修改' : '填入原教案'),
     splitApplied: () => splitApplied.value,
     splitFieldRows: () => splitFieldRows.value,
+    splitProcessChange: () => splitProcessChange.value,
+    splitProcessSegments: () => splitProcessSegments.value,
     reflectionGateReady: () => reflectionGateReady.value,
     reflectionMissingBoard: () => reflectionMissingBoard.value,
   }
@@ -5716,7 +6150,7 @@ onBeforeUnmount(() => {
             </div>
             <div class="read-field">
               <span class="read-label">过程</span>
-              <pre v-if="form.group_activity.process.trim()" class="read-pre" data-d1="read-group-process"><span
+              <pre v-if="splitProcessSegments.length" class="read-pre" data-d1="read-group-process"><span
                 v-for="(segment, index) in splitProcessSegments"
                 :key="`gp-${index}`"
                 :class="{ 'diff-changed': segment.changed }"
@@ -5727,8 +6161,9 @@ onBeforeUnmount(() => {
                 class="muted split-process-legend"
                 data-d1="split-process-legend"
               >
-                红色为相对拆分原过程的变化
+                红色为实际替换或新增的一级环节；同文环节按索引区分，编号顺延保持原色
               </p>
+
               <div
                 v-if="splitProcessStatusVisible"
                 class="split-process-status"
@@ -5748,6 +6183,7 @@ onBeforeUnmount(() => {
                 >
                   {{ splitFlow.message }}
                 </p>
+
                 <el-alert
                   v-if="splitReviewStale"
                   type="warning"
@@ -6894,6 +7330,7 @@ onBeforeUnmount(() => {
 .split-process-status .el-alert {
   margin-top: 8px;
 }
+
 .split-process-actions {
   margin-top: 8px;
 }

@@ -441,14 +441,15 @@ async function testSplitModifyRevision() {
   assert.equal(state.splitFlow.value.process, revisedProcess)
   assert.equal(state.splitFlow.value.status, 'ready')
   assert.equal(state.splitReviewStale.value, false)
-  // The single read-only process shows the live draft, never the unapplied
-  // revised result: before acceptance the current text is still the original.
+  // The single reading process shows the in-memory reviewed result before the
+  // teacher decides; the live draft still holds the original split process.
+  assert.equal(state.form.value.group_activity.process, initialProcess)
   assert.equal(
     state.splitProcessSegments.value.map((segment) => segment.text).join(''),
-    initialProcess,
-    'the pending revision is not previewed as already applied',
+    revisedProcess,
+    'the one process shows the pending review result',
   )
-  assert.equal(state.splitProcessHasChanges.value, false)
+  assert.equal(state.splitProcessHasChanges.value, true)
 
   await state.adoptSplitAdaptInline()
   await settle()

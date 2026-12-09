@@ -76,6 +76,16 @@ def _bundle(task_type: str, default: int) -> dict:
     )
 
 
+def _bundle_ct(task_type: str, contract: int, default: int) -> dict:
+    return next(
+        b
+        for b in PROMPT_BUNDLE_MANIFEST
+        if b["task_type"] == task_type
+        and b["contract_version"] == contract
+        and b["default_revision"] == default
+    )
+
+
 def _latest(task_type: str) -> dict:
     return max(
         (b for b in PROMPT_BUNDLE_MANIFEST if b["task_type"] == task_type),
@@ -124,70 +134,84 @@ class G17ContentTests(LocalTestCase):
         try:
             for task_type in TASKS:
                 expected = {
-                    "daily_lesson_split": 2,
-                    "daily_process_adapt": 3,
-                    "daily_other_activities": 3,
+                    "daily_lesson_split": (2, 1),
+                    "daily_process_adapt": (2, 1),
+                    "daily_other_activities": (1, 3),
                 }[task_type]
                 out = prompt_service.get_prompt(session, task_type=task_type)
-                self.assertEqual(out["based_default_revision"], expected)
-                self.assertEqual(out["latest_default_revision"], expected)
+                self.assertEqual(out["contract_version"], expected[0])
+                self.assertEqual(out["based_default_revision"], expected[1])
+                self.assertEqual(out["latest_default_revision"], expected[1])
                 self.assertEqual(
                     out["guidance"],
-                    _bundle(task_type, expected)["guidance_defaults_json"],
+                    _bundle_ct(task_type, *expected)["guidance_defaults_json"],
                 )
         finally:
             session.close()
 
-    def test_existing_r1_accept_or_reject_r2_keeps_personal_text(self):
+    def test_existing_r1_migrates_to_v2_and_keeps_personal_text(self):
         r1_only = tuple(
-            b for b in PROMPT_BUNDLE_MANIFEST if b["default_revision"] == 1
+            b
+            for b in PROMPT_BUNDLE_MANIFEST
+            if b["contract_version"] == 1 and b["default_revision"] == 1
         )
         with mock.patch.object(prompt_bundles, "PROMPT_BUNDLE_MANIFEST", r1_only):
             runtime = self.make_runtime()
         self._initialize(runtime, sync_full=False)
-        # Current defaults coexist with the frozen r1 and r2 revisions.
+        # A pure v1 default is carried onto the independent v2 contract with the
+        # new default text; explicit personal text is preserved (tested below).
         session = runtime.session()
         try:
             prompt_bundles.sync_prompt_bundles(session)
-            for task_type in TASKS:
+            for task_type in ("daily_lesson_split", "daily_process_adapt"):
                 before = prompt_service.get_prompt(session, task_type=task_type)
+                self.assertEqual(before["contract_version"], 2)
+                self.assertEqual(before["personal_revision"], 2)
                 self.assertEqual(before["based_default_revision"], 1)
+                self.assertEqual(before["latest_default_revision"], 1)
                 self.assertEqual(
-                    before["latest_default_revision"],
-                    {"daily_lesson_split": 2, "daily_process_adapt": 3,
-                     "daily_other_activities": 3}[task_type],
+                    before["guidance"],
+                    _bundle_ct(task_type, 2, 1)["guidance_defaults_json"],
                 )
-                self.assertEqual(
-                    before["guidance"], _bundle(task_type, 1)["guidance_defaults_json"]
-                )
+            other = prompt_service.get_prompt(
+                session, task_type="daily_other_activities"
+            )
+            self.assertEqual(other["contract_version"], 1)
+            self.assertEqual(other["latest_default_revision"], 3)
+            self.assertEqual(
+                other["guidance"],
+                _bundle("daily_other_activities", 1)["guidance_defaults_json"],
+            )
 
             split = "daily_lesson_split"
-            accepted = prompt_service.accept_default(
+            guidance = dict(
+                _bundle_ct(split, 2, 1)["guidance_defaults_json"]
+            )
+            guidance["theme"] = "教师个人主题"
+            edited = prompt_service.save_prompt(
                 session,
                 task_type=split,
-                expected_personal_revision=1,
-                target_contract_version=1,
-                target_default_revision=2,
-                selected_fields=list(_bundle(split, 2)["guidance_defaults_json"]),
+                expected_personal_revision=2,
+                contract_version=2,
+                guidance=guidance,
                 request_id=str(uuid.uuid4()),
             )
-            self.assertEqual(accepted["based_default_revision"], 2)
-            self.assertEqual(
-                accepted["guidance"], _bundle(split, 2)["guidance_defaults_json"]
-            )
+            self.assertEqual(edited["contract_version"], 2)
+            self.assertEqual(edited["guidance"]["theme"], "教师个人主题")
 
             adapt = "daily_process_adapt"
             rejected = prompt_service.reject_default(
                 session,
                 task_type=adapt,
-                expected_personal_revision=1,
-                target_contract_version=1,
-                target_default_revision=3,
+                expected_personal_revision=2,
+                target_contract_version=2,
+                target_default_revision=1,
                 request_id=str(uuid.uuid4()),
             )
-            self.assertEqual(rejected["rejected_default_revision"], 3)
+            self.assertEqual(rejected["rejected_default_revision"], 1)
             self.assertEqual(
-                rejected["guidance"], _bundle(adapt, 1)["guidance_defaults_json"]
+                rejected["guidance"],
+                _bundle_ct(adapt, 2, 1)["guidance_defaults_json"],
             )
         finally:
             session.close()
@@ -197,29 +221,28 @@ class G17ContentTests(LocalTestCase):
             bundle = _latest(task_type)
             text = ai_task_service._render_system_text(
                 task_type,
-                1,
+                bundle["contract_version"],
                 bundle["output_schema_json"],
                 bundle["guidance_defaults_json"],
             )
             payload = json.loads(text)
-            self.assertEqual(payload["contract_version"], 1)
+            self.assertEqual(payload["contract_version"], bundle["contract_version"])
             self.assertEqual(payload["guidance"], bundle["guidance_defaults_json"])
             instructions = "\n".join(payload["instructions"])
             self.assertIn("真实换行", instructions)
             self.assertIn("1. ", instructions)
             if task_type == "daily_lesson_split":
-                self.assertIn("只整理已有条目的编号和换行", instructions)
+                self.assertIn("先纠正上下文能确定的明显错别字", instructions)
+                self.assertIn("重点和难点分别判断", instructions)
                 self.assertIn("theme", instructions)
-                self.assertIn("不要写“无”", instructions)
+                self.assertIn("不要按教材模板回填", instructions)
             if task_type == "daily_process_adapt":
-                self.assertIn("只允许修改一个已有环节", instructions)
-                self.assertIn("仅编号顺延不算修改", instructions)
-                self.assertIn("逐字保留", instructions)
-                self.assertIn("教师可直接说的话", instructions)
+                self.assertIn("按环节索引定位", instructions)
+                self.assertIn("已经适合时只返回", instructions)
+                self.assertIn("只因插入而顺延的编号由本机处理", instructions)
+                self.assertIn("教师可直接说的具体话语", instructions)
                 self.assertIn("教师的预设回应或支持语", instructions)
-                self.assertIn("其他环节不要补写教师话语", instructions)
-                self.assertNotIn("每个环节都要写出", instructions)
-                self.assertNotIn("不得为列表编造原文没有的步骤", instructions)
+                self.assertIn("保留其余环节", instructions)
             if task_type == "daily_other_activities":
                 self.assertIn("均为户外活动", instructions)
                 self.assertIn("不含区域游戏", instructions)
@@ -230,7 +253,9 @@ class G17ContentTests(LocalTestCase):
 class G17AdaptR3UpgradeTests(LocalTestCase):
     def _r2_runtime(self):
         r2_only = tuple(
-            b for b in PROMPT_BUNDLE_MANIFEST if b["default_revision"] <= 2
+            b
+            for b in PROMPT_BUNDLE_MANIFEST
+            if b["contract_version"] == 1 and b["default_revision"] <= 2
         )
         with mock.patch.object(prompt_bundles, "PROMPT_BUNDLE_MANIFEST", r2_only):
             runtime = self.make_runtime(data_dir=self.tmp_root / "r2-upgrade")
@@ -325,7 +350,9 @@ class G17AdaptR3UpgradeTests(LocalTestCase):
         behavior remains testable.
         """
         r3 = tuple(
-            b for b in PROMPT_BUNDLE_MANIFEST if b["default_revision"] <= 3
+            b
+            for b in PROMPT_BUNDLE_MANIFEST
+            if b["contract_version"] == 1 and b["default_revision"] <= 3
         )
         session = runtime.session()
         try:
@@ -531,19 +558,19 @@ class G17ClaimSnapshotTests(ExecutorCase):
         self.assertIsNotNone(split)
         assert split is not None
         self.assertEqual(split.task_id, task["id"])
-        self.assertEqual(split.contract_version, 1)
-        self.assertEqual(split.default_revision, 2)
+        self.assertEqual(split.contract_version, 2)
+        self.assertEqual(split.default_revision, 1)
         self.assertEqual(split.personal_revision, 1)
         payload = json.loads(split.system_text)
-        self.assertEqual(payload["contract_version"], 1)
+        self.assertEqual(payload["contract_version"], 2)
         self.assertEqual(
             payload["guidance"],
-            _bundle("daily_lesson_split", 2)["guidance_defaults_json"],
+            _bundle_ct("daily_lesson_split", 2, 1)["guidance_defaults_json"],
         )
         instructions = "\n".join(payload["instructions"])
         self.assertIn("真实换行", instructions)
-        self.assertIn("只整理已有条目的编号和换行", instructions)
-        self.assertIn("不给未编号段落新增编号", instructions)
+        self.assertIn("先纠正上下文能确定的明显错别字", instructions)
+        self.assertIn("可能遗漏或无法逐段对应都不构成拆分失败", instructions)
         self.assertNotIn("每项使用真实换行，并以", instructions)
         self.assertNotIn("编号使用“1. ”或“（1）”", instructions)
 
@@ -565,11 +592,11 @@ class G17ClaimSnapshotTests(ExecutorCase):
         self.assertIn("均为户外活动", other_instructions)
         self.assertIn("不含区域游戏", other_instructions)
 
-        adapt_bundle = _bundle("daily_process_adapt", 3)
+        adapt_bundle = _bundle_ct("daily_process_adapt", 2, 1)
         adapt_payload = json.loads(
             ai_task_service._render_system_text(
                 "daily_process_adapt",
-                1,
+                2,
                 adapt_bundle["output_schema_json"],
                 adapt_bundle["guidance_defaults_json"],
             )
@@ -579,8 +606,8 @@ class G17ClaimSnapshotTests(ExecutorCase):
             adapt_bundle["guidance_defaults_json"],
         )
         adapt_instructions = "\n".join(adapt_payload["instructions"])
-        self.assertIn("只允许修改一个已有环节", adapt_instructions)
-        self.assertIn("其他环节不要补写教师话语", adapt_instructions)
+        self.assertIn("按环节索引定位", adapt_instructions)
+        self.assertIn("只因插入而顺延的编号由本机处理", adapt_instructions)
 
 
 if __name__ == "__main__":

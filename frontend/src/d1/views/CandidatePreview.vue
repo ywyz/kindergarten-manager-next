@@ -21,8 +21,11 @@ import {
   alignProcess,
   inlineDiff,
   parseProcessRevisionInstruction,
+  processChangeRedline,
+  processTargetFromChange,
   processTargetRedline,
   type DiffSegment,
+  type ProcessChangeMeta,
   type ProcessCompareRow,
   type ProcessTarget,
 } from '../process-compare'
@@ -58,6 +61,7 @@ import {
   type PostGroupEdit,
   type SplitEditForm,
 } from '../ai'
+import { candidateProcessChange, previewProcessText } from '../daily-process-change'
 
 const props = defineProps<{
   open: boolean
@@ -90,6 +94,8 @@ const props = defineProps<{
   splitAdapt?: {
     status: 'pending' | 'ready' | 'failed' | 'unknown'
     process?: string
+    /** New adapt-result operation/index metadata; absent for old candidates. */
+    processChange?: ProcessChangeMeta | null
     message?: string
     historical?: boolean
   } | null
@@ -103,6 +109,7 @@ const emit = defineEmits<{
     epochAtAdopt: number,
     origin: CandidateAdoptionOrigin,
     explicit?: { baseline: string; target: ProcessTarget } | null,
+    change?: { meta: ProcessChangeMeta; baseline: string } | null,
   ): void
   (e: 'draft-active', active: boolean): void
   (e: 'open-candidate', candidateId: string): void
@@ -235,19 +242,23 @@ const outputLabel = computed(() =>
   taskType.value ? candidateOutputLabel(taskType.value) : '候选输出',
 )
 const previewLines = computed(() => (preview.value ? comparePreview(preview.value) : []))
+/** New adapt candidates: operation/index metadata plus the full final text. */
+const processChange = computed<ProcessChangeMeta | null>(() =>
+  taskType.value === 'daily_process_adapt'
+    ? candidateProcessChange(candidate.value)
+    : null,
+)
+const processChangeTarget = computed(() => processTargetFromChange(processChange.value))
+
 /** #21: align the whole process text into per-step before/after rows. */
 const adaptProcessRows = computed<ProcessCompareRow[]>(() => {
   if (taskType.value !== 'daily_process_adapt') return []
-  const previewBefore = preview.value
-    ? (preview.value.before as Record<string, unknown>).process
-    : undefined
-  const previewAfter = preview.value
-    ? (preview.value.after as Record<string, unknown>).process
-    : undefined
-  const before = typeof previewBefore === 'string'
-    ? previewBefore
-    : sourceExcerpt.value?.value ?? ''
-  const after = adaptForm.value || (typeof previewAfter === 'string' ? previewAfter : '')
+  // New metadata identifies the exact unit; show one current copy instead.
+  if (processChange.value) return []
+  const previewBefore = previewProcessText(preview.value?.before)
+  const previewAfter = previewProcessText(preview.value?.after)
+  const before = previewBefore ?? sourceExcerpt.value?.value ?? ''
+  const after = adaptForm.value || previewAfter || ''
   if (!before && !after) return []
   return alignProcess(before, after)
 })
@@ -264,32 +275,58 @@ const explicitProcessInstruction = computed(() => {
     : ''
   return parseProcessRevisionInstruction(value)
 })
-const explicitProcessTarget = computed(() => explicitProcessInstruction.value?.target ?? null)
+const explicitProcessTarget = computed<ProcessTarget | null>(() =>
+  processChangeTarget.value ?? explicitProcessInstruction.value?.target ?? null,
+)
 const explicitProcessBaseline = computed(() => {
-  if (!explicitProcessTarget.value) return ''
-  const previewBefore = preview.value
-    ? (preview.value.before as Record<string, unknown>).process
-    : undefined
-  return typeof previewBefore === 'string'
-    ? previewBefore
-    : sourceExcerpt.value?.value ?? ''
+  if (!processChange.value && !explicitProcessTarget.value) return ''
+  return previewProcessText(preview.value?.before) ?? sourceExcerpt.value?.value ?? ''
 })
 /** Explicit one-step result: one current process, changed row(s) red as a whole. */
 const explicitProcessDiff = computed<DiffSegment[]>(() => {
-  if (!explicitProcessTarget.value) return []
-  const previewAfter = preview.value
-    ? (preview.value.after as Record<string, unknown>).process
-    : undefined
+  if (!processChange.value && !explicitProcessTarget.value) return []
   const before = explicitProcessBaseline.value
-  const after = adaptForm.value || (typeof previewAfter === 'string' ? previewAfter : '')
+  const after = adaptForm.value || previewProcessText(preview.value?.after) || ''
   if (!before && !after) return []
+  if (processChange.value) {
+    return processChangeRedline(before, after, processChange.value)
+  }
   return processTargetRedline(before, after, explicitProcessTarget.value)
 })
-/** Split review compares the generated original process with the one adapt
- * result/teacher edit that will be adopted, without a separate preview click. */
-const splitInlineDiff = computed(() =>
-  inlineDiff(originalProcessText.value ?? '', splitForm.value?.process ?? ''),
+const splitAdaptChange = computed<ProcessChangeMeta | null>(
+  () => props.splitAdapt?.processChange ?? null,
 )
+const splitAdaptNoChange = computed(
+  () => props.splitAdapt?.status === 'ready'
+    && splitAdaptChange.value?.operation === 'no_change',
+)
+/** Split review compares the frozen split process with the adapted result. */
+const splitInlineDiff = computed(() => {
+  const before = originalProcessText.value ?? ''
+  const after = splitForm.value?.process ?? ''
+  if (splitAdaptChange.value) {
+    return {
+      before: before ? [{ text: before, changed: false }] : [],
+      after: processChangeRedline(before, after, splitAdaptChange.value),
+    }
+  }
+  return inlineDiff(before, after)
+})
+const adaptProcessLabel = computed(() => {
+  const change = processChange.value
+  if (change?.operation === 'no_change') {
+    return '调整后的活动过程（模型判断无需调整，保留整个过程）'
+  }
+  if (change) {
+    const action = change.operation === 'insert' ? '新增' : '修改'
+    return `调整后的活动过程（只显示一份；红色为本次${action}的一级环节；编号顺延不标红）`
+  }
+  if (explicitProcessTarget.value) {
+    const action = explicitProcessTarget.value.mode === 'insert' ? '新增' : '修改'
+    return `调整后的活动过程（只显示一份；红色为本次${action}的环节）`
+  }
+  return '调整后的活动过程'
+})
 function showBoard(board: string): boolean {
   return taskType.value !== 'daily_other_activities'
     || !props.targetSection
@@ -771,14 +808,20 @@ function applyAdoptResult(result: AdoptionResult, context: PendingAdopt): void {
   resultText.value = result.changed
     ? `已采用并保存（内容版本 v${result.content_version}）`
     : '内容与候选一致：未产生新内容版本'
+  const change = processChange.value
   const target = explicitProcessTarget.value
   emit(
     'adopted',
     result,
     context.epochAtAdopt,
     context.origin,
-    target
-      ? { baseline: explicitProcessBaseline.value, target }
+    change
+      ? null
+      : target
+        ? { baseline: explicitProcessBaseline.value, target }
+        : null,
+    change
+      ? { meta: change, baseline: explicitProcessBaseline.value }
       : null,
   )
 }
@@ -1198,8 +1241,13 @@ onMounted(() => {
     reflectionForm: () => reflectionForm.value,
     previewLines: () => previewLines.value,
     processRows: () => adaptProcessRows.value,
+    processChange: () => processChange.value,
+    processChangeTarget: () => processChangeTarget.value,
+    adaptProcessLabel: () => adaptProcessLabel.value,
     explicitProcessTarget: () => explicitProcessTarget.value,
     explicitProcessDiff: () => explicitProcessDiff.value,
+    splitInlineDiff: () => splitInlineDiff.value,
+    splitAdaptNoChange: () => splitAdaptNoChange.value,
     adaptEditProcess: () => adaptEditProcess.value,
     setAdaptEditProcess: (value: boolean) => {
       adaptEditProcess.value = value
@@ -1342,6 +1390,13 @@ onBeforeUnmount(() => {
 
       <!-- Split: the six collective-activity fields as a whole. -->
       <template v-if="taskType === 'daily_lesson_split' && splitForm">
+        <el-alert
+          type="info"
+          :closable="false"
+          class="section"
+          data-d1="split-review-hint"
+          title="拆分稿直接采用模型给出的六栏。请审核文字、材料数量、重点难点和一级环节是否完整；可在下方直接修改，不需要逐段对照原文确认。"
+        />
         <div class="field-grid">
           <div class="field"><label>活动主题</label><el-input v-model="splitForm.theme" :disabled="!editable" /></div>
           <div class="field"><label>目标</label><el-input v-model="splitForm.objectives" type="textarea" :rows="6" :disabled="!editable" data-d1="split-field-objectives" /></div>
@@ -1357,7 +1412,9 @@ onBeforeUnmount(() => {
             class="section"
             data-d1="split-adapt-status"
             :title="splitAdapt.status === 'ready'
-              ? '已按拆分原过程自动接续一次适龄调整；下方可核对、修改后随拆分一起采用。'
+              ? (splitAdaptNoChange
+                ? '适龄结果：无需调整，当前过程已适合目标年级；整个过程保留原色。'
+                : '已按拆分原过程自动接续一次适龄调整；下方可核对、修改后随拆分一起采用。')
               : splitAdapt.status === 'pending'
                 ? '正在按拆分原过程和目标年级自动生成适龄过程…'
                 : splitAdapt.message || '适龄结果尚未完成：可先按原拆分采用，或显式重试。'"
@@ -1383,7 +1440,7 @@ onBeforeUnmount(() => {
             </div>
             <div>
               <div class="split-process-head">
-                <span class="muted">适龄后完整过程（仅替换过程）</span>
+                <span class="muted">{{ splitAdaptNoChange ? '适龄结果：无需调整（保留整个过程）' : '适龄后完整过程（仅替换过程）' }}</span>
                 <el-button
                   size="small"
                   text
@@ -1412,14 +1469,14 @@ onBeforeUnmount(() => {
             </div>
           </div>
           <p class="muted">
-            红色文字表示相对拆分原过程的变化；同一段落内的增删改会直接标出。适龄只替换过程，五字段和过程均可核对修改。
+            红色为相对拆分原过程实际替换或新增的一级环节；同文环节按索引区分，编号顺延保持原色。适龄只替换过程，五字段和过程均可核对修改。
           </p>
           <div class="source-block" data-d1="split-source-summary">
             <p v-for="(line, index) in sourceLines" :key="`ss-${index}`" class="muted">{{ line }}</p>
             <p class="muted">候选类型：{{ taskTypeLabel(taskType) }} · 契约 v{{ candidate.contract_version }} · 内容版本 v{{ candidate.latest_content_version }}</p>
           </div>
           <details v-if="sourceExcerpt" class="split-source-evidence" data-d1="split-source-evidence">
-            <summary>原始教案佐证（展开查看）</summary>
+            <summary>查看完整原始教案（只读，展开查看）</summary>
             <pre class="block">{{ sourceExcerpt.value || '（空）' }}</pre>
           </details>
         </div>
@@ -1427,12 +1484,18 @@ onBeforeUnmount(() => {
 
       <!-- Adapt: only the process (the real input is shown above, read-only). -->
       <template v-else-if="taskType === 'daily_process_adapt'">
-        <template v-if="explicitProcessTarget">
+        <template v-if="explicitProcessTarget || processChange">
+          <el-alert
+            v-if="processChange?.operation === 'no_change'"
+            type="success"
+            :closable="false"
+            class="section"
+            data-d1="adapt-process-no-change"
+            title="无需调整：模型判断当前过程已适合目标年级，保留整个过程。"
+          />
           <div class="field" data-d1="adapt-process-single">
             <div class="split-process-head">
-              <label>
-                调整后的活动过程（只显示一份；红色为本次{{ explicitProcessTarget.mode === 'insert' ? '新增' : '修改' }}的环节）
-              </label>
+              <label>{{ adaptProcessLabel }}</label>
               <el-button
                 size="small"
                 text
@@ -1611,7 +1674,7 @@ onBeforeUnmount(() => {
       </div>
 
       <div
-        v-if="preview && !inline && !targetedWorkflow && adaptProcessRows.length === 0"
+        v-if="preview && !inline && !targetedWorkflow && adaptProcessRows.length === 0 && !processChange"
         class="preview-block"
         data-d1="candidate-preview-compare"
       >

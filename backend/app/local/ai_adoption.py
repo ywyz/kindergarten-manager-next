@@ -256,11 +256,20 @@ def _current_value(dumped: dict[str, Any], target: str) -> Any:
     return ai_inputs._strip_ids(dumped.get(target))
 
 
+def _adapt_process(edited: dict[str, Any]) -> Any:
+    """Read either the historical ``process`` or the 2026-12-09 shape."""
+    process = edited.get("process")
+    if isinstance(process, str):
+        return process
+    group = edited.get("group_activity")
+    return group.get("process") if isinstance(group, dict) else None
+
+
 def _edited_value(edited: dict[str, Any], target: str) -> Any:
     if target == ai_candidates.TARGET_GROUP_ACTIVITY:
         return edited.get("group_activity")
     if target == ai_candidates.TARGET_PROCESS:
-        return edited.get("process")
+        return _adapt_process(edited)
     return edited.get(target)
 
 
@@ -279,7 +288,7 @@ def _warnings(
         if empty:
             out.append("部分字段为空字符串，采用后对应字段将为空")
     elif task_type == "daily_process_adapt":
-        if edited.get("process") == "":
+        if _adapt_process(edited) == "":
             out.append("过程为空字符串，采用后将清空活动过程")
     elif task_type == "daily_reflection_generate":
         if edited.get("reflection") == "":
@@ -315,7 +324,7 @@ def _merge(
         base["group_activity"] = copy.deepcopy(edited["group_activity"])
     elif task_type == "daily_process_adapt":
         group = dict(base.get("group_activity") or {})
-        group["process"] = edited["process"]
+        group["process"] = _adapt_process(edited)
         base["group_activity"] = group
     elif task_type == "daily_reflection_generate":
         base["reflection"] = edited["reflection"]

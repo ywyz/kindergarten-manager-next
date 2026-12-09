@@ -678,7 +678,7 @@ class AdaptWireTests(unittest.TestCase):
         payload = json.loads(
             ai_task_service._render_system_text(
                 "daily_process_adapt",
-                1,
+                2,
                 {},
                 {},
             )
@@ -692,7 +692,8 @@ class AdaptWireTests(unittest.TestCase):
         self.assertNotIn("输出完整过程，按", instructions)
         self.assertNotIn("按实际步骤真实换行并编号", instructions)
         self.assertIn("adapt_steps", instructions)
-        self.assertIn("只写一个实际步骤", instructions)
+        self.assertIn("只写一个一级环节", instructions)
+        self.assertIn("按环节索引定位", instructions)
         self.assertIn("个人指导只决定当前这一个环节", instructions)
         self.assertIn("前后依赖", instructions)
         self.assertIn("未变步骤仍要求幼儿完成的核心动作", instructions)
@@ -1649,17 +1650,63 @@ class ModelRuleTests(unittest.TestCase):
         import json
         from app.local.ai_task_service import _render_system_text
 
-        split = json.loads(_render_system_text("daily_lesson_split", 1, {}, {}))
-        adapt = json.loads(_render_system_text("daily_process_adapt", 1, {}, {}))
+        split = json.loads(_render_system_text("daily_lesson_split", 2, {}, {}))
+        adapt = json.loads(_render_system_text("daily_process_adapt", 2, {}, {}))
         self.assertTrue(
-            any("只清理常见的明显错字" in rule for rule in split["instructions"])
+            any("先纠正上下文能确定的明显错别字" in rule for rule in split["instructions"])
         )
         self.assertTrue(
-            any("只允许修改一个已有环节" in rule for rule in adapt["instructions"])
+            any("一级环节从 1 起算" in rule for rule in adapt["instructions"])
         )
         self.assertTrue(
-            any("仅编号顺延不算修改" in rule for rule in adapt["instructions"])
+            any("只因插入而顺延的编号由本机处理" in rule for rule in adapt["instructions"])
         )
+        # Pinned v1 keeps the original baseline instructions, not v2 language.
+        old_split = json.loads(
+            _render_system_text("daily_lesson_split", 1, {}, {})
+        )
+        old_adapt = json.loads(
+            _render_system_text("daily_process_adapt", 1, {}, {})
+        )
+        old_split_text = "\n".join(old_split["instructions"])
+        old_adapt_text = "\n".join(old_adapt["instructions"])
+        self.assertIn("只从教师提供的原始教案中摘取内容", old_split_text)
+        self.assertNotIn("先纠正上下文能确定的明显错别字", old_split_text)
+        self.assertIn("只写一个实际步骤的正文", old_adapt_text)
+        self.assertNotIn("只写一个一级环节", old_adapt_text)
+
+    def test_v1_pinned_system_text_matches_the_baseline_bytes(self):
+        import hashlib
+        from app.local import prompt_bundles as bundles
+        from app.local.ai_task_service import _render_system_text
+
+        expected = {
+            "daily_lesson_split": (
+                "e6079ecfbb328fe419a33fd41f292d93623054bd0bc3b00db4296a68c866c99b"
+            ),
+            "daily_process_adapt": (
+                "0214c1da2e08d9456cf470763b2cbd1c597c2a8e9acbfba6c0aacc7033e95c06"
+            ),
+        }
+        for task_type, digest in expected.items():
+            bundle = max(
+                (
+                    item
+                    for item in bundles.PROMPT_BUNDLE_MANIFEST
+                    if item["task_type"] == task_type
+                    and item["contract_version"] == 1
+                ),
+                key=lambda item: item["default_revision"],
+            )
+            text = _render_system_text(
+                task_type,
+                1,
+                bundle["output_schema_json"],
+                bundle["guidance_defaults_json"],
+            )
+            self.assertEqual(
+                hashlib.sha256(text.encode("utf-8")).hexdigest(), digest
+            )
 
 
 if __name__ == "__main__":

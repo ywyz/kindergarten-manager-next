@@ -476,6 +476,11 @@ export interface CandidateSummary {
 
 export interface CandidateDetail extends CandidateSummary {
   raw_candidate: Record<string, unknown>
+  /**
+   * New adapt candidates: top-level operation/index metadata. Legacy
+   * candidates omit it and keep their previous display behaviour.
+   */
+  process_change?: unknown
   source: CandidateSource
 }
 

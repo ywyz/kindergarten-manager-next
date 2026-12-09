@@ -71,7 +71,13 @@ def _latest(task_type: str) -> dict:
         for bundle in PROMPT_BUNDLE_MANIFEST
         if bundle["task_type"] == task_type
     ]
-    return max(matches, key=lambda bundle: int(bundle["default_revision"]))
+    return max(
+        matches,
+        key=lambda bundle: (
+            int(bundle["contract_version"]),
+            int(bundle["default_revision"]),
+        ),
+    )
 
 
 def _payload(*, bump: set[str] | None = None, suffix: str = "") -> dict:
@@ -394,7 +400,7 @@ class PackageVerificationTests(unittest.TestCase):
 
     def test_contract_fields_and_text_limits(self) -> None:
         payload = _payload()
-        payload["bundles"][0]["contract_version"] = 2
+        payload["bundles"][0]["contract_version"] = 3
         raw = _package(self.private, payload=payload)
         with self.assertRaises(PromptPackageError) as raised:
             verify_package(raw, self.trust)
@@ -417,11 +423,11 @@ class PackageVerificationTests(unittest.TestCase):
 
     def test_default_revision_rollback_and_identity_conflict(self) -> None:
         payload = _payload()
-        adapt = next(
+        other = next(
             item for item in payload["bundles"]
-            if item["task_type"] == "daily_process_adapt"
+            if item["task_type"] == "daily_other_activities"
         )
-        adapt["default_revision"] = 2
+        other["default_revision"] = 2
         raw = _package(self.private, payload=payload)
         with self.assertRaises(PromptPackageError) as raised:
             verify_package(raw, self.trust)
@@ -780,7 +786,7 @@ class PromptPackageServiceTests(unittest.TestCase):
             item
             for item in payload4["bundles"]
             if item["task_type"] == "daily_lesson_split"
-        )["default_revision"] = 4
+        )["default_revision"] = 5
         raw4 = _package(self.private, sequence=4, payload=payload4)
         fetched: list[str] = []
         source = [raw3]
@@ -1049,38 +1055,38 @@ class InitialSeedFallbackTests(unittest.TestCase):
         task = "daily_lesson_split"
         session = _FakeSession()
         session.rows[
-            (LocalPromptBundle, (task, 1, 2))
-        ] = _bundle(task, 2, {"theme": "builtin"})
+            (LocalPromptBundle, (task, 2, 1))
+        ] = _bundle(task, 1, {"theme": "builtin"}, contract=2)
         session.rows[
-            (LocalPromptBundle, (task, 1, 3))
-        ] = _bundle(task, 3, {"theme": "remote"})
+            (LocalPromptBundle, (task, 2, 2))
+        ] = _bundle(task, 2, {"theme": "remote"}, contract=2)
         seed = prompt_bundles.effective_prompt_seed(
             session,
             task_types=(task,),
             required_task_types=(task,),
             builtin_only=True,
         )
-        self.assertEqual(seed[task]["default_revision"], 2)
+        self.assertEqual(seed[task]["default_revision"], 1)
         self.assertEqual(seed[task]["guidance"], {"theme": "builtin"})
 
 
 class BuiltinFallbackTests(unittest.TestCase):
-    def _run(self, version, *, head_required=1):
+    def _run(self, version, *, head_required=2):
         task = "daily_lesson_split"
         session = _FakeSession()
         head = _head(
-            "p1", task, revision=1, required=head_required, latest=4
+            "p1", task, revision=1, required=head_required, latest=2
         )
         session.rows[(LocalPersonalPromptHead, ("p1", task))] = head
         session.rows[
             (LocalPersonalPromptVersion, ("p1", task, 1))
         ] = version
         session.rows[
-            (LocalPromptBundle, (task, 1, 2))
-        ] = _bundle(task, 2, {"a": "builtin"})
+            (LocalPromptBundle, (task, 2, 1))
+        ] = _bundle(task, 1, {"a": "builtin"}, contract=2)
         session.rows[
-            (LocalPromptBundle, (task, 1, 4))
-        ] = _bundle(task, 4, {"a": "remote"})
+            (LocalPromptBundle, (task, 2, 2))
+        ] = _bundle(task, 2, {"a": "remote"}, contract=2)
         with (
             patch.object(prompt_bundles, "begin_immediate", lambda _s: None),
             patch.object(prompt_bundles, "rollback", lambda _s: None),
@@ -1099,20 +1105,21 @@ class BuiltinFallbackTests(unittest.TestCase):
                 "p1",
                 "daily_lesson_split",
                 action="initial",
-                based=4,
+                based=2,
+                contract=2,
                 guidance={"a": "remote"},
             )
         )
         self.assertEqual(reverted, 1)
         self.assertEqual(head.current_revision, 2)
-        self.assertEqual(head.latest_default_revision, 2)
+        self.assertEqual(head.latest_default_revision, 1)
         added = [
             item
             for item in session.added
             if isinstance(item, LocalPersonalPromptVersion)
         ]
         self.assertEqual(len(added), 1)
-        self.assertEqual(added[0].based_default_revision, 2)
+        self.assertEqual(added[0].based_default_revision, 1)
         self.assertEqual(added[0].guidance_json, {"a": "builtin"})
         self.assertEqual(added[0].action, "initial")
         self.assertIsNotNone(
@@ -1147,13 +1154,14 @@ class BuiltinFallbackTests(unittest.TestCase):
                         "p1",
                         "daily_lesson_split",
                         action=action,
-                        based=4,
+                        based=2,
+                        contract=2,
                         guidance={"a": "remote"},
                     )
                 )
                 self.assertEqual(reverted, 1)
                 self.assertEqual(head.current_revision, 1)
-                self.assertEqual(head.latest_default_revision, 2)
+                self.assertEqual(head.latest_default_revision, 1)
                 self.assertEqual(session.added, [])
 
         reverted, head, session = self._run(
@@ -1161,13 +1169,14 @@ class BuiltinFallbackTests(unittest.TestCase):
                 "p1",
                 "daily_lesson_split",
                 action="initial",
-                based=4,
+                based=2,
+                contract=2,
                 guidance={"a": "teacher text"},
             )
         )
         self.assertEqual(reverted, 1)
         self.assertEqual(head.current_revision, 1)
-        self.assertEqual(head.latest_default_revision, 2)
+        self.assertEqual(head.latest_default_revision, 1)
         self.assertEqual(session.added, [])
 
         reverted, head, session = self._run(
@@ -1175,14 +1184,15 @@ class BuiltinFallbackTests(unittest.TestCase):
                 "p1",
                 "daily_lesson_split",
                 action="initial",
-                based=4,
+                based=2,
+                contract=2,
                 guidance={"a": "remote"},
             ),
-            head_required=2,
+            head_required=3,
         )
         self.assertEqual(reverted, 0)
         self.assertEqual(head.current_revision, 1)
-        self.assertEqual(head.latest_default_revision, 4)
+        self.assertEqual(head.latest_default_revision, 2)
 
 
 class HeadTargetDecisionTests(unittest.TestCase):

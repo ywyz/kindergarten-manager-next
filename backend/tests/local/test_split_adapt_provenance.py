@@ -191,7 +191,9 @@ class WordTemplateSplitProvenanceTests(W4Case):
         }
         self.plan = self.make_plan(raw=self.raw)
 
-    def test_provider_rewrite_is_replaced_by_source_bound_fields(self):
+    def test_provider_rewrite_is_kept_for_teacher_review(self):
+        # 2026-12-09: the split result is the model's review draft.  Labelled
+        # source sections no longer replace a differing provider process.
         provider = {"group_activity": dict(self.expected, process="1. 模型改写内容。")}
         candidate_id = self.generate(
             self.plan["id"], "daily_lesson_split", provider
@@ -200,7 +202,7 @@ class WordTemplateSplitProvenanceTests(W4Case):
         detail = ai_candidates.get_candidate(
             self.session, plan_id=self.plan["id"], candidate_id=candidate_id
         )
-        self.assertEqual(detail["raw_candidate"], {"group_activity": self.expected})
+        self.assertEqual(detail["raw_candidate"], provider)
 
     def test_source_bound_candidate_can_be_previewed_and_adopted(self):
         candidate_id = self.generate(
@@ -239,16 +241,16 @@ class ExplicitStageAdaptChainTests(W4Case):
         super().setUp()
         self.configure_ai()
         self.plan = self.make_plan(raw=self.RAW)
+        # The explicit-stage tests use a realistic six-column review draft for
+        # this synthetic lesson; the new split path stores it verbatim instead
+        # of backfilling from the raw labels.
+        self.split_fields = extract_labeled_split_fields(self.RAW)
+        self.assertIsNotNone(self.split_fields)
         self.split_candidate_id = self.generate(
-            self.plan["id"], "daily_lesson_split", SPLIT_CANDIDATE
+            self.plan["id"],
+            "daily_lesson_split",
+            {"group_activity": self.split_fields},
         )
-        self.session.expire_all()
-        detail = ai_candidates.get_candidate(
-            self.session,
-            plan_id=self.plan["id"],
-            candidate_id=self.split_candidate_id,
-        )
-        self.split_fields = detail["raw_candidate"]["group_activity"]
         preview = self.preview(
             self.plan["id"],
             self.split_candidate_id,
@@ -486,16 +488,16 @@ class CopyrightPreambleSplitChainTests(W4Case):
         super().setUp()
         self.configure_ai()
         self.plan = self.make_plan(raw=self.RAW)
+        # Keep the source-layout formatter's own contract coverage, but feed
+        # its result to the new AI path as an explicit model draft: the task
+        # itself no longer backfills or rejects by source difference.
+        self.split_fields = extract_labeled_split_fields(self.RAW)
+        self.assertIsNotNone(self.split_fields)
         self.split_candidate_id = self.generate(
-            self.plan["id"], "daily_lesson_split", SPLIT_CANDIDATE
+            self.plan["id"],
+            "daily_lesson_split",
+            {"group_activity": self.split_fields},
         )
-        self.session.expire_all()
-        detail = ai_candidates.get_candidate(
-            self.session,
-            plan_id=self.plan["id"],
-            candidate_id=self.split_candidate_id,
-        )
-        self.split_fields = detail["raw_candidate"]["group_activity"]
 
     def test_split_and_explicit_stage_three_use_the_same_four_stages(self):
         process = self.split_fields["process"]

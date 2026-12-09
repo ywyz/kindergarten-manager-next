@@ -5694,10 +5694,35 @@ async function testPreAdoptionSplitGeneratedChainOnceAndBound() {
   await editor.state.onSplitGenerated(splitTask)
   await settle()
   assert.equal(posts().length, 1, 'duplicate/late split events never start a second task')
+  const splitGroup = {
+    theme: '主题A', objectives: '目标A', preparation: '准备A',
+    key_points: '重点A', difficult_points: '难点A', process: '拆分原过程',
+  }
+  editor.state.form.value.group_activity = { ...splitGroup }
+  editor.state.splitFlow.value = {
+    ...editor.state.splitFlow.value,
+    sourceGroup: { ...splitGroup },
+    originalProcess: '拆分原过程',
+    autoFilled: true,
+  }
   await editor.state.onAdaptUpdated(adaptSucceeded)
   await settle()
   assert.equal(editor.state.splitFlow.value.status, 'ready')
   assert.equal(editor.state.splitFlow.value.process, '适龄完整过程')
+  assert.equal(
+    editor.state.form.value.group_activity.process,
+    '拆分原过程',
+    'the reviewed result is not written into the draft before acceptance',
+  )
+  assert.equal(
+    editor.state.splitProcessSegments.value.map((segment) => segment.text).join(''),
+    '适龄完整过程',
+    'the one main process shows the in-memory reviewed result',
+  )
+  assert.ok(editor.state.splitProcessSegments.value.some((segment) => segment.changed))
+  assert.equal(editor.state.splitReviewStale.value, false)
+  assert.equal(editor.state.splitCancelStale.value, false)
+
   const wrong = adaptCandidate({
     ...adapted,
     source: {
@@ -5934,6 +5959,321 @@ async function testTargetSectionSelectionAndInlineDiff() {
   ok('candidate helpers: only the selected board is selected; same-paragraph changes get inline diff segments')
 }
 
+function splitReviewGroup(preparation = '8个纸筒') {
+  return {
+    theme: '纸筒探索',
+    objectives: '目标A',
+    preparation,
+    key_points: '重点A',
+    difficult_points: '难点A',
+    process: '一、导入\n师：看纸筒。\n二、探索\n师：摸一摸。\n三、结束',
+  }
+}
+
+function splitReviewPlan({ version = 1, group = null, raw = '合成原教案', baseline = null } = {}) {
+  return planFixture({
+    current_content_version: version,
+    content: {
+      id: `cc${version}`,
+      version,
+      raw_lesson_plan: raw,
+      split_baseline: baseline,
+      adopted_content: group ? { group_activity: { ...group } } : {},
+      editor_id: 'u1',
+      created_at: 'x',
+    },
+  })
+}
+
+async function mountReviewedSplitDraft(options = {}) {
+  const sourceGroup = options.sourceGroup ?? splitReviewGroup('8个纸筒')
+  const draftGroup = options.draftGroup ?? sourceGroup
+  let server = options.server ?? splitReviewPlan()
+  const previews = []
+  const adopts = []
+  const patches = []
+  let previewCalls = 0
+  let editorState = null
+  const routes = {
+    'GET /api/daily-plans/by-date': () => jsonResponse(200, server),
+    'GET /api/daily-plans/p1': () => jsonResponse(200, server),
+    'POST /api/daily-plans/p1/ai-candidates/cand-split/preview-adoption': ({ body }) => {
+      previewCalls += 1
+      previews.push(body)
+      if (options.previewOverride) {
+        const override = options.previewOverride({ body, previewCalls, state: editorState })
+        if (override) return override
+      }
+      return jsonResponse(200, {
+        preview_token: `tok-${previewCalls}`,
+        expires_at: 'x',
+        content_version: body.expected_content_version,
+        candidate_id: 'cand-split',
+        selected_targets: body.selected_targets,
+        before: {},
+        after: {},
+        warnings: [],
+      })
+    },    'POST /api/daily-plans/p1/ai-candidates/cand-split/adopt': ({ body }) => {
+      adopts.push(body)
+      const preview = previews[previews.length - 1]
+      const group = preview?.edited_candidate?.group_activity ?? sourceGroup
+      const version = server.current_content_version + 1
+      server = splitReviewPlan({
+        version,
+        group,
+        raw: server.content.raw_lesson_plan,
+        baseline: { group_activity_process: sourceGroup.process },
+      })
+      return jsonResponse(200, {
+        changed: true,
+        plan_id: 'p1',
+        content_id: `cc${version}`,
+        content_version: version,
+        candidate_id: 'cand-split',
+        selected_targets: ['group_activity'],
+        request_id: body.request_id,
+      })
+    },
+    'PATCH /api/daily-plans/p1': ({ body }) => {
+      patches.push(body)
+      const version = server.current_content_version + 1
+      server = planFixture({
+        current_content_version: version,
+        content: {
+          id: `cc${version}`,
+          version,
+          raw_lesson_plan: body.raw_lesson_plan,
+          split_baseline: server.content.split_baseline,
+          adopted_content: body.adopted_content,
+          editor_id: 'u1',
+          created_at: 'x',
+        },
+      })
+      return jsonResponse(200, server)
+    },
+  }
+  const { state } = await mountEditor({ routes })
+  editorState = state
+  await settle()
+  state.form.value.group_activity = { ...draftGroup }
+  state.splitFlow.value = {
+    splitTaskId: 'split-task',
+    splitCandidateId: 'cand-split',
+    planId: 'p1',
+    contentVersion: server.current_content_version,
+    targetGrade: 'middle',
+    status: 'ready',
+    sourceGroup: { ...sourceGroup },
+    originalProcess: sourceGroup.process,
+    process: sourceGroup.process,
+    autoFilled: true,
+    sourceRawLesson: server.content.raw_lesson_plan ?? '',
+  }
+  state.touchEpoch()
+  await settle()
+  return { state, previews, adopts, patches, sourceGroup, getServer: () => server }
+}
+async function testReviewedSplitSaveAdoptsEditedSixFields() {
+  const { state, previews, adopts, patches, sourceGroup } = await mountReviewedSplitDraft()
+  const reviewedProcess = '一、导入\n师：请轻摸纸筒。\n二、探索\n师：观察。\n三、结束'
+  state.splitFlow.value = { ...state.splitFlow.value, process: reviewedProcess }
+  await settle()
+  state.form.value.group_activity.preparation = '3个纸筒，经教师复核'
+  state.form.value.morning_talk.topic = '天气变化'
+  state.touchEpoch()
+  await settle()
+  assert.equal(state.dirty.value, true)
+  assert.equal(
+    state.splitProcessSegments.value.map((segment) => segment.text).join(''),
+    reviewedProcess,
+    'the one process shows the reviewed text the teacher is about to save',
+  )
+  const outcome = await state.saveCurrent({ adoptReviewedSplit: true })
+  assert.equal(outcome, 'saved')
+  assert.equal(previews.length, 1, 'the reviewed split candidate is previewed once')
+  assert.deepEqual(
+    plain(previews[0].edited_candidate.group_activity),
+    { ...sourceGroup, preparation: '3个纸筒，经教师复核', process: reviewedProcess },
+    'the full teacher six fields and the displayed reviewed process are adopted',
+  )
+  assert.deepEqual(plain(previews[0].selected_targets), ['group_activity'])
+  assert.equal(previews[0].expected_content_version, 1)
+  assert.equal(adopts.length, 1)
+  assert.equal(patches.length, 1, 'other edited columns save on top of the adoption')
+  assert.equal(patches[0].expected_content_version, 2)
+  assert.equal(patches[0].adopted_content.group_activity.preparation, '3个纸筒，经教师复核')
+  assert.equal(patches[0].adopted_content.group_activity.process, reviewedProcess)
+  assert.equal(patches[0].adopted_content.morning_talk.topic, '天气变化')
+  assert.equal(state.plan.value.current_content_version, 3)
+  assert.equal(
+    state.plan.value.content.split_baseline.group_activity_process,
+    sourceGroup.process,
+    'the adopted version records the immutable split baseline',
+  )
+  assert.equal(state.splitFlow.value.applied, true)
+  assert.equal(state.form.value.group_activity.preparation, '3个纸筒，经教师复核')
+  ok('reviewed split save: teacher six fields → preview/adopt → baseline, then other columns at v2')
+}
+async function testReviewedSplitSaveOnCleanReviewedDraftCreatesBaseline() {
+  const sourceGroup = splitReviewGroup('8个纸筒')
+  const teacherGroup = { ...sourceGroup, preparation: '3个纸筒，经教师复核' }
+  const server = splitReviewPlan({ version: 2, group: teacherGroup })
+  const { state, previews, adopts, patches } = await mountReviewedSplitDraft({
+    server,
+    sourceGroup,
+    draftGroup: teacherGroup,
+  })
+  assert.equal(state.dirty.value, false, 'the reported v2 already contains the teacher text')
+  const outcome = await state.saveCurrent({ adoptReviewedSplit: true })
+  assert.equal(outcome, 'saved')
+  assert.equal(previews.length, 1, 'an explicit save still adopts the reviewed draft')
+  assert.equal(adopts.length, 1)
+  assert.equal(patches.length, 0)
+  assert.equal(state.plan.value.current_content_version, 3)
+  assert.equal(
+    state.plan.value.content.split_baseline.group_activity_process,
+    sourceGroup.process,
+    'the empty v2 baseline is created from the original split candidate',
+  )
+  ok('reviewed split save: an unchanged teacher-reviewed v2 draft still establishes the split baseline')
+}
+async function testReviewedSplitSaveOnlyOnExplicitDecision() {
+  const implicit = await mountReviewedSplitDraft()
+  implicit.state.form.value.group_activity.preparation = '普通预保存修改'
+  implicit.state.touchEpoch()
+  await settle()
+  await implicit.state.saveCurrent()
+  assert.equal(implicit.previews.length, 0, 'candidate/history/AI pre-saves never adopt')
+  assert.equal(implicit.patches.length, 1, 'the pre-save still preserves the teacher text')
+
+  const cancelled = await mountReviewedSplitDraft()
+  cancelled.state.splitFlow.value = { ...cancelled.state.splitFlow.value, cancelled: true }
+  cancelled.state.form.value.group_activity.preparation = '取消适龄后的保存'
+  cancelled.state.touchEpoch()
+  await settle()
+  await cancelled.state.saveCurrent({ adoptReviewedSplit: true })
+  assert.equal(cancelled.previews.length, 0, 'a cancelled review cannot adopt')
+  assert.equal(cancelled.patches.length, 1)
+
+  const historical = await mountReviewedSplitDraft()
+  historical.state.splitFlow.value = { ...historical.state.splitFlow.value, historical: true }
+  historical.state.form.value.group_activity.preparation = '旧计划修改'
+  historical.state.touchEpoch()
+  await settle()
+  await historical.state.saveCurrent({ adoptReviewedSplit: true })
+  assert.equal(historical.previews.length, 0, 'an old/historical flow cannot adopt')
+  assert.equal(historical.patches.length, 1)
+
+  const changed = await mountReviewedSplitDraft()
+  changed.state.rawLessonPlan.value = '老师改过的原文'
+  changed.state.form.value.group_activity.preparation = '原文变化后的修改'
+  changed.state.touchEpoch()
+  await settle()
+  await changed.state.saveCurrent({ adoptReviewedSplit: true })
+  assert.equal(changed.previews.length, 0, 'a changed raw lesson is not adopted')
+  assert.equal(changed.patches.length, 1)
+  ok('reviewed split save: only an explicit, still-bound reviewed draft adopts; cancel/old/raw-change saves plainly')
+}
+async function testReviewedSplitSaveRetriesWhenTeacherTypesDuringPreview() {
+  let first = true
+  const mounted = await mountReviewedSplitDraft({
+    previewOverride: ({ state }) => {
+      if (!first) return null
+      first = false
+      state.form.value.group_activity.preparation = '教师补充：轻摸纸筒'
+      state.touchEpoch()
+      return null
+    },
+  })
+  const { state, previews, adopts } = mounted
+  state.form.value.group_activity.preparation = '3个纸筒，经教师复核'
+  state.touchEpoch()
+  await settle()
+  await state.saveCurrent({ adoptReviewedSplit: true })
+  assert.equal(previews.length, 2, 'a mid-preview edit re-takes the comparison')
+  assert.equal(previews[1].edited_candidate.group_activity.preparation, '教师补充：轻摸纸筒')
+  assert.equal(adopts.length, 1)
+  assert.equal(state.form.value.group_activity.preparation, '教师补充：轻摸纸筒')
+  assert.equal(state.splitFlow.value.applied, true)
+  ok('reviewed split save: typing during the comparison re-takes it and adopts the newer six fields')
+}
+async function testReviewedSplitSaveFallsBackWhenCandidateCannotAdopt() {
+  for (const [code, blocked] of [
+    ['AI_SOURCE_CHANGED', true],
+    ['AI_PREVIEW_EXPIRED', false],
+  ]) {
+    const mounted = await mountReviewedSplitDraft({
+      previewOverride: () => apiError(422, code, 'no longer adoptable'),
+    })
+    mounted.state.form.value.group_activity.preparation = `教师修改-${code}`
+    mounted.state.touchEpoch()
+    await settle()
+    const outcome = await mounted.state.saveCurrent({ adoptReviewedSplit: true })
+    assert.equal(outcome, 'saved', `${code}: the teacher text still saves`)
+    assert.equal(mounted.previews.length, 1)
+    assert.equal(mounted.adopts.length, 0, `${code}: no stale adoption is committed`)
+    assert.equal(mounted.patches.length, 1)
+    assert.equal(
+      mounted.state.form.value.group_activity.preparation,
+      `教师修改-${code}`,
+      `${code}: the plain save keeps the teacher text`,
+    )
+    assert.equal(mounted.state.splitFlow.value.adoptionBlocked === true, blocked)
+  }
+  ok('reviewed split save: changed/expired candidates fall back to a plain save without losing text')
+}
+async function testReviewedSplitSaveAdoptsAfterPlainAutosave() {
+  const { state, previews, adopts, patches } = await mountReviewedSplitDraft()
+  state.form.value.group_activity.preparation = '3个纸筒，经教师复核'
+  state.touchEpoch()
+  await settle()
+  const plain = await state.saveCurrent()
+  assert.equal(plain, 'saved')
+  assert.equal(previews.length, 0)
+  assert.equal(patches.length, 1)
+  assert.equal(state.plan.value.current_content_version, 2)
+  const explicit = await state.saveCurrent({ adoptReviewedSplit: true })
+  assert.equal(explicit, 'saved')
+  assert.equal(previews.length, 1, 'the explicit save still adopts after a background plain save')
+  assert.equal(previews[0].expected_content_version, 2)
+  assert.equal(adopts.length, 1)
+  assert.equal(patches.length, 1, 'adoption alone satisfies the second save')
+  assert.equal(state.plan.value.current_content_version, 3)
+  assert.ok(state.plan.value.content.split_baseline?.group_activity_process)
+  ok('reviewed split save: a later plain autosave does not prevent the next explicit save from adopting')
+}
+
+async function testReviewedProcessReplacesPriorReviewedDraft() {
+  const { state, sourceGroup } = await mountReviewedSplitDraft()
+  const prior = '一、导入\n师：旧审核稿。\n二、结束'
+  const next = '一、导入\n师：新审核稿。\n二、结束'
+  state.form.value.group_activity.process = prior
+  state.touchEpoch()
+  state.splitFlow.value = {
+    ...state.splitFlow.value,
+    status: 'ready',
+    process: next,
+    reviewSource: prior,
+  }
+  await settle()
+  assert.equal(
+    state.splitProcessSegments.value.map((segment) => segment.text).join(''),
+    next,
+    'the new review result replaces the prior reviewed draft in the one process',
+  )
+  assert.ok(state.splitProcessSegments.value.some((segment) => segment.changed))
+  assert.equal(state.form.value.group_activity.process, prior, 'the draft is not overwritten')
+  state.cancelSplitAdaptInline()
+  await settle()
+  assert.equal(
+    state.form.value.group_activity.process,
+    sourceGroup.process,
+    'cancel restores the split original process',
+  )
+  ok('reviewed split: a new revision replaces the prior review copy; cancel restores the original')
+}
+
 const tests = [
   testSplitEditFormRoundTrip,
   testOtherEditOmitsEmptyOptionalAndSelectedBoards,
@@ -6060,6 +6400,13 @@ const tests = [
   testSplitSourceContinuationCarriesCandidateWithoutSavedBaselineGate,
   testOtherSectionGateKeepsOneLiveTaskPerPlanType,
   testTargetSectionSelectionAndInlineDiff,
+  testReviewedSplitSaveAdoptsEditedSixFields,
+  testReviewedProcessReplacesPriorReviewedDraft,
+  testReviewedSplitSaveAdoptsAfterPlainAutosave,
+  testReviewedSplitSaveOnCleanReviewedDraftCreatesBaseline,
+  testReviewedSplitSaveOnlyOnExplicitDecision,
+  testReviewedSplitSaveRetriesWhenTeacherTypesDuringPreview,
+  testReviewedSplitSaveFallsBackWhenCandidateCannotAdopt,
 ]
 
 for (const test of tests) {

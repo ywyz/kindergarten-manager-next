@@ -549,19 +549,20 @@ class D3HistoryCase(W4ApiCase):
             "INSERT INTO local_prompt_bundles "
             "(task_type, contract_version, default_revision, input_schema_json, "
             "output_schema_json, guidance_defaults_json, bundle_hash, created_at) "
-            "SELECT 'daily_lesson_split', 2, 2, input_schema_json, output_schema_json, "
+            "SELECT 'daily_lesson_split', 3, 2, input_schema_json, output_schema_json, "
             "guidance_defaults_json, bundle_hash, created_at "
             "FROM local_prompt_bundles WHERE task_type = 'daily_lesson_split' "
             "AND contract_version = 1 AND default_revision = 2",
         )
         execute_sql(
             self.db,
-            "UPDATE local_ai_candidates SET contract_version = 2 WHERE id = ?",
+            "UPDATE local_ai_candidates SET contract_version = 3 WHERE id = ?",
             (split,),
         )
         execute_sql(
             self.db,
-            "UPDATE local_ai_executions SET contract_version = 2 WHERE id = ?",
+            "UPDATE local_ai_executions SET contract_version = 3, "
+            "default_revision = 2 WHERE id = ?",
             (execution_id,),
         )
         status, rejected = self.preview_restore(2, 3)
