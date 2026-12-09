@@ -9,9 +9,9 @@
 | 渠道 | 完整安装程序 | 发行说明 |
 | --- | --- | --- |
 | 正式版 1.0.2 | [下载正式版](https://github.com/ywyz/kindergarten-manager-next/releases/download/v1.0.2/KGNext-Windows-x64-Setup.exe) | [查看正式版说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.2) |
-| 签名预览版 1.0.3-test.20261208v1 | [下载预览版](https://github.com/ywyz/kindergarten-manager-next/releases/download/v1.0.3-test.20261208v1/KGNext-Windows-x64-Preview-Setup.exe) | [查看预览版说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.3-test.20261208v1) |
+| 签名预览版 1.0.3-test.20261209v1 | [下载预览版](https://github.com/ywyz/kindergarten-manager-next/releases/download/v1.0.3-test.20261209v1/KGNext-Windows-x64-Preview-Setup.exe) | [查看预览版说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.3-test.20261209v1) |
 
-本次预览修复 Word 教案拆分、跨年备课和协作重连，支持单独调整活动环节及按周次跳转。[查看复验记录及 360 告警核查](docs/bootstrap/desktop-feedback-20261208-review.md)。尚未在报告告警的 360 环境中复测本预览版。如遇拦截，请暂停安装或更新，保留防护。
+本次预览修复了教材教案拆分，增加了旧更新器兼容检查和协作服务地址提示。从正式版切换或曾遇到 `UPDATE_METADATA_INVALID` 时，请先备份，正常退出后使用上表的预览版完整安装程序。[本轮复验](docs/bootstrap/desktop-feedback-20261209-review.md) · [此前 360 告警核查](docs/bootstrap/desktop-feedback-20261208-review.md)。尚未在报告告警的 360 环境中复测本预览版。如遇拦截，请暂停安装或更新，保留防护。
 
 在「设置 → 关于本软件」可查看版权署名、免责声明及两份离线许可材料。[1.0.2 正式版复验](docs/bootstrap/desktop-release-1.0.2.md) · [版权与许可复验](docs/bootstrap/desktop-copyright-release-1.0.1.md) · [任务进度、过程标红与预览版复验](docs/bootstrap/desktop-preview-20261207-review.md) · [当前任务](docs/tasks/current.md)
 
