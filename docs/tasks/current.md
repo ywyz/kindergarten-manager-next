@@ -1,5 +1,9 @@
 # 当前任务
 
+## 2026-12-09 教材拆分复验
+
+12 月 9 日反馈的教材拆分失败已复现并修复，源码已合入开发分支。139 篇教案通过本地结构检查，六篇用真实 AI 完成拆分、采用、保存和重开。新的 Windows 预览版已构建，签名和发行尚待完成。[本轮验证](../bootstrap/desktop-feedback-20261209-review.md)
+
 ## 2026-12-08 教师反馈与 Windows 签名预览
 
 [签名预览版 1.0.3-test.20261208v1](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.3-test.20261208v1) 已发布，正式版仍为 1.0.2。`fix/desktop-feedback-20261208` 已快进合入 `dev/0.1`。已复验 Word 教案拆分、单个环节调整、跨年备课、周次跳转、在线协作重连和上一版签名预览升级。360 沙箱样本对应正式版 1.0.1，现场拦截文件缺少摘要，本预览版在该环境下仍待复验。[问题、复验与限制](../bootstrap/desktop-feedback-20261208-review.md)
