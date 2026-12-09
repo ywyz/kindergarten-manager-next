@@ -195,9 +195,9 @@ _WORD_ROLE_LABEL_RE = re.compile(
 # structure is accepted; two lessons, missing/duplicated sections or an
 # unknown heading order abstain instead of guessing.
 _TEXTBOOK_TITLE_RE = re.compile(
-    r"^[ \t\u3000]*(?:基本活动|其他活动)[ \t\u3000]*"
-    r"[0-9０-９一二三四五六七八九十]+[ \t\u3000:：、．.]+"
-    r"(?P<theme>.+?)[ \t\u3000]*$"
+    r"^[ \t\u3000]*(?:基本活动|其他活动|开学活动)[ \t\u3000]*"
+    r"(?:(?:[0-9０-９一二三四五六七八九十LlTtＬ]+)[ \t\u3000]*)?"
+    r"[ \t\u3000:：、．.]+(?P<theme>.+?)[ \t\u3000]*$"
 )
 _TEXTBOOK_SECTION_RE = re.compile(
     r"^[ \t\u3000]*(目标|准备|重难点分析|重难点|过程|建议|活动建议)"
@@ -210,11 +210,40 @@ _TEXTBOOK_INLINE_TARGET_RE = re.compile(
     r"^[ \t\u3000]*目标[ \t\u3000]*[:：]?[ \t\u3000]*(?P<inline>\S.*)$"
 )
 _TEXTBOOK_ORDER = ("目标", "准备", "重难点分析", "过程", "建议")
+_TEXTBOOK_POINT_NUMBER = r"(?:[0-9０-９]+|[一二三四五六七八九十百]+|[LlTtＬ])"
 _TEXTBOOK_POINT_RE = re.compile(
-    r"^[ \t\u3000]*(?:(?:[0-9０-９]+|[一二三四五六七八九十百]+)"
-    r"[ \t\u3000]*[．.、]?|"
+    r"^[ \t\u3000]*(?:(?:" + _TEXTBOOK_POINT_NUMBER + r")"
+    r"[ \t\u3000]*[．.、，,]?[ \t\u3000]*"
+    r"(?:[·•●◆◇■□▪▫◦○][ \t\u3000]*)*|"
     r"[（(][0-9０-９一二三四五六七八九十]+[)）][ \t\u3000]*)?"
     r"(?P<label>重点|难点)[ \t\u3000]*[:：][ \t\u3000]*(?P<value>.*)$"
+)
+# A combined "重难点：" line has no reliable key/difficult split.  It is kept
+# as the key field and the difficult field stays empty (the same missing-field
+# contract used when a lesson writes only one of the two points).
+_TEXTBOOK_COMBINED_POINT_RE = re.compile(
+    r"^[ \t\u3000]*重难点[ \t\u3000]*[:：][ \t\u3000]*(?P<value>.*)$"
+)
+# Multiple 儿歌:/故事: blocks fused into one process line are an OCR-joined
+# appendix; the lesson end cannot be determined reliably.  A single story
+# inside a normal process is still legitimate and is not matched here.
+_TEXTBOOK_FUSED_APPENDIX_RE = re.compile(
+    r"(?:儿歌|故事)[ \t\u3000]*[:：]"
+)
+# Some rows fuse a schedule/appendix label into the last process line.  The
+# prefix before the label is still lesson content; the rest is tail.
+_TEXTBOOK_INLINE_BOUNDARY_RE = re.compile(
+    r"(?:附歌曲|附录|附件|今日活动安排|一日活动安排|附)"
+    r"[ \t\u3000]*(?:[:：（(])"
+)
+# A missing 准备 heading is recovered only when an unmistakable preparation
+# item (经验准备 / 物质准备 / 材料准备 / 教具…) starts before the next section.
+_TEXTBOOK_PREP_START_RE = re.compile(
+    r"^[ \t\u3000]*(?:(?:" + _TEXTBOOK_POINT_NUMBER + r")"
+    r"[ \t\u3000]*[．.、]?[ \t\u3000]*|"
+    r"[（(][0-9０-９一二三四五六七八九十]+[)）][ \t\u3000]*)?"
+    r"(?:经验准备|物质准备|材料准备|环境准备|心理准备|知识准备|"
+    r"教具准备|学具准备|场地准备|课件准备|纸面教具)"
 )
 # A bare or inline 建议 / 教学变式 / 活动延伸 / 领域渗透 / appendix line without
 # an explicit 建议 heading still marks the end of 过程, so suggestions never
@@ -223,13 +252,14 @@ _TEXTBOOK_POINT_RE = re.compile(
 _TEXTBOOK_BOUNDARY_RE = re.compile(
     r"^[ \t\u3000]*(?:(?:[0-9０-９]+|[一二三四五六七八九十百]+|[（(]"
     r"[0-9０-９一二三四五六七八九十]+[)）])[ \t\u3000]*[．.、][ \t\u3000]*)?"
-    r"(?:建议|活动建议|教学变式|活动延伸|领域渗透|附歌曲|附录|附件)"
-    r"[ \t\u3000]*(?:[:：].*)?$"
+    r"(?:建议|活动建议|教学变式|活动延伸|领域渗透|附歌曲|附录|附件|"
+    r"今日活动安排|一日活动安排|附)"
+    r"[ \t\u3000]*(?:[:：（(].*)?$"
 )
 # Full-width Arabic stage numbers ("１．导入" / "1．导入") are the textbook's
-# top-level 环节 convention.
+# top-level 环节 convention.  OCR sometimes turns the leading 1 into L/l.
 _TEXTBOOK_STAGE_RE = re.compile(
-    r"^[ \t\u3000]*(?P<number>[0-9０-９]{1,3})[ \t\u3000]*"
+    r"^[ \t\u3000]*(?P<number>[0-9０-９]{1,3}|[LlTtＬ])[ \t\u3000]*"
     r"(?P<mark>[．.、])[ \t\u3000]*(?P<body>.*)$"
 )
 _TEXTBOOK_BULLET_RE = re.compile(r"^[ \t\u3000]*[●◆◇■□▪▫◦○][ \t\u3000]*")
@@ -1617,9 +1647,12 @@ def _format_word_process(lines: list[str]) -> str:
     A “小结：” line stays its own line.  No new teaching facts are added.
     """
     text = "".join(lines)
+    stage_view = _strip_known_word_bullets(text)
     has_chinese_stage = (
         re.search(
-            r"^[ \t\u3000]*[一二三四五六七八九十百]+[、)）]", text, re.MULTILINE
+            r"^[ \t\u3000]*[一二三四五六七八九十百]+[、)）]",
+            stage_view,
+            re.MULTILINE,
         )
         is not None
     )
@@ -1636,6 +1669,8 @@ def _format_word_process(lines: list[str]) -> str:
         text = _WORD_TOP_BULLET_RE.sub(replace_stage, text)
     text = _WORD_SUB_BULLET_RE.sub("", text)
     text = _strip_known_word_bullets(text)
+    # Ordinary Word list symbols (● / ◆ / …) are decoration here too.
+    text = _WORD_SECTION_DECORATION_RE.sub("", text)
     # A copied line may contain "师：… 幼：…" or "… 小结：…" in one paragraph;
     # the required output puts each speaker/summary on its own line.
     text = re.sub(
@@ -1673,6 +1708,15 @@ def _format_word_process(lines: list[str]) -> str:
             if not body:
                 continue
             if _WORD_DIRECT_NON_SPEECH_RE.match(body) is None:
+                speech = _TEXTBOOK_SPEECH_LABEL_RE.match(body)
+                if speech is not None:
+                    output.extend(
+                        _textbook_speech_lines(
+                            _textbook_speech_role(speech.group("label")),
+                            body[speech.end() :],
+                        )
+                    )
+                    continue
                 split = _split_direct_speech_answer(body)
                 if split is not None:
                     output.extend(["师：" + split[0], "幼：" + split[1]])
@@ -1889,16 +1933,19 @@ def _textbook_bullet_view(text: str) -> str:
 
 
 def _textbook_points(text: str) -> tuple[str, str] | None:
-    """Parse 重点/难点 values, including an empty label followed by ● lines.
+    """Parse 重点/难点 values, including empty labels and ● lines.
 
     The textbook sometimes writes "1．重点：" and puts one or more ● items on
     the following lines.  A missing 重点 or 难点 is legitimate (the existing
-    missing-field contract applies).  Repeated labels, a bullet before any
-    label, or unexplained prose in the block stay ambiguous and return None.
+    missing-field contract applies), and a combined "重难点：" line is kept as
+    the key field without inventing a split.  Repeated labels, a bullet before
+    any label, or a second unrecognised section stay ambiguous and return None.
     """
-    values: dict[str, list[str]] = {}
+    values: dict[str, list[str]] = {"重点": [], "难点": []}
     seen: list[str] = []
     current: list[str] | None = None
+    combined = False
+    unlabeled: list[str] = []
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line:
@@ -1906,12 +1953,26 @@ def _textbook_points(text: str) -> tuple[str, str] | None:
         content = _strip_word_section_decorations(line).strip()
         if not content:
             continue
+        combined_match = _TEXTBOOK_COMBINED_POINT_RE.match(content)
+        if combined_match is not None:
+            if seen:
+                return None
+            combined = True
+            seen.append("重点")
+            current = values["重点"]
+            inline = combined_match.group("value").strip()
+            if inline:
+                current.append(inline)
+            continue
         match = _TEXTBOOK_POINT_RE.match(content)
         if match is not None:
-            label = match.group("label")
-            if label in values:
+            if combined:
                 return None
-            values[label] = []
+            label = match.group("label")
+            if label in seen:
+                return None
+            if label == "难点" and seen and "重点" not in seen:
+                return None
             seen.append(label)
             current = values[label]
             inline = match.group("value").strip()
@@ -1919,15 +1980,35 @@ def _textbook_points(text: str) -> tuple[str, str] | None:
                 current.append(inline)
             continue
         decoration = _WORD_SECTION_DECORATION_RE.match(line)
-        if decoration is not None and current is not None:
+        if decoration is not None:
             body = line[decoration.end() :].strip()
-            if body:
+            if not body:
+                continue
+            if current is not None:
                 current.append(body)
+            else:
+                unlabeled.append(body)
             continue
-        return None
-    if seen and seen != ["重点"] and seen != ["难点"] and seen != ["重点", "难点"]:
-        return None
-    return "\n".join(values.get("重点", [])), "\n".join(values.get("难点", []))
+        if current is not None:
+            # A wrapped continuation line belongs to the current point.
+            current.append(content)
+            continue
+        unlabeled.append(content)
+    if seen:
+        if unlabeled:
+            return None
+        if seen not in (["重点"], ["难点"], ["重点", "难点"]):
+            return None
+        return "\n".join(values["重点"]), "\n".join(values["难点"])
+    # An unlabelled 重难点 block follows the existing Word template contract:
+    # one line is the key, two lines are key and difficult.
+    if len(unlabeled) == 1:
+        return unlabeled[0], ""
+    if len(unlabeled) == 2:
+        return unlabeled[0], unlabeled[1]
+    if not unlabeled:
+        return "", ""
+    return None
 
 
 def _textbook_speech_role(label: str) -> str:
@@ -1979,8 +2060,14 @@ def _format_textbook_process(process: str) -> str:
                 and re.match(r"^[0-9０-９]", stage.group("body").lstrip())
                 is None
             ):
+                number_text = stage.group("number")
+                number = (
+                    1
+                    if number_text in ("L", "l", "T", "t", "Ｌ")
+                    else int(number_text)
+                )
                 output.append(
-                    _chinese_number(int(stage.group("number")))
+                    _chinese_number(number)
                     + "、"
                     + stage.group("body").strip()
                 )
@@ -2059,20 +2146,41 @@ def _parse_textbook_lesson(raw_lesson: str) -> _TextbookParse:
     title_index, theme = titles[0]
     if not theme or len(theme.encode("utf-8")) > 256:
         return _TextbookParse(True)
+    advice_index = next(
+        (index for index, label in headings if label == "建议"), None
+    )
+    if advice_index is not None:
+        tail_labels = {
+            label for index, label in headings if index > advice_index
+        }
+        if tail_labels & {"目标", "准备", "重难点分析"}:
+            return _TextbookParse(True)
+        main_headings = [
+            (index, label)
+            for index, label in headings
+            if index <= advice_index
+        ]
+    else:
+        main_headings = list(headings)
     positions: dict[str, int] = {}
-    for index, label in headings:
+    for index, label in main_headings:
+        # A second full section set before the 建议 tail is a fused second
+        # lesson/process, not a reliable single result.  Headings after 建议
+        # were already filtered as tail.
         if label in positions:
             return _TextbookParse(True)
         positions[label] = index
     # The 重难点分析 section itself is optional; one of its two fields may also
     # be absent.  The existing missing-field contract applies to both cases.
-    if any(label not in positions for label in ("准备", "过程")):
+    if "过程" not in positions:
         return _TextbookParse(True)
     inline_target = ""
     if "目标" not in positions:
         # Narrow recovery for one lesson whose first objective is glued to the
         # 目标 heading ("目标知道…").  It is accepted only with an explicit
         # title and a single candidate before the ordered 准备/过程 sections.
+        if "准备" not in positions:
+            return _TextbookParse(True)
         candidates: list[tuple[int, str]] = []
         prepare_index = positions["准备"]
         for index, line in enumerate(lines):
@@ -2086,6 +2194,29 @@ def _parse_textbook_lesson(raw_lesson: str) -> _TextbookParse:
             return _TextbookParse(True)
         positions["目标"] = candidates[0][0]
         inline_target = candidates[0][1]
+    inferred_prepare = False
+    if "准备" not in positions:
+        # A handful of rows omitted only the 准备 heading but kept clear
+        # 经验准备 / 物质准备 / 材料准备 items.  Recover the boundary only from
+        # those unmistakable labels, never from arbitrary prose.
+        points_index_for_search = positions.get("重难点分析")
+        search_end = (
+            points_index_for_search
+            if points_index_for_search is not None
+            else positions["过程"]
+        )
+        prep_candidates = [
+            index
+            for index in range(positions["目标"] + 1, search_end)
+            if _TEXTBOOK_PREP_START_RE.match(
+                _strip_word_section_decorations(lines[index]).strip()
+            )
+            is not None
+        ]
+        if not prep_candidates:
+            return _TextbookParse(True)
+        positions["准备"] = prep_candidates[0]
+        inferred_prepare = True
     if title_index >= positions["目标"]:
         return _TextbookParse(True)
     order = [positions[label] for label in _TEXTBOOK_ORDER if label in positions]
@@ -2103,9 +2234,9 @@ def _parse_textbook_lesson(raw_lesson: str) -> _TextbookParse:
                 process_end = index
                 boundary_start = index
                 break
-    # A heading after the process/建议 boundary would be a second lesson or an
-    # unrecognised tail; do not silently extract only the first part.
-    if any(index > process_end for index, _label in headings):
+    # A main heading after the process/建议 boundary would be a second lesson or
+    # an unrecognised tail; do not silently extract only the first part.
+    if any(index > process_end for index, _label in main_headings):
         return _TextbookParse(True)
     objectives = _textbook_section(lines, positions["目标"], positions["准备"])
     if inline_target:
@@ -2115,14 +2246,26 @@ def _parse_textbook_lesson(raw_lesson: str) -> _TextbookParse:
         points_index if points_index is not None else positions["过程"]
     )
     preparation = _textbook_section(
-        lines, positions["准备"], preparation_end
+        lines,
+        positions["准备"] - 1 if inferred_prepare else positions["准备"],
+        preparation_end,
     )
     points_text = (
         _textbook_section(lines, points_index, positions["过程"])
         if points_index is not None
         else ""
     )
-    process_raw = _textbook_section(lines, positions["过程"], process_end)
+    process_lines = list(lines[positions["过程"] + 1 : process_end])
+    while process_lines and not process_lines[0].strip():
+        process_lines.pop(0)
+    while process_lines and not process_lines[-1].strip():
+        process_lines.pop()
+    process_raw = "\n".join(line.rstrip() for line in process_lines)
+    inline_boundary = _TEXTBOOK_INLINE_BOUNDARY_RE.search(process_raw)
+    if inline_boundary is not None:
+        process_raw = process_raw[: inline_boundary.start()].rstrip()
+    if len(_TEXTBOOK_FUSED_APPENDIX_RE.findall(process_raw)) >= 2:
+        return _TextbookParse(True)
     if not objectives or not preparation or not process_raw:
         return _TextbookParse(True)
     points = _textbook_points(points_text)
@@ -2209,7 +2352,16 @@ def _word_labels_allowed(text: str, heading: str) -> bool:
             "难点",
         ):
             continue
-        if heading == "活动准备" and label.endswith("准备"):
+        if heading == "活动准备" and label.endswith(("准备", "教具", "学具")):
+            continue
+        if (
+            heading == "活动准备"
+            and label.startswith(("（", "("))
+            and label.endswith(("）", ")"))
+        ):
+            # Bracketed material sub-labels such as （区域活动）/（家园共育）
+            # stay inside the preparation value without opening the whole
+            # document to unknown headings.
             continue
         if heading == "活动目标" and label.endswith(
             ("目标", "认知", "技能", "情感", "能力")
@@ -2427,6 +2579,28 @@ def extract_labeled_split_fields(raw_lesson: str) -> dict[str, str] | None:
     return fields
 
 
+def _has_duplicate_word_lesson_sets(raw_lesson: str) -> bool:
+    """True when the raw clearly contains two complete Word lesson sets.
+
+    The split extractor already refuses this, but the final candidate gate can
+    otherwise accept a candidate that covers only the first lesson because all
+    its fields are substrings of the combined raw.  Requiring every one of
+    objectives/preparation/process to be repeated avoids treating a single
+    duplicated heading as a second lesson.
+    """
+    text = raw_lesson.replace("\r\n", "\n").replace("\r", "\n")
+    counts = {"活动目标": 0, "活动准备": 0, "活动过程": 0}
+    for line in text.split("\n"):
+        content = _strip_word_section_decorations(line).strip()
+        for label in counts:
+            if re.match(
+                rf"^{label}[ \t\u3000]*(?:[:：]|$)", content
+            ) is not None:
+                counts[label] += 1
+                break
+    return all(count >= 2 for count in counts.values())
+
+
 def validate_split_cleanup(
     raw_lesson: str, fields: list[str], *, tolerant: bool = False
 ) -> None:
@@ -2444,10 +2618,16 @@ def validate_split_cleanup(
     key/difficult points always use the strict material/unit check.  The
     numbered textbook process is stricter: after formatting-only labels are
     removed, it must equal the 过程 source exactly, so no dialogue, operation or
-    suggestion can be added, omitted or reworded.
+    suggestion can be added, omitted or reworded.  A Word/colon process also
+    rejects a whole unsupported added sentence (12+ unmatched characters) and a
+    raw with two complete Word section sets.
     """
     if not isinstance(raw_lesson, str) or not raw_lesson.strip():
         raise DailyProcessContractError("原始教案为空，无法校验拆分清理")
+    if _has_duplicate_word_lesson_sets(raw_lesson):
+        raise DailyProcessContractError(
+            "原始教案包含两套完整 Word 栏目，无法安全判定单篇，请交教师核对"
+        )
     textbook = _parse_textbook_lesson(raw_lesson)
     if textbook.looks and textbook.fields is None:
         raise DailyProcessContractError(
@@ -2492,6 +2672,37 @@ def validate_split_cleanup(
                 raise DailyProcessContractError(
                     "拆分结果包含原文没有的字母或数字，交教师核对"
                 )
+        if tolerant and not textbook.looks:
+            # Judge the unsupported addition per candidate line/sentence.  A
+            # single OCR typo repeated in many different lines must not sum to
+            # a false "new sentence"; a whole appended teacher-action line has
+            # a large local addition and is rejected.  The 12-character floor
+            # preserves the existing short preset-answer/wording cleanup.
+            for line in value.splitlines():
+                if not line.strip():
+                    continue
+                line_view = _split_word_bullets_view(
+                    line, tolerant=tolerant, stage_bullets=stage_bullets
+                )
+                line_norm = _CLEANUP_DROP.sub(
+                    "",
+                    _normalize_structural_numbers(
+                        _normalize_split_dialogue(line_view)
+                    ),
+                )
+                if len(line_norm) < 12:
+                    continue
+                ratio, window = _best_local_match(line_norm, raw_norm)
+                matched = sum(
+                    block.size
+                    for block in difflib.SequenceMatcher(
+                        None, line_norm, window, autojunk=False
+                    ).get_matching_blocks()
+                )
+                if ratio < 0.85 or len(line_norm) - matched >= 12:
+                    raise DailyProcessContractError(
+                        "拆分过程包含原文没有的完整语句，交教师核对"
+                    )
         if tolerant and textbook.looks:
             # The textbook layout has no Word private-use bullets or reflow
             # ambiguity: every stage, operation and 师/幼 utterance is already
