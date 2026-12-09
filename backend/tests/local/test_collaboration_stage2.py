@@ -298,3 +298,61 @@ class Stage2ProxyTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RedeemServiceIsolationTests(unittest.TestCase):
+    def test_status_reports_the_configured_origin(self):
+        proxy = CollaborationProxy("https://stable.example")
+        self.assertEqual(proxy.status().origin, "https://stable.example")
+        self.assertIsNone(CollaborationProxy(None).status().origin)
+
+    def test_invalid_code_error_names_only_the_current_service(self):
+        calls = []
+
+        def send(generation, bearer, method, path, payload):
+            calls.append((method, path, payload))
+            error = LocalError("兑换码无效或已使用")
+            error.code = "COLLABORATION_REDEEM_CODE_INVALID"
+            error.status_code = 400
+            raise error
+
+        for origin, other in (
+            ("https://stable.example", "https://preview.example"),
+            ("https://preview.example", "https://stable.example"),
+        ):
+            with self.subTest(origin=origin):
+                proxy = CollaborationProxy(origin)
+                proxy._send = send  # type: ignore[method-assign]
+                calls.clear()
+                with self.assertRaises(LocalError) as caught:
+                    proxy.redeem("foreign-code")
+                message = str(caught.exception)
+                self.assertIn(origin, message)
+                self.assertNotIn(other, message)
+                self.assertIn("同一服务", message)
+                self.assertIn("首次加入", message)
+                self.assertIn("换机恢复", message)
+                self.assertEqual(len(calls), 1)
+                self.assertIsNone(proxy._token)
+
+    def test_redeem_result_keeps_the_service_origin(self):
+        proxy = CollaborationProxy("https://stable.example")
+        token = "synthetic-bearer-token"
+
+        def send(generation, bearer, method, path, payload):
+            if path == "/redeem":
+                return {
+                    "token": token,
+                    "token_id": str(uuid4()),
+                    "teacher_id": str(TEACHER_ID),
+                    "teacher_name": "合成教师",
+                    "school_id": str(SCHOOL_ID),
+                    "school_name": "合成园",
+                    "purpose": "join",
+                    "membership": None,
+                }
+            return teacher_payload()
+
+        proxy._send = send  # type: ignore[method-assign]
+        result = proxy.redeem("stable-code")
+        self.assertEqual(result.origin, "https://stable.example")

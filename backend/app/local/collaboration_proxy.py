@@ -338,6 +338,7 @@ class StatusOut(_StrictModel):
     connected: bool
     teacher: TeacherOut | None = None
     message: str | None = None
+    origin: str | None = None
 
 
 class RedeemResultOut(StatusOut):
@@ -702,6 +703,26 @@ def _safe_upstream_error(
     )
 
 
+def _redeem_service_error(origin: str | None) -> LocalError:
+    """Name the configured service without retrying the code elsewhere.
+
+    The server deliberately collapses unknown, used, expired and
+    school/teacher-mismatched codes.  The local proxy adds only the public
+    origin it is configured for, so a teacher can tell whether the admin
+    issued the code on the stable or preview service without ever sending the
+    same code to the other service.
+    """
+    service = origin or "当前在线服务"
+    return _error(
+        400,
+        "COLLABORATION_REDEEM_CODE_INVALID",
+        f"兑换码无效、已使用、已过期，或不是当前在线协作服务（{service}）签发的。"
+        "首次加入码和换机恢复码只在签发它们的同一服务有效；"
+        "正式版与预览版连接不同服务。请让管理员在当前服务的 /admin 重新签发，"
+        "不要在其他服务重复试码。",
+    )
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
         # Returning None makes urllib stop at the 3xx response instead of
@@ -778,6 +799,7 @@ class CollaborationProxy(LibraryProxyMixin):
                     connected=False,
                     teacher=None,
                     message=self._configuration_error,
+                    origin=None,
                 )
             needs_restore = (
                 self._token is None
@@ -798,6 +820,7 @@ class CollaborationProxy(LibraryProxyMixin):
                     connected=False,
                     teacher=None,
                     message=self._configuration_error,
+                    origin=None,
                 )
             return StatusOut(
                 configured=True,
@@ -808,6 +831,7 @@ class CollaborationProxy(LibraryProxyMixin):
                     if self._token is not None
                     else self._restore_note or "尚未连接在线协作"
                 ),
+                origin=self._origin,
             )
 
     def _remembered_store(self) -> Any:
@@ -1051,6 +1075,7 @@ class CollaborationProxy(LibraryProxyMixin):
             connected=True,
             teacher=teacher,
             message=None,
+            origin=self._origin,
         )
 
     def redeem(self, code: str) -> RedeemResultOut:
@@ -1062,13 +1087,18 @@ class CollaborationProxy(LibraryProxyMixin):
         """
         self._require_configured()
         generation = self._begin_connect()
-        payload = self._send(
-            generation,
-            None,
-            "POST",
-            "/redeem",
-            {"code": code},
-        )
+        try:
+            payload = self._send(
+                generation,
+                None,
+                "POST",
+                "/redeem",
+                {"code": code},
+            )
+        except LocalError as exc:
+            if getattr(exc, "code", None) == "COLLABORATION_REDEEM_CODE_INVALID":
+                raise _redeem_service_error(self._origin) from None
+            raise
         redeemed = self._validate(generation, RedeemUpstream, payload)
         me_payload = self._send(generation, redeemed.token, "GET", "/me", None)
         teacher = self._validate(generation, TeacherOut, me_payload)
@@ -1106,6 +1136,7 @@ class CollaborationProxy(LibraryProxyMixin):
             connected=True,
             teacher=teacher,
             message=message,
+            origin=self._origin,
             purpose=redeemed.purpose,
             membership=membership,
         )

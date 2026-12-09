@@ -145,6 +145,74 @@ def preview_version_date(value: object) -> date | None:
     return parsed.release_date if parsed is not None else None
 
 
+def preview_version_grammar(value: object) -> str | None:
+    """Return the preview spelling family for one release version.
+
+    ``listening`` is ``X.Y.Z-listening-test...``; ``test`` is the short
+    ``X.Y.Z-test.N``; ``date`` is ``X.Y.Z-test.YYYYMMDD``; ``date_indexed``
+    adds the ``vK`` suffix.  ``None`` means stable or invalid.
+    """
+    if not isinstance(value, str):
+        return None
+    parsed = _parse_preview(value)
+    if parsed is None:
+        return None
+    if "-listening-test." in value:
+        return "listening"
+    if parsed.release_date is not None:
+        return "date_indexed" if parsed.date_index > 0 else "date"
+    return "test"
+
+
+def helper_preview_capabilities(
+    helper_version: object,
+) -> tuple[str, ...] | None:
+    """Return the preview grammars one installed helper can parse.
+
+    Evidence from the released frozen helpers:
+
+    - stable 1.0.1 and older: ``listening`` only;
+    - the 1.0.1-test.20261208 helper: ``listening``, ``test`` and
+      eight-digit ``date`` without a ``vK`` suffix;
+    - 1.0.2-test.20261207v1, 1.0.2 stable and the 12/8 preview helper:
+      all current grammars including ``date_indexed``.
+
+    ``None`` means the version is unreadable/unknown.  Callers must not turn
+    that into a refusal: the helper's own signed-manifest verification remains
+    authoritative when there is no evidence of an incompatible grammar.
+    """
+    try:
+        base = version_key(helper_version)[0]
+    except (TypeError, ValueError):
+        return None
+    if base >= (1, 0, 2):
+        return ("listening", "test", "date", "date_indexed")
+    grammar = preview_version_grammar(helper_version)
+    if grammar == "date_indexed":
+        # A helper that shipped a vK name necessarily contains that parser.
+        return ("listening", "test", "date", "date_indexed")
+    if grammar in ("test", "date"):
+        return ("listening", "test", "date")
+    return ("listening",)
+
+
+def helper_supports_target_version(
+    helper_version: object, target_version: object
+) -> bool | None:
+    """Whether that helper can parse the target grammar.
+
+    ``None`` means unknown/unreadable and is deliberately not a refusal.
+    Stable and historical ``listening`` targets are never blocked.
+    """
+    capabilities = helper_preview_capabilities(helper_version)
+    if capabilities is None:
+        return None
+    grammar = preview_version_grammar(target_version)
+    if grammar is None or grammar == "listening":
+        return True
+    return grammar in capabilities
+
+
 def version_key(value: object) -> tuple[tuple[int, int, int], int, object]:
     """Sortable stable/preview key without changing SemVer precedence.
 

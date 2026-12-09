@@ -24,7 +24,7 @@
     .hidden { display: none; }
     .error { color: #a61b1b; white-space: pre-wrap; margin-top: 10px; }
     .muted { color: #5f6b73; font-size: .88rem; }
-    pre.code { margin-top: 14px; padding: 14px; background: #eef4f6; border: 1px dashed #7ca6ad; border-radius: 5px; white-space: pre-wrap; word-break: break-all; font-size: 1rem; }
+    pre.code { margin-top: 14px; padding: 14px; background: #eef4f6; border: 1px dashed #7ca6ad; border-radius: 5px; white-space: pre; overflow-x: auto; user-select: all; font-size: 1rem; }
     .toolbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
     .release-panel { background: #fff; border: 1px solid #d9e2e8; border-radius: 8px; padding: 16px 20px; margin-bottom: 18px; }
     .release-panel > summary { cursor: pointer; font-weight: 700; }
@@ -83,9 +83,13 @@
         <button id="issue-button" type="button">签发一次性码</button>
         <p class="error" id="issue-error" role="alert"></p>
         <p class="muted hidden" id="issue-hint"></p>
+        <p class="muted">本服务地址：<code id="service-origin"></code></p>
+        <p class="muted">首次加入码和换机恢复码只在上面这个服务有效；正式版与预览版连接不同的服务，不能混用。请让教师端连接与当前页面完全相同的地址。</p>
         <div id="code-result" class="hidden">
           <p class="muted">兑换码只显示一次，请通过安全渠道交给教师；本页不写入日志或网址。</p>
           <pre class="code" id="issued-code"></pre>
+          <button id="copy-code-button" type="button">复制兑换码</button>
+          <span class="muted" id="copy-code-status"></span>
           <p class="muted" id="issued-meta"></p>
         </div>
       </section>
@@ -356,6 +360,10 @@
       var codeBox = document.getElementById("code-result");
       var codeText = document.getElementById("issued-code");
       var codeMeta = document.getElementById("issued-meta");
+      var serviceOrigin = document.getElementById("service-origin");
+      var copyCodeButton = document.getElementById("copy-code-button");
+      var copyCodeStatus = document.getElementById("copy-code-status");
+      serviceOrigin.textContent = window.location.origin;
       var adminName = document.getElementById("admin-name");
       var newSchoolName = document.getElementById("new-school-name");
       var createSchoolButton = document.getElementById("create-school-button");
@@ -2337,6 +2345,7 @@
         codeBox.classList.add("hidden");
         codeText.textContent = "";
         codeMeta.textContent = "";
+        copyCodeStatus.textContent = "";
         if (!schoolSelect.value || !teacherSelect.value) {
           issueError.textContent = "请选择园所和教师";
           return;
@@ -2361,6 +2370,18 @@
           issueError.textContent = errorText(err);
         } finally {
           issueButton.disabled = false;
+        }
+      });
+
+      copyCodeButton.addEventListener("click", async function () {
+        copyCodeStatus.textContent = "";
+        var text = codeText.textContent || "";
+        if (!text) return;
+        try {
+          await navigator.clipboard.writeText(text);
+          copyCodeStatus.textContent = "已复制。请确认教师端连接同一服务后发送。";
+        } catch (err) {
+          copyCodeStatus.textContent = "无法自动复制，请手动选择兑换码。";
         }
       });
 

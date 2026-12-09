@@ -30,7 +30,12 @@ from update_fs import (
     ensure_safe_tree,
     has_multiple_hard_links,
 )
-from update_identity import AppIdentity, version_key
+from update_identity import (
+    AppIdentity,
+    helper_preview_capabilities,
+    helper_supports_target_version,
+    version_key,
+)
 from update_manifest import (
     MAX_PACKAGE_BYTES,
     ManifestError,
@@ -282,6 +287,35 @@ def managed_helper_trust_error(
         return "UPDATE_INSTALL_APP_TRUST_UNCONFIGURED"
     if helper_source.public_keys != app_source.public_keys:
         return "UPDATE_INSTALL_HELPER_TRUST_MISMATCH"
+    return None
+
+
+def _read_helper_version(helper_path: str | Path) -> str | None:
+    """Read the installed helper's PE FileVersion, or ``None`` if unreadable."""
+    try:
+        from build_version_info import read_version_info
+
+        strings = read_version_info(Path(helper_path))["strings"]
+        value = strings.get("FileVersion")
+        return value if isinstance(value, str) and value else None
+    except Exception:  # noqa: BLE001 - an unreadable helper is not trusted
+        return None
+
+
+def helper_target_error(
+    helper_version: str | None, target_version: str
+) -> str | None:
+    """Refuse a target whose version grammar the installed helper predates.
+
+    Signatures, channels and package digests remain checked by the helper.
+    This only prevents a known-failing handoff.  A stable 1.0.1 helper knows
+    only ``listening-test``; the 1.0.1-test.20261208 helper added ``test.N``
+    and eight-digit dates but not ``vK``; 1.0.2+ helpers know all current
+    names.  Unknown/unreadable helper versions are not refused here.
+    """
+    supported = helper_supports_target_version(helper_version, target_version)
+    if supported is False:
+        return "UPDATE_INSTALL_HELPER_TOO_OLD"
     return None
 
 
@@ -782,6 +816,7 @@ class InstallCoordinator:
         release_config: str | Path | None = None,
         test_only: bool = False,
         new_app_command: list[str] | None = None,
+        helper_version: str | None = None,
     ):
         self.identity = identity
         self.data_dir = Path(data_dir)
@@ -796,6 +831,21 @@ class InstallCoordinator:
         self.release_config = release_config
         self.test_only = test_only
         self.new_app_command = list(new_app_command or [])
+        if helper_version is not None:
+            self._helper_version = helper_version
+        elif self.test_only:
+            self._helper_version = None
+        else:
+            helper_path = (
+                Path(self.helper_command[0])
+                if self.helper_command
+                else self.install_root / "updater" / DEFAULT_HELPER_NAME
+            )
+            self._helper_version = _read_helper_version(helper_path)
+        capabilities = helper_preview_capabilities(self._helper_version)
+        self._helper_preview_capabilities = (
+            list(capabilities) if capabilities is not None else None
+        )
         self._lock = threading.RLock()
         self._plan: InstallPlan | None = None
         self._awaiting_close = False
@@ -1065,6 +1115,8 @@ class InstallCoordinator:
                 "install_result": result,
                 "install_reason": self._recovery_reason or self._reason,
                 "install_available": available,
+                "helper_version": self._helper_version,
+                "helper_preview_capabilities": self._helper_preview_capabilities,
                 "last_install_failure": (
                     dict(failure) if failure is not None else None
                 ),
@@ -1088,6 +1140,27 @@ class InstallCoordinator:
                     "accepted": False,
                     "state": self._state,
                     "reason": self._reason,
+                }
+            try:
+                target_version = payload["manifest"].version
+            except (KeyError, TypeError, AttributeError):
+                target_version = None
+            compatibility = (
+                helper_target_error(self._helper_version, target_version)
+                if isinstance(target_version, str)
+                else None
+            )
+            if compatibility is not None:
+                self._state = "failed"
+                self._reason = compatibility
+                return {
+                    "accepted": False,
+                    "state": self._state,
+                    "reason": compatibility,
+                    "message": (
+                        "当前安装的独立更新器不能识别该目标的版本编号；"
+                        "请退出程序后运行本次发布的完整安装程序"
+                    ),
                 }
             try:
                 plan = build_install_plan(

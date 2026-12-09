@@ -1629,6 +1629,70 @@ async function testAppSwitchFailureReadsExactOldStateNormally() {
   }
 }
 
+async function testPanelBlocksOnlyProvenIncompatibleHelper() {
+  const previewTarget = {
+    ...target,
+    channel: 'preview',
+    version: '1.0.3-test.20261208v1',
+  }
+  const blocked = await mountPanel({
+    status: status({
+      state: 'available',
+      target: previewTarget,
+      download_available: true,
+      target_helper_grammar: 'date_indexed',
+      helper_version: '1.0.1',
+      helper_preview_capabilities: ['listening'],
+    }),
+  })
+  const alert = byD1(blocked.mountEl, 'update-helper-upgrade')
+  assert.ok(alert, 'old helper alert shown')
+  assert.match(nodeText(alert), /1\.0\.1/)
+  assert.match(nodeText(alert), /1\.0\.3-test\.20261208v1/)
+  assert.match(nodeText(alert), /KGNext-Windows-x64-Preview-Setup\.exe/)
+  assert.equal(byButton(blocked.mountEl, 'update-download'), null)
+
+  const supported = await mountPanel({
+    status: status({
+      state: 'available',
+      target: previewTarget,
+      download_available: true,
+      target_helper_grammar: 'date_indexed',
+      helper_version: '1.0.2',
+      helper_preview_capabilities: ['listening', 'test', 'date', 'date_indexed'],
+    }),
+  })
+  assert.equal(byD1(supported.mountEl, 'update-helper-upgrade'), null)
+  assert.ok(byButton(supported.mountEl, 'update-download'))
+
+  const unknown = await mountPanel({
+    status: status({
+      state: 'available',
+      target: previewTarget,
+      download_available: true,
+      target_helper_grammar: 'date_indexed',
+      helper_version: null,
+      helper_preview_capabilities: null,
+    }),
+  })
+  assert.equal(byD1(unknown.mountEl, 'update-helper-upgrade'), null)
+  assert.ok(byButton(unknown.mountEl, 'update-download'))
+  ok('update: only a proven incompatible helper blocks the target; unknown is not refused')
+}
+async function testPanelExplainsMetadataInstallFailure() {
+  const { mountEl } = await mountPanel({
+    status: status({
+      last_install_failure: lastInstallFailure({ code: 'UPDATE_METADATA_INVALID' }),
+    }),
+  })
+  const reason = byD1(mountEl, 'update-last-install-failure-reason')
+  assert.ok(reason)
+  assert.match(nodeText(reason), /当前程序未被替换/)
+  assert.match(nodeText(reason), /完整安装程序/)
+  assert.match(nodeText(reason), /KGNext-Windows-x64-Preview-Setup\.exe/)
+  ok('update: metadata install failure points to the full installer without claiming replacement')
+}
+
 const tests = [
   testReadyInstallConfirmation,
   testAvailableShowsTargetAndDownload,
@@ -1664,6 +1728,8 @@ const tests = [
   testPanelSwitchUnknownHidesOldTargetAndOffersRecovery,
   testAppSwitchAndReadLossClearsTargetUntilRecovery,
   testAppSwitchFailureReadsExactOldStateNormally,
+  testPanelBlocksOnlyProvenIncompatibleHelper,
+  testPanelExplainsMetadataInstallFailure,
 ]
 
 for (const test of tests) {

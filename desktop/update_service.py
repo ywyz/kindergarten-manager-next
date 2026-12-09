@@ -24,7 +24,7 @@ from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 import update_github
-from update_identity import APP_VERSION, AppIdentity
+from update_identity import APP_VERSION, AppIdentity, preview_version_grammar
 from update_fs import PathSafetyError, ensure_safe_path
 from update_manifest import (
     MAX_METADATA_BYTES,
@@ -734,6 +734,9 @@ class UpdateManager:
                 "reason": self._reason,
                 "current": self.identity.as_dict(),
                 "target": target,
+                "target_helper_grammar": (
+                    preview_version_grammar(target["version"]) if target else None
+                ),
                 "progress": {
                     "downloaded": downloaded,
                     "total": total,

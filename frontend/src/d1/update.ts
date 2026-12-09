@@ -15,6 +15,8 @@ export interface AppIdentity {
 
 export type UpdateChannel = 'stable' | 'preview'
 
+export type PreviewGrammar = 'listening' | 'test' | 'date' | 'date_indexed'
+
 export type UpdateState =
   | 'disabled'
   | 'unconfigured'
@@ -65,12 +67,15 @@ export interface UpdateStatus {
   reason: string | null
   current: AppIdentity | null
   target: UpdateTarget | null
+  target_helper_grammar?: PreviewGrammar | null
   progress: UpdateProgress
   release_notes: string
   error_code: string | null
   error_message: string | null
   /** True only when the host has a verified package ready to install. */
   install_available: boolean
+  helper_version?: string | null
+  helper_preview_capabilities?: PreviewGrammar[] | null
   /** Bounded, path-free digest of the latest verified install failure. */
   last_install_failure?: LastInstallFailure | null
   download_available?: boolean
@@ -101,6 +106,9 @@ export const EMPTY_UPDATE_STATUS: UpdateStatus = {
   error_code: null,
   error_message: null,
   install_available: false,
+  helper_version: null,
+  helper_preview_capabilities: null,
+  target_helper_grammar: null,
   last_install_failure: null,
   download_id: null,
   install_block_reason: null,
@@ -182,6 +190,10 @@ export function installFailureReason(code: string): string {
       return '更新包读取或解压失败，更新未完成；请先重新检查更新或使用完整安装包，避免反复安装同一个包。'
     case 'INSTALL_PACKAGE_INVALID':
       return '更新包内容校验不通过，更新未完成；请先重新检查更新或使用完整安装包。'
+    case 'UPDATE_METADATA_INVALID':
+      return '本次更新在独立更新器验证发行清单时停止，当前程序未被替换。若应用曾从更旧的版本应用内升级，独立更新器可能仍是旧版，无法识别本目标的版本编号。请退出程序后运行本次发布的完整安装程序（正式版 KGNext-Windows-x64-Setup.exe；预览版 KGNext-Windows-x64-Preview-Setup.exe），它会同时更新应用与更新器；不要重复应用内安装。'
+    case 'UPDATE_INSTALL_HELPER_TOO_OLD':
+      return '当前安装的独立更新器不能识别本目标的版本编号，应用内安装不会开始，当前程序未被替换。请退出程序后运行本次发布的完整安装程序，同时更新应用与更新器。'
     default:
       return '上次安装未完成；请查看错误代码并重新检查更新后再决定，不要盲目重复安装。'
   }
@@ -191,8 +203,26 @@ export function canCheckUpdate(status: UpdateStatus | null): boolean {
   return !isUpdateBusy(status)
 }
 
+export function fullInstallerName(channel: string | null | undefined): string {
+  return channel === 'preview'
+    ? 'KGNext-Windows-x64-Preview-Setup.exe'
+    : 'KGNext-Windows-x64-Setup.exe'
+}
+
+export function updateTargetNeedsNewHelper(status: UpdateStatus | null): boolean {
+  const grammar = status?.target_helper_grammar
+  if (!grammar || grammar === 'listening') return false
+  const capabilities = status?.helper_preview_capabilities
+  if (!Array.isArray(capabilities)) return false
+  return !capabilities.includes(grammar)
+}
+
 export function canDownloadUpdate(status: UpdateStatus | null): boolean {
-  return status?.state === 'available' && status.download_available !== false
+  return (
+    status?.state === 'available'
+    && status.download_available !== false
+    && !updateTargetNeedsNewHelper(status)
+  )
 }
 
 export function canCancelUpdate(status: UpdateStatus | null): boolean {
@@ -247,7 +277,11 @@ export function updateChannelNotice(status: UpdateStatus | null): string | null 
 }
 
 export function canInstallUpdate(status: UpdateStatus | null): boolean {
-  return status?.state === 'ready' && status.install_available === true
+  return (
+    status?.state === 'ready'
+    && status.install_available === true
+    && !updateTargetNeedsNewHelper(status)
+  )
 }
 
 export function updateProgressText(status: UpdateStatus | null): string {
@@ -296,6 +330,8 @@ export function updateErrorText(status: UpdateStatus | null): string {
       return '下载包大小或摘要与发行信息不符；未进入可安装状态'
     case 'UPDATE_PACKAGE_INVALID':
       return '下载包结构或清单不合法；未进入可安装状态'
+    case 'UPDATE_INSTALL_HELPER_TOO_OLD':
+      return '当前独立更新器不能识别本目标的版本编号；应用内安装不会开始，请使用完整安装程序'
     case 'UPDATE_STAGING_UNSAFE':
       return '更新暂存路径包含链接或重解析点；已拒绝写入'
     case 'UPDATE_STAGING_UNAVAILABLE':

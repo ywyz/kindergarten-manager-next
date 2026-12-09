@@ -54,6 +54,19 @@ assert.doesNotMatch(
 )
 assert.doesNotMatch(panel, /localStorage|sessionStorage/, 'code/token are not stored in browser storage')
 assert.match(panel, /data-d1="collaboration-redeem-code"/, 'code entry has a locator')
+assert.match(panel, /show-password/, 'the one-time code can be revealed for verification')
+assert.match(panel, /data-d1="collaboration-service-origin"/, 'the configured service is visible')
+assert.match(panel, /serviceOrigin/, 'the service origin is read from the local status')
+assert.match(
+  panel,
+  /首次加入码和换机恢复码只在签发它们的同一服务有效/,
+  'codes are described as service-bound',
+)
+assert.match(
+  panel,
+  /正式版与预览版连接不同服务/,
+  'stable and preview services are not interchangeable',
+)
 assert.match(panel, /data-d1="collaboration-redeem-button"/, 'explicit redeem button exists')
 assert.match(panel, /redeemCodeValue\.value = ''/, 'code input is cleared after any attempt')
 assert.match(panel, /不会自动重发/, 'unknown code is not auto-retried')

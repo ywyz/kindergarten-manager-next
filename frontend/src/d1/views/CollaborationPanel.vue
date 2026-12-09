@@ -55,6 +55,10 @@ const status = ref<CollaborationStatus>({
   teacher: null,
   message: '正在读取在线协作配置…',
 })
+const serviceOrigin = computed(() => {
+  const value = status.value as CollaborationStatus & { origin?: string | null }
+  return value.origin ?? ''
+})
 const credential = ref('')
 const redeemCodeValue = ref('')
 const redeeming = ref(false)
@@ -687,23 +691,24 @@ async function redeemWithCode(): Promise<void> {
     if (!current(epoch)) return
     directorySection.value = 'account'
     const boundSchool = result.teacher?.school_name ?? '在线园所'
+    const boundService = serviceOrigin.value || '当前在线服务'
     if (result.purpose === 'recovery' && !membership.value) {
       recoveryNoClass.value = true
       redeemNotice.value =
-        `恢复码已确认教师与园所「${boundSchool}」，但服务端没有仍有效的原班级。请从本园班级目录中明确选择一个班级；不会自动选班，也不会改变本机园所和班级。`
+        `换机恢复码已在${boundService}确认教师与园所「${boundSchool}」，但服务端没有仍有效的原班级。请从本园班级目录中明确选择一个班级；不会自动选班，也不会改变本机园所和班级。`
     } else if (result.purpose === 'recovery') {
       redeemNotice.value =
-        `已恢复在线身份并进入仍有效的原班级：${membership.value?.class_name ?? ''}；本机园所和班级未改变。`
+        `已通过${boundService}的换机恢复码恢复在线身份并进入仍有效的原班级：${membership.value?.class_name ?? ''}；本机园所和班级未改变。`
     } else {
       redeemNotice.value =
-        `首次加入码已确认教师与园所「${boundSchool}」。请从下方本园班级目录自主选择班级；不会按名称自动选班，也不会改变本机园所和班级。`
+        `首次加入码已在${boundService}确认教师与园所「${boundSchool}」。请从下方本园班级目录自主选择班级；不会按名称自动选班，也不会改变本机园所和班级。`
     }
     noticeText.value = '一次性码只在本机内存中提交；兑换成功后已清除输入。为便于下次打开自动重新核实，本机会以 Windows 当前用户加密保存该登录凭据，不写入本地数据库和浏览器存储'
   } catch (err) {
     if (!current(epoch)) return
     handleError(
       err,
-      '兑换码失败；若结果未知，请向管理员确认后使用新码，不会自动重发',
+      '兑换码失败；首次加入码和换机恢复码只在当前在线服务有效。请确认管理员在界面所示服务地址签发，不要在其他服务重复试码；若结果未知，请向管理员确认后使用新码，不会自动重发',
     )
   } finally {
     redeemCodeValue.value = ''
@@ -1813,6 +1818,14 @@ defineExpose({
                 </div>
               </div>
 
+              <div class="kgm-sheet-row" data-d1="collaboration-service-origin">
+                <div class="kgm-sheet-label">在线服务</div>
+                <div class="kgm-sheet-value">
+                  <code class="class-id">{{ serviceOrigin || '尚未读取服务地址' }}</code>
+                  <p class="muted">首次加入码和换机恢复码只在签发它们的同一服务有效；正式版与预览版连接不同服务，不能混用。</p>
+                </div>
+              </div>
+
               <div class="kgm-sheet-row">
                 <div class="kgm-sheet-label">当前在线班级</div>
                 <div class="kgm-sheet-value">
@@ -1892,6 +1905,7 @@ defineExpose({
                   <p class="muted">
                     管理员请使用部署服务的 <code class="class-id">/admin</code> 页面；访问地址由部署方提供，本页不内置环境地址。
                   </p>
+                  <p class="muted">正式版与预览版的 /admin 和教师端服务地址必须一致；在一个服务签发的码不能用于另一个服务。</p>
                   <el-button size="small" data-d1="collaboration-copy-admin-path" @click="copyAdminPath">
                     复制 /admin 路径
                   </el-button>
@@ -2082,12 +2096,17 @@ defineExpose({
               <el-input
                 v-model="redeemCodeValue"
                 type="password"
+                show-password
                 autocomplete="off"
+                autocapitalize="off"
+                autocorrect="off"
+                spellcheck="false"
                 placeholder="管理员提供的加入码或恢复码"
                 :disabled="frozen || redeeming || connecting || !statusLoaded || !status.configured"
                 data-d1="collaboration-redeem-code"
                 @keyup.enter="redeemWithCode"
               />
+              <p class="muted">兑换码区分首次加入与换机恢复，但都只在当前服务有效；正式版与预览版不通用。</p>
               <el-button
                 type="primary"
                 class="kgm-primary-action"

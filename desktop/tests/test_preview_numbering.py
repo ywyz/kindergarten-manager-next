@@ -12,7 +12,9 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import sys
 import uuid
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -906,3 +908,88 @@ def test_prompt_package_rejects_malformed_client_markers(client):
     with pytest.raises(prompt_package.PromptPackageError) as caught:
         prompt_package.verify_package(raw, trust, client_version=client)
     assert caught.value.code == "PACKAGE_MANIFEST_INVALID"
+
+
+def test_preview_grammar_matrix_matches_released_helpers():
+    assert update_identity.preview_version_grammar("1.0.2-test.20261207v1") == "date_indexed"
+    assert update_identity.preview_version_grammar("1.0.2-test.20261207") == "date"
+    assert update_identity.preview_version_grammar("1.0.2-test.1") == "test"
+    assert update_identity.preview_version_grammar("1.0.2-listening-test.20261207") == "listening"
+    assert update_identity.preview_version_grammar("1.0.2") is None
+
+    legacy = ("listening",)
+    middle = ("listening", "test", "date")
+    current = ("listening", "test", "date", "date_indexed")
+    assert update_identity.helper_preview_capabilities("1.0.1") == legacy
+    assert update_identity.helper_preview_capabilities("1.0.0") == legacy
+    assert update_identity.helper_preview_capabilities("1.0.1-test.20261208") == middle
+    assert update_identity.helper_preview_capabilities("1.0.2-test.20261207v1") == current
+    assert update_identity.helper_preview_capabilities("1.0.2") == current
+    assert update_identity.helper_preview_capabilities("1.0.3-test.20261208v1") == current
+    assert update_identity.helper_preview_capabilities(None) is None
+    assert update_identity.helper_preview_capabilities("not-a-version") is None
+    # Stable and historical listening targets are never blocked.
+    for helper in ("1.0.1", "1.0.1-test.20261208", None, "not-a-version"):
+        assert update_install.helper_target_error(helper, "1.0.2") is None
+        assert (
+            update_install.helper_target_error(
+                helper, "1.0.2-listening-test.20261208"
+            )
+            is None
+        )
+
+    # The 1.0.1 stable helper only knows listening-test.
+    for target in (
+        "1.0.2-test.1",
+        "1.0.2-test.20261207",
+        "1.0.2-test.20261207v1",
+    ):
+        assert (
+            update_install.helper_target_error("1.0.1", target)
+            == "UPDATE_INSTALL_HELPER_TOO_OLD"
+        )
+    # The 1.0.1-test.20261208 helper added test.N and eight-digit date, not vK.
+    assert update_install.helper_target_error(
+        "1.0.1-test.20261208", "1.0.2-test.1"
+    ) is None
+    assert update_install.helper_target_error(
+        "1.0.1-test.20261208", "1.0.2-test.20261207"
+    ) is None
+    assert (
+        update_install.helper_target_error(
+            "1.0.1-test.20261208", "1.0.2-test.20261207v1"
+        )
+        == "UPDATE_INSTALL_HELPER_TOO_OLD"
+    )
+
+    # 1.0.2-test.20261207v1, 1.0.2 stable and the 12/8 preview accept all.
+    for helper in ("1.0.2-test.20261207v1", "1.0.2", "1.0.3-test.20261208v1"):
+        for target in (
+            "1.0.2-test.1",
+            "1.0.2-test.20261207",
+            "1.0.2-test.20261207v1",
+        ):
+            assert update_install.helper_target_error(helper, target) is None
+
+    # Unknown helpers are not refused by this local version gate.
+    assert update_install.helper_target_error(
+        None, "1.0.2-test.20261207v1"
+    ) is None
+    assert update_install.helper_target_error(
+        "not-a-version", "1.0.2-test.20261207v1"
+    ) is None
+
+
+def test_runtime_helper_version_reader_has_no_build_tool_dependency():
+    source = Path(build_version_info.__file__).read_text(encoding="utf-8")
+    import_lines = [
+        line.strip()
+        for line in source.splitlines()
+        if line.startswith(("import ", "from "))
+    ]
+    assert not any("pyinstaller" in line.lower() for line in import_lines)
+    expected = (
+        f"{sys.version_info.major}.{sys.version_info.minor}."
+        f"{sys.version_info.micro}"
+    )
+    assert update_install._read_helper_version(sys.executable) == expected

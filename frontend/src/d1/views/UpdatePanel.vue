@@ -14,6 +14,7 @@ import {
   canSwitchUpdateChannel,
   effectiveInstallFailure,
   formatBytes,
+  fullInstallerName,
   installFailureReason,
   isUpdateBusy,
   updateChannelLabel,
@@ -21,6 +22,7 @@ import {
   updateErrorText,
   updateProgressText,
   updateStateLabel,
+  updateTargetNeedsNewHelper,
   type UpdateChannel,
   type UpdateStatus,
 } from '../update'
@@ -78,6 +80,16 @@ const lastInstallFailureReason = computed(() =>
     ? installFailureReason(lastInstallFailure.value.code)
     : '',
 )
+const helperUpgradeRequired = computed(() =>
+  updateTargetNeedsNewHelper(props.status),
+)
+const helperVersionText = computed(() => {
+  const version = props.status?.helper_version
+  return version ? `（v${version}）` : ''
+})
+const fullInstaller = computed(() =>
+  fullInstallerName(target.value?.channel ?? props.status?.check_channel),
+)
 const showError = computed(() => props.status?.state === 'failed')
 const showNoRelease = computed(() => props.status?.state === 'no_release')
 const showIncomplete = computed(() => props.status?.state === 'incomplete')
@@ -118,6 +130,9 @@ const unavailableTitle = computed(() => {
   if (props.status?.error_code === 'UPDATE_PREVIEW_TRUST_PENDING') {
     return '发现预览版；下载与安装待签名清单和关闭交接审核后开放'
   }
+  if (props.status?.install_block_reason === 'UPDATE_INSTALL_HELPER_TOO_OLD') {
+    return `当前独立更新器${helperVersionText.value}不能识别本目标的版本编号；请使用完整安装程序 ${fullInstaller.value}`
+  }
   if (props.status?.allow_install === false) {
     return '当前安装不支持应用内下载或安装；请继续使用当前版本或完整安装包手工安装'
   }
@@ -138,6 +153,9 @@ const installBlockedText = computed(() => {
   }
   if (reason === 'pending' || reason === 'bound' || reason === 'authorized') {
     return '安装交接仍在进行；完成前不会重复安装。'
+  }
+  if (reason === 'UPDATE_INSTALL_HELPER_TOO_OLD') {
+    return `当前安装的独立更新器${helperVersionText.value}不能识别本目标的版本编号；应用内安装不会开始。请退出程序后运行 ${fullInstaller.value}，同时更新应用与更新器。`
   }
   return '更新包已校验，但当前没有可用的安装交接；请关闭面板后重新打开，或用完整安装包手工安装。'
 })
@@ -284,7 +302,7 @@ function requestChannel(value: string | number | boolean | undefined): void {
         </div>
 
         <el-alert
-          v-if="props.status?.state === 'ready'"
+          v-if="props.status?.state === 'ready' && !helperUpgradeRequired"
           type="success"
           :closable="false"
           class="section"
@@ -296,6 +314,25 @@ function requestChannel(value: string | number | boolean | undefined): void {
             当前程序和数据尚未改动。
           </p>
           <p>仅下载不会安装；普通关闭或重启仍使用当前版本。</p>
+        </el-alert>
+
+        <el-alert
+          v-if="helperUpgradeRequired"
+          type="warning"
+          :closable="false"
+          class="section"
+          data-d1="update-helper-upgrade"
+          title="当前独立更新器无法识别本目标的版本编号"
+        >
+          <p>
+            当前安装的独立更新器{{ helperVersionText }}不能识别目标
+            <strong>v{{ target?.version }}</strong> 的版本编号；应用内安装不会开始，当前程序不会被替换。
+          </p>
+          <p>
+            请先退出程序，运行本次发布的完整安装程序
+            <strong>{{ fullInstaller }}</strong>，同时更新应用与独立更新器。
+            不要重复下载或应用内安装。
+          </p>
         </el-alert>
 
         <el-alert

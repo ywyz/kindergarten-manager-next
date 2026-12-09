@@ -1475,3 +1475,32 @@ def test_close_coordinator_install_callbacks_are_bound_and_revoked():
     second = coordinator._current_id
     assert coordinator.complete(second, True)["state"] == "closing"
     assert any(event[0] == "final" for event in events)
+
+
+def test_coordinator_blocks_known_old_helper_for_date_indexed_preview(tmp_path):
+    coordinator = update_install.InstallCoordinator(
+        identity=_identity(HEAD_REV),
+        data_dir=tmp_path / "data",
+        credential_root=tmp_path / "credentials",
+        install_root=tmp_path / "program",
+        app_dir=tmp_path / "program" / "app",
+        helper_command=[sys.executable, str(HELPER)],
+        test_only=True,
+        helper_version="1.0.1",
+    )
+
+    class Manifest:
+        version = "1.0.3-test.20261208v1"
+
+    class Manager:
+        def install_payload(self):
+            return {"manifest": Manifest()}
+
+    result = coordinator.prepare_from_manager(Manager())
+    assert result["accepted"] is False
+    assert result["reason"] == "UPDATE_INSTALL_HELPER_TOO_OLD"
+    state = coordinator.state()
+    assert state["install_state"] == "failed"
+    assert state["helper_version"] == "1.0.1"
+    assert state["helper_preview_capabilities"] == ["listening"]
+    assert not (tmp_path / "program" / "install-state").exists()
