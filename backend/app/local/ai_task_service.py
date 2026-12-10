@@ -534,17 +534,20 @@ def _preflight_size(
     target_section: str | None = None,
     source_candidate_id: str | None = None,
     include_adapt_activity: bool = True,
+    include_split_boundary: int = 0,
+    include_adapt_source: int = 0,
 ) -> None:
     """Refuse an over-limit *serialized* request before creating anything.
 
     Runs outside the write transaction; the authoritative re-check happens at
-    claim time against the pinned versions.
+    claim time against the pinned versions.  Both protocol flags come from the
+    caller: a new task derives them from the current prompt, while resume/retry
+    reuses the input row's frozen markers.
     """
     from app.local.ai_config_service import _read_config
 
     with read_scope(session):
         plan, content = _load_plan_and_content(session, plan_id)
-        include_adapt_activity = _adapt_activity_expected(session, task_type)
         projected = ai_inputs.project_input(
             session,
             plan=plan,
@@ -558,6 +561,8 @@ def _preflight_size(
             target_section=target_section,
             source_candidate_id=source_candidate_id,
             include_adapt_activity=include_adapt_activity,
+            include_split_boundary=include_split_boundary,
+            include_adapt_source=include_adapt_source,
         )
         if task_type == "daily_process_adapt":
             require_adapt_baseline(projected.payload)
@@ -582,6 +587,8 @@ def _preflight_size(
         guidance=guidance,
         payload=projected.payload,
         model=model or "",
+        split_boundary=include_split_boundary,
+        adapt_source=include_adapt_source,
     )
     if size > ai_transport.REQUEST_MAX_BYTES:
         raise LocalAiInputTooLarge(
@@ -811,6 +818,24 @@ def _current_prompt(session: Session, profile_id: str, task_type: str):
     return head, version
 
 
+def _split_boundary_expected(session: Session, task_type: str) -> int:
+    if task_type != "daily_lesson_split":
+        return 0
+    _head, version = _current_prompt(
+        session, _profile_id(session), task_type
+    )
+    return 7 if version is not None and version.contract_version >= 2 else 0
+
+
+def _adapt_source_revision_expected(session: Session, task_type: str) -> int:
+    if task_type != "daily_process_adapt":
+        return 0
+    _head, version = _current_prompt(
+        session, _profile_id(session), task_type
+    )
+    return 4 if version is not None and version.contract_version >= 2 else 0
+
+
 def _adapt_activity_expected(session: Session, task_type: str) -> bool:
     """Whether this request belongs to the six-column adapt protocol (v2).
 
@@ -960,6 +985,9 @@ def create_task(
             implementation_materials=materials,
             target_section=target,
             source_candidate_id=source,
+            include_adapt_activity=_adapt_activity_expected(session, task_type),
+            include_split_boundary=_split_boundary_expected(session, task_type),
+            include_adapt_source=_adapt_source_revision_expected(session, task_type),
         )
 
     begin_immediate(session)
@@ -1044,6 +1072,8 @@ def create_task(
             target_section=target,
             source_candidate_id=source,
             include_adapt_activity=_adapt_activity_expected(session, task_type),
+            include_split_boundary=_split_boundary_expected(session, task_type),
+            include_adapt_source=_adapt_source_revision_expected(session, task_type),
         )
         if task_type == "daily_process_adapt":
             require_adapt_baseline(projected.payload)
@@ -2099,6 +2129,12 @@ def _preflight_for_task(
                     task_type != "daily_process_adapt"
                     or "activity" in payload
                 ),
+                include_split_boundary=int(
+                    dependencies.get("split_boundary_revision") or 0
+                ),
+                include_adapt_source=int(
+                    dependencies.get("adapt_source_revision") or 0
+                ),
             )
     elif source_kind == "weekly_plan":
         _preflight_weekly_size(
@@ -2317,6 +2353,125 @@ class _Pick:
     listening_group_id: str | None = None
 
 
+_ADAPT_SOURCE_R1_INSTRUCTION = (
+    "适龄调整只能依据本次输入绑定的活动六栏、process_source、raw_lesson_plan"
+    "（含原文的准备、正文和附录）与年级。不得新增或替换原文、准备和附录中"
+    "没有的材料、物品、图片、人物、角色、数量或故事事实；不得要求教师临时"
+    "取用未准备的材料或图片。原文或附录已有的人物、动作、材料及数量必须保留其事实；"
+    "原有因果关系、动作方向、动作方法和步骤顺序必须保留，不得用相近但不同因果"
+    "或方向的动作替换。如需调整，只能调整提问方式、表达、难度和支持语。"
+    "课堂创编、想象或假设性提问必须明确是课堂创编或想象，不得写成原故事或原文"
+    "已经发生的变化，也不得新增原文没有的角色或情节事实。必须保留活动的主要目标"
+    "和足够的课堂练习机会；不得把核心动作全部改成观看或讲解，也不得只保留单一"
+    "低强度做法。可以调整速度、幅度、难度、分组和支持语，但主要目标与练习机会"
+    "不能丢失。允许合理的开放提问和适龄改动，但不得把其他版本或其他活动的内容"
+    "带入本次。"
+)
+_ADAPT_SOURCE_R2_INSTRUCTION = (
+    _ADAPT_SOURCE_R1_INSTRUCTION
+    + "必须保留原文明确写出的重点、难点及其对应活动；不得把具体的判断、比较、"
+    "表达或操作任务改成泛泛的主题。适龄支持不得由教师提前给出全句、完整答案"
+    "或全部示范来替代幼儿的主要学习动作；应保留幼儿尝试、判断、表达和练习的"
+    "机会，教师话语只作引导和支持。保留原文各方的角色和职责；不得把成人、"
+    "专业人员或教师的操作转给幼儿，也不得把参观、观察活动改写成幼儿亲自执行"
+    "成人专业操作；幼儿的安全角色、观察任务和练习机会按原文与目标保留。"
+)
+_ADAPT_SOURCE_R3_INSTRUCTION = (
+    _ADAPT_SOURCE_R2_INSTRUCTION
+    + "原文或附录中的开放性问题、猜测和多种可能回答必须保持开放，不得把某一种"
+    "猜测写成既定结局、决定或动机；小结不得替幼儿下结论。保留原问题、目标和"
+    "幼儿表达机会；可以调整提问方式，但答案空间不能收窄。正文动作若与附操谱、"
+    "歌曲、动作说明或图示对应，必须对齐其中明确的歌词、节拍、方向和要领；已有"
+    "明确要领时不得用近似动作替换。附表不并入课堂步骤，但必须作为核对所写事实"
+    "的依据。指认、触摸、演示等操作必须有已准备或在场的对象；只有音频、口述或"
+    "图片描述时，改用听、想、说或使用明确在场的教具，不得要求对不在场物品做"
+    "指认或触摸。其余环节保持原样；只有确需调整时才替换或新增一个环节，"
+    "无需调整返回 no_change；不得为了满足“必须新增”而强行插入或改写其他环节。"
+)
+_ADAPT_SOURCE_R4_INSTRUCTION = (
+    _ADAPT_SOURCE_R3_INSTRUCTION
+    + "当原文目标、重点或难点明确指向某一具体动作时，替换后的环节必须保留"
+    "该动作类别和足够的实际练习机会；不得用慢速版、分解版、观察或讲解替代"
+    "该动作的全部练习。可以调整速度、距离、幅度、难度、分组和支持语，但"
+    "核心动作类别和目标不能消失。"
+)
+_V1_SPLIT_BOUNDARY_INSTRUCTION = (
+    "活动过程只收录集体教学活动正文中实际实施的一级环节和子步骤；"
+    "正文的最后一个实际教学步骤也必须保留。正文结束后的“建议”“活动建议”"
+    "“课后建议”“延伸活动”“温馨提示”等课后建议，以及独立成表的“动作说明”"
+    "“动作要领”“队形说明”“附录”“参考资料”等参考表或附录，不是课堂环节，"
+    "不得并入活动过程；它们可留在原始教案中，但不要写入 process。"
+    "正文内的动作说明、教师示范和教学提示仍按原顺序保留，不因这条边界删除。"
+)
+_V2_SPLIT_BOUNDARY_INSTRUCTION = (
+    "活动过程只收录集体教学活动正文中实际实施的一级环节和子步骤；"
+    "正文的最后一个实际教学步骤也必须保留。环节内部或环节末尾的“提示”"
+    "“说明”“注意”“指导建议”等补充，只要仍对应这个实际环节的操作、材料"
+    "或安全限制，就保留在该环节内，不得因为其中出现课后、区域、家庭等字样"
+    "而整段删除；其中关于材料数量、使用方法、操作顺序和限制的事实必须保留。"
+    "只有正文结束后的独立“活动延伸”“活动建议”“课后建议”“区域活动”"
+    "“家园共育”“附录”“参考资料”等课后栏目或独立参考表，才不作为课堂环节"
+    "并入过程；如果同一个提示块既含有课后延伸建议，又含有本环节的操作限制，"
+    "保留该提示块中的课堂操作限制，不要把整块提示丢弃，也不要把课后栏目提升"
+    "为新的课堂环节。正文内的动作说明、教师示范和教学提示仍按原顺序保留。"
+)
+_V3_SPLIT_BOUNDARY_INSTRUCTION = (
+    _V2_SPLIT_BOUNDARY_INSTRUCTION
+    + "正文结束后的独立“温馨提示”等课后提示，也不作为课堂环节并入过程；"
+    "其中若含本环节操作限制，按上述规则留在原环节内。"
+    "正文结束后“建议”下的“教学变式”“活动变式”“课时调整”“材料替代”"
+    "等实施变式，描述的是另一种上课方式或额外准备，不属于本次正文环节；"
+    "不得并入正文，也不得据此要求教师增加未准备的材料；正文内部已有的"
+    "教学提示仍保留。"
+    "objectives 只整理原文活动目标栏中可辨认的内容；原文目标残缺、乱码或"
+    "只有部分条目时，保留可读条目，不把重点、难点、过程或其他栏目文字挪入"
+    "目标，也不为凑数补写；无法辨认的条目不猜。preparation 只整理原文准备栏"
+    "和正文明确引用的本班课堂器材；正文结束后的附录、分年龄或分班表格、"
+    "其他年龄段清单不得扩大准备栏，也不按整表补全。正文之后的参考表、动作表、"
+    "舞步表、队形表等表格中的序号、小节数量、行列内容只作参考，不是课堂环节，"
+    "不得抄入过程；正文明确引用的动作和器材仍保留。"
+)
+_V4_SPLIT_BOUNDARY_INSTRUCTION = (
+    _V3_SPLIT_BOUNDARY_INSTRUCTION
+    + "若输入提供 source_outline，它只列出从原文清楚可识别的课堂一级环节标题，"
+    "供核对边界；保持这些同级环节，不合并、不遗漏，也不把其下的子步骤、"
+    "项目符号、破折号对话或参考表条目提升为一级环节。source_outline 不包含"
+    "正文结束后的温馨提示、活动延伸、建议、教学变式、附录或参考表，不得把"
+    "这些尾栏并入课堂环节。正文结束后的“游戏玩法说明”“玩法说明”“规则说明”"
+    "“材料清单”等独立资料或表格，即使标题含游戏、玩法或说明，也不属于课堂"
+    "正文步骤；不得把其中的人数、朝向、方向、轮次等细节搬入正文。正文原有的"
+    "游戏仍保留。source_outline 仅作结构辅助，不替代原文；仍按原文内容和要求"
+    "生成六栏。"
+)
+_V5_SPLIT_BOUNDARY_INSTRUCTION = (
+    _V4_SPLIT_BOUNDARY_INSTRUCTION
+    + "输入提供 classroom_process_text 时，process 只能来自这份已划定的课堂正文；"
+    "post_lesson_text 是正文之后的独立课后/附录资料，不得作为课堂步骤写入"
+    "process；raw_lesson_plan 仅用于核对原文事实，不得把 post_lesson_text 或"
+    "raw 中未进入 classroom_process_text 的尾栏写入 process。若没有提供"
+    "classroom_process_text，则按原文和上述边界规则自行判断。"
+    "六栏仍按原文对应栏目整理：保留原句、原栏目顺序、事实、材料、数量和教学"
+    "动作；只做校对性纠字、排版分层和缺失重难点的据文归纳，不总结、不概括、"
+    "不扩写或改写教学动作；只抽取原字段，不把其他栏目内容挪入。"
+)
+_V6_SPLIT_BOUNDARY_INSTRUCTION = _V5_SPLIT_BOUNDARY_INSTRUCTION.replace(
+    "preparation 只整理原文准备栏和正文明确引用的本班课堂器材；正文结束后的附录、分年龄或分班表格、其他年龄段清单不得扩大准备栏，也不按整表补全。",
+    "preparation 只在原文存在明确准备栏时忠实提取该栏，不把正文中使用的"
+    "游戏用具、音乐或其他材料挪入准备栏；正文中的用具和音乐仍按原样留在"
+    "对应课堂步骤。原文没有明确准备栏时，按既有契约为空，不跨栏补写。"
+    "正文结束后的附录、分年龄或分班表格、其他年龄段清单不得扩大准备栏，"
+    "也不按整表补全。",
+)
+_V7_SPLIT_BOUNDARY_INSTRUCTION = (
+    _V6_SPLIT_BOUNDARY_INSTRUCTION
+    + "校对只允许修正上下文能确定的明显错别字、标点和排版；不得为了通顺增删"
+    "或替换字词，不得改变教师口令中的动作关系、先后顺序、同时性或动作方向。"
+    "动作短语和动词之间的连词、重复标记必须逐字保留；原文未明确同时进行时，"
+    "不得新增“边……边……”或“一边……一边……”等同时性并列，也不得把先后"
+    "或交替动作合并为同时进行。只有原文明确同时进行时才可写成并列。"
+    "不得把来源网站、版权署名、水印或“本教案来自……”等非教学文字写入"
+    "任何栏目。"
+)
 _V1_ADAPT_PATCH_RULE = (
     "本任务只返回一个局部补丁 JSON，不返回完整过程；自由输入时 patch 的 text 只写一个实际步骤的正文，"
     "不带标题、编号或 Markdown；显式环节时 text 写该一级环节的完整正文，可含标题和子步骤编号。"
@@ -2373,6 +2528,8 @@ def _render_system_text(
     output_schema: dict[str, Any],
     guidance: dict[str, Any],
     *,
+    split_boundary: int = 0,
+    adapt_source: int = 0,
     protocol: str = ai_transport.PROTOCOL_ID,
 ) -> str:
     """System message: pinned output contract + separate personal guidance.
@@ -2582,6 +2739,38 @@ def _render_system_text(
                 if task_type == "daily_lesson_split"
                 else "日计划所有栏目均为纯文本，不使用 Markdown 标记（**、#、- 列表前缀、代码围栏等）；一级环节用“一、”“二、”，子步骤用“1. ”或“（1）”；“幼：”是预设回应，不是已经发生的幼儿回答。"
             )
+    boundary_revision = int(split_boundary) if split_boundary else 0
+    if (
+        task_type == "daily_lesson_split"
+        and contract_version >= DAILY_REVIEW_CONTRACT_VERSION
+    ):
+        if boundary_revision >= 7:
+            common.append(_V7_SPLIT_BOUNDARY_INSTRUCTION)
+        elif boundary_revision == 6:
+            common.append(_V6_SPLIT_BOUNDARY_INSTRUCTION)
+        elif boundary_revision == 5:
+            common.append(_V5_SPLIT_BOUNDARY_INSTRUCTION)
+        elif boundary_revision == 4:
+            common.append(_V4_SPLIT_BOUNDARY_INSTRUCTION)
+        elif boundary_revision == 3:
+            common.append(_V3_SPLIT_BOUNDARY_INSTRUCTION)
+        elif boundary_revision == 2:
+            common.append(_V2_SPLIT_BOUNDARY_INSTRUCTION)
+        elif boundary_revision == 1:
+            common.append(_V1_SPLIT_BOUNDARY_INSTRUCTION)
+    source_revision = int(adapt_source) if adapt_source else 0
+    if (
+        task_type == "daily_process_adapt"
+        and contract_version >= DAILY_REVIEW_CONTRACT_VERSION
+    ):
+        if source_revision >= 4:
+            common.append(_ADAPT_SOURCE_R4_INSTRUCTION)
+        elif source_revision == 3:
+            common.append(_ADAPT_SOURCE_R3_INSTRUCTION)
+        elif source_revision == 2:
+            common.append(_ADAPT_SOURCE_R2_INSTRUCTION)
+        elif source_revision == 1:
+            common.append(_ADAPT_SOURCE_R1_INSTRUCTION)
     contract = (
         ADAPT_PATCH_SCHEMA
         if task_type == "daily_process_adapt"
@@ -2855,6 +3044,8 @@ def serialized_request_bytes(
     guidance: dict[str, Any],
     payload: dict[str, Any],
     model: str,
+    split_boundary: int = 0,
+    adapt_source: int = 0,
 ) -> int:
     """Length of the *actual* Chat Completions body for these inputs.
 
@@ -2862,7 +3053,14 @@ def serialized_request_bytes(
     JSON is re-serialized inside the request envelope, so the input JSON size is
     never used as the limit check (spec §4.2 / §11: serialized request ≤ 1 MiB).
     """
-    system_text = _render_system_text(task_type, contract_version, output_schema, guidance)
+    system_text = _render_system_text(
+        task_type,
+        contract_version,
+        output_schema,
+        guidance,
+        split_boundary=split_boundary,
+        adapt_source=adapt_source,
+    )
     if task_type == "daily_process_adapt":
         payload = adapt_wire_payload(payload)
     user_text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
@@ -2931,6 +3129,18 @@ def _load_material(runtime: Any, pick: _Pick) -> tuple[dict[str, Any] | None, st
             output_schema = dict(bundle.output_schema_json or {})
             inp = session.get(LocalAIInput, pick.input_id)
             payload = dict(inp.payload_json) if inp is not None else None
+            split_boundary = int(
+                dict(inp.dependencies_json or {}).get(
+                    "split_boundary_revision"
+                )
+                or 0
+            ) if inp is not None else 0
+            adapt_source = int(
+                dict(inp.dependencies_json or {}).get(
+                    "adapt_source_revision"
+                )
+                or 0
+            ) if inp is not None else 0
     finally:
         session.close()
 
@@ -2947,6 +3157,8 @@ def _load_material(runtime: Any, pick: _Pick) -> tuple[dict[str, Any] | None, st
             guidance=guidance,
             payload=payload,
             model=model,
+            split_boundary=split_boundary,
+            adapt_source=adapt_source,
         )
         > ai_transport.REQUEST_MAX_BYTES
     ):
@@ -2971,7 +3183,14 @@ def _load_material(runtime: Any, pick: _Pick) -> tuple[dict[str, Any] | None, st
         "base_url": base_url,
         "model": model,
         "secret": secret,
-        "system_text": _render_system_text(pick.task_type, pick.contract_version, output_schema, guidance),
+        "system_text": _render_system_text(
+            pick.task_type,
+            pick.contract_version,
+            output_schema,
+            guidance,
+            split_boundary=split_boundary,
+            adapt_source=adapt_source,
+        ),
         "payload": payload,
         "config_version": pick.config_version,
         "personal_revision": pick.personal_revision,

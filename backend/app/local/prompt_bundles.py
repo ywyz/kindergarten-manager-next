@@ -1690,6 +1690,9 @@ class _InputModel(BaseModel):
 class SplitInput(_InputModel):
     raw_lesson_plan: StrictStr
     grade: Literal["small", "middle", "large"]
+    source_outline: list[StrictStr] | None = Field(default=None, max_length=64)
+    classroom_process_text: StrictStr | None = None
+    post_lesson_text: StrictStr | None = None
     revision_instruction: StrictStr | None = None
     base_candidate: SplitCandidate | None = None
 
@@ -1715,6 +1718,10 @@ class AdaptInput(_InputModel):
     process_source: StrictStr
     grade: Literal["small", "middle", "large"]
     activity: _AdaptActivity | None = None
+    # 2026-12-10: the selected saved/frozen source text (including its
+    # preparation and post-body appendices) is provided as the factual basis
+    # for age adaptation.  Historical inputs omit it and keep their hash.
+    raw_lesson_plan: StrictStr | None = None
     # #20 regeneration: the server-verified current candidate process and the
     # teacher's direction. Both are optional so historical inputs stay valid.
     base_candidate_process: StrictStr | None = None

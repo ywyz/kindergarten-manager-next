@@ -1,5 +1,13 @@
 # 当前任务
 
+## 2026-12-10 教案真实 AI 复验
+
+指定 Word、教材目录和屈老师网站共 60 篇小中大班教案，均完成两轮拆分、适龄审核、采用和重开。动作说明误入教学环节及旧档案兼容问题已在本地 fix 分支复验。当前公开预览仍为 12 月 9 日的 v2。[逐篇结果、修复和用量](../bootstrap/desktop-paid-daily-lessons-20261210.md)
+
+补充复验了四篇幼师贝壳 Word 教案。修复了拆分偶发遗漏课堂操作提示的问题，六个教案与年级组合均通过两轮真实 AI 验证。[四篇教案的逐项结果](../bootstrap/desktop-paid-beike-lessons-20261210.md)
+
+扩大抽样覆盖六册教材的全部 40 个主题，每册 30 篇，另测幼师贝壳云盘三篇。新增教师粘贴专项，核对活动步骤内的操作提示、屈老师来源水印前后的教学文字，以及原稿保存重开。[结果与失败原因](../bootstrap/desktop-semester-lessons-20261210.md) · [183 篇逐篇记录](../bootstrap/desktop-semester-lessons-detail-20261210.md)
+
 ## 2026-12-09 日计划教师审核与签名预览
 
 日计划拆分与适龄调整已通过独立复验，源码 `9745e5fc92ce` 已合入 `dev/0.1`。Windows 签名预览 `1.0.3-test.20261209v2` 已发布。教师可直接审核六栏，编辑后保存。适龄结果标明实际改动的一级环节。[复验、升级和下载摘要](../bootstrap/desktop-daily-teacher-review-20261209.md) · [GitHub Release](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.3-test.20261209v2)

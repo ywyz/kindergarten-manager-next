@@ -82,6 +82,12 @@ _WORD_SECTION_DECORATION_RE = re.compile(
     r"^[ \t\u3000]*(?:[\ue000-\uf8ff◆◇■□●○★☆▲△▶►✓✔•·※]+[ \t\u3000]*)+",
     re.MULTILINE,
 )
+_OUTLINE_TAIL_RE = re.compile(
+    r"^[ \t\u3000]*(?:建议|教学建议|活动建议|课后建议|活动延伸|延伸活动|"
+    r"温馨提示|注意事项|附录|附件|参考资料|教学变式|活动变式|课时调整|"
+    r"材料替代|动作说明|动作要领|队形说明|领域渗透|游戏玩法说明|玩法说明|"
+    r"规则说明|材料清单)[ \t\u3000]*[:：]?[ \t\u3000]*$"
+)
 _WORD_COPYRIGHT_STRONG_RE = re.compile(
     r"(?:版权|原创出品|未经|授权|转载|©|\(c\)|本内容为)"
 )
@@ -612,10 +618,27 @@ _ACTION_VERB_PREFIXES = (
     "说", "听", "看", "读", "写", "数", "比", "找", "拿", "放", "收", "钻",
     "跨", "攀",
 )
+# “改为不跳” uses a bare negation followed directly by an action verb.  Keep
+# this tied to the existing small action-prefix set rather than an open-ended
+# verb whitelist.
+_SHORT_NEGATED_ACTION_RE = re.compile(
+    r"不(?=(?:" + "|".join(_ACTION_VERB_PREFIXES) + r"))"
+)
 _GENERIC_ACTION_PHRASES = {
     "动作", "活动", "游戏", "练习", "任务", "内容", "步骤", "环节", "过程",
     "材料", "方式", "方法", "规则", "要求", "玩法", "动作要领",
 }
+# A negation followed by a determiner-led noun/state phrase (for example a
+# story character's object or condition) is narration, not a whole-group
+# action cancellation.  This intentionally does not enumerate verbs or names.
+_STATE_OBJECT_PREFIX_RE = re.compile(
+    r"^(?:小|大|这|那|这个|那个|这些|那些)"
+)
+_STATE_OBJECT_END_RE = re.compile(r"(?:了|的|着|过)$")
+_STATE_CHANGE_PREFIX_RE = re.compile(
+    r"^(?:长大|变化|需要|明白|知道|懂得|学会|变得|成为|忘记|记得|"
+    r"喜欢|害怕|高兴|难过|想要|决定|动机)"
+)
 _SUPPORT_ACTION_PREFIXES = (
     "催促", "提醒", "提示", "帮助", "协助", "辅助", "鼓励", "表扬", "批评",
     "安抚", "纠正", "要求", "组织", "安排", "关注", "等待", "看护", "保护",
@@ -645,7 +668,10 @@ def _action_phrase_variants(clause: str) -> list[str]:
     result: list[str] = []
     for variant in variants:
         content = _content(variant)
-        if len(content) < 2 or content in _GENERIC_ACTION_PHRASES:
+        if (
+            len(content) < 2
+            and content not in _ACTION_VERB_PREFIXES
+        ) or content in _GENERIC_ACTION_PHRASES:
             continue
         if any(content.startswith(prefix) for prefix in _SUPPORT_ACTION_PREFIXES):
             continue
@@ -661,7 +687,10 @@ def _action_content(text: str) -> str:
 
 def _negated_action_phrases(text: str) -> list[str]:
     phrases: list[str] = []
-    for match in _NEGATED_ACTION_RE.finditer(text):
+    matches = list(_NEGATED_ACTION_RE.finditer(text)) + list(
+        _SHORT_NEGATED_ACTION_RE.finditer(text)
+    )
+    for match in sorted(matches, key=lambda item: item.start()):
         line_start = text.rfind("\n", 0, match.start()) + 1
         prefix = text[line_start : match.start()]
         if prefix and prefix[-1] in "不没未别勿":
@@ -674,8 +703,25 @@ def _negated_action_phrases(text: str) -> list[str]:
         stop = _ACTION_CLAUSE_END_RE.search(tail)
         clause = tail[: stop.start()] if stop else tail
         for phrase in _action_phrase_variants(clause):
+            content = _content(phrase)
+            if _STATE_CHANGE_PREFIX_RE.match(content):
+                # A story/child state (“长大了”“明白了”) is not a group action.
+                continue
+            if (
+                _STATE_OBJECT_PREFIX_RE.match(content)
+                and _STATE_OBJECT_END_RE.search(content)
+            ):
+                # “不需要小毯子了” / “不再需要这个了” is an object/state
+                # narration, not evidence that the whole class stops an action.
+                continue
             if phrase not in phrases:
                 phrases.append(phrase)
+            if _STATE_OBJECT_END_RE.search(content):
+                # “不需要纸张了” must still match an unchanged step that uses
+                # the paper; keep the object without the sentence particle.
+                stripped = _STATE_OBJECT_END_RE.sub("", phrase).strip()
+                if stripped and stripped not in phrases:
+                    phrases.append(stripped)
     return phrases
 
 
@@ -1914,6 +1960,208 @@ def _word_process_section_text(raw_lesson: str) -> str:
     if extra_index is not None and extra_index > start:
         end = min(end, extra_index)
     return "".join(lines[start:end])
+
+
+def source_stage_outline(raw_lesson: str) -> list[str] | None:
+    """A conservative, read-only outline of clearly recognizable top stages.
+
+    Only same-level Word top bullets (U+F06C) or Chinese 一、二、 headings inside
+    the 活动过程 section are used.  Nested bullets, sentence dashes, dialogue and
+    post-lesson sections are never promoted to stages.  A tail label between
+    same-level stages is treated as an in-stage note only when the Chinese
+    numbering continues afterwards; otherwise the outline is withheld.
+    ``None`` means the source does not expose a reliable outline; the model
+    still generates from the full original text and no candidate is rejected.
+    """
+    if not isinstance(raw_lesson, str) or not raw_lesson.strip():
+        return None
+    full_text, _newline = _normalize_word_newlines(raw_lesson)
+    lines = full_text.split("\n")
+    start = None
+    for index, line in enumerate(lines):
+        content = _strip_word_section_decorations(line).strip()
+        if re.match(
+            r"^活动过程[ \t\u3000]*[:：]?[ \t\u3000]*$", content
+        ):
+            start = index + 1
+            break
+    if start is None:
+        process = _word_process_section_text(raw_lesson)
+        if not isinstance(process, str) or not process.strip():
+            return None
+        text, _newline = _normalize_word_newlines(process)
+        lines = text.split("\n")
+    else:
+        lines = lines[start:]
+    items: list[dict[str, object]] = []
+    word_tail_seen = False
+    for line in lines:
+        content = _strip_word_section_decorations(line).strip()
+        if not content:
+            continue
+        if _WORD_TOP_BULLET_RE.match(line) is not None:
+            if word_tail_seen:
+                # A Word bullet after a post-lesson tail heading belongs to the
+                # appendix/advice section, not the classroom process.
+                break
+            title = _WORD_TOP_BULLET_RE.sub("", line, count=1).strip()
+            title = _strip_word_section_decorations(title).strip()
+            if title:
+                items.append(
+                    {"kind": "word", "title": title[:80], "number": None}
+                )
+            continue
+        if _OUTLINE_TAIL_RE.match(content) is not None:
+            items.append({"kind": "tail", "title": content[:80]})
+            word_tail_seen = True
+            continue
+        match = re.match(
+            r"^[ \t\u3000]*([一二三四五六七八九十百]+)[、)）][ \t\u3000]*(.+)$",
+            line,
+        )
+        if match is not None:
+            title = match.group(2).strip()
+            if title:
+                items.append(
+                    {
+                        "kind": "cn",
+                        "title": title[:80],
+                        "number": match.group(1),
+                    }
+                )
+    stages = [item for item in items if item["kind"] in ("cn", "word")]
+    if len(stages) < 2:
+        return None
+    styles = {item["kind"] for item in stages}
+    if len(styles) != 1:
+        return None
+    if len(stages) > 64:
+        # The auxiliary outline has a bounded payload capacity; withhold it
+        # rather than making an otherwise valid full lesson input too large.
+        return None
+    tail_positions = [
+        position for position, item in enumerate(items) if item["kind"] == "tail"
+    ]
+    last_stage_position = max(
+        position
+        for position, item in enumerate(items)
+        if item["kind"] in ("cn", "word")
+    )
+    if any(position < last_stage_position for position in tail_positions):
+        if styles != {"cn"}:
+            return None
+        # Chinese numbering must continue across an in-stage note, otherwise
+        # the outline is ambiguous and is withheld.
+        numbers = [int(_number_value(item["number"])) for item in stages]
+        if any(
+            right != left + 1
+            for left, right in zip(numbers, numbers[1:])
+        ):
+            return None
+    return [str(item["title"]) for item in stages]
+
+
+def split_classroom_scope(raw_lesson: str) -> tuple[str, str] | None:
+    """Separate the clearly bounded classroom body from a post-lesson tail.
+
+    Returns ``(classroom_text, post_lesson_text)`` only when the source has an
+    explicit 活动过程 heading and the same-level stage structure is reliable.
+    A tail label between stages is kept inside the body only when Chinese
+    numbering continues afterwards; otherwise the split is withheld.
+    """
+    if not isinstance(raw_lesson, str) or not raw_lesson.strip():
+        return None
+    text, _newline = _normalize_word_newlines(raw_lesson)
+    lines = text.split("\n")
+    start = None
+    for index, line in enumerate(lines):
+        content = _strip_word_section_decorations(line).strip()
+        if re.match(
+            r"^活动过程[ \t\u3000]*[:：]?[ \t\u3000]*$", content
+        ):
+            start = index + 1
+            break
+    if start is None:
+        return None
+    items: list[dict[str, object]] = []
+    word_tail_seen = False
+    for index in range(start, len(lines)):
+        line = lines[index]
+        content = _strip_word_section_decorations(line).strip()
+        if not content:
+            continue
+        if _WORD_TOP_BULLET_RE.match(line) is not None:
+            title = _WORD_TOP_BULLET_RE.sub("", line, count=1).strip()
+            title = _strip_word_section_decorations(title).strip()
+            if not title:
+                continue
+            if _OUTLINE_TAIL_RE.match(title) is not None:
+                items.append(
+                    {"kind": "tail", "index": index, "title": title[:80]}
+                )
+                word_tail_seen = True
+                break
+            if word_tail_seen:
+                break
+            items.append(
+                {"kind": "word", "index": index, "title": title[:80], "number": None}
+            )
+            continue
+        if _OUTLINE_TAIL_RE.match(content) is not None:
+            items.append(
+                {"kind": "tail", "index": index, "title": content[:80]}
+            )
+            word_tail_seen = True
+            continue
+        match = re.match(
+            r"^[ \t\u3000]*([一二三四五六七八九十百]+)[、)）][ \t\u3000]*(.+)$",
+            line,
+        )
+        if match is not None:
+            title = match.group(2).strip()
+            if title:
+                items.append(
+                    {
+                        "kind": "cn",
+                        "index": index,
+                        "title": title[:80],
+                        "number": match.group(1),
+                    }
+                )
+    stages = [item for item in items if item["kind"] in ("cn", "word")]
+    if len(stages) < 2 or len(stages) > 64:
+        return None
+    styles = {item["kind"] for item in stages}
+    if len(styles) != 1:
+        return None
+    last_stage = stages[-1]
+    tails_before_last = [
+        item
+        for item in items
+        if item["kind"] == "tail" and int(item["index"]) < int(last_stage["index"])
+    ]
+    if tails_before_last:
+        if styles != {"cn"}:
+            return None
+        numbers = [int(_number_value(item["number"])) for item in stages]
+        if any(right != left + 1 for left, right in zip(numbers, numbers[1:])):
+            return None
+    boundary = next(
+        (
+            int(item["index"])
+            for item in items
+            if item["kind"] == "tail"
+            and int(item["index"]) > int(last_stage["index"])
+        ),
+        None,
+    )
+    classroom = "\n".join(lines[start : boundary if boundary is not None else len(lines)])
+    post = (
+        "\n".join(lines[boundary:]) if boundary is not None else ""
+    )
+    if not classroom.strip():
+        return None
+    return classroom, post
 
 
 def _word_section_text(lines: list[str]) -> str:

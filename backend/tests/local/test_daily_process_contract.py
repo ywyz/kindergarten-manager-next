@@ -441,6 +441,51 @@ class AdaptDependencyConsistencyTests(unittest.TestCase):
         final = changed(0, "1. 探索\n师：不要单脚跳跃，双脚同时起落。", saved)
         validate_adapt_change(saved, saved, final)
 
+    def test_story_object_after_negation_is_not_a_group_action(self):
+        saved = (
+            "1. 讲述\n师：我去找我的小毯子了，可是没找到。\n"
+            "2. 小结\n师：分享发现。"
+        )
+        final = changed(
+            1,
+            "2. 小结\n师：豆豆明白了，她再也不需要小毯子了。",
+            saved,
+        )
+        validate_adapt_change(saved, saved, final)
+
+    def test_whole_group_material_waiver_is_still_rejected(self):
+        saved = (
+            "1. 操作\n师：全班使用纸张完成了记录。\n"
+            "2. 分享\n师：分享发现。"
+        )
+        final = changed(
+            1, "2. 分享\n师：全班不需要纸张了，直接讨论。", saved
+        )
+        with self.assertRaises(DailyProcessContractError):
+            validate_adapt_change(saved, saved, final)
+
+    def test_single_character_run_cancellation_is_still_rejected(self):
+        saved = (
+            "1. 热身\n师：幼儿绕场跑步。\n"
+            "2. 放松\n师：分享发现。"
+        )
+        final = changed(
+            1, "2. 放松\n师：全体幼儿不再跑，改为慢走。", saved
+        )
+        with self.assertRaises(DailyProcessContractError):
+            validate_adapt_change(saved, saved, final)
+
+    def test_single_character_jump_cancellation_is_still_rejected(self):
+        saved = (
+            "1. 练习\n师：幼儿连续跳跃。\n"
+            "2. 放松\n师：分享发现。"
+        )
+        final = changed(
+            1, "2. 放松\n师：教师改为不跳，只做观察。", saved
+        )
+        with self.assertRaises(DailyProcessContractError):
+            validate_adapt_change(saved, saved, final)
+
     def test_frequency_support_does_not_become_a_cancellation(self):
         saved = (
             "1. 探索\n师：请拍手一次。\n"

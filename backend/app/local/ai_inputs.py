@@ -46,6 +46,8 @@ from app.daily_process_contract import (
     normalize_daily_candidate,
     parse_explicit_adapt_instruction,
     resolve_explicit_adapt_target,
+    source_stage_outline,
+    split_classroom_scope,
 )
 from app.local.ai_provenance import resolve_baseline
 from app.local.errors import (
@@ -361,6 +363,8 @@ def project_input(
     target_section: str | None = None,
     source_candidate_id: str | None = None,
     include_adapt_activity: bool = True,
+    include_split_boundary: int = 0,
+    include_adapt_source: int = 0,
 ) -> ProjectedInput:
     """Build the immutable input projection for one task submission.
 
@@ -388,6 +392,26 @@ def project_input(
         raw = _require_non_empty(content.raw_lesson_plan, "原始教案")
         payload = {"raw_lesson_plan": raw, "grade": grade}
         dependencies = {"raw_lesson_plan": raw, "grade": grade}
+        if include_split_boundary:
+            # Server-only marker for the generation-specific lesson-body
+            # boundary instruction.  Revision 1/2/3 are previously frozen
+            # rules; new tasks use revision 4 with the read-only outline.
+            revision = int(include_split_boundary)
+            dependencies["split_boundary_revision"] = revision
+            if revision >= 4:
+                outline = source_stage_outline(raw)
+                if outline:
+                    payload["source_outline"] = outline
+                    dependencies["source_outline"] = outline
+            if revision >= 5:
+                scope = split_classroom_scope(raw)
+                if scope is not None:
+                    classroom_text, post_text = scope
+                    payload["classroom_process_text"] = classroom_text
+                    dependencies["classroom_process_text"] = classroom_text
+                    if post_text:
+                        payload["post_lesson_text"] = post_text
+                        dependencies["post_lesson_text"] = post_text
         boards = _strip_ids(
             parse_adopted_content(content.adopted_content).model_dump(exclude_none=True)
         )
@@ -437,6 +461,12 @@ def project_input(
                 task_type="daily_lesson_split",
                 target_grade=source_input.target_grade,
                 holiday_provider=holiday_provider,
+                include_split_boundary=int(
+                    dict(
+                        getattr(source_input, "dependencies_json", None) or {}
+                    ).get("split_boundary_revision")
+                    or 0
+                ),
             )
             if source_projected.dependency_hash != source_input.dependency_hash:
                 raise LocalValidationError("拆分来源候选的真实来源已变化")
@@ -463,6 +493,15 @@ def project_input(
                 payload["activity"] = activity
                 dependencies["activity"] = activity
                 dependencies["adapt_protocol"] = "stage_v2"
+            if include_adapt_source:
+                source_raw = dict(source_input.payload_json or {}).get(
+                    "raw_lesson_plan"
+                )
+                if not isinstance(source_raw, str):
+                    source_raw = ""
+                payload["raw_lesson_plan"] = source_raw
+                dependencies["raw_lesson_plan"] = source_raw
+                dependencies["adapt_source_revision"] = int(include_adapt_source)
             if revision_instruction is not None:
                 payload["revision_instruction"] = revision_instruction
                 dependencies["revision_instruction"] = revision_instruction
@@ -496,6 +535,13 @@ def project_input(
                 payload["activity"] = activity
                 dependencies["activity"] = activity
                 dependencies["adapt_protocol"] = "stage_v2"
+            if include_adapt_source:
+                raw_source = getattr(content, "raw_lesson_plan", "")
+                if not isinstance(raw_source, str):
+                    raw_source = ""
+                payload["raw_lesson_plan"] = raw_source
+                dependencies["raw_lesson_plan"] = raw_source
+                dependencies["adapt_source_revision"] = int(include_adapt_source)
             baseline_process = (
                 baseline.get("group_activity_process")
                 if isinstance(baseline, dict)
@@ -779,6 +825,12 @@ def dependency_matches(
             include_adapt_activity=(
                 input_row.task_type != "daily_process_adapt"
                 or "activity" in payload
+            ),
+            include_split_boundary=int(
+                dependencies.get("split_boundary_revision") or 0
+            ),
+            include_adapt_source=int(
+                dependencies.get("adapt_source_revision") or 0
             ),
         )
 

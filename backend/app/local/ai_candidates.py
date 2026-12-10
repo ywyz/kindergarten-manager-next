@@ -188,6 +188,12 @@ def source_change_details(
                 input_row.task_type != "daily_process_adapt"
                 or "activity" in payload
             ),
+            include_split_boundary=int(
+                deps.get("split_boundary_revision") or 0
+            ),
+            include_adapt_source=int(
+                deps.get("adapt_source_revision") or 0
+            ),
         )
     except Exception:  # noqa: BLE001 - any projection failure is a safe hint only
         return {"changed_fields": ["source"]}
