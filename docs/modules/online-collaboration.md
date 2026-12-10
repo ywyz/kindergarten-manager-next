@@ -2,6 +2,10 @@
 
 本模块记录同班在线协作的当前实现边界。产品决定见 [ADR 0005](../adr/0005-optional-online-class-collaboration.md)，实施与联调证据见 [在线协作合成联调](../bootstrap/online-collaboration-integration-review.md)。本文件是模块合同，不是历史执行提示词。
 
+## 教师使用的协作服务
+
+本轮 Windows 签名预览使用正式协作服务，地址为 `https://manager-next.ywyz.tech`。兑换前核对桌面显示的服务地址与管理端签发地址。Windows 登录凭据按本地档案和服务地址分别加密保存，重开时由对应服务重新核实。[教师反馈复验](../bootstrap/desktop-feedback-20261210-review.md)
+
 ## 一次性码的签发服务
 
 兑换时请核对桌面端显示的协作服务地址与管理员签发时使用的站点。首次加入码和换机恢复码仅在签发它们的服务有效。桌面端向当前服务提交一次；若服务拒绝，界面显示当前服务地址，便于管理员核对来源及有效期。管理页源码支持单独复制兑换码。[合成验证及部署范围](../bootstrap/desktop-feedback-20261209-review.md)
