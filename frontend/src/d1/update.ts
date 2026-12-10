@@ -284,9 +284,70 @@ export function canInstallUpdate(status: UpdateStatus | null): boolean {
   )
 }
 
+const INSTALL_REQUESTED_STATES = ['pending', 'bound', 'authorized'] as const
+
+/** True after the host accepted the install intent and before it is final. */
+export function isInstallRequested(status: UpdateStatus | null): boolean {
+  return INSTALL_REQUESTED_STATES.includes(
+    (status?.install_state ?? '') as (typeof INSTALL_REQUESTED_STATES)[number],
+  )
+}
+
+/** The visible phase, separate from the short state tag. */
+export function updatePhaseText(status: UpdateStatus | null): string {
+  switch (status?.state) {
+    case 'available':
+      return '已发现新版本，尚未下载'
+    case 'downloading':
+      return '正在下载完整包，可随时取消'
+    case 'verifying':
+      return '下载完成，正在校验完整包（校验期间不能取消）'
+    case 'ready':
+      return '完整包已下载并校验，尚未发起安装'
+    case 'cancelled':
+      return '下载已取消，未进入可安装状态'
+    case 'failed':
+      return '更新未完成，当前程序未改动'
+    default:
+      return updateStateLabel(status)
+  }
+}
+
+/** Clear feedback for a requested install, blocked handoff or safe failure. */
+export function installHandoffText(status: UpdateStatus | null): string {
+  switch (status?.install_state) {
+    case 'pending':
+    case 'bound':
+    case 'authorized':
+      return '安装已请求：正在保存并关闭当前应用，随后由独立更新器校验并切换。完成前请勿重复点击；若关闭未完成，本次安装会安全撤销。'
+    case 'unknown':
+      return '安装结果尚未确认：当前不会再次发起安装。请保留现场，先核对安装记录或使用完整安装程序恢复。'
+    case 'needs_review':
+      return '上次安装需要核对：当前未开放再次安装，程序和数据不会被自动回滚。请保留现场并使用完整安装程序处理。'
+    case 'failed':
+      return '上次安装未完成：当前程序已保留；请先重新检查更新，或使用完整安装程序。'
+    case 'revoked':
+      return '上次安装已安全撤销：当前程序未被替换，可重新检查后再次安装。'
+    default:
+      return ''
+  }
+}
+
 export function updateProgressText(status: UpdateStatus | null): string {
   const progress = status?.progress
-  if (!progress || progress.total <= 0) return '正在准备…'
+  const state = status?.state
+  if (!progress || progress.total <= 0) {
+    if (state === 'available') return '尚未开始下载'
+    if (state === 'verifying') return '下载已完成，正在校验完整包…'
+    if (state === 'downloading') return '正在连接并准备下载…'
+    return '正在准备…'
+  }
+  if (state === 'verifying') {
+    return `下载已完成 ${formatBytes(progress.total)}，正在校验完整包…`
+  }
+  if (state === 'ready') {
+    return `已下载并校验 ${formatBytes(progress.total)}（100%）`
+  }
   return `已下载 ${formatBytes(progress.downloaded)} / ${formatBytes(progress.total)}（${progress.percent}%）`
 }
 

@@ -65,6 +65,7 @@ import ListeningEditorView from './views/ListeningEditorView.vue'
 import CurriculumPlansView from './views/CurriculumPlansView.vue'
 import CurriculumEditorView from './views/CurriculumEditorView.vue'
 import type { CurriculumContent } from './curriculum'
+import { createWeeklyApi, projectWeeklyError } from './weekly'
 
 type View =
   | { name: 'setup' }
@@ -282,6 +283,7 @@ function setEditorBusy(value: boolean): void {
 }
 /** Weekly list create/unknown barrier; only the mounted list may set it. */
 const weeklyListBusy = ref(false)
+const weeklyCreatePreset = ref<{ termId: string; anchor: string; nonce: number } | null>(null)
 /** Weekly editor write/unknown barrier, accepted only for the current bridge. */
 const weeklyEditorBusy = ref(false)
 const weeklyEditorRef = ref<{ resetForContext: () => void } | null>(null)
@@ -1421,6 +1423,7 @@ async function openWeeklyPlansFromWorkbench(): Promise<void> {
   }
   await leaveForWeekly('weekly-list', async (): Promise<'left'> => {
     weeklyListBusy.value = false
+    weeklyCreatePreset.value = null
     clearWeeklyState()
     view.value = { name: 'weekly-plans' }
     return 'left'
@@ -1444,11 +1447,45 @@ async function openWeeklyEditorFromList(planId: string): Promise<void> {
   })
 }
 
+/**
+ * Weekly editor previous/next week.  The leave coordinator saves and checks
+ * the current draft first; an existing week opens its saved draft, while a
+ * missing week goes back through the list's normal preview/confirm create
+ * flow with this week preset.  The editor never creates a hidden draft.
+ */
+async function openAdjacentWeeklyWeek(
+  payload: { anchor: string; termId: string },
+): Promise<void> {
+  if (closeLocked.value || closeFinalAllowed.value) {
+    ElMessage.warning('关闭请求处理中：窗口可能即将关闭，暂不可切换页面')
+    return
+  }
+  await leaveForWeekly(`weekly-editor-week:${payload.anchor}`, async (): Promise<'left' | 'stayed'> => {
+    try {
+      const preview = await createWeeklyApi().createPreview(payload.termId, payload.anchor)
+      clearWeeklyState()
+      if (preview.status === 'existing') {
+        weeklyCreatePreset.value = null
+        view.value = { name: 'weekly-editor', planId: preview.plan.id }
+        return 'left'
+      }
+      weeklyListBusy.value = false
+      weeklyCreatePreset.value = { ...payload, nonce: Date.now() }
+      view.value = { name: 'weekly-plans' }
+      return 'left'
+    } catch (error) {
+      ElMessage.error(projectWeeklyError(error).message)
+      return 'stayed'
+    }
+  })
+}
+
 /** Weekly editor → list; a failed save/conflict/unknown keeps the editor. */
 async function backFromWeeklyEditor(): Promise<void> {
   await leaveForWeekly('weekly-list', async (): Promise<'left'> => {
     clearWeeklyState()
     weeklyListBusy.value = false
+    weeklyCreatePreset.value = null
     view.value = { name: 'weekly-plans' }
     return 'left'
   })
@@ -2892,8 +2929,10 @@ onMounted(() => {
         </el-button>
         <WeeklyPlansView
           :disabled="closeLocked || maintenanceLocked"
+          :create-preset="weeklyCreatePreset"
           @open="(planId) => void openWeeklyEditorFromList(planId)"
           @busy="onWeeklyListBusy"
+          @preset-consumed="weeklyCreatePreset = null"
         />
       </div>
       <WeeklyPlanEditorView
@@ -2908,6 +2947,7 @@ onMounted(() => {
         @register-editor="registerWeeklyEditor"
         @busy="onWeeklyEditorBusy"
         @back="() => void backFromWeeklyEditor()"
+        @navigate-week="(payload) => void openAdjacentWeeklyWeek(payload)"
       />
       <EditorView
         v-else-if="view.name === 'editor'"

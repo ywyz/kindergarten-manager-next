@@ -30,12 +30,14 @@ from app.local import (
     profile_service,
     weekly_ai_candidates,
     weekly_ai_contracts,
+    weekly_ai_sources,
     weekly_plan_content,
 )
 from app.local.errors import (
     LocalAiInputTooLarge,
     LocalAiNotConfigured,
     LocalAiNotFound,
+    LocalAiSourceChanged,
     LocalStorageError,
     LocalValidationError,
     LocalVersionConflict,
@@ -75,6 +77,9 @@ _SLOT_FIELD = re.compile(
 _FOCUS_FIELD = re.compile(
     r"^focus\.(name|objectives|guidance|support_strategy)$"
 )
+# A weekly-only operation reuses the existing directional task lifecycle with
+# a dedicated field; it never edits the weekly columns or any other day.
+_MORNING_TALK_FIELD = re.compile(r"^morning_talk\.(\d{4}-\d{2}-\d{2})$")
 _SIGNATURE = re.compile(
     r"^(?P<prefix>[ \t]*(?:执教|授课教师|指导教师|组织教师|记录人|实施单位|"
     r"班级|活动时间|日期|署名|设计者|观察者|教师|幼儿姓名|姓名)"
@@ -109,6 +114,23 @@ class Projection:
 
 def _digest(value: Any) -> str:
     return hashlib.sha256(canonical_json(value).encode("utf-8")).hexdigest()
+
+
+def _morning_talk_basis(context: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "theme": str(context.get("group_activity_theme") or "").strip(),
+        "objectives": str(context.get("group_activity_objectives") or ""),
+        "process": str(context.get("group_activity_process") or ""),
+    }
+
+
+def _morning_talk_basis_text(basis: Mapping[str, Any]) -> str:
+    lines = [f"活动主题：{basis.get('theme') or '（空）'}"]
+    if str(basis.get("objectives") or "").strip():
+        lines.append(f"活动目标：{str(basis['objectives']).strip()}")
+    if str(basis.get("process") or "").strip():
+        lines.append(f"活动过程：{str(basis['process']).strip()}")
+    return "\n".join(lines)
 
 
 def _ensure_unicode(value: str, field: str) -> None:
@@ -204,6 +226,7 @@ def _weekly_field_shape(field: str) -> bool:
         return field[len("column."):] in weekly_ai_contracts.COLUMN_FIELDS
     return bool(
         field == contracts.WEEKLY_COLUMN_FIELD
+        or _MORNING_TALK_FIELD.fullmatch(field)
         or _ITEM_FIELD.fullmatch(field)
         or _SLOT_FIELD.fullmatch(field)
         or _FOCUS_FIELD.fullmatch(field)
@@ -577,6 +600,8 @@ def _validate_full_field(target: str, field: str, value: str) -> None:
             True,
             False,
         )
+    elif target == "weekly_morning_talk":
+        maximum, nonempty, strip = 2000, True, False
     elif target == "weekly_material":
         maximum, nonempty, strip = (
             weekly_ai_contracts.MAX_AI_TEXT_CHARS
@@ -912,6 +937,30 @@ def _weekly_field_value(
 def _weekly_saved_field(
     content: Mapping[str, Any], field: str
 ) -> tuple[str, str, dict[str, Any]]:
+    morning_talk = _MORNING_TALK_FIELD.fullmatch(field)
+    if morning_talk is not None:
+        date_text = morning_talk.group(1)
+        try:
+            date.fromisoformat(date_text)
+        except ValueError:
+            raise LocalValidationError("晨间谈话日期不合法") from None
+        row = next(
+            (
+                item
+                for item in content.get("deterministic") or []
+                if item.get("date") == date_text
+            ),
+            None,
+        )
+        if row is None:
+            raise LocalValidationError("目标日期不在本周草稿")
+        if row.get("day_state") != "teaching":
+            raise LocalValidationError("非教学日不能生成晨间谈话")
+        return (
+            "weekly_morning_talk",
+            str((row.get("effective") or {}).get("morning_talk_topic") or ""),
+            {"date": date_text, "field": "morning_talk_topic"},
+        )
     if field == "materials.text":
         provenance = content.get("materials_provenance")
         text = content.get("materials")
@@ -971,6 +1020,8 @@ def project_create(
     selection = dict(request["selection"])
     instruction = str(request["instruction"])
     version = int(scope["version"])
+    fixed_field_text: str | None = None
+    fixed_selection: dict[str, Any] | None = None
     context = profile_service.require_context(session, date.today())
     if context.profile is None or context.profile.id != profile_id:
         raise LocalStorageError("本地档案上下文不一致")
@@ -1056,6 +1107,31 @@ def project_create(
         draft_content_hash = content.content_hash
         target = field_target
         field_target = target
+        if target == "weekly_morning_talk":
+            # The server builds the activity basis from the saved weekly draft
+            # and the maker's saved daily content.  A stale client basis is
+            # never trusted; the fixed basis and its hash freeze the source for
+            # claim/adoption staleness.
+            activity = weekly_ai_sources.load_activity_context(
+                session, plan=plan, content=content, date_text=field.split(".", 1)[1]
+            )
+            if not activity["can_generate"]:
+                raise LocalValidationError(
+                    activity.get("reason") or "当日没有可用的集体活动依据"
+                )
+            basis = _morning_talk_basis(activity)
+            fixed_field_text = _morning_talk_basis_text(basis)
+            fixed_selection = {
+                "start": 0,
+                "end": utf16_length(fixed_field_text),
+                "text": fixed_field_text,
+            }
+            source_identity.update(
+                {
+                    "activity_basis": basis,
+                    "activity_hash": _digest(basis),
+                }
+            )
     elif kind == "weekly_candidate":
         weekly_plan_id = str(scope["record_id"])
         candidate, inp, plan, content, target, candidate_text, metadata = (
@@ -1092,7 +1168,6 @@ def project_create(
     else:
         target = field_target
 
-    selected_text = str(selection["text"])
     sensitive = _sensitive_values(
         context,
         record_dto=record_dto,
@@ -1108,13 +1183,32 @@ def project_create(
             draft_id,
         ),
     )
+    if fixed_field_text is not None and fixed_selection is not None:
+        # Never silently swap the client's displayed basis for a newer server
+        # basis: that would create (and pay for) a request the teacher did not
+        # review.  The whole field and full selection must be the canonical
+        # current basis; otherwise this is the existing source-changed error.
+        if field_text != fixed_field_text or selection != fixed_selection:
+            raise LocalAiSourceChanged()
+        field_text = fixed_field_text
+        selection = fixed_selection
+    # Digest the final canonical selection (the fixed basis for morning talk).
+    selected_text = str(selection["text"])
     redacted, redactions = _redact_field(
         field_text, selection, instruction, sensitive
+    )
+    # The morning-talk operation is internal to the weekly domain but the
+    # model still sees the already-registered contract-1 target
+    # ``weekly_column``.  Its separate dependency target and label identify the
+    # actual daily morning-talk write; no frozen input/output schema or bundle
+    # hash changes.
+    payload_target = (
+        "weekly_column" if target == "weekly_morning_talk" else target
     )
     payload = {
         "schema_version": contracts.INPUT_SCHEMA_VERSION,
         "source": "listening" if kind.startswith("listening") else "weekly",
-        "target": target,
+        "target": payload_target,
         "target_label": contracts.TARGET_LABELS[target],
         "selected_text": redacted[0],
         "context_before": redacted[1],
@@ -1183,6 +1277,8 @@ def _notice(target: str, source_identity: Mapping[str, Any]) -> str:
         return "AI 建议：请核对支持策略与已保存证据。"
     if target == "weekly_column":
         return "AI 建议：请核对本周来源。"
+    if target == "weekly_morning_talk":
+        return "AI 建议：请核对当日集体活动依据与晨间谈话正文。"
     if target == "weekly_game":
         if source_identity.get("source_kind") == "ai_supplement":
             return "AI 建议；请核对游戏内容，原候选来源标记不变。"
@@ -1420,10 +1516,28 @@ def revalidate_source(session: Session, task: LocalAITask) -> bool:
                     )
                 except Exception:  # noqa: BLE001 - unreadable field is stale
                     return False
-                return (
-                    target == deps.get("target")
-                    and saved_text == str(deps.get("saved_text") or "")
-                )
+                if (
+                    target != deps.get("target")
+                    or saved_text != str(deps.get("saved_text") or "")
+                ):
+                    return False
+                if target == "weekly_morning_talk":
+                    try:
+                        activity = weekly_ai_sources.load_activity_context(
+                            session,
+                            plan=plan,
+                            content=content,
+                            date_text=str(deps.get("field") or "").split(".", 1)[1],
+                        )
+                        if not activity.get("can_generate"):
+                            return False
+                        basis = _morning_talk_basis(activity)
+                    except Exception:  # noqa: BLE001 - unreadable activity is stale
+                        return False
+                    identity = deps.get("source_identity") or {}
+                    if _digest(basis) != identity.get("activity_hash"):
+                        return False
+                return True
             candidate = session.get(
                 LocalAICandidate, str(deps.get("candidate_id"))
             )

@@ -1111,6 +1111,16 @@ def _config_payload(config: Mapping[str, Any], config_handles: Mapping[int, str]
     }
 
 
+FOCUS_SCOPE_INSTRUCTION = (
+    "本次只生成“重点区域”，重点区域必须按本次要求生成。"
+    "其它户外槽必须输出 null，不得补写、替换或建议其他栏目。"
+)
+LEGACY_FOCUS_SCOPE_INSTRUCTION = (
+    "本次只生成“重点区域”。其它户外槽和重点区域必须输出 null，"
+    "不得补写、替换或建议其他栏目。"
+)
+
+
 def _games_payload(
     raw: Mapping[str, Any],
     content: Mapping[str, Any],
@@ -1193,10 +1203,16 @@ def _games_payload(
             "free_choice_1": "自选游戏",
             "focus_area": "重点区域",
         }[game_scope]
-        payload["scope_instruction"] = (
-            f"本次只生成“{label}”。其它户外槽和重点区域必须输出 null，"
-            "不得补写、替换或建议其他栏目。"
-        )
+        if game_scope == "focus_area":
+            # A focus-only request must not also tell the model to emit a null
+            # focus area; the previous wording contradicted the one target it
+            # asked for.  Outdoor slots are still explicitly excluded.
+            payload["scope_instruction"] = FOCUS_SCOPE_INSTRUCTION
+        else:
+            payload["scope_instruction"] = (
+                f"本次只生成“{label}”。其它户外槽和重点区域必须输出 null，"
+                "不得补写、替换或建议其他栏目。"
+            )
     return payload
 
 
@@ -2754,7 +2770,21 @@ def _stored_payload_compare(
         without_context = copy.deepcopy(current)
         without_context.pop("weekly_context", None)
         if not legacy_materials:
-            return [current, without_context]
+            shapes = [current, without_context]
+            # A focus-only game task created before 2026-12-10 used an
+            # instruction that also told the model to emit a null focus area.
+            # Those inputs were already paid for and may still be read,
+            # previewed or adopted after a restore; accept exactly that old
+            # wording, never arbitrary stored text.
+            for shape in list(shapes):
+                if (
+                    shape.get("game_scope") == "focus_area"
+                    and shape.get("scope_instruction") == FOCUS_SCOPE_INSTRUCTION
+                ):
+                    legacy = copy.deepcopy(shape)
+                    legacy["scope_instruction"] = LEGACY_FOCUS_SCOPE_INSTRUCTION
+                    shapes.append(legacy)
+            return shapes
         # Materials-only older shapes.  ``week_days`` and the nested
         # ``suggestion_context.has_week_activities`` flag were introduced
         # together; a snapshot may lack ``week_days`` while still carrying the

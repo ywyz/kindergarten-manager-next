@@ -332,6 +332,8 @@ class RedeemServiceIsolationTests(unittest.TestCase):
                 self.assertIn("同一服务", message)
                 self.assertIn("首次加入", message)
                 self.assertIn("换机恢复", message)
+                self.assertIn("可能连接同一服务", message)
+                self.assertNotIn("连接不同服务", message)
                 self.assertEqual(len(calls), 1)
                 self.assertIsNone(proxy._token)
 

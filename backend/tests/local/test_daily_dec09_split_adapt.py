@@ -32,7 +32,11 @@ from app.local import (
 )
 from app.local.ai_provenance import BASELINE_KEY
 from app.local.base import utc_now
-from app.local.errors import LocalValidationError
+from app.local.errors import (
+    LocalAiSourceChanged,
+    LocalAiTargetChanged,
+    LocalValidationError,
+)
 from app.local.models import LocalAICandidate, LocalAIInput
 from app.local.normalize import normalize_initialization
 from app.local.prompt_bundles import (
@@ -906,6 +910,128 @@ class SplitReviewFlowTests(Dec09Case):
         self.assertEqual(
             content["split_baseline"][BASELINE_KEY], SAVED_PROCESS
         )
+
+    def _merged_split_adapt_pair(self):
+        split_candidate = json.loads(json.dumps(SPLIT_REVIEW))
+        split_candidate["group_activity"]["process"] = SAVED_PROCESS
+        split_id = self.generate("daily_lesson_split", split_candidate)
+        adapt_id = self.generate(
+            "daily_process_adapt",
+            {
+                "operation": "replace",
+                "step_index": 2,
+                "text": "观察\n师：请用放大镜看看叶脉。",
+            },
+            source_candidate_id=split_id,
+        )
+        adapt_process = self.detail(adapt_id)["raw_candidate"]["group_activity"][
+            "process"
+        ]
+        edited = json.loads(json.dumps(split_candidate))
+        edited["group_activity"]["process"] = adapt_process
+        return split_candidate, split_id, adapt_id, adapt_process, edited
+
+    def _save_group(self, group: dict, *, raw: str | None = None) -> None:
+        content = self.plan_content()
+        adopted = json.loads(json.dumps(content["adopted_content"]))
+        adopted["group_activity"] = json.loads(json.dumps(group))
+        kwargs = {}
+        if raw is not None:
+            kwargs["raw_lesson_plan"] = raw
+        daily_plan_service.save(
+            self.session,
+            plan_id=self.plan["id"],
+            expected_content_version=content["version"],
+            adopted_content=adopted,
+            **kwargs,
+        )
+
+    def test_merged_adoption_after_split_draft_save_still_uses_the_same_source(
+        self,
+    ):
+        split_candidate, split_id, adapt_id, adapt_process, edited = (
+            self._merged_split_adapt_pair()
+        )
+        self._save_group(split_candidate["group_activity"])
+        self.assertEqual(self.content_version(self.plan["id"]), 2)
+        preview = self.preview(
+            split_id,
+            ["group_activity"],
+            edited,
+            source_adapt_candidate_id=adapt_id,
+        )
+        result = self.adopt(split_id, preview["preview_token"])
+        self.assertTrue(result["changed"])
+        content = self.plan_content()
+        self.assertEqual(
+            content["adopted_content"]["group_activity"]["process"],
+            adapt_process,
+        )
+        self.assertEqual(
+            content["split_baseline"][BASELINE_KEY], SAVED_PROCESS
+        )
+
+    def test_repeating_the_same_merged_adoption_is_a_successful_noop(self):
+        _split_candidate, split_id, adapt_id, adapt_process, edited = (
+            self._merged_split_adapt_pair()
+        )
+        first = self.preview(
+            split_id,
+            ["group_activity"],
+            edited,
+            source_adapt_candidate_id=adapt_id,
+        )
+        self.adopt(split_id, first["preview_token"])
+        version = self.content_version(self.plan["id"])
+        second = self.preview(
+            split_id,
+            ["group_activity"],
+            edited,
+            source_adapt_candidate_id=adapt_id,
+        )
+        result = self.adopt(split_id, second["preview_token"])
+        self.assertFalse(result["changed"])
+        self.assertEqual(result["content_version"], version)
+        self.assertEqual(self.content_version(self.plan["id"]), version)
+        content = self.plan_content()
+        self.assertEqual(
+            content["adopted_content"]["group_activity"]["process"],
+            adapt_process,
+        )
+        self.assertEqual(
+            content["split_baseline"][BASELINE_KEY], SAVED_PROCESS
+        )
+
+    def test_merged_adoption_after_a_changed_saved_group_is_a_target_change(self):
+        split_candidate, split_id, adapt_id, _adapt_process, edited = (
+            self._merged_split_adapt_pair()
+        )
+        changed = json.loads(json.dumps(split_candidate["group_activity"]))
+        changed["theme"] = "另一个主题"
+        self._save_group(changed)
+        with self.assertRaises(LocalAiTargetChanged):
+            self.preview(
+                split_id,
+                ["group_activity"],
+                edited,
+                source_adapt_candidate_id=adapt_id,
+            )
+
+    def test_merged_adoption_after_a_raw_lesson_change_is_source_changed(self):
+        split_candidate, split_id, adapt_id, _adapt_process, edited = (
+            self._merged_split_adapt_pair()
+        )
+        self._save_group(
+            split_candidate["group_activity"],
+            raw=RAW_LESSON + "\n活动延伸\n到户外继续观察。",
+        )
+        with self.assertRaises(LocalAiSourceChanged):
+            self.preview(
+                split_id,
+                ["group_activity"],
+                edited,
+                source_adapt_candidate_id=adapt_id,
+            )
 
     def test_merged_split_adoption_rejects_a_foreign_adapt_candidate(self):
         split_candidate = json.loads(json.dumps(SPLIT_REVIEW))

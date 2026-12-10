@@ -220,6 +220,39 @@ async function mountDialog({
   return { ...built, messages }
 }
 
+// A dedicated weekly operation reuses the frozen task lifecycle with a
+// prefilled fixed instruction and a teacher-readable day label.
+{
+  const { client } = makeClient()
+  const curriculum = loadDirectional(client)
+  const d = await mountDialog({
+    curriculum,
+    client,
+    props: {
+      initialInstruction:
+        '根据上面的集体活动生成一条适龄、可用于晨间谈话的简短话题或引导；只输出可填正文。',
+      scope: {
+        kind: 'weekly_record',
+        record_id: 'p1',
+        version: 2,
+        field: 'morning_talk.2026-09-07',
+      },
+      fieldText: '活动主题：科学：纸桥承重',
+      selection: { start: 0, end: 12, text: '活动主题：科学：纸桥承重' },
+      sourceLabel: '晨间谈话 · 2026-09-07 集体活动依据',
+    },
+  })
+  assert.equal(
+    d.state.instruction.value,
+    '根据上面的集体活动生成一条适龄、可用于晨间谈话的简短话题或引导；只输出可填正文。',
+  )
+  assert.equal(
+    curriculum.directionalFieldLabel('morning_talk.2026-09-07'),
+    '晨间谈话 · 2026-09-07',
+  )
+  ok('directional dialog prefills a dedicated morning-talk instruction and day label')
+}
+
 // UTF-16 selection, whole-field/empty handling and replacement.
 {
   const { client } = makeClient()

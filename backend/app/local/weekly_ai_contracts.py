@@ -727,6 +727,29 @@ def parse_games_candidate(raw: str | bytes, *, server_manifest: Mapping[str, Any
         if name in by_name:
             _fail("同类别同名游戏不能占两个集体槽", f"games.outdoor_game_slots.{key}", code="WEEKLY_AI_OUTPUT_INVALID")
         by_name[name] = key
+    # A free-choice AI supplement must be its own self-choice suggestion.  An
+    # exact copy of a collective slot (name plus every shared text field) is
+    # the same collective game wearing a self-choice label; reject it rather
+    # than inventing a source or an exclusive guidance for it.
+    free = slots.get("free_choice_1")
+    if isinstance(free, Mapping) and free.get("source_kind") == "ai_supplement":
+        def _copy_text(value: object) -> str:
+            return str(value or "").strip()
+        for key in ("collective_1", "collective_2"):
+            collective = slots.get(key)
+            if not isinstance(collective, Mapping):
+                continue
+            if (
+                _copy_text(free.get("name")) == _copy_text(collective.get("name"))
+                and _copy_text(free.get("shared_objectives")) == _copy_text(collective.get("shared_objectives"))
+                and _copy_text(free.get("guidance_points")) == _copy_text(collective.get("guidance_points"))
+                and _copy_text(free.get("focus_guidance")) == _copy_text(collective.get("focus_guidance"))
+            ):
+                _fail(
+                    "自选补足不能复制集体游戏充当自选",
+                    "games.outdoor_game_slots.free_choice_1",
+                    code="WEEKLY_AI_OUTPUT_INVALID",
+                )
     return {"outdoor_game_slots": slots, "focus_area": focus}
 
 

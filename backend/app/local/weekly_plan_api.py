@@ -166,6 +166,23 @@ def weekly_activity_domain(
     return result
 
 
+@weekly_plans_router.get(
+    "/{plan_id}/activity-context", response_model=dict[str, Any]
+)
+def weekly_activity_context(
+    plan_id: str,
+    date: str = Query(...),
+    session: Session = Depends(get_session),
+):
+    with storage_errors():
+        return weekly_plan_service.activity_context(
+            session,
+            profile_id=_profile_id(session),
+            plan_id=plan_id,
+            date_text=date,
+        )
+
+
 @weekly_plans_router.patch("/{plan_id}", response_model=dict[str, Any])
 @records_save_event("save_weekly_plan")
 def weekly_save(

@@ -3232,8 +3232,66 @@ def _calendar_differences(old: Mapping[str, Any], new: Mapping[str, Any]) -> lis
     return differences
 
 
+_SLOT_TEXT_FIELDS = ("name", "shared_objectives", "guidance_points", "focus_guidance")
+_FOCUS_TEXT_FIELDS = (
+    "context_kind",
+    "area",
+    "name",
+    "objectives",
+    "guidance",
+    "support_strategy",
+)
+
+
+def _refresh_daily_item(
+    old: Mapping[str, Any],
+    current: Mapping[str, Any],
+    fields: tuple[str, ...],
+    *,
+    raw_old: Mapping[str, Any] | None = None,
+) -> dict:
+    """Refresh one daily item without discarding a same-version teacher edit.
+
+    The source identity is the exact day/content/group/game reference.  Only a
+    historical *missing* field (null/undefined in the stored JSON) is repaired
+    from the saved daily group.  An explicit empty string is the teacher's
+    clear and stays empty; non-empty text that differs from the source is the
+    teacher's own text.  ``validate_content`` normalizes null to "", so the
+    distinction comes from the raw stored mapping before validation.
+    A version change is a real source refresh, so the current source value is
+    adopted in full; the old reference is then reported as refreshed.
+    """
+    if _ref_for_slot(old) != _ref_for_slot(current):
+        return copy.deepcopy(current)
+    merged = copy.deepcopy(current)
+    for field in fields:
+        if isinstance(raw_old, Mapping) and field in raw_old:
+            raw_value = raw_old[field]
+        elif raw_old is not None:
+            # Missing key is historical undefined, not an explicit clear.
+            raw_value = None
+        else:
+            raw_value = old.get(field)
+        if raw_value is None:
+            merged[field] = current.get(field)
+        elif isinstance(raw_value, str):
+            if raw_value == "":
+                merged[field] = ""
+            elif raw_value.strip() and raw_value != current.get(field):
+                merged[field] = raw_value
+        else:
+            merged[field] = current.get(field)
+    return merged
+
+
 def refresh_content(previous: Mapping[str, Any], snapshot: Mapping[str, Any]) -> dict:
     """Build a full refresh target while preserving manual/old history."""
+    raw_previous = previous if isinstance(previous, Mapping) else {}
+    raw_slots = (
+        raw_previous.get("outdoor_game_slots")
+        if isinstance(raw_previous.get("outdoor_game_slots"), Mapping)
+        else {}
+    )
     prev = validate_content(previous)
     snap = validate_source_snapshot(snapshot)
     if (
@@ -3310,7 +3368,12 @@ def refresh_content(previous: Mapping[str, Any], snapshot: Mapping[str, Any]) ->
                 }
             )
         else:
-            slots[key] = current
+            slots[key] = _refresh_daily_item(
+                old,
+                current,
+                _SLOT_TEXT_FIELDS,
+                raw_old=raw_slots.get(key) if key in raw_slots else None,
+            )
             if _ref_for_slot(old) != _ref_for_slot(current):
                 differences.append(
                     {
@@ -3338,7 +3401,14 @@ def refresh_content(previous: Mapping[str, Any], snapshot: Mapping[str, Any]) ->
                 }
             )
         else:
-            focus = current
+            raw_focus = (
+                raw_previous.get("focus_area")
+                if isinstance(raw_previous.get("focus_area"), Mapping)
+                else None
+            )
+            focus = _refresh_daily_item(
+                old_focus, current, _FOCUS_TEXT_FIELDS, raw_old=raw_focus
+            )
             if _ref_for_slot(old_focus) != _ref_for_slot(current):
                 differences.append(
                     {

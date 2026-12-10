@@ -526,6 +526,8 @@ export function directionalFieldLabel(field: string): string {
   if (field === 'overall_evaluation') return '综合评价'
   if (field === 'support_strategy') return '支持策略'
   if (field === 'text') return '栏目正文'
+  const morningTalk = /^morning_talk\.(\d{4}-\d{2}-\d{2})$/.exec(field)
+  if (morningTalk) return `晨间谈话 · ${morningTalk[1]}`
   const slot = /^slot\.([^.]+)\.(.+)$/.exec(field)
   if (slot) {
     return `${SLOT_LABELS[slot[1]] ?? slot[1]} · ${

@@ -1952,6 +1952,45 @@ async function testDaySteppingRoutesRealDates() {
   ok('day stepping: previous/next use the guarded date route and real ISO dates')
 }
 
+async function testDaySteppingCrossesYearBoundaryAndToolbarStaysVisible() {
+  const { root, emitted, app } = await mountEditor(
+    saveRoutes([]),
+    { planDate: '2026-12-31' },
+  )
+  assert.ok(byD1(root, 'editor-toolbar'), 'the date toolbar has a stable locator')
+  assert.ok(byD1(root, 'editor-date'), 'the date picker stays in the toolbar')
+  assert.ok(byD1Button(root, 'editor-prev-day'), 'previous day stays in the toolbar')
+  assert.ok(byD1Button(root, 'editor-next-day'), 'next day stays in the toolbar')
+  const source = fs.readFileSync(path.join(d1Dir, 'views', 'EditorView.vue'), 'utf8')
+  assert.match(
+    source,
+    /.toolbar[^}]*position: sticky;/,
+    'the toolbar remains visible while scrolling the daily document',
+  )
+  byD1Button(root, 'editor-next-day').props.onClick({})
+  await settle()
+  const next = emitted.filter((event) => event[0] === 'leave').at(-1)
+  assert.equal(next[1], 'date')
+  assert.equal(await next[2](), 'left')
+  assert.deepEqual(
+    emitted.filter((event) => event[0] === 'open-editor').at(-1).slice(1),
+    ['2027-01-01', 'create'],
+    'next day crosses 12-31 into the next year',
+  )
+  byD1Button(root, 'editor-prev-day').props.onClick({})
+  await settle()
+  const previous = emitted.filter((event) => event[0] === 'leave').at(-1)
+  assert.equal(previous[1], 'date')
+  assert.equal(await previous[2](), 'left')
+  assert.deepEqual(
+    emitted.filter((event) => event[0] === 'open-editor').at(-1).slice(1),
+    ['2026-12-30', 'create'],
+    'previous day stays on the correct calendar day',
+  )
+  app.unmount()
+  ok('day stepping: 12-31 crosses the year and the date/prev/next toolbar stays sticky')
+}
+
 async function testMountedEmptyDraftDocument() {
   const routes = {
     'GET /api/daily-plans/by-date': () => apiError(404, 'DAILY_PLAN_NOT_FOUND', '未创建'),
@@ -2193,6 +2232,7 @@ async function testNarrowActionsBeforeDocument() {
 
 await testMountedContinuousDocument()
 await testDaySteppingRoutesRealDates()
+await testDaySteppingCrossesYearBoundaryAndToolbarStaysVisible()
 await testNarrowActionsBeforeDocument()
 await testMountedEmptyDraftDocument()
 await testMountedFirstOpenEmptyDateWritesNothing()

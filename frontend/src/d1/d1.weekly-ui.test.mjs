@@ -33,7 +33,10 @@ function propsBlock(script) {
 const plans = compileView('WeeklyPlansView.vue')
 const plansProps = propsBlock(plans.script)
 assert.match(plansProps, /disabled:\s*\{ type: Boolean, required: false, default: false \}/)
-assert.match(plans.script, /emits: \["open", "busy"\]/)
+assert.match(plansProps, /createPreset:/)
+assert.match(plans.script, /emits: \["open", "busy", "preset-consumed"\]/)
+assert.match(plans.script, /applyCreatePreset/)
+assert.match(plans.script, /preset-consumed/)
 assert.match(plans.script, /emit\('open'/)
 assert.match(plans.script, /emit\('busy'/)
 assert.match(plans.script, /createPreview/)
@@ -54,7 +57,7 @@ assert.match(editorProps, /planId:\s*\{ type: String, required: true \}/)
 assert.match(editorProps, /disabled:\s*\{ type: Boolean, required: false, default: false \}/)
 assert.match(editorProps, /profileEpoch:\s*\{ type: Number, required: false, default: 0 \}/)
 assert.match(editorProps, /host:\s*\{[^}]*required: false[^}]*default: null/)
-assert.match(editor.script, /emits: \["register-editor", "busy", "back"\]/)
+assert.match(editor.script, /emits: \["register-editor", "busy", "back", "navigate-week"\]/)
 assert.match(editor.script, /__expose\(\{ resetForContext \}\)/)
 assert.match(editor.script, /register-editor/)
 assert.match(editor.script, /saveCurrent/)
@@ -116,7 +119,16 @@ assert.match(editor.source, /activeSection !== 'overview'/)
 assert.equal(editor.source.includes('maxlength="200"'), false)
 assert.equal(editor.source.includes('maxlength="500"'), false)
 assert.match(editor.source, /scheduleDraftAutoSave/)
-ok('editor compiles with save/back/export/shared actions, scoped AI actions and contextual source/material entries')
+assert.match(editor.source, /data-d1="weekly-previous-week"/)
+assert.match(editor.source, /data-d1="weekly-next-week"/)
+assert.match(editor.source, /weekly-week-range/)
+assert.match(editor.script, /weeklyAdjacentAnchor/)
+assert.match(editor.script, /navigateAdjacentWeek/)
+assert.match(editor.source, /weekly-morning-talk-\$\{day\.date\}/)
+assert.match(editor.script, /startMorningTalk/)
+assert.match(editor.script, /applyMorningTalkAdoption/)
+assert.match(editor.script, /activityContext/)
+ok('editor compiles with save/back/export/shared actions, scoped AI actions, week range/navigation, morning-talk and contextual source/material entries')
 
 const history = compileView('WeeklyHistoryPanel.vue')
 assert.match(history.script, /listConfirmations/)
@@ -204,6 +216,19 @@ function resolveTsFile(spec, fromFile) {
 class SfcHarness {
   constructor(overrides = {}) { this.overrides = overrides; this.cache = new Map(); this.mounted = []; this.unmounts = [] }
   _require(spec, fromFile) {
+    if (
+      (spec === '../weekly' || spec === './weekly')
+      && Object.prototype.hasOwnProperty.call(this.overrides, spec)
+    ) {
+      // Stubs predate the shared week-range helpers; add only those missing
+      // pure helpers, never replace the stub's own API/client wiring.
+      const stub = this.overrides[spec] ?? {}
+      return {
+        ...stub,
+        weeklyWeekDates: stub.weeklyWeekDates ?? idWeekly.weeklyWeekDates,
+        weeklyAdjacentAnchor: stub.weeklyAdjacentAnchor ?? idWeekly.weeklyAdjacentAnchor,
+      }
+    }
     if (Object.prototype.hasOwnProperty.call(this.overrides, spec)) return this.overrides[spec]
     if (spec === 'vue') return { ...vue, onMounted: (fn) => this.mounted.push(fn), onBeforeUnmount: (fn) => this.unmounts.push(fn) }
     if (spec === 'element-plus') return { ElMessage: () => {} }
@@ -431,6 +456,31 @@ FakeController.prototype.resetForContext = function () {}
   assert.equal(clearedState.content.value.outdoor_game_slots.collective_2, null)
   assert.equal(clearedState.content.value.focus_area, null)
   ok('weekly auto-import is suppressed for a server-persisted fully cleared week')
+}
+
+{
+  const detail = detailFixture()
+  detail.draft.content.theme = '已有主题'
+  detail.draft.content.outdoor_game_slots.collective_1 = {
+    source_kind: 'daily_plan', manual_item_id: null,
+    daily_plan_id: 'dp1', content_id: 'c1', content_version: 2, content_hash: 'h1',
+    section: 'morning_games', group_id: 'g1', game_id: 'game1', name: '同名游戏',
+    shared_objectives: '教师目标', guidance_points: null, focus_guidance: '',
+  }
+  detail.focus_area = null
+  detail.source_candidates = [flatCandidate()]
+  const api = { get: async () => clone(detail) }
+  const weeklyStub = { createWeeklyApi: () => api, createWeeklyExportApi: () => ({}), newWeeklyRequestId: () => idWeekly.newWeeklyRequestId(), projectWeeklyError: () => ({ message: 'error' }), weeklyErrorFieldLabel: idWeekly.weeklyErrorFieldLabel }
+  const harness = new SfcHarness({ '../weekly': weeklyStub, '../weekly-editor': { WeeklyEditorController: FakeController } })
+  const { state } = harness.setup('WeeklyPlanEditorView.vue', { planId: 'p1' })
+  harness.runMounted()
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  const repaired = state.content.value.outdoor_game_slots.collective_1
+  assert.equal(repaired.name, '同名游戏', 'the existing daily source identity is kept')
+  assert.equal(repaired.shared_objectives, '教师目标', 'non-empty same-version text is a teacher edit')
+  assert.equal(repaired.guidance_points, '指导要点', 'a historical null group field is repaired from the same group source')
+  assert.equal(repaired.focus_guidance, '', 'an explicit empty string is the teacher clear and stays empty')
+  ok('an old weekly daily-source item keeps its name/edits, repairs only null and preserves explicit empty')
 }
 
 {
@@ -1508,6 +1558,23 @@ for (const [code, message, noticePattern] of [
 
 
 {
+  let previews = 0
+  const preview = { status: 'new', header: { school_name: '园', class_name: '班', grade: 'middle', header_teacher_names: [], caregiver_name: null }, week_number: 2, calendar: { week_anchor_date: '2026-11-09', term_start: '2026-09-01', term_end: '2027-01-31', calendar_revision_id: 'c', days: [] }, source_candidates: [], facts: { missing: [], stale_sources: [], warnings: [] }, expected_config_version: 1, create_token: 'ct' }
+  const api = { list: async () => ({ items: [], next_cursor: null }), createPreview: async (_termId, anchor) => { previews += 1; assert.equal(anchor, '2026-11-09'); return preview }, create: async () => ({}) }
+  const weeklyStub = { createWeeklyApi: () => api, newWeeklyRequestId: () => idWeekly.newWeeklyRequestId(), projectWeeklyError: () => ({ retry: 'query', message: 'unknown', code: 'WEEKLY_UNKNOWN' }), weeklyTermWeekOptions: idWeekly.weeklyTermWeekOptions, weeklyIsoWeekday: idWeekly.weeklyIsoWeekday, weeklyWeekAnchorForNumber: idWeekly.weeklyWeekAnchorForNumber, weeklyWeekNumberForAnchor: idWeekly.weeklyWeekNumberForAnchor }
+  const harness = new SfcHarness({ '../weekly': weeklyStub, '../client': { apiGet: async () => ({ term: { id: 't1' }, terms: [{ id: 't1', name: '学期', start_date: '2026-09-01', end_date: '2027-01-31', current_calendar_revision_id: 'r1' }] }) } })
+  const { state, emitted } = harness.setup('WeeklyPlansView.vue', { disabled: false, createPreset: { termId: 't1', anchor: '2026-11-09', nonce: 7 } })
+  harness.runMounted(); await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(state.createOpen.value, true)
+  assert.equal(state.createTermId.value, 't1')
+  assert.equal(state.createAnchor.value, '2026-11-09')
+  assert.equal(state.createWeekNumber.value, 11)
+  assert.equal(previews, 1, 'the preset uses the normal create preview')
+  assert.ok(emitted.some(([name]) => name === 'preset-consumed'))
+  ok('a shell week preset opens the normal create preview/confirm dialog')
+}
+
+{
   const query = deferred(); const retry = deferred(); let createCalls = 0
   const preview = { status: 'new', header: { school_name: '园', class_name: '班', grade: 'middle', header_teacher_names: [], caregiver_name: null }, week_number: 1, calendar: { week_anchor_date: '2026-11-02', term_start: '2026-09-01', term_end: '2027-01-31', calendar_revision_id: 'c', days: [] }, source_candidates: [], facts: { missing: [], stale_sources: [], warnings: [] }, expected_config_version: 1, create_token: 'ct' }
   const api = { list: async () => ({ items: [], next_cursor: null }), createPreview: async () => preview, create: async () => { createCalls += 1; if (createCalls === 1) throw new Error('lost create'); return retry.promise }, getBusinessOperation: async () => query.promise }
@@ -1740,6 +1807,14 @@ for (const [code, message, noticePattern] of [
   assert.equal(weekly.weeklyWeekNumberForAnchor('2027-03-02', '2027-03-08', '2027-03-01'), 1)
   assert.equal(weekly.weeklyWeekNumberForAnchor('2027-03-02', '2027-03-08', '2027-03-09'), null)
   assert.equal(weekly.weeklyWeekNumberForAnchor('2027-03-02', '2027-03-08', '2027-03-15'), null)
+  assert.deepEqual([...weekly.weeklyWeekDates('2026-11-02')], [
+    '2026-11-02', '2026-11-03', '2026-11-04', '2026-11-05',
+    '2026-11-06', '2026-11-07', '2026-11-08',
+  ])
+  assert.equal(weekly.weeklyAdjacentAnchor('2026-11-02', '2026-09-01', '2027-01-31', 7), '2026-11-09')
+  assert.equal(weekly.weeklyAdjacentAnchor('2026-09-07', '2026-09-01', '2026-09-30', -7), '2026-08-31')
+  assert.equal(weekly.weeklyAdjacentAnchor('2026-08-31', '2026-09-01', '2026-09-30', -7), null)
+  assert.equal(weekly.weeklyAdjacentAnchor('2026-09-28', '2026-09-01', '2026-09-30', 7), null)
 
   const term1 = { id: 't1', name: '春季学期', start_date: '2027-03-02', end_date: '2027-03-08', current_calendar_revision_id: 'r1' }
   const term2 = { id: 't2', name: '跨年学期', start_date: '2026-12-29', end_date: '2027-01-04', current_calendar_revision_id: 'r2' }

@@ -38,7 +38,11 @@ const props = defineProps<{
   sourceLines: string[]
   sourceStale?: boolean
   disabled?: boolean
-  applyAdoption?: (payload: DirectionalAdoptPayload) => DirectionalApplyResult
+  /** Teacher-facing fixed instruction for a dedicated operation. */
+  initialInstruction?: string
+  applyAdoption?: (
+    payload: DirectionalAdoptPayload,
+  ) => DirectionalApplyResult | Promise<DirectionalApplyResult>
 }>()
 
 const emit = defineEmits<{
@@ -49,6 +53,7 @@ const emit = defineEmits<{
 const instruction = ref('')
 const submitting = ref(false)
 const polling = ref(false)
+const adopting = ref(false)
 const errorText = ref('')
 const infoText = ref('')
 const task = ref<DirectionalTask | null>(null)
@@ -84,6 +89,7 @@ const busy = computed(
   () =>
     submitting.value ||
     polling.value ||
+    adopting.value ||
     pendingSubmit.value !== null ||
     task.value?.status === 'outcome_unknown',
 )
@@ -276,9 +282,10 @@ function reset(): void {
   stopPolling()
   submitting.value = false
   polling.value = false
+  adopting.value = false
   errorText.value = ''
   infoText.value = ''
-  instruction.value = ''
+  instruction.value = props.initialInstruction ?? ''
   task.value = null
   candidate.value = null
   submittedSnapshot.value = null
@@ -423,7 +430,7 @@ function scheduleAutoApply(result: DirectionalTask): void {
       props.disabled ||
       !props.applyAdoption
     ) return
-    adopt()
+    void adopt()
   }, 0)
 }
 
@@ -512,6 +519,7 @@ function startOver(): void {
   stopPolling()
   submitting.value = false
   polling.value = false
+  adopting.value = false
   errorText.value = ''
   infoText.value = ''
   task.value = null
@@ -578,10 +586,11 @@ async function discardPending(): Promise<void> {
   emit('update:open', false)
 }
 
-function adopt(): void {
+async function adopt(): Promise<void> {
   // An explicit click always wins over the pending normal-success auto fill.
   autoApplyTaskId.value = ''
   if (
+    adopting.value ||
     !canAdopt.value ||
     !candidate.value ||
     replacement.value === null ||
@@ -603,13 +612,14 @@ function adopt(): void {
     submittedSnapshot.value.selection,
     replacement.value,
   )
+  adopting.value = true
   try {
-    const result = props.applyAdoption?.({
+    const result = (await props.applyAdoption?.({
       replacement: replacement.value,
       fieldAfter,
       snapshot: submittedSnapshot.value,
       candidate: candidate.value,
-    }) ?? { ok: false, message: '当前页面没有可用的采用入口' }
+    })) ?? { ok: false, message: '当前页面没有可用的采用入口' }
     if (!result.ok) {
       errorText.value = result.message || '当前文字已变化，未采用'
       return
@@ -618,6 +628,8 @@ function adopt(): void {
     emit('update:open', false)
   } catch (error) {
     errorText.value = `采用失败：${directionalErrorMessage(error)}`
+  } finally {
+    adopting.value = false
   }
 }
 

@@ -89,7 +89,13 @@ def _latest_bundle(task_type: str) -> dict:
         for bundle in PROMPT_BUNDLE_MANIFEST
         if bundle["task_type"] == task_type
     ]
-    return max(matches, key=lambda item: int(item["default_revision"]))
+    return max(
+        matches,
+        key=lambda item: (
+            int(item["contract_version"]),
+            int(item["default_revision"]),
+        ),
+    )
 
 
 def _builtin_text(task_type: str, field: str) -> str:

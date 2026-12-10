@@ -139,6 +139,8 @@ def _summary(plan: LocalWeeklyPlan) -> dict:
         "term_id": plan.term_id,
         "week_anchor_date": plan.week_anchor_date.isoformat(),
         "week_number_snapshot": plan.week_number_snapshot,
+        "term_start": plan.term_start_date.isoformat(),
+        "term_end": plan.term_end_date.isoformat(),
         "header": plan.header_json,
         "current_draft_version": plan.current_draft_version,
         "current_confirmed_version": plan.current_confirmed_version,
@@ -1127,6 +1129,26 @@ def get_detail(session: Session, *, profile_id: str, plan_id: str) -> dict:
             "facts": _facts(session, plan, unprojected, snapshot),
             "activity_domains": _activity_domains(session, plan, snapshot),
         }
+
+
+def activity_context(
+    session: Session, *, profile_id: str, plan_id: str, date_text: object
+) -> dict:
+    """Read-only saved activity basis for one teaching day's morning talk."""
+    if not isinstance(date_text, str) or not date_text:
+        raise LocalValidationError("date 不合法")
+    try:
+        date.fromisoformat(date_text)
+    except ValueError:
+        raise LocalValidationError("date 不合法") from None
+    from app.local import weekly_ai_sources
+
+    with read_scope(session):
+        plan = _plan_or_404(session, profile_id, plan_id)
+        content = _current_content(session, plan)
+        return weekly_ai_sources.load_activity_context(
+            session, plan=plan, content=content, date_text=date_text
+        )
 
 
 # ---------------------------------------------------------------------------

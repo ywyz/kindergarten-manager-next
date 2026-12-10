@@ -64,8 +64,29 @@ assert.match(
 )
 assert.match(
   panel,
+  /正式版与预览版可能连接同一服务/,
+  'the panel explains that the two channels may share one service',
+)
+assert.match(
+  panel,
+  /以当前服务地址与签发地址一致为准/,
+  'code validity is judged by the signing service matching the current URL',
+)
+assert.doesNotMatch(
+  panel,
   /正式版与预览版连接不同服务/,
-  'stable and preview services are not interchangeable',
+  'no static claim that the channels always differ',
+)
+assert.doesNotMatch(panel, /正式版与预览版不通用/, 'no absolute cross-channel ban')
+assert.match(
+  panel,
+  /Windows 当前用户 DPAPI 加密保存/,
+  'credentials are described as DPAPI-protected',
+)
+assert.match(
+  panel,
+  /不写入本地数据库、浏览器存储或备份/,
+  'credentials are described as excluded from backups',
 )
 assert.match(panel, /data-d1="collaboration-redeem-button"/, 'explicit redeem button exists')
 assert.match(panel, /redeemCodeValue\.value = ''/, 'code input is cleared after any attempt')

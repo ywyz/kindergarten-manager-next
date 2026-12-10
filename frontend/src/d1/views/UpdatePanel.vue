@@ -16,10 +16,12 @@ import {
   formatBytes,
   fullInstallerName,
   installFailureReason,
-  isUpdateBusy,
+  installHandoffText,
+  isInstallRequested,
   updateChannelLabel,
   updateChannelNotice,
   updateErrorText,
+  updatePhaseText,
   updateProgressText,
   updateStateLabel,
   updateTargetNeedsNewHelper,
@@ -46,7 +48,6 @@ const emit = defineEmits<{
   (e: 'refresh'): void
 }>()
 
-const busy = computed(() => isUpdateBusy(props.status))
 const currentVersion = computed(() => props.status?.current?.version ?? '—')
 const target = computed(() => props.status?.target)
 const installedChannel = computed(() =>
@@ -72,6 +73,34 @@ const stateLabel = computed(() => updateStateLabel(props.status))
 const errorText = computed(() => updateErrorText(props.status))
 const progressText = computed(() => updateProgressText(props.status))
 const progressPercent = computed(() => props.status?.progress.percent ?? 0)
+const phaseText = computed(() => updatePhaseText(props.status))
+const installRequested = computed(() => isInstallRequested(props.status))
+const handoffText = computed(() => installHandoffText(props.status))
+const downloadPhaseLocked = computed(() =>
+  ['downloading', 'verifying'].includes(props.status?.state ?? ''),
+)
+const progressLockNotice = computed(() => {
+  if (props.status?.state === 'downloading') {
+    return '下载进行中：已保持本窗口打开；可点“取消下载”或等待完成。'
+  }
+  if (props.status?.state === 'verifying') {
+    return '校验进行中：已保持本窗口打开；校验期间不能取消，请稍候。'
+  }
+  return ''
+})
+const showProgressSheet = computed(
+  () =>
+    target.value != null
+    || ['downloading', 'verifying', 'ready', 'failed', 'cancelled'].includes(
+      props.status?.state ?? '',
+    ),
+)
+const installStateLabel = computed(() => {
+  if (installRequested.value) return '安装已请求（进行中）'
+  if (props.status?.state === 'ready') return '已下载，尚未安装'
+  return '未发起安装'
+})
+const closeNotice = ref('')
 const lastInstallFailure = computed(() =>
   effectiveInstallFailure(props.status),
 )
@@ -171,6 +200,11 @@ const installAvailable = computed(
 const confirmInstallOpen = ref(false)
 
 function close(): void {
+  if (downloadPhaseLocked.value) {
+    closeNotice.value = progressLockNotice.value
+    return
+  }
+  closeNotice.value = ''
   emit('update:open', false)
 }
 
@@ -201,6 +235,8 @@ function requestChannel(value: string | number | boolean | undefined): void {
     title="应用更新"
     width="900px"
     :close-on-click-modal="false"
+    :close-on-press-escape="!downloadPhaseLocked"
+    :show-close="!downloadPhaseLocked"
     data-d1="update-panel"
     @update:model-value="onDialogValue"
   >
@@ -234,6 +270,10 @@ function requestChannel(value: string | number | boolean | undefined): void {
                 <tr data-d1="update-status-progress">
                   <td>下载进度</td>
                   <td>{{ progressText || '未开始' }}</td>
+                </tr>
+                <tr data-d1="update-status-install">
+                  <td>安装状态</td>
+                  <td>{{ installStateLabel }}</td>
                 </tr>
                 <tr data-d1="update-status-operations">
                   <td>可用操作</td>
@@ -292,14 +332,47 @@ function requestChannel(value: string | number | boolean | undefined): void {
           </div>
         </div>
 
-        <div v-if="busy || props.status?.state === 'downloading'" class="kgm-sheet">
-          <div class="kgm-sheet-header">下载进度</div>
-          <p class="sheet-note">{{ progressText }}</p>
+        <div
+          v-if="showProgressSheet"
+          class="kgm-sheet"
+          data-d1="update-progress-sheet"
+        >
+          <div class="kgm-sheet-header">下载与安装进度</div>
+          <p class="sheet-note" data-d1="update-phase">{{ phaseText }}</p>
+          <p class="sheet-note" data-d1="update-progress-text">{{ progressText }}</p>
           <el-progress
             :percentage="progressPercent"
             :status="props.status?.state === 'failed' ? 'exception' : undefined"
           />
+          <p
+            v-if="progressLockNotice"
+            class="muted"
+            data-d1="update-progress-lock"
+          >
+            {{ progressLockNotice }}
+          </p>
+          <p v-if="closeNotice" class="muted" data-d1="update-close-notice">
+            {{ closeNotice }}
+          </p>
         </div>
+
+        <el-alert
+          v-if="installRequested"
+          type="info"
+          :closable="false"
+          class="section"
+          data-d1="update-install-requested"
+          :title="handoffText"
+        />
+        <el-alert
+          v-else-if="props.status?.install_state === 'failed'
+            || props.status?.install_state === 'revoked'"
+          type="warning"
+          :closable="false"
+          class="section"
+          data-d1="update-install-handoff"
+          :title="handoffText"
+        />
 
         <el-alert
           v-if="props.status?.state === 'ready' && !helperUpgradeRequired"
@@ -307,13 +380,15 @@ function requestChannel(value: string | number | boolean | undefined): void {
           :closable="false"
           class="section"
           data-d1="update-ready"
-          title="完整包已下载并通过校验"
+          :title="props.status.install_available === true
+            ? '完整包已下载并校验；尚未发起安装'
+            : '完整包已下载并通过校验'"
         >
           <p>
-            安装会先保存并关闭当前应用，旧进程退出后才切换程序目录，再用原数据根和凭据根启动新版。
+            已下载不等于已安装。安装会先保存并关闭当前应用，旧进程退出后才切换程序目录，再用原数据根和凭据根启动新版。
             当前程序和数据尚未改动。
           </p>
-          <p>仅下载不会安装；普通关闭或重启仍使用当前版本。</p>
+          <p>仅下载不会安装；普通关闭或重启仍使用当前版本。需要点击“安装并重启”并再次确认才会替换程序。</p>
         </el-alert>
 
         <el-alert
@@ -342,7 +417,23 @@ function requestChannel(value: string | number | boolean | undefined): void {
           class="section"
           data-d1="update-install-blocked"
           :title="installBlockedText"
-        />
+        >
+          <p
+            v-if="props.status?.install_result?.code"
+            class="muted"
+            data-d1="update-install-result-code"
+          >
+            安装结果：{{ props.status.install_result.status || '未知' }} ·
+            {{ props.status.install_result.code }}
+          </p>
+          <p
+            v-if="props.status?.install_reason"
+            class="muted"
+            data-d1="update-install-reason"
+          >
+            原因代码：{{ props.status.install_reason }}
+          </p>
+        </el-alert>
 
         <el-alert
           v-if="showError"
@@ -492,6 +583,20 @@ function requestChannel(value: string | number | boolean | undefined): void {
           >
             安装并重启
           </el-button>
+          <p
+            v-if="installRequested"
+            class="muted"
+            data-d1="update-install-requested-note"
+          >
+            安装请求已发出：请勿重复点击，按系统提示完成关闭与重启。
+          </p>
+          <p
+            v-else-if="props.status?.state === 'ready' && props.status.install_available === true"
+            class="muted"
+            data-d1="update-downloaded-note"
+          >
+            已下载，尚未安装；需要再次确认才会替换程序。
+          </p>
 
           <template v-if="showSwitchUnknown">
             <el-button
@@ -527,6 +632,9 @@ function requestChannel(value: string | number | boolean | undefined): void {
     data-d1="update-install-confirm"
   >
     <p>安装前会保存当前内容并关闭应用。确定现在安装并重启吗？</p>
+    <p class="muted">
+      独立更新器会先校验签名清单；若更新器无法识别本目标或校验失败，安装会在替换前停止，当前程序不会被替换。此时请重新运行本次发布的完整安装程序。
+    </p>
     <template #footer>
       <el-button data-d1="update-install-cancel" @click="confirmInstallOpen = false">
         取消

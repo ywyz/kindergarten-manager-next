@@ -365,16 +365,32 @@ def _validate_merged_split_adaptation(
         != getattr(split_input, "dependency_hash", None)
     ):
         raise LocalValidationError("来源适龄候选与本次拆分输入不一致")
+    _validate_adaptation_result(source_input, source_raw, source_raw)
+    split_source_version = getattr(split_input, "content_version", None)
+    if not isinstance(split_source_version, int) or isinstance(
+        split_source_version, bool
+    ):
+        raise LocalStorageError("拆分来源候选版本记录损坏")
+    if content.version < split_source_version:
+        raise LocalAiSourceChanged(
+            details={"changed_fields": ["split_content_version"]}
+        )
+    if content.version > split_source_version:
+        adapt_process = _adapt_process(source_raw)
+        if not isinstance(adapt_process, str) or not _saved_split_source_current(
+            content, split_raw, adapt_process
+        ):
+            raise LocalAiTargetChanged()
     if not ai_inputs.dependency_matches(
         session,
         plan=plan,
         content=content,
         input_row=source_input,
+        allow_advanced_split_version=True,
     ):
         raise LocalAiSourceChanged(
             details={"changed_fields": ["source_adapt_candidate"]}
         )
-    _validate_adaptation_result(source_input, source_raw, source_raw)
     final_process = _raw_process(edited)
     try:
         validate_split_adaptation_result(
@@ -408,6 +424,35 @@ def _raw_process(raw: dict[str, Any]) -> str | None:
     group = raw.get("group_activity")
     process = group.get("process") if isinstance(group, dict) else None
     return process if isinstance(process, str) else None
+
+
+def _split_group_view(value: Any) -> dict[str, str]:
+    group = value if isinstance(value, dict) else {}
+    return {
+        key: group[key] if isinstance(group.get(key), str) else ""
+        for key in SPLIT_FIELDS
+    }
+
+
+def _saved_split_source_current(
+    content: LocalDailyPlanContent,
+    split_raw: dict[str, Any],
+    adapt_process: str,
+) -> bool:
+    """Whether a newer saved version still represents this split candidate.
+
+    A normal save of the auto-filled split draft advances the content version
+    without changing the source. The five non-process fields must still be the
+    split candidate's fields, and the saved process may be either the generated
+    split process (draft saved before review) or the linked adapt result
+    (already applied). Anything else is a real target change.
+    """
+    expected = _split_group_view(split_raw.get("group_activity"))
+    current = _split_group_view(_dumped(content).get("group_activity"))
+    for key in SPLIT_FIELDS:
+        if key != "process" and current[key] != expected[key]:
+            return False
+    return current["process"] in (expected["process"], adapt_process)
 
 
 def _dumped(content: LocalDailyPlanContent) -> dict[str, Any]:

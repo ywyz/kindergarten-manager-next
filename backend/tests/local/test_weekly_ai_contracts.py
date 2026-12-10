@@ -212,6 +212,35 @@ def test_games_parser_rejects_unknown_handle_wrong_kind_and_duplicate_collective
             c.parse_games_candidate(raw, server_manifest=manifest)
 
 
+def test_games_parser_rejects_free_choice_copy_of_a_collective_supplement():
+    manifest = _manifest()
+    copied = (
+        '"name":"集体游戏","shared_objectives":"共同目标",'
+        '"guidance_points":"指导","focus_guidance":"重点","basis_handles":[]'
+    )
+    raw = (
+        '{"outdoor_game_slots":{'
+        '"collective_1":{"kind":"ai_supplement",' + copied + '},'
+        '"collective_2":null,'
+        '"free_choice_1":{"kind":"ai_supplement",' + copied + '}},'
+        '"focus_area":null}'
+    )
+    with pytest.raises(c.WeeklyAIContractError):
+        c.parse_games_candidate(raw, server_manifest=manifest)
+    # A genuinely different self-choice suggestion is still accepted.
+    accepted = (
+        '{"outdoor_game_slots":{'
+        '"collective_1":{"kind":"ai_supplement",' + copied + '},'
+        '"collective_2":null,'
+        '"free_choice_1":{"kind":"ai_supplement","name":"自由滚球",'
+        '"shared_objectives":"自己选择材料","guidance_points":"按意愿玩",'
+        '"focus_guidance":"注意安全","basis_handles":[]}},'
+        '"focus_area":null}'
+    )
+    value = c.parse_games_candidate(accepted, server_manifest=manifest)
+    assert value["outdoor_game_slots"]["free_choice_1"]["source_kind"] == "ai_supplement"
+
+
 def test_column_parser_is_strict_and_nonempty():
     assert c.parse_column_candidate('{"text":" 本周重点 "}', task_type="weekly_key_week_focus") == {
         "text": " 本周重点 "

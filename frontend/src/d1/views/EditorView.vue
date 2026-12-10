@@ -4613,13 +4613,15 @@ async function applySplitAdoptionResult(
         && splitBaseline.trim() !== ''
         && sameAdaptProcess(serverGroup.process, splitBaseline)
       flow.message = flow.savedWithoutAdaptation
-        ? `已采用并保存（内容版本 v${result.content_version}）；当前过程仍与拆分基准相同，尚未完成教学调整。`
-        : pending.reviewKind === 'draft'
-          ? `已采用拆分并保存（内容版本 v${result.content_version}）；已建立拆分来源与初始基准。`
-          : flow.processChange?.operation === 'no_change'
-            && flow.adaptNewRule !== true
-            ? `已采用并保存（内容版本 v${result.content_version}）；适龄结果无需调整。`
-            : `已采用并保存适龄结果（内容版本 v${result.content_version}）`
+        ? `已保存（内容版本 v${result.content_version}）；当前过程仍与拆分基准相同，尚未完成教学调整。`
+        : result.changed === false
+          ? `该${pending.reviewKind === 'draft' ? '拆分' : '适龄'}结果此前已保存（内容版本 v${result.content_version}），无需重复写入。`
+          : pending.reviewKind === 'draft'
+            ? `已采用拆分并保存（内容版本 v${result.content_version}）；已建立拆分来源与初始基准。`
+            : flow.processChange?.operation === 'no_change'
+              && flow.adaptNewRule !== true
+              ? `已采用并保存（内容版本 v${result.content_version}）；适龄结果无需调整。`
+              : `已采用并保存适龄结果（内容版本 v${result.content_version}）`
     }
     const splitExplicit = splitExplicitDisplay.value
     explicitProcessDisplay.value = splitExplicit
@@ -4640,6 +4642,10 @@ async function applySplitAdoptionResult(
     if (splitFlow.value?.savedWithoutAdaptation) {
       ElMessage.warning(
         '已保存草稿：当前过程仍与拆分基准相同，尚未完成本园要求的教学调整。可重新调整或手工修改后再次保存。',
+      )
+    } else if (result.changed === false) {
+      ElMessage.success(
+        `该${pending.reviewKind === 'draft' ? '拆分' : '适龄'}结果此前已保存（内容版本 v${result.content_version}），本次未重复写入`,
       )
     } else {
       ElMessage.success(pending.reviewKind === 'draft'
@@ -4875,7 +4881,9 @@ async function onCandidateAdopted(
         await nextTick()
         focusLayoutSection('group')
       }
-      ElMessage.success(`已采用并保存（内容版本 v${result.content_version}）`)
+      ElMessage.success(result.changed === false
+        ? `该结果此前已保存（内容版本 v${result.content_version}），本次未重复写入`
+        : `已采用并保存（内容版本 v${result.content_version}）`)
       scheduleAutoShare(server)
     } else {
       // R11: the body changed after the adopt was submitted. Never advance the
@@ -5732,7 +5740,7 @@ onBeforeUnmount(() => {
     @compositionstart="composing = true"
     @compositionend="composing = false"
   >
-    <div class="toolbar">
+    <div class="toolbar" data-d1="editor-toolbar">
       <h2>日计划 · {{ props.planDate }}</h2>
       <div class="toolbar-meta">
         <el-button size="small" :disabled="props.frozen" data-d1="editor-prev-day" @click="shiftDay(-1)">
@@ -7437,11 +7445,17 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .toolbar {
+  position: sticky;
+  top: 12px;
+  z-index: 6;
   display: flex;
   justify-content: space-between;
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--kgm-border);
+  background: var(--kgm-bg);
 }
 .toolbar-meta {
   display: flex;
@@ -7461,6 +7475,7 @@ onBeforeUnmount(() => {
 .editor-actions-rail {
   position: sticky;
   top: 12px;
+  scroll-margin-top: 64px;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -7650,6 +7665,7 @@ onBeforeUnmount(() => {
 }
 .daily-doc-head {
   padding: 18px 20px 0;
+  scroll-margin-top: 64px;
 }
 .daily-doc-head h3 {
   margin: 0;
@@ -7691,6 +7707,7 @@ onBeforeUnmount(() => {
 .daily-pane {
   padding: 18px 20px;
   min-width: 0;
+  scroll-margin-top: 64px;
 }
 .read-title {
   display: flex;

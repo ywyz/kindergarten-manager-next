@@ -1035,6 +1035,25 @@ await panelState.refreshBatch()
 ok("auto adoption adds no extra preview step and never runs while final states are missing")
 
 {
+  const originalGroupStatus = aiStub.groupStatus
+  aiStub.groupStatus = () => 'succeeded'
+  try {
+    const props = vue.shallowReactive({ controller: fakeController, planId: 'p1', detail: detail(), disabled: false, profileEpoch: 1, sessionEpoch: 2 })
+    const panel = mod.exports.default.setup(props, { expose() {}, emit: () => {} })
+    panel.batch.value = { request_id: 'req-page-status', operation_kind: 'columns', weekly_plan_id: 'p1', draft: { id: 'd1', version: 8 }, tasks: [{ target: 'key_week_focus', task_id: 't-status' }], replayed: false }
+    panel.tasks.value = [{ ...task, task_id: 't-status', target: 'key_week_focus', status: 'succeeded' }]
+    panel.autoAdoptState.value = { requestId: 'req-page-status', state: 'adopted' }
+    assert.match(panel.pageStatus.value.text, /已生成并自动带入当前草稿/)
+    panel.autoAdoptState.value = { requestId: 'req-page-status', state: 'blocked', message: '来源或输入已变化' }
+    assert.match(panel.pageStatus.value.text, /已生成但未自动带入/)
+    assert.match(panel.pageStatus.value.text, /来源或输入已变化/)
+  } finally {
+    aiStub.groupStatus = originalGroupStatus
+  }
+}
+ok('page-level AI status distinguishes adopted and kept-for-review results')
+
+{
   const props = vue.shallowReactive({ controller: fakeController, planId: "p1", detail: detail(), disabled: false, profileEpoch: 1, sessionEpoch: 2 })
   const panel = mod.exports.default.setup(props, { expose() {}, emit: () => {} })
   await panel.refreshBatch()
@@ -1096,6 +1115,11 @@ ok('the whole games/focus card imports available sources in one click and judges
 assert.equal(source.includes('v-html'), false)
 assert.equal(source.includes('JSON.stringify'), false)
 assert.equal(source.includes('选择周游戏'), false)
+assert.match(compiled, /autoAdoptState/)
+assert.match(source, /AI 已生成并自动带入当前草稿/)
+assert.match(source, /AI 已生成但未自动带入/)
+assert.match(source, /正在核对版本并自动带入当前草稿/)
+assert.match(editorSource, /weekly-ai-page-status/)
 assert.match(compiled, /startGames/)
 assert.match(compiled, /startColumns/)
 assert.match(compiled, /startMaterials/)

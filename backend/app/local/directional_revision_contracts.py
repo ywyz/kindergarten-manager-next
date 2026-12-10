@@ -66,6 +66,7 @@ TARGET_LABELS = {
     "weekly_column": "本机周计划栏目正文",
     "weekly_game": "本机周计划游戏字段",
     "weekly_material": "本机周计划材料条目",
+    "weekly_morning_talk": "本机周计划当日晨间谈话",
 }
 
 _GUIDANCE = {

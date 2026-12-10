@@ -1693,10 +1693,127 @@ async function testPanelExplainsMetadataInstallFailure() {
   ok('update: metadata install failure points to the full installer without claiming replacement')
 }
 
+async function testProgressAndCloseStayVisibleWhileDownloading() {
+  const downloading = await mountPanel({
+    status: status({
+      state: 'downloading',
+      target,
+      progress: { downloaded: 1024, total: 2048, percent: 50 },
+    }),
+  })
+  assert.ok(byD1(downloading.mountEl, 'update-progress-sheet'))
+  assert.match(nodeText(byD1(downloading.mountEl, 'update-phase')), /正在下载完整包/)
+  assert.match(nodeText(downloading.mountEl), /已下载 1\.0 KB \/ 2\.0 KB（50%）/)
+  assert.ok(byButton(downloading.mountEl, 'update-cancel'))
+  byButton(downloading.mountEl, 'update-close').props.onClick({})
+  await settle()
+  assert.equal(
+    downloading.emitted.some((item) => item[0] === 'update:open'),
+    false,
+    'the downloading panel is kept in the foreground',
+  )
+  assert.match(nodeText(downloading.mountEl), /下载进行中/)
+  ok('update: downloading keeps the foreground panel open with bytes, progress and cancel')
+}
+
+async function testVerifyingAndReadyShowClearBytesAndInstallState() {
+  const verifying = await mountPanel({
+    status: status({
+      state: 'verifying',
+      target,
+      progress: { downloaded: 2048, total: 2048, percent: 100 },
+    }),
+  })
+  assert.match(nodeText(byD1(verifying.mountEl, 'update-phase')), /正在校验完整包/)
+  assert.match(nodeText(verifying.mountEl), /下载已完成 2\.0 KB，正在校验完整包/)
+  assert.equal(byButton(verifying.mountEl, 'update-cancel'), null)
+
+  const ready = await mountPanel({
+    status: status({
+      state: 'ready',
+      target,
+      install_available: true,
+      progress: { downloaded: 2048, total: 2048, percent: 100 },
+    }),
+  })
+  assert.match(nodeText(byD1(ready.mountEl, 'update-phase')), /下载并校验，尚未发起安装/)
+  assert.match(nodeText(ready.mountEl), /已下载并校验 2\.0 KB（100%）/)
+  assert.match(nodeText(byD1(ready.mountEl, 'update-status-install')), /已下载，尚未安装/)
+  assert.ok(byD1(ready.mountEl, 'update-downloaded-note'))
+  ok('update: verifying and ready show distinct bytes, phase and downloaded-vs-installed state')
+}
+
+async function testInstallRequestedIsDistinctAndNotRepeatable() {
+  const requested = await mountPanel({
+    status: status({
+      state: 'ready',
+      target,
+      install_available: false,
+      install_state: 'authorized',
+      progress: { downloaded: 2048, total: 2048, percent: 100 },
+    }),
+  })
+  assert.ok(byD1(requested.mountEl, 'update-install-requested'))
+  assert.match(nodeText(requested.mountEl), /安装已请求/)
+  assert.match(nodeText(requested.mountEl), /请勿重复点击/)
+  assert.equal(byButton(requested.mountEl, 'update-install'), null)
+  assert.match(nodeText(byD1(requested.mountEl, 'update-status-install')), /安装已请求/)
+
+  const unknown = await mountPanel({
+    status: status({
+      state: 'ready',
+      target,
+      install_available: false,
+      install_state: 'unknown',
+      install_reason: 'INSTALL_READY_TIMEOUT',
+      install_result: { status: 'unknown', code: 'INSTALL_READY_TIMEOUT' },
+      progress: { downloaded: 2048, total: 2048, percent: 100 },
+    }),
+  })
+  assert.ok(byD1(unknown.mountEl, 'update-install-blocked'))
+  assert.match(nodeText(unknown.mountEl), /安装结果尚未确认/)
+  assert.match(
+    nodeText(byD1(unknown.mountEl, 'update-install-result-code')),
+    /INSTALL_READY_TIMEOUT/,
+  )
+  assert.equal(byButton(unknown.mountEl, 'update-install'), null)
+
+  const failed = await mountPanel({
+    status: status({
+      state: 'ready',
+      target,
+      install_available: true,
+      install_state: 'failed',
+      progress: { downloaded: 2048, total: 2048, percent: 100 },
+    }),
+  })
+  assert.ok(byD1(failed.mountEl, 'update-install-handoff'))
+  assert.match(nodeText(failed.mountEl), /当前程序已保留/)
+  assert.ok(byButton(failed.mountEl, 'update-install'), 'a safe failure stays retryable')
+
+  const revoked = await mountPanel({
+    status: status({
+      state: 'ready',
+      target,
+      install_available: true,
+      install_state: 'revoked',
+      progress: { downloaded: 2048, total: 2048, percent: 100 },
+    }),
+  })
+  assert.match(
+    nodeText(byD1(revoked.mountEl, 'update-install-handoff')),
+    /安全撤销/,
+  )
+  ok('update: an install request is distinct, not repeatable, and unknown results stay recoverable')
+}
+
 const tests = [
   testReadyInstallConfirmation,
   testAvailableShowsTargetAndDownload,
   testDownloadingProgressAndCancel,
+  testProgressAndCloseStayVisibleWhileDownloading,
+  testVerifyingAndReadyShowClearBytesAndInstallState,
+  testInstallRequestedIsDistinctAndNotRepeatable,
   testPanelShowsLastInstallFailureIndependentOfState,
   testFailedAndUnconfiguredStates,
   testNoReleaseAndUnavailableDownload,

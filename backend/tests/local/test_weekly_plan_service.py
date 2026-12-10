@@ -1140,6 +1140,154 @@ class WeeklyPlanServiceTests(LocalTestCase):
         )
         self.assertEqual(facts["revision"], head_revision())
 
+    def test_morning_talk_activity_context_requires_empty_talk_and_real_activity(self) -> None:
+        daily_id = self._create_daily()
+        result, _ = self._create()
+        plan_id = result["weekly_plan_id"]
+
+        existing = weekly_plan_service.activity_context(
+            self.session,
+            profile_id=self.profile.id,
+            plan_id=plan_id,
+            date_text=PLAN_DATE.isoformat(),
+        )
+        self.assertFalse(existing["can_generate"])
+        self.assertIn("已有晨间谈话", existing["reason"])
+        self.assertEqual(existing["group_activity_theme"], "树叶分类")
+
+        current = daily_plan_service.get_plan(self.session, plan_id=daily_id)
+        adopted = dict(current["content"]["adopted_content"])
+        adopted["morning_talk"] = {"topic": "", "questions": ""}
+        daily_plan_service.save(
+            self.session,
+            plan_id=daily_id,
+            expected_content_version=current["content"]["version"],
+            adopted_content=adopted,
+        )
+        preview = weekly_plan_service.refresh_preview(
+            self.session,
+            runtime=self.runtime,
+            profile_id=self.profile.id,
+            launch_id=self.launch,
+            session_scope_hash=self.scope,
+            plan_id=plan_id,
+            expected_draft_version=result["draft"]["version"],
+        )
+        weekly_plan_service.refresh_sources(
+            self.session,
+            runtime=self.runtime,
+            profile_id=self.profile.id,
+            launch_id=self.launch,
+            session_scope_hash=self.scope,
+            request_id=str(uuid.uuid4()),
+            plan_id=plan_id,
+            expected_draft_version=result["draft"]["version"],
+            preview_token=preview["preview_token"],
+        )
+        ready = weekly_plan_service.activity_context(
+            self.session,
+            profile_id=self.profile.id,
+            plan_id=plan_id,
+            date_text=PLAN_DATE.isoformat(),
+        )
+        self.assertTrue(ready["can_generate"])
+        self.assertEqual(ready["group_activity_theme"], "树叶分类")
+        self.assertEqual(ready["group_activity_process"], "观察")
+
+        # A non-teaching day never offers the operation.
+        rest = weekly_plan_service.activity_context(
+            self.session,
+            profile_id=self.profile.id,
+            plan_id=plan_id,
+            date_text="2026-09-12",
+        )
+        self.assertFalse(rest["can_generate"])
+        self.assertIn("非教学日", rest["reason"])
+
+    def test_morning_talk_context_uses_hand_filled_week_activity_without_daily_source(self) -> None:
+        self._create_daily()
+        result, _ = self._create()
+        plan_id = result["weekly_plan_id"]
+        hand_filled = "科学：纸桥承重"
+        saved = weekly_plan_service.save_draft(
+            self.session,
+            profile_id=self.profile.id,
+            request_id=str(uuid.uuid4()),
+            plan_id=plan_id,
+            expected_draft_version=1,
+            patch={
+                "deterministic_overrides": {
+                    "2026-09-07": {
+                        "morning_talk_topic": None,
+                        "group_activity_theme": hand_filled,
+                    }
+                }
+            },
+        )
+        context = weekly_plan_service.activity_context(
+            self.session,
+            profile_id=self.profile.id,
+            plan_id=plan_id,
+            date_text="2026-09-07",
+        )
+        self.assertTrue(context["can_generate"])
+        self.assertEqual(context["group_activity_theme"], hand_filled)
+        self.assertIsNone(context["group_activity_objectives"])
+        self.assertIsNone(context["group_activity_process"])
+
+        # A local explicit empty is a clear, not a request to fill it later.
+        weekly_plan_service.save_draft(
+            self.session,
+            profile_id=self.profile.id,
+            request_id=str(uuid.uuid4()),
+            plan_id=plan_id,
+            expected_draft_version=saved["draft"]["version"],
+            patch={
+                "deterministic_overrides": {
+                    "2026-09-07": {
+                        "morning_talk_topic": "",
+                        "group_activity_theme": hand_filled,
+                    }
+                }
+            },
+        )
+        cleared = weekly_plan_service.activity_context(
+            self.session,
+            profile_id=self.profile.id,
+            plan_id=plan_id,
+            date_text="2026-09-07",
+        )
+        self.assertFalse(cleared["can_generate"])
+        self.assertIn("已明确保留或清空", cleared["reason"])
+
+        # A different hand-filled title must not borrow the old daily
+        # objectives/process from the same day's source.
+        saved = weekly_plan_service.save_draft(
+            self.session,
+            profile_id=self.profile.id,
+            request_id=str(uuid.uuid4()),
+            plan_id=plan_id,
+            expected_draft_version=saved["draft"]["version"] + 1,
+            patch={
+                "deterministic_overrides": {
+                    "2026-09-08": {
+                        "morning_talk_topic": "",
+                        "group_activity_theme": hand_filled,
+                    }
+                }
+            },
+        )
+        different = weekly_plan_service.activity_context(
+            self.session,
+            profile_id=self.profile.id,
+            plan_id=plan_id,
+            date_text="2026-09-08",
+        )
+        self.assertEqual(different["group_activity_theme"], hand_filled)
+        self.assertIsNone(different["group_activity_objectives"])
+        self.assertIsNone(different["group_activity_process"])
+        self.assertFalse(different["can_generate"])
+
     def test_version_conflict_and_explicit_reselect_validation(self) -> None:
         self._create_daily()
         result, _ = self._create()

@@ -8,10 +8,13 @@ import {
   formatFrozenWeeklyTarget,
   formatWeeklyFact,
   weeklyFrozenSourceDates,
+  weeklyAdjacentAnchor,
+  weeklyWeekDates,
   newWeeklyRequestId,
   projectWeeklyError,
   weeklyErrorFieldLabel,
   type ConfirmationSnapshotV1,
+  type ISODate,
   type WeeklyApi,
   type WeeklyConfirmationPreview,
   type WeeklyConfirmationSummary,
@@ -86,6 +89,8 @@ const emit = defineEmits<{
   (e: 'register-editor', bridge: LeaveEditor | null): void
   (e: 'busy', payload: { identity: string; busy: boolean }): void
   (e: 'back'): void
+  /** Ask the shell to save/guard and open or preview the adjacent week. */
+  (e: 'navigate-week', payload: { anchor: ISODate; termId: string }): void
 }>()
 
 const api: WeeklyApi = createWeeklyApi()
@@ -119,6 +124,7 @@ const busy = ref(false)
 const exportBusy = ref(false)
 const aiBusy = ref(false)
 const aiBlocking = ref<BlockingDraft | null>(null)
+const aiStatus = ref<{ text: string; tone: 'info' | 'success' | 'warning' | 'error' } | null>(null)
 const blocking = ref<BlockingDraft | null>(null)
 const composing = ref(false)
 const refreshPreviewData = ref<WeeklyRefreshPreview | null>(null)
@@ -147,9 +153,45 @@ const currentDirectionalOpen = ref(false)
 const currentDirectionalBusy = ref(false)
 const currentDirectionalRequest = ref<DirectionalOpenRequest | null>(null)
 const currentDirectionalNotice = ref('')
+const morningTalkOpen = ref(false)
+const morningTalkBusy = ref(false)
+const morningTalkRequest = ref<DirectionalOpenRequest | null>(null)
+const morningTalkDate = ref('')
+const morningTalkVersion = ref(0)
+const morningTalkTheme = ref('')
+const MORNING_TALK_INSTRUCTION =
+  '根据上面的集体活动生成一条适龄、可用于晨间谈话的简短话题或引导；只输出可填正文。'
 const focusCard = ref<HTMLElement | null>(null)
 const weeklyHost = computed<HostApi | null>(() => props.host)
 const sourceCandidates = computed(() => detail.value?.source_candidates ?? [])
+const weekDateRange = computed(() => {
+  const anchor = detail.value?.plan.week_anchor_date
+  const dates = anchor ? weeklyWeekDates(anchor) : []
+  if (dates.length !== 7) return { start: anchor ?? '', end: anchor ?? '' }
+  return { start: dates[0], end: dates[6] }
+})
+const weekTermBounds = computed(() => {
+  const plan = detail.value?.plan
+  if (plan?.term_start && plan.term_end) {
+    return { start: plan.term_start, end: plan.term_end }
+  }
+  const basis = detail.value?.draft.content.calendar_basis
+  return basis ? { start: basis.term_start, end: basis.term_end } : null
+})
+function adjacentWeekAnchor(delta: -7 | 7): ISODate | null {
+  const plan = detail.value?.plan
+  const bounds = weekTermBounds.value
+  if (!plan || !bounds) return null
+  return weeklyAdjacentAnchor(plan.week_anchor_date, bounds.start, bounds.end, delta)
+}
+const previousWeekAnchor = computed(() => adjacentWeekAnchor(-7))
+const nextWeekAnchor = computed(() => adjacentWeekAnchor(7))
+function navigateAdjacentWeek(delta: -7 | 7): void {
+  if (props.disabled || loading.value || !detail.value) return
+  const anchor = adjacentWeekAnchor(delta)
+  if (!anchor) return
+  emit('navigate-week', { anchor, termId: detail.value.plan.term_id })
+}
 const factsPending = ref(false)
 const factsStale = ref(false)
 const currentSourceDates = computed(() => {
@@ -764,10 +806,13 @@ function syncState(): void {
   factsPending.value = controller.isFactsPending()
   factsStale.value = controller.factsAreStale()
   controllerBusy.value = controller.isBusy()
-  busy.value = controller.isBusy() || exportBusy.value || aiBusy.value || sharedBusy.value || currentDirectionalBusy.value
+  busy.value = controller.isBusy() || exportBusy.value || aiBusy.value || sharedBusy.value || currentDirectionalBusy.value || morningTalkBusy.value
   blocking.value = controller.blockingDraft()
     ?? (currentDirectionalBusy.value
       ? { kind: 'weekly', message: '当前正文定向修改正在生成或结果待核对：请先处理后再离开' }
+      : null)
+    ?? (morningTalkBusy.value
+      ? { kind: 'weekly', message: '晨间谈话生成正在处理或结果待核对：请先处理后再离开' }
       : null)
     ?? (sectionDialogOpen.value && modalComposing.value
       ? { kind: 'weekly', message: '栏目编辑弹窗正在输入（输入法组合中）：请完成输入后再离开' }
@@ -887,6 +932,57 @@ function autoFillUniqueSources(next: WeeklyDetail, current: WeeklyEditorControll
   }
   const freeChoices = distinctSourceCandidates(candidates, 'free_choice')
   if (freeChoices.length === 1) fillSlot('free_choice_1', freeChoices[0])
+
+  /**
+   * Repair an older saved daily source that kept the name but not the shared
+   * group text.  Only empty fields are filled, and only for the exact frozen
+   * daily content/group/game identity; a real teacher edit (non-empty text)
+   * and every manual/AI item keep their value and source.
+   */
+  const repairDetails = (
+    item: WeeklyGameChoice | WeeklyFocusChoice | null | undefined,
+    section: 'morning_games' | 'post_group_games',
+    fields: readonly string[],
+  ): boolean => {
+    if (!item || item.source_kind !== 'daily_plan') return false
+    const candidate = candidates.find((row) =>
+      row.section === section
+      && row.daily_plan_id === item.daily_plan_id
+      && row.content_id === item.content_id
+      && row.content_version === item.content_version
+      && row.content_hash === item.content_hash
+      && row.group_id === item.group_id
+      && row.game_id === item.game_id)
+    if (!candidate) return false
+    let filled = false
+    const target = item as unknown as Record<string, unknown>
+    for (const field of fields) {
+      const stored = target[field]
+      const source = (candidate as unknown as Record<string, unknown>)[field]
+      // Only a historical missing field is repaired.  An explicit empty
+      // string is the teacher's clear and must stay empty; the API preserves
+      // that distinction for old drafts (validated nulls become "" only after
+      // a real save).
+      if ((stored === null || stored === undefined)
+        && typeof source === 'string' && source.trim() !== '') {
+        target[field] = source
+        filled = true
+      }
+    }
+    return filled
+  }
+  for (const slot of WEEKLY_GAME_SLOTS) {
+    if (repairDetails(
+      draft.outdoor_game_slots[slot],
+      'morning_games',
+      ['name', 'shared_objectives', 'guidance_points', 'focus_guidance'],
+    )) changed = true
+  }
+  if (repairDetails(
+    draft.focus_area,
+    'post_group_games',
+    ['name', 'objectives', 'guidance', 'support_strategy'],
+  )) changed = true
 
   if (!draft.focus_area) {
     const focuses = candidates
@@ -1036,6 +1132,7 @@ function resetForContext(): void {
   exportBusy.value = false
   aiBusy.value = false
   aiBlocking.value = null
+  aiStatus.value = null
   sharedOpen.value = false
   sharedBusy.value = false
   sharedBlocking.value = null
@@ -1059,6 +1156,12 @@ function resetForContext(): void {
   currentDirectionalBusy.value = false
   currentDirectionalRequest.value = null
   currentDirectionalNotice.value = ''
+  morningTalkOpen.value = false
+  morningTalkBusy.value = false
+  morningTalkRequest.value = null
+  morningTalkDate.value = ''
+  morningTalkVersion.value = 0
+  morningTalkTheme.value = ''
   sectionModal.value = null
   sectionDialogOpen.value = false
   sectionConflict.value = false
@@ -1374,6 +1477,175 @@ function applyCurrentDirectional(
   }
   currentDirectionalOpen.value = false
   currentDirectionalNotice.value = 'AI 结果已写入草稿，尚未保存；请核对后点击“保存”。'
+  return { ok: true }
+}
+
+function morningTalkBasisLines(context: {
+  group_activity_theme: string | null
+  group_activity_objectives: string | null
+  group_activity_process: string | null
+}): string[] {
+  const lines = [`活动主题：${context.group_activity_theme?.trim() || '（空）'}`]
+  if (context.group_activity_objectives?.trim()) {
+    lines.push(`活动目标：${context.group_activity_objectives.trim()}`)
+  }
+  if (context.group_activity_process?.trim()) {
+    lines.push(`活动过程：${context.group_activity_process.trim()}`)
+  }
+  return lines
+}
+
+/**
+ * Generate one morning-talk topic from the same day's saved collective
+ * activity.  This reuses the existing directional-revision task/lifecycle and
+ * explicit preview; only the target day's morning-talk override is written.
+ */
+async function startMorningTalk(day: WeeklyDay): Promise<void> {
+  if (
+    props.disabled
+    || !controller
+    || loading.value
+    || busy.value
+    || aiBusy.value
+    || morningTalkBusy.value
+    || sectionDialogOpen.value
+  ) return
+  if (day.day_state !== 'teaching') {
+    notice.value = '非教学日不生成晨间谈话'
+    return
+  }
+  if (day.effective.morning_talk_topic.trim()) {
+    notice.value = '当日已有晨间谈话，未覆盖；如需 AI 建议请先明确保留现有内容'
+    return
+  }
+  if (day.override.morning_talk_topic !== null) {
+    notice.value = '当日晨间谈话已明确保留或清空，未自动覆盖'
+    return
+  }
+  const release = controller.beginExternalBusy('weekly-morning-talk')
+  morningTalkBusy.value = true
+  try {
+    if (controller.isDirty()) {
+      const outcome = await controller.saveCurrent()
+      if (outcome !== 'saved' && outcome !== 'unchanged') {
+        notice.value = weeklySaveNotice(outcome, controller.getLastFailure())
+        return
+      }
+    }
+    const context = await api.activityContext(props.planId, day.date)
+    if (!context.can_generate) {
+      notice.value = `未生成晨间谈话：${context.reason || '当日活动依据不完整'}`
+      return
+    }
+    const lines = morningTalkBasisLines(context)
+    const fieldText = lines.join('\n')
+    const version = controller.savedDraftRef().version
+    morningTalkDate.value = day.date
+    morningTalkVersion.value = version
+    morningTalkTheme.value = context.group_activity_theme?.trim() || ''
+    morningTalkRequest.value = {
+      scope: {
+        kind: 'weekly_record',
+        record_id: props.planId,
+        version,
+        field: `morning_talk.${day.date}`,
+      },
+      fieldText,
+      selection: { start: 0, end: fieldText.length, text: fieldText },
+      sourceLabel: `晨间谈话 · ${day.date} 集体活动依据`,
+      sourceLines: [
+        ...lines,
+        '只写入当前本地周草稿；在线共享版的晨谈不会自动改写。',
+      ],
+      sourceStale: false,
+    }
+    morningTalkOpen.value = true
+  } catch (error) {
+    notice.value = `读取晨间谈话活动依据失败：${projectWeeklyError(error).message}`
+  } finally {
+    morningTalkBusy.value = false
+    release()
+  }
+}
+
+async function applyMorningTalkAdoption(
+  payload: DirectionalAdoptPayload,
+): Promise<DirectionalApplyResult> {
+  const request = morningTalkRequest.value
+  if (!request || payload.snapshot.scope.kind !== 'weekly_record') {
+    return { ok: false, message: '晨间谈话生成目标已失效，请重新选择' }
+  }
+  if (!controller || !content.value) {
+    return { ok: false, message: '周计划已变化，请重新选择' }
+  }
+  const saved = controller.savedDraftRef()
+  const date = morningTalkDate.value
+  if (
+    payload.snapshot.scope.record_id !== props.planId
+    || payload.snapshot.scope.field !== `morning_talk.${date}`
+    || payload.snapshot.scope.version !== morningTalkVersion.value
+    || saved.version !== morningTalkVersion.value
+    || payload.snapshot.profileEpoch !== props.profileEpoch
+  ) {
+    return { ok: false, message: '周计划、档案或草稿版本已变化，请重新选择并生成' }
+  }
+  const day = content.value.deterministic.find((row) => row.date === date)
+  if (!day || day.day_state !== 'teaching') {
+    return { ok: false, message: '目标教学日已变化，未写入晨间谈话' }
+  }
+  if (day.effective.group_activity_theme.trim() !== morningTalkTheme.value) {
+    return { ok: false, message: '当日集体活动依据已变化，未写入晨间谈话；请重新生成' }
+  }
+  if (day.effective.morning_talk_topic.trim() || day.override.morning_talk_topic !== null) {
+    return { ok: false, message: '目标日已有晨间谈话或已明确保留/清空，未覆盖' }
+  }
+  const replacement = payload.replacement.trim()
+  if (!replacement) {
+    return { ok: false, message: '生成结果为空，未写入晨间谈话' }
+  }
+  // The task result is only usable while the same saved activity basis is
+  // still current.  Re-read it so a daily target/process edit (or a changed
+  // weekly title) during model wait cannot be adopted as the new topic.
+  let current
+  try {
+    current = await api.activityContext(props.planId, date)
+  } catch {
+    return { ok: false, message: '无法核对当日活动依据：未写入晨间谈话，请重试' }
+  }
+  if (
+    morningTalkRequest.value !== request
+    || !controller
+    || controller.savedDraftRef().version !== morningTalkVersion.value
+    || !content.value
+  ) {
+    return { ok: false, message: '周计划或草稿版本已变化，未写入晨间谈话' }
+  }
+  if (!current.can_generate) {
+    return {
+      ok: false,
+      message: current.reason || '当日晨间谈话或活动依据已变化，未覆盖',
+    }
+  }
+  const currentBasis = morningTalkBasisLines(current).join('\n')
+  if (currentBasis !== request.fieldText) {
+    return { ok: false, message: '当日集体活动依据已变化，未写入晨间谈话；请重新生成' }
+  }
+  const liveDay = content.value.deterministic.find((row) => row.date === date)
+  if (
+    !liveDay
+    || liveDay.day_state !== 'teaching'
+    || liveDay.effective.morning_talk_topic.trim()
+    || liveDay.override.morning_talk_topic !== null
+  ) {
+    return { ok: false, message: '目标日已有晨间谈话或已明确保留/清空，未覆盖' }
+  }
+  edit((draft) => {
+    const row = draft.deterministic.find((item) => item.date === date)
+    if (row) row.override.morning_talk_topic = replacement
+  })
+  morningTalkOpen.value = false
+  morningTalkRequest.value = null
+  notice.value = '已按当日集体活动生成晨间谈话并写入当前草稿，尚未保存；请核对后保存。'
   return { ok: true }
 }
 
@@ -2028,6 +2300,9 @@ function openExport(): void {
 }
 function onAiBusy(value: boolean): void { aiBusy.value = value; syncState() }
 function onAiBlocking(value: BlockingDraft | null): void { aiBlocking.value = value; syncState() }
+function onAiStatus(value: { text: string; tone: 'info' | 'success' | 'warning' | 'error' } | null): void {
+  aiStatus.value = value
+}
 function onAiFocusArea(): void { requestFocusArea() }
 function onExportBusy(value: boolean): void { exportBusy.value = value; syncState() }
 function onSharedBusy(value: boolean): void { sharedBusy.value = value; syncState() }
@@ -2041,9 +2316,29 @@ defineExpose({ resetForContext })
       <div class="title">
         <h2>周计划编辑</h2>
         <p v-if="detail" class="muted">
-          {{ detail.plan.header.class_name }} · {{ detail.plan.week_anchor_date }} · 第 {{ detail.plan.week_number_snapshot }} 周 ·
+          {{ detail.plan.header.class_name }} · 第 {{ detail.plan.week_number_snapshot }} 周 ·
+          {{ weekDateRange.start }} 至 {{ weekDateRange.end }} ·
           已存 v{{ detail.plan.current_draft_version }} · 已确认 v{{ detail.plan.current_confirmed_version ?? '—' }}
         </p>
+        <div v-if="detail" class="week-nav" data-d1="weekly-week-nav">
+          <el-button
+            size="small"
+            data-d1="weekly-previous-week"
+            :disabled="disabled || loading || busy || !previousWeekAnchor"
+            @click="navigateAdjacentWeek(-7)"
+          >
+            上一周
+          </el-button>
+          <span class="muted" data-d1="weekly-week-range">{{ weekDateRange.start }} 至 {{ weekDateRange.end }}</span>
+          <el-button
+            size="small"
+            data-d1="weekly-next-week"
+            :disabled="disabled || loading || busy || !nextWeekAnchor"
+            @click="navigateAdjacentWeek(7)"
+          >
+            下一周
+          </el-button>
+        </div>
       </div>
       <p class="muted topbar-hint">本页操作在右侧；保存后仍可继续修改并再次保存。</p>
     </header>
@@ -2067,6 +2362,13 @@ defineExpose({ resetForContext })
       </el-button>
     </el-alert>
     <el-alert v-if="blocking" :title="blocking.message" type="warning" :closable="false" />
+    <el-alert
+      v-if="aiStatus"
+      :title="aiStatus.text"
+      :type="aiStatus.tone"
+      :closable="false"
+      data-d1="weekly-ai-page-status"
+    />
     <el-alert v-if="unknown" title="提交结果未确认。原始请求已保留；请先只读核对，或明确再次提交同一请求。" type="warning" :closable="false" />
     <div v-if="unknown" class="actions">
       <el-button :disabled="disabled" @click="queryOperation">核对原提交</el-button>
@@ -2186,6 +2488,16 @@ defineExpose({ resetForContext })
                         {{ dailyCellStateLabel(day, 'morning_talk_topic') }}
                         <el-button text size="small" :data-d1="`weekly-day-morning-follow-${day.date}`" @click="followDayValue(index, 'morning_talk_topic')">跟随日计划</el-button>
                       </span>
+                      <el-button
+                        v-if="!dailyCellValue(day, 'morning_talk_topic').trim() && day.override.morning_talk_topic === null && (day.source || dailyCellValue(day, 'group_activity_theme').trim())"
+                        text
+                        size="small"
+                        :data-d1="`weekly-morning-talk-${day.date}`"
+                        :disabled="disabled || busy || morningTalkBusy"
+                        @click="startMorningTalk(day)"
+                      >
+                        按活动生成
+                      </el-button>
                     </template>
                     <template v-else>
                       <span class="read-text" :title="dailyCellValue(day, 'morning_talk_topic')">{{ weeklySummary(dailyCellValue(day, 'morning_talk_topic'), 30) }}</span>
@@ -2633,6 +2945,7 @@ defineExpose({ resetForContext })
               :session-epoch="sessionEpoch"
               @busy="onAiBusy"
               @blocking="onAiBlocking"
+              @status="onAiStatus"
               @focus-area="onAiFocusArea"
               @show-candidates="showWeeklyAiCandidates"
             />
@@ -2881,6 +3194,21 @@ defineExpose({ resetForContext })
       @busy="currentDirectionalBusy = $event; syncState()"
     />
     <p v-if="currentDirectionalNotice" class="muted">{{ currentDirectionalNotice }}</p>
+    <DirectionalRevisionDialog
+      v-if="morningTalkRequest"
+      :open="morningTalkOpen"
+      :scope="morningTalkRequest.scope"
+      :field-text="morningTalkRequest.fieldText"
+      :selection="morningTalkRequest.selection"
+      :profile-epoch="profileEpoch"
+      :source-label="morningTalkRequest.sourceLabel"
+      :source-lines="morningTalkRequest.sourceLines"
+      :disabled="disabled"
+      :initial-instruction="MORNING_TALK_INSTRUCTION"
+      :apply-adoption="applyMorningTalkAdoption"
+      @update:open="morningTalkOpen = $event"
+      @busy="morningTalkBusy = $event; syncState()"
+    />
 
     <WeeklyHistoryPanel
       v-if="detail"
@@ -2912,6 +3240,13 @@ defineExpose({ resetForContext })
 .weekly-editor { padding: 1.25rem; color: var(--kgm-text); }
 .topbar { display: flex; align-items: flex-start; justify-content: space-between; gap: 0.75rem; flex-wrap: wrap; }
 .title h2 { margin: 0.2rem 0; }
+.week-nav {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  margin-top: 0.35rem;
+}
 .actions { display: flex; gap: 0.4rem; flex-wrap: wrap; }
 .block { margin: 0.75rem 0; border-color: var(--kgm-border); background: var(--kgm-surface); }
 .card-head { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; flex-wrap: wrap; }

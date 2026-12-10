@@ -13,6 +13,7 @@ import base64
 import hashlib
 import inspect
 import json
+import os
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -41,15 +42,22 @@ from app.local.models import (
     LocalPromptBundle,
 )
 from app.local.prompt_package import (
+    LEGACY_DAILY_PACKAGE_CONTRACTS,
     MAX_PACKAGE_BYTES,
     PACKAGE_OPEN_GUIDANCE_FIELDS,
     PACKAGE_OPEN_TASK_TYPES,
     PACKAGE_TASK_TYPES,
+    RELEASE_KEY_ID,
+    RELEASE_PUBLIC_KEY_B64,
     PackageTrust,
     PromptPackageError,
     materialize_bundle_rows,
     validate_against_existing_heads,
     verify_package,
+)
+from app.local.prompt_package_manifest import (
+    verify_manifest,
+    verify_package_for_manifest,
 )
 from app.local.prompt_package_service import (
     PromptPackageNetworkError,
@@ -78,6 +86,18 @@ def _latest(task_type: str) -> dict:
             int(bundle["default_revision"]),
         ),
     )
+
+
+def _contract_bundle(task_type: str, contract_version: int) -> dict | None:
+    matches = [
+        bundle
+        for bundle in PROMPT_BUNDLE_MANIFEST
+        if bundle["task_type"] == task_type
+        and int(bundle["contract_version"]) == contract_version
+    ]
+    if not matches:
+        return None
+    return max(matches, key=lambda bundle: int(bundle["default_revision"]))
 
 
 def _payload(*, bump: set[str] | None = None, suffix: str = "") -> dict:
@@ -1489,6 +1509,180 @@ class ExecutionPinSourceTests(unittest.TestCase):
         self.assertIn("personal_revision=execution.personal_revision", pick_source)
         self.assertIn("personal_revision=pick.personal_revision", claim_source)
         self.assertIn("default_revision=pick.default_revision", claim_source)
+
+
+class LegacyDailyContractCompatibilityTests(unittest.TestCase):
+    """Known historical daily contracts stay parseable but never applied."""
+
+    def setUp(self) -> None:
+        self.private = Ed25519PrivateKey.generate()
+        self.trust = _trust(self.private)
+
+    def _legacy_payload(
+        self,
+        *,
+        split_contract: int = 1,
+        split_default: int = 5,
+        split_process: str | None = None,
+        adapt_contract: int = 1,
+        adapt_default: int | None = None,
+        adapt_process: str | None = None,
+    ) -> dict:
+        payload = _payload()
+        for bundle in payload["bundles"]:
+            task = bundle["task_type"]
+            if task == "daily_lesson_split":
+                local = _contract_bundle(task, split_contract)
+                bundle["contract_version"] = split_contract
+                bundle["default_revision"] = split_default
+                if local is not None:
+                    guidance = dict(local["guidance_defaults_json"])
+                    if split_process is not None:
+                        guidance["process"] = split_process
+                    bundle["guidance"] = guidance
+            elif task == "daily_process_adapt":
+                local = _contract_bundle(task, adapt_contract)
+                bundle["contract_version"] = adapt_contract
+                if local is not None:
+                    bundle["default_revision"] = (
+                        adapt_default
+                        if adapt_default is not None
+                        else int(local["default_revision"])
+                    )
+                    guidance = dict(local["guidance_defaults_json"])
+                    if adapt_process is not None:
+                        guidance["process"] = adapt_process
+                    bundle["guidance"] = guidance
+        return payload
+
+    def test_known_legacy_daily_contracts_are_verified_but_not_applied(self) -> None:
+        raw = _package(
+            self.private,
+            payload=self._legacy_payload(
+                split_process="旧版拆分指导：保持原文，无需调整。"
+            ),
+        )
+        package = verify_package(raw, self.trust)
+        applied = {bundle.task_type for bundle in package.bundles}
+        ignored = {bundle.task_type: bundle for bundle in package.ignored_bundles}
+        self.assertEqual(package.release_sequence, 1)
+        self.assertEqual(
+            LEGACY_DAILY_PACKAGE_CONTRACTS,
+            {
+                "daily_lesson_split": (1,),
+                "daily_process_adapt": (1, 2),
+            },
+        )
+        self.assertNotIn("daily_lesson_split", applied)
+        self.assertNotIn("daily_process_adapt", applied)
+        self.assertEqual(
+            set(ignored), {"daily_lesson_split", "daily_process_adapt"}
+        )
+        self.assertEqual(ignored["daily_lesson_split"].contract_version, 1)
+        self.assertEqual(ignored["daily_lesson_split"].default_revision, 5)
+        self.assertEqual(ignored["daily_process_adapt"].contract_version, 1)
+        self.assertEqual(ignored["daily_process_adapt"].default_revision, 3)
+        for task in (
+            "daily_other_activities",
+            "game_observation_generate",
+            "weekly_games_select",
+            "weekly_materials_generate",
+            "listening_note_draft",
+        ):
+            self.assertIn(task, applied)
+        row_tasks = {row["task_type"] for row in materialize_bundle_rows(package)}
+        self.assertNotIn("daily_lesson_split", row_tasks)
+        self.assertNotIn("daily_process_adapt", row_tasks)
+        validate_against_existing_heads(
+            package,
+            [
+                ("daily_lesson_split", 2, 1),
+                ("daily_process_adapt", 3, 1),
+            ],
+        )
+
+    def test_unknown_daily_contracts_are_still_rejected(self) -> None:
+        for kwargs in (
+            {"split_contract": 3},
+            {"split_contract": 0},
+            {"adapt_contract": 4},
+        ):
+            with self.subTest(kwargs=kwargs):
+                raw = _package(self.private, payload=self._legacy_payload(**kwargs))
+                with self.assertRaises(PromptPackageError) as raised:
+                    verify_package(raw, self.trust)
+                self.assertEqual(
+                    raised.exception.code, "PACKAGE_CONTRACT_INCOMPATIBLE"
+                )
+
+    def test_legacy_daily_shape_and_revision_are_still_checked(self) -> None:
+        missing = self._legacy_payload()
+        split = next(
+            bundle for bundle in missing["bundles"]
+            if bundle["task_type"] == "daily_lesson_split"
+        )
+        split["guidance"].pop("process")
+        with self.assertRaises(PromptPackageError) as raised:
+            verify_package(_package(self.private, payload=missing), self.trust)
+        self.assertEqual(raised.exception.code, "PACKAGE_GUIDANCE_FIELDS")
+
+        extra = self._legacy_payload()
+        split = next(
+            bundle for bundle in extra["bundles"]
+            if bundle["task_type"] == "daily_lesson_split"
+        )
+        split["guidance"]["not_registered"] = "x"
+        with self.assertRaises(PromptPackageError) as raised:
+            verify_package(_package(self.private, payload=extra), self.trust)
+        self.assertEqual(raised.exception.code, "PACKAGE_GUIDANCE_FIELDS")
+
+        rollback = self._legacy_payload(adapt_default=2)
+        with self.assertRaises(PromptPackageError) as raised:
+            verify_package(_package(self.private, payload=rollback), self.trust)
+        self.assertEqual(raised.exception.code, "PACKAGE_DEFAULT_ROLLBACK")
+
+        conflict = self._legacy_payload(adapt_process="旧版适龄指导：无需调整。")
+        with self.assertRaises(PromptPackageError) as raised:
+            verify_package(_package(self.private, payload=conflict), self.trust)
+        self.assertEqual(raised.exception.code, "PACKAGE_IDENTITY_CONFLICT")
+
+    def test_public_v13_package_applies_weekly_and_ignores_daily(self) -> None:
+        base = os.environ.get("KGM_PROMPT_V13_ORIGINALS")
+        if not base:
+            self.skipTest("KGM_PROMPT_V13_ORIGINALS is not configured")
+        base_path = Path(base)
+        manifest_raw = (base_path / "production-prompt-manifest.json").read_bytes()
+        package_raw = (base_path / "production-prompt-package.json").read_bytes()
+        trust = PackageTrust(
+            source_url="https://manager-next.ywyz.tech",
+            keys={
+                RELEASE_KEY_ID: base64.b64decode(RELEASE_PUBLIC_KEY_B64),
+            },
+            client_version="0.1.0",
+            channel="stable",
+        )
+        manifest = verify_manifest(manifest_raw, trust)
+        self.assertEqual(manifest.release_sequence, 13)
+        self.assertEqual(
+            manifest.package_sha256,
+            hashlib.sha256(package_raw).hexdigest(),
+        )
+        package = verify_package_for_manifest(
+            package_raw, manifest, trust, client_version="0.1.0"
+        )
+        self.assertEqual(package.release_sequence, 13)
+        self.assertEqual(
+            {bundle.task_type for bundle in package.ignored_bundles},
+            {"daily_lesson_split", "daily_process_adapt"},
+        )
+        applied = {bundle.task_type for bundle in package.bundles}
+        self.assertEqual(
+            applied,
+            set(PACKAGE_TASK_TYPES)
+            - {"daily_lesson_split", "daily_process_adapt"},
+        )
+        self.assertIn("weekly_games_select", applied)
+        self.assertIn("weekly_materials_generate", applied)
 
 
 if __name__ == "__main__":

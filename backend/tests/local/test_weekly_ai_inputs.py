@@ -658,6 +658,39 @@ def test_validate_stored_input_roundtrip_six_tasks():
         _roundtrip(task, raw, content)
 
 
+def test_focus_scope_instruction_does_not_require_its_own_output_to_be_null():
+    snapshot = make_snapshot()
+    content = w.new_content(snapshot)
+    raw = make_raw(snapshot, content)
+    projection = inputs.project_weekly_input(
+        "weekly_games_select", raw, content, game_scope="focus_area"
+    )
+    instruction = projection.payload["scope_instruction"]
+    assert "重点区域必须按本次要求生成" in instruction
+    assert "其它户外槽必须输出 null" in instruction
+    assert "其它户外槽和重点区域必须输出 null" not in instruction
+    assert projection.payload["days"][0]["post_group_games"]
+    assert projection.payload["days"][0]["morning_games"] == []
+
+    legacy = copy.deepcopy(projection.payload)
+    legacy["scope_instruction"] = (
+        "本次只生成“重点区域”。其它户外槽和重点区域必须输出 null，"
+        "不得补写、替换或建议其他栏目。"
+    )
+    # The service persists the scoped marker next to the frozen dependencies.
+    dependencies = copy.deepcopy(projection.dependencies)
+    dependencies["_game_scope"] = "focus_area"
+    validated = inputs.validate_stored_weekly_input(
+        "weekly_games_select",
+        legacy,
+        dependencies,
+        content,
+        plan_identity=projection.server_manifest["plan"],
+    )
+    assert validated.payload == legacy
+    assert validated.dependency_hash == projection.dependency_hash
+
+
 def test_validate_stored_input_accepts_legacy_payload_without_weekly_context():
     snapshot, content = selected_content()
     raw = make_raw(snapshot, content)

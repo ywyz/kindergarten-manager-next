@@ -703,12 +703,12 @@ async function redeemWithCode(): Promise<void> {
       redeemNotice.value =
         `首次加入码已在${boundService}确认教师与园所「${boundSchool}」。请从下方本园班级目录自主选择班级；不会按名称自动选班，也不会改变本机园所和班级。`
     }
-    noticeText.value = '一次性码只在本机内存中提交；兑换成功后已清除输入。为便于下次打开自动重新核实，本机会以 Windows 当前用户加密保存该登录凭据，不写入本地数据库和浏览器存储'
+    noticeText.value = '一次性码只在本机内存中提交；兑换成功后已清除输入。登录凭据由 Windows 当前用户 DPAPI 加密保存在本机，按档案与服务地址分别保存，不写入本地数据库、浏览器存储或备份；下次打开同一档案时只在服务端确认后恢复'
   } catch (err) {
     if (!current(epoch)) return
     handleError(
       err,
-      '兑换码失败；首次加入码和换机恢复码只在当前在线服务有效。请确认管理员在界面所示服务地址签发，不要在其他服务重复试码；若结果未知，请向管理员确认后使用新码，不会自动重发',
+      '兑换码失败；首次加入码和换机恢复码只在签发它们的在线服务有效。请核对界面所示服务地址与管理员签发地址是否一致，不要在其他服务重复试码；若结果未知，请向管理员确认后使用新码，不会自动重发',
     )
   } finally {
     redeemCodeValue.value = ''
@@ -1680,7 +1680,7 @@ defineExpose({
 
     <div class="kgm-page">
       <el-alert
-        title="在线协作与本地 SQLite 独立；兑换码和凭据只用于本次连接，不写入本地存储。"
+        title="在线协作与本地 SQLite 独立；登录凭据由 Windows 当前用户加密保存在本机，不写入浏览器存储、本地数据库或备份。"
         type="info"
         :closable="false"
         show-icon
@@ -1822,7 +1822,7 @@ defineExpose({
                 <div class="kgm-sheet-label">在线服务</div>
                 <div class="kgm-sheet-value">
                   <code class="class-id">{{ serviceOrigin || '尚未读取服务地址' }}</code>
-                  <p class="muted">首次加入码和换机恢复码只在签发它们的同一服务有效；正式版与预览版连接不同服务，不能混用。</p>
+                  <p class="muted">首次加入码和换机恢复码只在签发它们的同一服务有效；正式版与预览版可能连接同一服务，也可能分开部署，请以当前服务地址与签发地址一致为准，不要仅凭版本判断。</p>
                 </div>
               </div>
 
@@ -1905,7 +1905,7 @@ defineExpose({
                   <p class="muted">
                     管理员请使用部署服务的 <code class="class-id">/admin</code> 页面；访问地址由部署方提供，本页不内置环境地址。
                   </p>
-                  <p class="muted">正式版与预览版的 /admin 和教师端服务地址必须一致；在一个服务签发的码不能用于另一个服务。</p>
+                  <p class="muted">管理端与教师端必须使用同一服务地址；在一个服务签发的码不能用于另一个服务。正式版与预览版可能共用同一服务，请以实际服务地址为准。</p>
                   <el-button size="small" data-d1="collaboration-copy-admin-path" @click="copyAdminPath">
                     复制 /admin 路径
                   </el-button>
@@ -2106,7 +2106,7 @@ defineExpose({
                 data-d1="collaboration-redeem-code"
                 @keyup.enter="redeemWithCode"
               />
-              <p class="muted">兑换码区分首次加入与换机恢复，但都只在当前服务有效；正式版与预览版不通用。</p>
+              <p class="muted">兑换码区分首次加入与换机恢复，但都只在签发它的服务有效；正式版与预览版可能共用服务，请先核对当前服务地址与签发地址一致。</p>
               <el-button
                 type="primary"
                 class="kgm-primary-action"

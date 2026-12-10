@@ -24,6 +24,11 @@ weekly structural metadata (``target``, ``language``, ``strict_json``,
 handling, vendor/model settings, budgets, URLs, permission and tool settings
 all remain program-owned.  The package's open text is merged with the fixed
 local values to form the complete registered bundle.
+
+A signed package may still name a previous daily-plan contract.  Those daily
+bundles are verified for integrity, shape and completeness but are returned as
+``ignored_bundles`` and never applied; the current daily contracts, including
+the required first-level teaching change, remain authoritative.
 """
 
 from __future__ import annotations
@@ -132,6 +137,15 @@ for _task, _open_fields in PACKAGE_OPEN_GUIDANCE_FIELDS.items():
 PACKAGE_OPEN_TASK_TYPES: tuple[str, ...] = tuple(
     task for task in PACKAGE_TASK_TYPES if PACKAGE_OPEN_GUIDANCE_FIELDS[task]
 )
+
+# Signed historical packages may still carry the previous daily-plan
+# contracts.  They are validated for package integrity and completeness but
+# never applied: the current daily contracts stay authoritative, so an old
+# no-change rule can never override the required first-level teaching change.
+LEGACY_DAILY_PACKAGE_CONTRACTS: dict[str, tuple[int, ...]] = {
+    "daily_lesson_split": (1,),
+    "daily_process_adapt": (1, 2),
+}
 
 _TOP_LEVEL_KEYS = frozenset(
     {
@@ -544,6 +558,8 @@ class VerifiedPackage:
     key_id: str
     content_sha256: str
     raw_sha256: str
+    # Verified historical daily bundles that were intentionally not applied.
+    ignored_bundles: tuple[PackageBundle, ...] = ()
 
     def bundle_map(self) -> dict[tuple[str, int, int], PackageBundle]:
         return {bundle.identity(): bundle for bundle in self.bundles}
@@ -602,7 +618,9 @@ def _builtin_latest(task_type: str, contract_version: int) -> tuple[int, dict[st
     return int(latest["default_revision"]), dict(latest["guidance_defaults_json"])
 
 
-def _validate_payload(payload: Any) -> tuple[PackageBundle, ...]:
+def _validate_payload(
+    payload: Any,
+) -> tuple[tuple[PackageBundle, ...], tuple[PackageBundle, ...]]:
     payload = _require_exact_keys(
         payload,
         frozenset({"schema_version", "bundles"}),
@@ -619,7 +637,9 @@ def _validate_payload(payload: Any) -> tuple[PackageBundle, ...]:
         raise PromptPackageError("PACKAGE_PAYLOAD_INVALID", "提示词包条目无效")
 
     contracts = _manifest_contract_map()
-    seen: dict[str, PackageBundle] = {}
+    applied: dict[str, PackageBundle] = {}
+    ignored: dict[str, PackageBundle] = {}
+    seen_tasks: set[str] = set()
     for raw in raw_bundles:
         raw = _require_exact_keys(
             raw,
@@ -632,16 +652,24 @@ def _validate_payload(payload: Any) -> tuple[PackageBundle, ...]:
             raise PromptPackageError(
                 "PACKAGE_TASK_NOT_ALLOWED", "提示词包包含未开放的任务类型"
             )
-        if task_type in seen:
+        if task_type in seen_tasks:
             raise PromptPackageError(
                 "PACKAGE_IDENTITY_DUPLICATE", "提示词包任务条目重复"
             )
+        seen_tasks.add(task_type)
         contract = _strict_int(
             raw["contract_version"],
             "PACKAGE_PAYLOAD_INVALID",
             "提示词包契约版本无效",
         )
-        if contract != contracts.get(task_type):
+        required = contracts.get(task_type)
+        legacy = (
+            isinstance(required, int)
+            and contract != required
+            and contract in LEGACY_DAILY_PACKAGE_CONTRACTS.get(task_type, ())
+            and contract < required
+        )
+        if contract != required and not legacy:
             raise PromptPackageError(
                 "PACKAGE_CONTRACT_INCOMPATIBLE",
                 "提示词包契约版本与当前程序不兼容",
@@ -705,19 +733,25 @@ def _validate_payload(payload: Any) -> tuple[PackageBundle, ...]:
             # placeholder only.  Any declared revision is normalized to the
             # program's built-in revision; the package cannot advance it.
             effective_revision = builtin_revision
-        seen[task_type] = PackageBundle(
+        bundle = PackageBundle(
             task_type=task_type,
             contract_version=contract,
             default_revision=effective_revision,
             guidance=cleaned,
         )
+        if legacy:
+            ignored[task_type] = bundle
+        else:
+            applied[task_type] = bundle
 
-    missing = set(PACKAGE_TASK_TYPES) - set(seen)
-    if missing:
+    if set(applied) | set(ignored) != set(PACKAGE_TASK_TYPES):
         raise PromptPackageError(
             "PACKAGE_INCOMPLETE", "提示词包不是完整的默认指导快照"
         )
-    return tuple(seen[task] for task in PACKAGE_TASK_TYPES)
+    return (
+        tuple(applied[task] for task in PACKAGE_TASK_TYPES if task in applied),
+        tuple(ignored[task] for task in PACKAGE_TASK_TYPES if task in ignored),
+    )
 
 
 def verify_package(
@@ -815,7 +849,7 @@ def verify_package(
         raise PromptPackageError("PACKAGE_PAYLOAD_INVALID", "负载长度不一致")
     if hashlib.sha256(payload_canonical).hexdigest() != payload_sha:
         raise PromptPackageError("PACKAGE_PAYLOAD_INVALID", "负载摘要不一致")
-    bundles = _validate_payload(payload)
+    bundles, ignored_bundles = _validate_payload(payload)
 
     if key_id not in trust.keys:
         raise PromptPackageError("PACKAGE_KEY_UNKNOWN", "提示词包签名密钥不受信任")
@@ -846,6 +880,7 @@ def verify_package(
         key_id=key_id,
         content_sha256=content_sha,
         raw_sha256=raw_sha,
+        ignored_bundles=ignored_bundles,
     )
 
 
@@ -926,6 +961,7 @@ __all__ = [
     "MAX_PACKAGE_BYTES",
     "PACKAGE_OPEN_GUIDANCE_FIELDS",
     "PACKAGE_CHANNELS",
+    "LEGACY_DAILY_PACKAGE_CONTRACTS",
     "PACKAGE_OPEN_TASK_TYPES",
     "PACKAGE_TASK_TYPES",
     "PACKAGED_CHANNEL",

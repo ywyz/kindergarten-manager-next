@@ -16,6 +16,7 @@ from sqlalchemy import select
 from app.local import (
     ai_config_service,
     ai_task_service,
+    daily_plan_service,
     directional_revision,
     directional_revision_contracts as contracts,
     listening_ai_service,
@@ -29,6 +30,7 @@ from app.local.ai_executor import AiExecutor
 from app.local.errors import (
     LocalAiNotFound,
     LocalAiRequestConflict,
+    LocalAiSourceChanged,
     LocalAiTaskActive,
     LocalValidationError,
 )
@@ -1053,6 +1055,304 @@ class DirectionalMigrationTests(LocalTestCase):
             connection.close()
 
 
+class WeeklyMorningTalkDirectionalTests(WeeklyAIServiceFixture):
+    def test_morning_talk_uses_frozen_directional_contract_and_adopts_one_day(self):
+        # A hand-filled weekly activity without the maker's own daily plan.
+        hand_filled = "科学：纸桥承重"
+        saved = weekly_plan_service.save_draft(
+            self.session,
+            profile_id=self.profile.id,
+            request_id=str(uuid.uuid4()),
+            plan_id=self.plan_id,
+            expected_draft_version=self.version,
+            patch={
+                "deterministic_overrides": {
+                    "2026-09-07": {
+                        "morning_talk_topic": None,
+                        "group_activity_theme": hand_filled,
+                    }
+                }
+            },
+        )
+        version = saved["draft"]["version"]
+        basis = f"活动主题：{hand_filled}"
+        scope = {
+            "kind": "weekly_record",
+            "record_id": self.plan_id,
+            "version": version,
+            "field": "morning_talk.2026-09-07",
+        }
+        created, is_new = ai_task_service.create_directional_revision_task(
+            self.session,
+            runtime=self.runtime,
+            request_id=str(uuid.uuid4()),
+            scope=scope,
+            field_text=basis,
+            selection=_selection(basis),
+            instruction=(
+                "根据上面的集体活动生成一条适龄、可用于晨间谈话的简短话题"
+                "或引导；只输出可填正文。"
+            ),
+        )
+        self.assertTrue(is_new)
+        task_id = created["id"]
+        task = self.session.get(LocalAITask, task_id)
+        input_row = self.session.get(LocalAIInput, task.input_id)
+        self.assertEqual(input_row.payload_json["target"], "weekly_column")
+        self.assertEqual(
+            input_row.payload_json["target_label"], "本机周计划当日晨间谈话"
+        )
+        self.assertEqual(input_row.dependencies_json["target"], "weekly_morning_talk")
+        self.assertEqual(
+            input_row.dependencies_json["field"], "morning_talk.2026-09-07"
+        )
+
+        claim = ai_task_service.claim_next(
+            self.runtime, now=datetime.now(), started_ticks=0
+        )
+        self.assertIsNotNone(claim)
+        self.assertEqual(claim.task_id, task_id)
+        self.assertTrue(
+            ai_task_service.commit_dispatch_mark(
+                self.session, claim, datetime.now()
+            )
+        )
+        self.assertTrue(
+            ai_task_service.finalize_success(
+                self.session,
+                claim,
+                {
+                    "kind": "success",
+                    "candidate_text": json.dumps(
+                        {
+                            "status": "proposed",
+                            "replacement": "纸桥怎样才能更稳？",
+                            "question": "",
+                        },
+                        ensure_ascii=False,
+                    ),
+                },
+                datetime.now(),
+            )
+        )
+        self.session.expire_all()
+        task = self.session.get(LocalAITask, task_id)
+        self.assertEqual(task.status, "succeeded")
+        candidate = self.session.scalars(
+            select(LocalAICandidate).where(LocalAICandidate.task_id == task_id)
+        ).one()
+        self.assertEqual(
+            candidate.raw_candidate_json["replacement"], "纸桥怎样才能更稳？"
+        )
+
+        # The owner page writes only the target day's morning-talk override.
+        adopted = weekly_plan_service.save_draft(
+            self.session,
+            profile_id=self.profile.id,
+            request_id=str(uuid.uuid4()),
+            plan_id=self.plan_id,
+            expected_draft_version=version,
+            patch={
+                "deterministic_overrides": {
+                    "2026-09-07": {
+                        "morning_talk_topic": "纸桥怎样才能更稳？",
+                        "group_activity_theme": hand_filled,
+                    }
+                }
+            },
+        )
+        content = adopted["draft"]["content"]
+        target = next(
+            row for row in content["deterministic"] if row["date"] == "2026-09-07"
+        )
+        other = next(
+            row for row in content["deterministic"] if row["date"] == "2026-09-08"
+        )
+        self.assertEqual(target["effective"]["morning_talk_topic"], "纸桥怎样才能更稳？")
+        self.assertEqual(target["effective"]["group_activity_theme"], hand_filled)
+        self.assertEqual(other["effective"]["morning_talk_topic"], "秋天")
+        self.assertEqual(content["weekly_columns"]["key_week_focus"], "")
+
+    def test_morning_talk_create_rejects_client_basis_that_is_no_longer_current(self):
+        first_theme = "科学：纸桥承重"
+        saved = weekly_plan_service.save_draft(
+            self.session,
+            profile_id=self.profile.id,
+            request_id=str(uuid.uuid4()),
+            plan_id=self.plan_id,
+            expected_draft_version=self.version,
+            patch={
+                "deterministic_overrides": {
+                    "2026-09-07": {
+                        "morning_talk_topic": None,
+                        "group_activity_theme": first_theme,
+                    }
+                }
+            },
+        )
+        stale_basis = f"活动主题：{first_theme}"
+        # The server basis moved to B after the dialog had shown A.
+        weekly_plan_service.save_draft(
+            self.session,
+            profile_id=self.profile.id,
+            request_id=str(uuid.uuid4()),
+            plan_id=self.plan_id,
+            expected_draft_version=saved["draft"]["version"],
+            patch={
+                "deterministic_overrides": {
+                    "2026-09-07": {
+                        "morning_talk_topic": None,
+                        "group_activity_theme": "科学：纸桥结构",
+                    }
+                }
+            },
+        )
+        before_tasks = len(self.session.scalars(select(LocalAITask)).all())
+        with self.assertRaises(LocalAiSourceChanged):
+            ai_task_service.create_directional_revision_task(
+                self.session,
+                runtime=self.runtime,
+                request_id=str(uuid.uuid4()),
+                scope={
+                    "kind": "weekly_record",
+                    "record_id": self.plan_id,
+                    "version": saved["draft"]["version"] + 1,
+                    "field": "morning_talk.2026-09-07",
+                },
+                field_text=stale_basis,
+                selection=_selection(stale_basis),
+                instruction="根据上面的集体活动生成晨间谈话。",
+            )
+        self.assertEqual(
+            len(self.session.scalars(select(LocalAITask)).all()), before_tasks
+        )
+        # A canonical field text with a partial/non-whole selection is refused
+        # for the same reason before any task or request is created.
+        canonical = "活动主题：科学：纸桥结构"
+        with self.assertRaises(LocalAiSourceChanged):
+            ai_task_service.create_directional_revision_task(
+                self.session,
+                runtime=self.runtime,
+                request_id=str(uuid.uuid4()),
+                scope={
+                    "kind": "weekly_record",
+                    "record_id": self.plan_id,
+                    "version": saved["draft"]["version"] + 1,
+                    "field": "morning_talk.2026-09-07",
+                },
+                field_text=canonical,
+                selection={"start": 0, "end": 2, "text": canonical[:2]},
+                instruction="根据上面的集体活动生成晨间谈话。",
+            )
+        self.assertEqual(
+            len(self.session.scalars(select(LocalAITask)).all()), before_tasks
+        )
+
+    def test_morning_talk_basis_change_during_wait_invalidates_the_task(self):
+        daily = daily_plan_service.get_by_date(
+            self.session, plan_date=date(2026, 9, 8)
+        )
+        adopted = dict(daily["content"]["adopted_content"])
+        adopted["morning_talk"] = {"topic": "", "questions": ""}
+        daily_plan_service.save(
+            self.session,
+            plan_id=daily["id"],
+            expected_content_version=daily["content"]["version"],
+            adopted_content=adopted,
+        )
+        preview = weekly_plan_service.refresh_preview(
+            self.session,
+            runtime=self.runtime,
+            profile_id=self.profile.id,
+            launch_id=self.runtime.launch_id,
+            session_scope_hash="scope",
+            plan_id=self.plan_id,
+            expected_draft_version=self.version,
+        )
+        weekly_plan_service.refresh_sources(
+            self.session,
+            runtime=self.runtime,
+            profile_id=self.profile.id,
+            launch_id=self.runtime.launch_id,
+            session_scope_hash="scope",
+            request_id=str(uuid.uuid4()),
+            plan_id=self.plan_id,
+            expected_draft_version=self.version,
+            preview_token=preview["preview_token"],
+        )
+        detail = weekly_plan_service.get_detail(
+            self.session, profile_id=self.profile.id, plan_id=self.plan_id
+        )
+        version = detail["draft"]["version"]
+        basis = "活动主题：树叶\n活动目标：观察\n活动过程：看一看"
+        created, _ = ai_task_service.create_directional_revision_task(
+            self.session,
+            runtime=self.runtime,
+            request_id=str(uuid.uuid4()),
+            scope={
+                "kind": "weekly_record",
+                "record_id": self.plan_id,
+                "version": version,
+                "field": "morning_talk.2026-09-08",
+            },
+            field_text=basis,
+            selection=_selection(basis),
+            instruction="根据上面的集体活动生成一条晨间谈话；只输出可填正文。",
+        )
+        task = self.session.get(LocalAITask, created["id"])
+        self.assertTrue(directional_revision.revalidate_source(self.session, task))
+
+        # The weekly draft is still empty, but the maker later added a morning
+        # talk to the live daily plan: do not create/claim a new request on the
+        # stale empty snapshot either.
+        current = daily_plan_service.get_by_date(
+            self.session, plan_date=date(2026, 9, 8)
+        )
+        with_talk = dict(current["content"]["adopted_content"])
+        with_talk["morning_talk"] = {"topic": "后来补的晨谈", "questions": ""}
+        daily_plan_service.save(
+            self.session,
+            plan_id=current["id"],
+            expected_content_version=current["content"]["version"],
+            adopted_content=with_talk,
+        )
+        self.session.expire_all()
+        task = self.session.get(LocalAITask, created["id"])
+        self.assertFalse(directional_revision.revalidate_source(self.session, task))
+
+        cleared = daily_plan_service.get_by_date(
+            self.session, plan_date=date(2026, 9, 8)
+        )
+        empty_talk = dict(cleared["content"]["adopted_content"])
+        empty_talk["morning_talk"] = {"topic": "", "questions": ""}
+        daily_plan_service.save(
+            self.session,
+            plan_id=cleared["id"],
+            expected_content_version=cleared["content"]["version"],
+            adopted_content=empty_talk,
+        )
+        self.session.expire_all()
+        task = self.session.get(LocalAITask, created["id"])
+        self.assertTrue(directional_revision.revalidate_source(self.session, task))
+
+        current = daily_plan_service.get_by_date(
+            self.session, plan_date=date(2026, 9, 8)
+        )
+        changed = dict(current["content"]["adopted_content"])
+        activity = dict(changed.get("group_activity") or {})
+        activity["process"] = "做一做，试一试"
+        changed["group_activity"] = activity
+        daily_plan_service.save(
+            self.session,
+            plan_id=current["id"],
+            expected_content_version=current["content"]["version"],
+            adopted_content=changed,
+        )
+        self.session.expire_all()
+        task = self.session.get(LocalAITask, created["id"])
+        self.assertFalse(directional_revision.revalidate_source(self.session, task))
+
+
 class WeeklyRecordFieldGuardTests(LocalTestCase):
     def test_weekly_record_rejects_daily_plan_fixed_source_directly(self):
         content = {
@@ -1068,6 +1368,50 @@ class WeeklyRecordFieldGuardTests(LocalTestCase):
             directional_revision._weekly_saved_field(
                 content, "slot.collective_1.name"
             )
+
+    def test_weekly_record_morning_talk_field_is_a_dedicated_teaching_day_target(self):
+        content = {
+            "deterministic": [
+                {
+                    "date": "2026-11-02",
+                    "day_state": "teaching",
+                    "override": {"morning_talk_topic": None},
+                    "effective": {"morning_talk_topic": ""},
+                },
+                {
+                    "date": "2026-11-03",
+                    "day_state": "rest",
+                    "override": {"morning_talk_topic": None},
+                    "effective": {"morning_talk_topic": ""},
+                },
+            ]
+        }
+        target, text, identity = directional_revision._weekly_saved_field(
+            content, "morning_talk.2026-11-02"
+        )
+        self.assertEqual(target, "weekly_morning_talk")
+        self.assertEqual(text, "")
+        self.assertEqual(identity["date"], "2026-11-02")
+        directional_revision._validate_full_field(
+            "weekly_morning_talk", "morning_talk.2026-11-02", "讨论纸桥"
+        )
+        with self.assertRaises(Exception):
+            directional_revision._validate_full_field(
+                "weekly_morning_talk", "morning_talk.2026-11-02", "   "
+            )
+        with self.assertRaises(LocalValidationError):
+            directional_revision._weekly_saved_field(
+                content, "morning_talk.2026-11-03"
+            )
+        with self.assertRaises(LocalValidationError):
+            directional_revision._weekly_saved_field(
+                content, "morning_talk.2026-11-09"
+            )
+        content["deterministic"][0]["effective"]["morning_talk_topic"] = "已有晨谈"
+        _target, text, _identity = directional_revision._weekly_saved_field(
+            content, "morning_talk.2026-11-02"
+        )
+        self.assertEqual(text, "已有晨谈")
 
     def test_weekly_record_materials_require_adopted_nonempty_text(self):
         content = {

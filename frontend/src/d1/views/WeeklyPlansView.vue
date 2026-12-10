@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { apiGet } from '../client'
 import {
   createWeeklyApi,
@@ -21,10 +21,15 @@ import {
 } from '../weekly'
 import type { LocalContext, LocalTermContext } from '../types'
 
-const props = withDefaults(defineProps<{ disabled?: boolean }>(), { disabled: false })
+const props = withDefaults(defineProps<{
+  disabled?: boolean
+  /** Shell request to start the normal preview/confirm flow for one week. */
+  createPreset?: { termId: string; anchor: string; nonce: number } | null
+}>(), { disabled: false, createPreset: null })
 const emit = defineEmits<{
   (e: 'open', planId: string): void
   (e: 'busy', value: boolean): void
+  (e: 'preset-consumed'): void
 }>()
 
 const api: WeeklyApi = createWeeklyApi()
@@ -433,7 +438,40 @@ function planStatusLabel(plan: WeeklyPlanSummary): string {
   // Never infer which one is newer by comparing their numbers.
   return plan.current_confirmed_version != null ? '已确认' : '草稿'
 }
-onMounted(async () => { await loadTerms(); await load(true) })
+let appliedPresetNonce = 0
+/**
+ * Open the existing create dialog with the shell's target week.  The dialog
+ * still calls the normal create preview; an existing plan is opened by that
+ * preview and a missing week is only created after the teacher confirms.
+ */
+async function applyCreatePreset(): Promise<void> {
+  const preset = props.createPreset
+  if (!preset || preset.nonce === appliedPresetNonce) return
+  if (!terms.value.some((term) => term.id === preset.termId)) return
+  appliedPresetNonce = preset.nonce
+  const term = terms.value.find((item) => item.id === preset.termId)
+  createTermId.value = preset.termId
+  createAnchor.value = preset.anchor
+  createWeekNumber.value = term
+    ? weeklyWeekNumberForAnchor(term.start_date, term.end_date, preset.anchor) ?? ''
+    : ''
+  createNotice.value = ''
+  preview.value = null
+  createRequest.value = null
+  createOpen.value = true
+  emit('preset-consumed')
+  await nextTick()
+  await previewCreate()
+}
+watch(
+  () => props.createPreset?.nonce,
+  () => { if (terms.value.length) void applyCreatePreset() },
+)
+onMounted(async () => {
+  await loadTerms()
+  await applyCreatePreset()
+  await load(true)
+})
 </script>
 
 <template>

@@ -6063,6 +6063,9 @@ async function mountReviewedSplitDraft(options = {}) {
       })
     },    'POST /api/daily-plans/p1/ai-candidates/cand-split/adopt': ({ body }) => {
       adopts.push(body)
+      if (options.adoptOverride) {
+        return options.adoptOverride({ body, server, previews })
+      }
       const preview = previews[previews.length - 1]
       const group = preview?.edited_candidate?.group_activity ?? sourceGroup
       const version = server.current_content_version + 1
@@ -6100,7 +6103,7 @@ async function mountReviewedSplitDraft(options = {}) {
       return jsonResponse(200, server)
     },
   }
-  const { state } = await mountEditor({ routes })
+  const { state, harness } = await mountEditor({ routes })
   editorState = state
   await settle()
   state.form.value.group_activity = { ...draftGroup }
@@ -6119,7 +6122,7 @@ async function mountReviewedSplitDraft(options = {}) {
   }
   state.touchEpoch()
   await settle()
-  return { state, previews, adopts, patches, sourceGroup, getServer: () => server }
+  return { state, harness, previews, adopts, patches, sourceGroup, getServer: () => server }
 }
 async function testV3SplitAdaptNoChangeIsIncomplete() {
   const plan = splitReviewPlan()
@@ -6244,6 +6247,50 @@ async function testV3MergedAdoptionLinksAdaptCandidate() {
   assert.equal(state.splitFlow.value.applied, true)
   assert.equal(state.splitFlow.value.savedWithoutAdaptation, false)
   ok('stage_v3 merged adoption: onAdaptUpdated propagates the link; preview carries it; its token is adopted')
+}
+async function testV3MergedAdoptionAlreadySavedReportsNoDuplicateWrite() {
+  const sourceGroup = splitReviewGroup()
+  const changed = sourceGroup.process + '\n四、分享\n师：说说你的发现。'
+  const alreadySaved = splitReviewPlan({
+    version: 2,
+    group: { ...sourceGroup, process: changed },
+    raw: '合成原教案',
+    baseline: { group_activity_process: sourceGroup.process },
+  })
+  const { state, harness, adopts } = await mountReviewedSplitDraft({
+    sourceGroup,
+    server: alreadySaved,
+    adoptOverride: ({ body }) => jsonResponse(200, {
+      changed: false,
+      plan_id: 'p1',
+      content_id: 'cc2',
+      content_version: 2,
+      candidate_id: 'cand-split',
+      selected_targets: ['group_activity'],
+      request_id: body.request_id,
+    }),
+  })
+  state.splitFlow.value = {
+    ...state.splitFlow.value,
+    adaptProtocol: 'stage_v3',
+    adaptNewRule: true,
+    adaptCandidateId: 'cand-v3-adapt',
+    process: changed,
+  }
+  await settle()
+  await state.adoptSplitAdaptInline()
+  await settle()
+  assert.equal(adopts.length, 1)
+  assert.equal(state.splitFlow.value.applied, true)
+  assert.match(state.splitFlow.value.message, /此前已保存/)
+  assert.match(state.splitFlow.value.message, /无需重复写入/)
+  assert.equal(
+    harness.messages.some((message) => /此前已保存/.test(message)),
+    true,
+    'the idempotent adoption is reported as an explicit success',
+  )
+  assert.equal(state.splitAdoptError.value, '')
+  ok('stage_v3 merged adoption: an already committed result is a successful no-op')
 }
 async function testStageV2MergedAdoptionOmitsNewLink() {
   const { state, previews, adopts, sourceGroup } = await mountReviewedSplitDraft()
@@ -6739,6 +6786,7 @@ const tests = [
   testTargetSectionSelectionAndInlineDiff,
   testV3SplitAdaptNoChangeIsIncomplete,
   testV3MergedAdoptionLinksAdaptCandidate,
+  testV3MergedAdoptionAlreadySavedReportsNoDuplicateWrite,
   testStageV2MergedAdoptionOmitsNewLink,
   testStageV3MergedValidation422KeepsReview,
   testV3DraftSaveKeepsDraftWithoutSourceLink,

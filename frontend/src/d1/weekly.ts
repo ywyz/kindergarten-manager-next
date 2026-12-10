@@ -57,6 +57,50 @@ export function weeklyTermWeekOptions(termStart: ISODate, termEnd: ISODate): num
   return Array.from({ length: lastWeek }, (_, index) => index + 1)
 }
 
+/** Add whole days to a valid ISO date (UTC identity, no local timezone drift). */
+export function weeklyAddDays(value: ISODate, days: number): ISODate | null {
+  const parsed = parseIsoDateUtc(value)
+  if (!parsed || !Number.isInteger(days)) return null
+  parsed.setUTCDate(parsed.getUTCDate() + days)
+  return formatIsoDateUtc(parsed)
+}
+
+/** The seven calendar dates of a Monday-anchored week. */
+export function weeklyWeekDates(anchor: ISODate): ISODate[] {
+  const start = parseIsoDateUtc(anchor)
+  if (!start || start.getUTCDay() !== 1) return []
+  return Array.from({ length: 7 }, (_, offset) => {
+    const day = new Date(start.getTime())
+    day.setUTCDate(day.getUTCDate() + offset)
+    return formatIsoDateUtc(day)
+  })
+}
+
+/**
+ * Previous/next Monday within the plan's stored term snapshot.
+ *
+ * ``week_anchor_date`` must be a Monday and the target is inclusive of the
+ * term's last day; a week that starts before the term's first Monday or after
+ * its last date is not offered.
+ */
+export function weeklyAdjacentAnchor(
+  anchor: ISODate,
+  termStart: ISODate,
+  termEnd: ISODate,
+  delta: -7 | 7,
+): ISODate | null {
+  const current = parseIsoDateUtc(anchor)
+  const start = parseIsoDateUtc(termStart)
+  const end = parseIsoDateUtc(termEnd)
+  if (!current || !start || !end || current.getUTCDay() !== 1) return null
+  const firstAnchor = new Date(start.getTime())
+  firstAnchor.setUTCDate(firstAnchor.getUTCDate() - ((firstAnchor.getUTCDay() + 6) % 7))
+  const target = new Date(current.getTime())
+  target.setUTCDate(target.getUTCDate() + delta)
+  if (target < firstAnchor || target > end) return null
+  return formatIsoDateUtc(target)
+}
+
 export function weeklyWeekAnchorForNumber(termStart: ISODate, weekNumber: number): ISODate | null {
   const start = parseIsoDateUtc(termStart)
   if (!start || !Number.isInteger(weekNumber) || weekNumber < 1) return null
@@ -320,6 +364,9 @@ export interface WeeklyPlanSummary {
   term_id: string
   week_anchor_date: ISODate
   week_number_snapshot: number
+  /** Term bounds frozen when this plan was created (if the API supplies them). */
+  term_start?: ISODate
+  term_end?: ISODate
   header: WeeklyHeader
   current_draft_version: number
   current_confirmed_version: number | null
@@ -404,6 +451,18 @@ export interface WeeklySourceCandidate {
   objectives: string | null
   guidance: string | null
   support_strategy: string | null
+}
+
+export interface WeeklyActivityContext {
+  date: ISODate
+  day_state: WeeklyDayState
+  source_state: WeeklySourceState
+  morning_talk_topic: string
+  group_activity_theme: string | null
+  group_activity_objectives: string | null
+  group_activity_process: string | null
+  can_generate: boolean
+  reason: string | null
 }
 
 export interface WeeklyCalendarPreview {
@@ -806,6 +865,7 @@ export interface WeeklyApi {
     limit?: number
   }): Promise<WeeklyList>
   get(planId: string): Promise<WeeklyDetail>
+  activityContext(planId: string, date: ISODate): Promise<WeeklyActivityContext>
   save(planId: string, input: {
     request_id: string
     expected_draft_version: number
@@ -899,6 +959,10 @@ export function createWeeklyApi(): WeeklyApi {
         limit: query.limit,
       })}`),
     get: (planId) => apiGet(`/api/weekly-plans/${pathSegment(planId)}`),
+    activityContext: (planId, date) =>
+      apiGet(
+        `/api/weekly-plans/${pathSegment(planId)}/activity-context${queryString({ date })}`,
+      ),
     save: (planId, input) =>
       apiPatch(`/api/weekly-plans/${pathSegment(planId)}`, input),
     refreshPreview: (planId, expectedDraftVersion) =>

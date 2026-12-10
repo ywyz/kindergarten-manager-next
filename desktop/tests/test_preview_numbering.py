@@ -806,7 +806,13 @@ def _prompt_package(min_client, max_client):
             for bundle in PROMPT_BUNDLE_MANIFEST
             if bundle["task_type"] == task_type
         ]
-        latest = max(matches, key=lambda item: int(item["default_revision"]))
+        latest = max(
+            matches,
+            key=lambda item: (
+                int(item["contract_version"]),
+                int(item["default_revision"]),
+            ),
+        )
         bundles.append(
             {
                 "task_type": task_type,

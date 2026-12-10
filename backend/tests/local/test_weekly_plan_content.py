@@ -477,6 +477,61 @@ def test_refresh_updates_resolvable_and_preserves_missing():
     assert preserved["preserved"]
 
 
+def test_refresh_repairs_old_same_version_group_text_without_overwriting_edits():
+    snap = _snapshot()
+    content = _with_slot(snap)
+    old_slot = copy.deepcopy(content["outdoor_game_slots"]["collective_1"])
+    # An older draft may have kept only the source identity/name.  The exact
+    # same daily version still resolves the group text, so refresh fills it.
+    content["outdoor_game_slots"]["collective_1"] = {
+        **old_slot,
+        "shared_objectives": None,
+        "guidance_points": None,
+        "focus_guidance": None,
+    }
+    repaired = w.refresh_content(content, snap)["content"]["outdoor_game_slots"]["collective_1"]
+    assert repaired["content_version"] == old_slot["content_version"]
+    assert repaired["shared_objectives"] == "共同目标"
+    assert repaired["guidance_points"] == "指导"
+    assert repaired["focus_guidance"] == "重点指导"
+
+    # A non-empty same-version text is a real teacher edit; refresh keeps it
+    # while still repairing historical null fields.
+    edited = copy.deepcopy(content)
+    edited["outdoor_game_slots"]["collective_1"]["shared_objectives"] = "教师目标"
+    edited["outdoor_game_slots"]["collective_1"]["guidance_points"] = ""
+    kept = w.refresh_content(edited, snap)["content"]["outdoor_game_slots"]["collective_1"]
+    assert kept["shared_objectives"] == "教师目标"
+    assert kept["guidance_points"] == "", "an explicit empty stays empty"
+    assert kept["focus_guidance"] == "重点指导"
+
+
+def test_refresh_repairs_focus_group_text_and_keeps_teacher_edit():
+    snap = _snapshot()
+    content = w.apply_patch(
+        w.new_content(snap), {"focus_area": _selector(_candidate(snap, "focus"))}, snap
+    )
+    focus = copy.deepcopy(content["focus_area"])
+    content["focus_area"] = {
+        **focus,
+        "objectives": None,
+        "guidance": None,
+        "support_strategy": None,
+    }
+    repaired = w.refresh_content(content, snap)["content"]["focus_area"]
+    assert repaired["objectives"] == "区域目标"
+    assert repaired["guidance"] == "区域指导"
+    assert repaired["support_strategy"] == "支持策略"
+
+    edited = copy.deepcopy(content)
+    edited["focus_area"]["objectives"] = "教师目标"
+    edited["focus_area"]["guidance"] = ""
+    kept = w.refresh_content(edited, snap)["content"]["focus_area"]
+    assert kept["objectives"] == "教师目标"
+    assert kept["guidance"] == "", "an explicit empty stays empty"
+    assert kept["support_strategy"] == "支持策略"
+
+
 def test_facts_q1_no_missing_daily_plan_and_hand_fill():
     snap = _snapshot()
     content = w.new_content(snap)
@@ -712,6 +767,11 @@ def test_refresh_rejects_collision_and_preserves_group_kind_history():
     newer = copy.deepcopy(base)
     newer["days"][0]["morning_groups"][0]["games"][0]["name"] = "同名"
     newer["days"][1]["morning_groups"][0]["games"][0]["name"] = "同名"
+    # A real daily save changes the frozen content identity as well as the
+    # group text; the old version is a different source, not a same-version
+    # teacher edit.
+    newer["days"][0]["source"]["content_hash"] = _hash("1")
+    newer["days"][1]["source"]["content_hash"] = _hash("2")
     newer["source_context_hash"] = _hash("7")
     before = copy.deepcopy(content)
     with pytest.raises(w.WeeklyContentError):

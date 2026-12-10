@@ -15,8 +15,8 @@ from typing import Any, Mapping
 
 from sqlalchemy.orm import Session
 
-from app.local import ai_inputs, weekly_plan_sources
-from app.local.errors import LocalStorageError
+from app.local import ai_inputs, weekly_plan_content, weekly_plan_sources
+from app.local.errors import LocalStorageError, LocalValidationError
 from app.local.models import (
     LocalCalendarRevision,
     LocalClassGameHead,
@@ -169,6 +169,81 @@ def _full_source(
     return result
 
 
+def load_activity_context(
+    session: Session,
+    *,
+    plan: LocalWeeklyPlan,
+    content: LocalWeeklyPlanContent,
+    date_text: str,
+) -> dict[str, Any]:
+    """One teaching day's saved collective activity for a morning-talk draft.
+
+    The daily content is read only; it is the maker's own saved source.  The
+    current weekly draft's effective morning talk is also returned so the
+    caller can refuse to replace an existing self, hand-entered or cleared
+    value.  No daily plan is modified.
+    """
+    raw = load_raw_manifest(session, plan=plan, content=content)
+    day = next((item for item in raw["days"] if item["date"] == date_text), None)
+    if day is None:
+        raise LocalValidationError("目标日期不在本周")
+    saved = weekly_plan_content.validate_content(content.content_json)
+    row = next(
+        (item for item in saved["deterministic"] if item["date"] == date_text),
+        None,
+    )
+    if row is None:
+        raise LocalValidationError("目标日期不在本周草稿")
+    source = day["source"]
+    weekly_effective = row["effective"]["morning_talk_topic"] or ""
+    override = row["override"]["morning_talk_topic"]
+    live_talk = source.get("morning_talk_topic") if source is not None else ""
+    effective = (
+        override
+        if override is not None
+        else (live_talk if source is not None else weekly_effective)
+    ) or ""
+    theme_override = row["override"]["group_activity_theme"]
+    source_theme = source.get("group_activity_theme") if source is not None else None
+    # The current week's effective activity is authoritative for hand-filled
+    # or collaboration-imported titles.  An explicit weekly override (including
+    # an explicit empty clear) wins over the daily source; otherwise the saved
+    # own daily source is used.  Daily objectives/process are attached only
+    # when the current title still comes from that exact source, never after a
+    # title override.
+    theme = theme_override if theme_override is not None else source_theme
+    same_source = (
+        theme_override is None
+        and source is not None
+        and (source_theme or "").strip() == (theme or "").strip()
+        and bool((theme or "").strip())
+    )
+    objectives = source.get("group_activity_objectives") if same_source else None
+    process = source.get("group_activity_process") if same_source else None
+    reasons: list[str] = []
+    if day["day_state"] != "teaching":
+        reasons.append("非教学日")
+    if not (theme or "").strip():
+        reasons.append("当日没有集体活动")
+        if source is None and theme_override is None:
+            reasons.append("当日没有本人已保存的日计划")
+    if str(weekly_effective).strip() or str(live_talk or "").strip():
+        reasons.append("当日已有晨间谈话")
+    if override is not None:
+        reasons.append("当日晨间谈话已明确保留或清空")
+    return {
+        "date": date_text,
+        "day_state": day["day_state"],
+        "source_state": day["source_state"],
+        "morning_talk_topic": effective,
+        "group_activity_theme": theme,
+        "group_activity_objectives": objectives,
+        "group_activity_process": process,
+        "can_generate": not reasons,
+        "reason": "；".join(reasons) if reasons else None,
+    }
+
+
 def load_raw_manifest(
     session: Session,
     *,
@@ -235,6 +310,7 @@ def load_raw_manifest(
 
 
 __all__ = [
+    "load_activity_context",
     "load_calendar_window",
     "load_class_game_config",
     "load_raw_manifest",

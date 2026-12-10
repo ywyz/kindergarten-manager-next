@@ -25,7 +25,14 @@ import {
   type DirectionalSelection,
 } from '../directional-revision'
 const props = withDefaults(defineProps<{ controller: WeeklyEditorController; planId: string; detail: WeeklyDetail | null; focusSelected?: boolean; selectedColumns?: WeeklyAiColumn[]; disabled?: boolean; profileEpoch?: number; sessionEpoch?: number }>(), { disabled: false, focusSelected: false, selectedColumns: () => [] as WeeklyAiColumn[], profileEpoch: 0, sessionEpoch: 0 })
-const emit = defineEmits<{ (e: 'busy', value: boolean): void; (e: 'blocking', value: BlockingDraft | null): void; (e: 'focus-area'): void; (e: 'show-candidates'): void; (e: 'update:selectedColumns', value: WeeklyAiColumn[]): void }>()
+const emit = defineEmits<{
+  (e: 'busy', value: boolean): void
+  (e: 'blocking', value: BlockingDraft | null): void
+  (e: 'focus-area'): void
+  (e: 'show-candidates'): void
+  (e: 'update:selectedColumns', value: WeeklyAiColumn[]): void
+  (e: 'status', value: { text: string; tone: 'info' | 'success' | 'warning' | 'error' } | null): void
+}>()
 const api = createWeeklyAiApi()
 const weeklyApi = createWeeklyApi()
 const tasks = ref<WeeklyAiTask[]>([])
@@ -124,7 +131,7 @@ watch(() => props.detail, syncMaterialFromActual, { immediate: true })
 watch(() => props.planId, () => {
   refreshGeneration += 1
   stopTaskPoll()
-  batch.value = null; tasks.value = []; candidates.value = []; selectedKeys.value = []; candidateEdits.value = {}; candidateEditBaselines.value = {}; regenerateInstructions.value = {}; regeneratedNotice.value = ''; preview.value = null; pendingCreate.value = null; pendingAdopt.value = null; adoptCommitted.value = null; pendingAction.value = null; autoAdoptRequest.value = null; autoAdoptFlight = false; releaseAdoptGate(); progress.value = {}; progressReadError.value = {}; terminalProgressPending.value = {}; terminalProgressAttempts.clear(); error.value = ''; readError.value = ''; batchReadPending.value = false; notice.value = ''; directionalOpen.value = false; directionalBusy.value = false; directionalRequest.value = null; directionalSelections.value = {}; directionalNotice.value = ''; directionalNoticeCandidateId.value = ''
+  batch.value = null; tasks.value = []; candidates.value = []; selectedKeys.value = []; candidateEdits.value = {}; candidateEditBaselines.value = {}; regenerateInstructions.value = {}; regeneratedNotice.value = ''; preview.value = null; pendingCreate.value = null; pendingAdopt.value = null; adoptCommitted.value = null; pendingAction.value = null; autoAdoptRequest.value = null; autoAdoptState.value = null; autoAdoptFlight = false; releaseAdoptGate(); progress.value = {}; progressReadError.value = {}; terminalProgressPending.value = {}; terminalProgressAttempts.clear(); error.value = ''; readError.value = ''; batchReadPending.value = false; notice.value = ''; directionalOpen.value = false; directionalBusy.value = false; directionalRequest.value = null; directionalSelections.value = {}; directionalNotice.value = ''; directionalNoticeCandidateId.value = ''
   void refreshBatch()
 })
 function fail(errorValue: unknown) { const projected = projectWeeklyAiError(errorValue); error.value = projected.message; notice.value = ''; return projected }
@@ -718,6 +725,7 @@ async function create(
     activateBatch(response)
     pendingCreate.value = null
     autoAdoptRequest.value = { requestId: response.request_id }
+    autoAdoptState.value = { requestId: response.request_id, state: 'pending' }
     await refreshBatch()
     if (!currentEpoch(ctx)) return
     notice.value = `已提交 ${batch.value?.tasks.length ?? 0} 个 AI 子任务`
@@ -750,6 +758,7 @@ async function retryCreate(): Promise<void> {
     activateBatch(response, pending.preservePrevious)
     pendingCreate.value = null
     autoAdoptRequest.value = { requestId: response.request_id }
+    autoAdoptState.value = { requestId: response.request_id, state: 'pending' }
     await refreshBatch()
   } catch (errorValue) {
     if (!currentEpoch(pending.epoch)) return
@@ -982,7 +991,13 @@ function inlineSummaryFor(task: WeeklyAiTask): string {
     return '无法确认供应商是否已处理；不会自动重发，请先核对任务。'
   }
   if (task.status === 'succeeded') {
-    return '候选已生成；正常成功路径会自动带入当前草稿。若未带入，可在「AI 任务与候选」中核对，不会自动覆盖。'
+    const auto = autoAdoptState.value
+    if (auto && auto.requestId === (batch.value?.request_id ?? '')) {
+      if (auto.state === 'adopted') return '已生成并自动带入当前草稿（已保存）。'
+      if (auto.state === 'pending') return '已生成，正在核对版本并自动带入当前草稿…'
+      return `已生成但未自动带入：${auto.message ?? '请核对候选手动采用。'}`
+    }
+    return '候选已生成；历史或重新生成的候选请在「AI 任务与候选」核对后采用，不会自动覆盖。'
   }
   return ''
 }
@@ -1180,6 +1195,16 @@ async function action(task: WeeklyAiTask, kind: 'cancel' | 'resume' | 'retry'): 
     await sendTaskAction(ctx.plan, task.task_id, kind, body)
     if (!currentEpoch(ctx)) { if (pendingAction.value?.body.request_id === body.request_id) pendingAction.value = null; return }
     pendingAction.value = null
+    // A manual retry of a task in the teacher-started batch may still produce
+    // the missing successful candidates; keep the normal auto-adopt path armed
+    // so a later success is not mistaken for a historical candidate.
+    if (
+      (kind === 'retry' || kind === 'resume')
+      && batch.value?.tasks.some((item) => item.task_id === task.task_id)
+    ) {
+      autoAdoptRequest.value = { requestId: batch.value.request_id }
+      autoAdoptState.value = { requestId: batch.value.request_id, state: 'pending' }
+    }
     await refreshBatch()
   } catch (errorValue) {
     if (!currentEpoch(ctx)) return
@@ -1481,6 +1506,15 @@ async function finishAdopt(pending: { body: Record<string, unknown>; planId: str
     error.value = 'AI 采用回包与当前草稿不一致，请核对；候选编辑仍保留'
   } else {
     notice.value = autoAdoptFlight ? 'AI 生成结果已采用并保存到当前草稿' : 'AI 候选已采用'
+    if (
+      autoAdoptState.value
+      && autoAdoptState.value.requestId === (batch.value?.request_id ?? '')
+    ) {
+      autoAdoptState.value = {
+        requestId: autoAdoptState.value.requestId,
+        state: 'adopted',
+      }
+    }
     adoptCommitted.value = null
     pendingAdopt.value = null
     releaseAdoptGate()
@@ -1573,6 +1607,17 @@ function selectionKey(candidate: WeeklyAiCandidate, target: WeeklyAiSelection['t
 let autoAdoptFlight = false
 /** Kind of the teacher-started batch that may still auto-adopt when it finishes. */
 const autoAdoptRequest = ref<{ requestId: string } | null>(null)
+/**
+ * Stable outcome of the automatic adoption for the teacher-started batch.
+ * The candidate/task rows alone cannot tell "succeeded and already written"
+ * from "succeeded but kept for review"; this state is what the page-level
+ * notice and inline progress use.
+ */
+const autoAdoptState = ref<{
+  requestId: string
+  state: 'pending' | 'adopted' | 'blocked'
+  message?: string
+} | null>(null)
 
 /**
  * Teacher-started generation lands in the draft without a second confirmation.
@@ -1582,29 +1627,128 @@ const autoAdoptRequest = ref<{ requestId: string } | null>(null)
  * changed source or a cross-batch candidate set stops and keeps the candidate
  * for explicit review instead of overwriting anything.
  */
+function blockAutoAdopt(requestId: string, message: string): void {
+  autoAdoptRequest.value = null
+  autoAdoptState.value = { requestId, state: 'blocked', message }
+}
+
 async function autoAdoptCompletedBatch(): Promise<void> {
   const pendingAuto = autoAdoptRequest.value
   if (!pendingAuto || autoAdoptFlight || !alive || props.disabled) return
   if (batch.value?.request_id !== pendingAuto.requestId) return
-  if (aiBusy.value || panelRequestFlight || pendingCreate.value || pendingAdopt.value || pendingAction.value || preview.value) return
+  if (aiBusy.value || panelRequestFlight || pendingCreate.value || pendingAdopt.value || pendingAction.value || preview.value) {
+    autoAdoptState.value = { requestId: pendingAuto.requestId, state: 'pending' }
+    return
+  }
   const scope = new Set(batch.value.tasks.map((task) => task.task_id))
   const rows = tasks.value.filter((task) => scope.has(task.task_id))
-  if (rows.length !== scope.size || rows.some((task) => task.status !== 'succeeded')) return
+  if (rows.length !== scope.size || rows.some((task) => LIVE_TASK_STATUSES.has(task.status))) {
+    autoAdoptState.value = { requestId: pendingAuto.requestId, state: 'pending' }
+    return
+  }
+  if (rows.some((task) => task.status !== 'succeeded')) {
+    blockAutoAdopt(
+      pendingAuto.requestId,
+      '本批有子任务失败或未完成，生成结果未自动带入；成功栏目的候选仍可在本页核对采用。',
+    )
+    return
+  }
   const chosen = visibleCandidates.value.filter(
     (candidate) => scope.has(candidate.task_id) && candidate.eligibility === 'eligible',
   )
-  if (chosen.length !== scope.size) return
+  if (chosen.length !== scope.size) {
+    blockAutoAdopt(
+      pendingAuto.requestId,
+      '候选不完整或来源/规则已变化，生成结果未自动带入；请在本页核对后手动采用。',
+    )
+    return
+  }
   const batchIds = new Set(chosen.map((candidate) => candidate.create_operation_id ?? '__none__'))
-  if (batchIds.size !== 1) return
+  if (batchIds.size !== 1) {
+    blockAutoAdopt(
+      pendingAuto.requestId,
+      '候选不属于同一创建批次，未自动带入；请按批次核对后手动采用。',
+    )
+    return
+  }
   autoAdoptRequest.value = null
+  autoAdoptState.value = { requestId: pendingAuto.requestId, state: 'pending' }
   autoAdoptFlight = true
   try {
     await adoptCandidates(chosen)
+    if (!alive) return
+    if (pendingAdopt.value) {
+      autoAdoptState.value = { requestId: pendingAuto.requestId, state: 'pending' }
+      return
+    }
+    if (error.value) {
+      blockAutoAdopt(pendingAuto.requestId, error.value)
+      return
+    }
+    if (!autoAdoptState.value || autoAdoptState.value.requestId !== pendingAuto.requestId
+      || autoAdoptState.value.state !== 'adopted') {
+      blockAutoAdopt(
+        pendingAuto.requestId,
+        '生成结果未自动带入；请在本页核对候选后手动采用。',
+      )
+    }
   } finally {
     autoAdoptFlight = false
   }
 }
 const batchStatus = computed(() => groupStatus(tasks.value))
+/**
+ * Stable page-level wording for queue/running/finished/auto-adopted/blocked.
+ * It is emitted to the editor so the teacher sees the result without opening
+ * the AI pane, and it never describes a succeeded-but-unadopted candidate as
+ * already written into the draft.
+ */
+const pageStatus = computed<{ text: string; tone: 'info' | 'success' | 'warning' | 'error' } | null>(() => {
+  if (!batch.value && !tasks.value.length && !visibleCandidates.value.length) return null
+  if (batchReadPending.value) {
+    return { text: 'AI 任务已提交，正在读取排队、尝试和候选状态…', tone: 'info' }
+  }
+  if (readError.value) {
+    return { text: 'AI 任务状态读取失败；已保留原任务，请在本页或「AI 任务与候选」重新读取。', tone: 'warning' }
+  }
+  const live = tasks.value.filter((task) => LIVE_TASK_STATUSES.has(task.status)).length
+  switch (batchStatus.value) {
+    case 'running':
+      return { text: `AI 正在生成：${live} 个子任务排队或进行中。完成后会自动核对并带入；期间可继续编辑。`, tone: 'info' }
+    case 'outcome_unknown':
+      return { text: 'AI 结果待核对：无法确认供应商是否已处理，不会自动重发；请核对原任务。', tone: 'warning' }
+    case 'partial':
+      return { text: 'AI 部分完成：成功栏目的候选可核对采用，失败项保留原内容；不会自动补发。', tone: 'warning' }
+    case 'failed':
+      return { text: 'AI 生成未成功：原内容已保留，可在「AI 任务与候选」查看原因并手动重试。', tone: 'error' }
+    case 'cancelled':
+      return { text: 'AI 生成已取消；原内容已保留。', tone: 'warning' }
+    case 'paused':
+      return { text: 'AI 生成已暂停；原内容已保留，可在「AI 任务与候选」查看并明确继续。', tone: 'warning' }
+    case 'succeeded': {
+      const auto = autoAdoptState.value
+      if (auto && auto.requestId === (batch.value?.request_id ?? '')) {
+        if (auto.state === 'adopted') {
+          return { text: 'AI 已生成并自动带入当前草稿（已保存）。', tone: 'success' }
+        }
+        if (auto.state === 'pending') {
+          return { text: 'AI 已生成，正在核对版本并自动带入当前草稿…', tone: 'info' }
+        }
+        return {
+          text: `AI 已生成但未自动带入：${auto.message ?? '请在「AI 任务与候选」核对后手动采用。'}`,
+          tone: 'warning',
+        }
+      }
+      return {
+        text: 'AI 已生成候选；本次未自动带入（历史或重新生成），请在「AI 任务与候选」核对后采用。',
+        tone: 'info',
+      }
+    }
+    default:
+      return null
+  }
+})
+watch(pageStatus, (value) => emit('status', value), { immediate: true })
 const materialEditable = computed(() => Boolean(props.detail?.draft.content.materials_provenance))
 defineExpose({
   startGames: (scope?: string) => create('games', undefined, scope),

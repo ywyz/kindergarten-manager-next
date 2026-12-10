@@ -332,6 +332,8 @@ class FakeController {
   factsAreStale() { return false }
   blockingDraft() { return this.unknown ? { kind: 'weekly', message: 'unknown' } : null }
   snapshot() { return { identity: this.identity(), input_revision: 1, sequence: 1 } }
+  savedDraftRef() { return { id: this.detail.draft.id, version: this.detail.draft.version, content_hash: this.detail.draft.content_hash } }
+  beginExternalBusy() { return () => {} }
   subscribe(fn) { this.listeners.push(fn); return () => { this.listeners = this.listeners.filter((x) => x !== fn) } }
   emit() { for (const fn of this.listeners) fn() }
   async settle() {}
@@ -348,7 +350,22 @@ class FakeController {
 
 function weeklyStub(detail) {
   return {
-    createWeeklyApi: () => ({ get: async () => clone(detail) }),
+    createWeeklyApi: () => ({
+      get: async () => clone(detail),
+      activityContext: async () => clone(
+        detail.activityContextResponse ?? {
+          date: '2026-11-02',
+          day_state: 'teaching',
+          source_state: 'saved',
+          morning_talk_topic: '',
+          group_activity_theme: '日计划活动',
+          group_activity_objectives: '观察树叶',
+          group_activity_process: '看一看、说一说',
+          can_generate: true,
+          reason: null,
+        },
+      ),
+    }),
     newWeeklyRequestId: () => 'uuid-layout',
     projectWeeklyError: (error) => ({ message: String(error?.message ?? 'error') }),
     weeklyFrozenSourceDates: (content) => Object.fromEntries(
@@ -359,6 +376,43 @@ function weeklyStub(detail) {
     fetchWeeklySourceDate: async () => '2026-11-02',
     formatFrozenWeeklyTarget: () => [],
     formatWeeklyFact: () => '',
+    activityContext: async () => ({
+      date: '2026-11-02',
+      day_state: 'teaching',
+      source_state: 'saved',
+      morning_talk_topic: '',
+      group_activity_theme: '秋天的发现',
+      group_activity_objectives: '观察树叶',
+      group_activity_process: '看一看、说一说',
+      can_generate: true,
+      reason: null,
+    }),
+    weeklyWeekDates: (anchor) => {
+      const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(anchor))
+      if (!match) return []
+      const start = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3])))
+      if (start.getUTCDay() !== 1) return []
+      return Array.from({ length: 7 }, (_, offset) => {
+        const day = new Date(start.getTime())
+        day.setUTCDate(day.getUTCDate() + offset)
+        return day.toISOString().slice(0, 10)
+      })
+    },
+    weeklyAdjacentAnchor: (anchor, termStart, termEnd, delta) => {
+      const parse = (value) => {
+        const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value))
+        return match ? new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]))) : null
+      }
+      const current = parse(anchor)
+      const start = parse(termStart)
+      const end = parse(termEnd)
+      if (!current || !start || !end || current.getUTCDay() !== 1) return null
+      const firstAnchor = new Date(start.getTime())
+      firstAnchor.setUTCDate(firstAnchor.getUTCDate() - ((firstAnchor.getUTCDay() + 6) % 7))
+      const target = new Date(current.getTime())
+      target.setUTCDate(target.getUTCDate() + delta)
+      return target < firstAnchor || target > end ? null : target.toISOString().slice(0, 10)
+    },
   }
 }
 
@@ -1013,6 +1067,96 @@ async function main() {
     assert.notEqual(state.activeSection.value, 'collective_1')
     harness.unmount()
     ok('weekly single focus area reads and fills every stored field')
+  }
+
+  // -- component: one-day morning talk from the saved collective activity ----
+  {
+    const detail = detailFixture()
+    const day = detail.draft.content.deterministic[0]
+    day.source.morning_talk_topic = ''
+    day.effective.morning_talk_topic = ''
+    day.override.morning_talk_topic = null
+    const harness = makeHarness(detail)
+    const { state } = harness.setup('views/WeeklyPlanEditorView.vue', { planId: 'p1', profileEpoch: 0 })
+    harness.runMounted()
+    await settle()
+    await state.startMorningTalk(state.content.value.deterministic[0])
+    assert.ok(state.morningTalkRequest.value, `the operation opens the existing directional task dialog (${state.notice.value})`)
+    assert.equal(state.morningTalkRequest.value.scope.field, 'morning_talk.2026-11-02')
+    assert.match(state.morningTalkRequest.value.fieldText, /活动主题：日计划活动/)
+    const request = state.morningTalkRequest.value
+    assert.equal(request.scope.version, state.morningTalkVersion.value)
+    assert.equal(request.scope.version, 3)
+    const applied = await state.applyMorningTalkAdoption({
+      replacement: '今天想聊聊活动里发现的变化',
+      fieldAfter: 'ignored',
+      snapshot: {
+        sessionEpoch: 0,
+        profileEpoch: 0,
+        scope: { ...request.scope },
+        fieldText: request.fieldText,
+        selection: { ...request.selection },
+      },
+      candidate: { status: 'proposed', replacement: '今天想聊聊活动里发现的变化', question: '', notice: '' },
+    })
+    assert.equal(applied.ok, true, applied.message)
+    assert.equal(
+      state.content.value.deterministic[0].override.morning_talk_topic,
+      '今天想聊聊活动里发现的变化',
+    )
+    assert.equal(
+      state.content.value.deterministic[0].effective.group_activity_theme,
+      '日计划活动',
+      'only the target date morning talk changes',
+    )
+    assert.equal(state.detail.value.plan.current_confirmed_version, 2, 'confirmed history is untouched')
+    harness.unmount()
+    ok('morning talk generation writes only the target teaching day and keeps the confirmed version')
+  }
+
+  // -- component: a changed activity basis blocks the old morning-talk result -
+  {
+    const detail = detailFixture()
+    const day = detail.draft.content.deterministic[0]
+    day.source.morning_talk_topic = ''
+    day.effective.morning_talk_topic = ''
+    day.override.morning_talk_topic = null
+    const harness = makeHarness(detail)
+    const { state } = harness.setup('views/WeeklyPlanEditorView.vue', { planId: 'p1', profileEpoch: 0 })
+    harness.runMounted()
+    await settle()
+    await state.startMorningTalk(state.content.value.deterministic[0])
+    const request = state.morningTalkRequest.value
+    // The daily process changed while the model was waiting.
+    detail.activityContextResponse = {
+      date: '2026-11-02',
+      day_state: 'teaching',
+      source_state: 'saved',
+      morning_talk_topic: '',
+      group_activity_theme: '日计划活动',
+      group_activity_objectives: '观察树叶',
+      group_activity_process: '做一做、试一试',
+      can_generate: true,
+      reason: null,
+    }
+    const stale = await state.applyMorningTalkAdoption({
+      replacement: '旧活动生成的晨谈',
+      fieldAfter: 'ignored',
+      snapshot: {
+        sessionEpoch: 0,
+        profileEpoch: 0,
+        scope: { ...request.scope },
+        fieldText: request.fieldText,
+        selection: { ...request.selection },
+      },
+      candidate: { status: 'proposed', replacement: '旧活动生成的晨谈', question: '', notice: '' },
+    })
+    assert.equal(stale.ok, false, stale.message)
+    assert.match(stale.message, /活动依据已变化/)
+    assert.equal(state.content.value.deterministic[0].override.morning_talk_topic, null)
+    assert.equal(state.detail.value.plan.current_confirmed_version, 2)
+    harness.unmount()
+    ok('a changed daily activity basis rejects the old morning-talk result')
   }
 
   // -- component: materials only fill when adopted content exists ------------

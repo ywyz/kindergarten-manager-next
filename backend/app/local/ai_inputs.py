@@ -365,6 +365,7 @@ def project_input(
     include_adapt_activity: bool = True,
     include_split_boundary: int = 0,
     include_adapt_source: int = 0,
+    allow_advanced_split_version: bool = False,
 ) -> ProjectedInput:
     """Build the immutable input projection for one task submission.
 
@@ -453,7 +454,17 @@ def project_input(
             if source_input.target_grade != grade:
                 raise LocalValidationError("拆分来源候选的目标年级与本次适龄不一致")
             if source_input.content_version != content.version:
-                raise LocalValidationError("拆分来源候选绑定的保存内容版本已变化")
+                # A normal save of the auto-filled split draft advances only
+                # the content version; the caller that proved the saved split
+                # group is still this candidate's business output may accept
+                # that newer version. Any other version stays a source change.
+                if (
+                    not allow_advanced_split_version
+                    or content.version < source_input.content_version
+                ):
+                    raise LocalValidationError(
+                        "拆分来源候选绑定的保存内容版本已变化"
+                    )
             source_projected = project_input(
                 session,
                 plan=plan,
@@ -803,6 +814,7 @@ def dependency_matches(
     content: LocalDailyPlanContent,
     input_row: Any,
     holiday_provider: HolidayProvider | None = None,
+    allow_advanced_split_version: bool = False,
 ) -> bool:
     """True when the current plan/content still projects to this input's hash.
 
@@ -840,6 +852,7 @@ def dependency_matches(
             include_adapt_source=int(
                 dependencies.get("adapt_source_revision") or 0
             ),
+            allow_advanced_split_version=allow_advanced_split_version,
         )
 
     except (LocalValidationError, LocalStorageError, CandidateInvalid, ValueError):
