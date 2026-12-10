@@ -23,6 +23,21 @@
 
 ## 回归范围
 
-日计划、应用更新、在线协作和提示词包的扩展回归通过 498 项，另有 1 项跳过。周计划专项通过 247 项，最后补测了晨谈提交到采用期间的来源变化。相关前端用例和 Vue 类型检查通过。
+日计划、应用更新、在线协作和提示词包的扩展回归通过 498 项，另有 1 项跳过。最终周计划专项通过 249 项及 38 项子测试，包含晨谈提交到采用期间的来源变化。相关前端用例和 Vue 类型检查通过。
 
 原预览的后端全量基线为 2,239 项通过、38 项失败、16 项错误，涉及历史提示词断言、备份恢复、迁移和传输等。候选仍出现其中 5 项历史日计划提示词断言。前端全量基线有 3 个失败文件。本轮验收以报告涉及的专项测试和签名包实测为准。
+
+## 签名预览与原更新器复验
+
+Windows x64 预览 `1.0.3-test.20261211v1` 于北京时间 2026-12-11 06:47 发布。冻结源码为 `0fba15a6d7d9214fab107454fb4610c831dc3fa8`，构建 ID 为 `a7ea9f03-7079-428a-8f68-65d0a24ef470`。预览为 GitHub prerelease，正式渠道最新版本为 `v1.0.2`。[发行页面](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.3-test.20261211v1) · [完整安装程序](https://github.com/ywyz/kindergarten-manager-next/releases/download/v1.0.3-test.20261211v1/KGNext-Windows-x64-Preview-Setup.exe)
+
+在独立 Windows 11 档案中，将通过签名校验的更新包交给 `1.0.2-test.20261207v1` 更新器，从预览 `1.0.3-test.20261210v2` 安装本版。正常关闭旧窗口后，更新器完成切换并以新进程自动启动应用。运行时、服务和页面均发出就绪回执，合成日计划和周计划保存内容一致，保留应用备份。新包协作地址为 `https://manager-next.ywyz.tech`。
+
+安装程序、卸载程序及随包主程序和更新器的 Authenticode 签名已核对。GitHub 草稿和正式公开的四个文件均重新下载，核对大小及 SHA-256。公开安装程序验证为有效的 Certum 时间戳签名。
+
+| 文件 | 字节 | SHA-256 |
+| --- | ---: | --- |
+| `KGNext-Windows-x64-Preview-Setup.exe` | 49876776 | `a452f75d16e603dd65c06a16ee97a94982680153ee1c336ac1dbebb4b0f11a23` |
+| `KindergartenManager-windows-x64.zip` | 47013008 | `9590fdf150b3340cae638978f715a6e0446a1a59712c9e26f4e4fbb56158801f` |
+| `update-manifest-windows-x64.json` | 2286 | `8f7529d781db7a43166bfab3e908a8c0b5eeb11e210b908783a7e4ffc8ed5fb1` |
+| `SHA256SUMS.txt` | 304 | `a75bf25d2b1fe65908c16640ba7210ea59fbcd90a20ccebaf0e32490bd274f04` |

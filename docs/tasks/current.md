@@ -1,5 +1,9 @@
 # 当前任务
 
+## 2026-12-11 Windows 签名预览与教师反馈复验
+
+Windows x64 签名预览 `1.0.3-test.20261211v1` 已发布。日计划采用与日期切换、周计划 AI、更新进度与交接、正式在线协作地址已修复并复验。旧更新器已完成实际升级并重开合成档案。[复验记录](../bootstrap/desktop-feedback-20261210-review.md) · [GitHub Release](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.3-test.20261211v1)
+
 ## 2026-12-10 日计划集体活动调整签名预览 v2
 
 已从 `fix/desktop-feedback-20261209` 提交 `1bec831051bb` 发布教师实测预览 `1.0.3-test.20261210v2`。已从上一签名预览升级并重开合成档案。教学效果待教师实测反馈。[发行与校验记录](../bootstrap/desktop-preview-20261210v2-review.md) · [GitHub Release](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.3-test.20261210v2)
@@ -7,10 +11,6 @@
 ## 2026-12-10 日计划集体活动调整要求
 
 本园要求每篇采用原教案的集体活动至少新增或实质修改一个一级教学环节。12 月 10 日 v2 教师预览已执行这条规则。「无需调整」、照抄原文或只改排版均不能通过定稿。此前 v1 的复验结果按当时允许「无需调整」的规则解读。[产品规格及验收用例](../specs/desktop-ai-daily-plan.md#日计划集体活动必须调整一个教学环节)
-
-## 2026-12-10 日计划、周计划和在线协作反馈
-
-日计划采用回执与日期切换、周计划 AI 进度及独立生成、签名更新交接和正式协作地址，已按本地教师报告修复并复验。[复验记录](../bootstrap/desktop-feedback-20261210-review.md)
 
 ## 2026-12-10 日计划教案签名预览
 
