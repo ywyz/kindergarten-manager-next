@@ -109,7 +109,13 @@ import HistoryPanel from './HistoryPanel.vue'
 import LibraryBrowserDialog from './LibraryBrowserDialog.vue'
 import LibraryShareDialog from './LibraryShareDialog.vue'
 import { adaptEditFromRaw, splitEditFromRaw } from '../ai'
-import { candidateProcessChange } from '../daily-process-change'
+import {
+  adaptRequirementUnmet,
+  candidateAdaptBaseline,
+  candidateAdaptProtocol,
+  candidateProcessChange,
+  sameAdaptProcess,
+} from '../daily-process-change'
 import { cloneUndoDocument, undoSnapshotEquals } from '../document-undo'
 import {
   buildProcessRevisionInstruction,
@@ -282,11 +288,21 @@ const splitFlow = ref<{
   contentVersion: number
   targetGrade: Grade
   adaptTaskId?: string
+  /** The exact adapt candidate whose process may be merged into this split. */
+  adaptCandidateId?: string
   status: 'pending' | 'ready' | 'failed' | 'unknown'
   process?: string
   /** New adapt-result operation/index metadata; absent for old candidates. */
   processChange?: ProcessChangeMeta | null
   originalProcess?: string
+  /** Real protocol marker from the linked adapt candidate's dependencies. */
+  adaptProtocol?: 'stage_v3' | 'stage_v2' | ''
+  /** stage_v3 is the only current new-rule marker; top-level contract stays 2. */
+  adaptNewRule?: boolean
+  /** stage_v3: the result still equals the split baseline. */
+  requirementUnmet?: boolean
+  /** The teacher materialized/edited the reviewed process in the live draft. */
+  reviewTouched?: boolean
   /** Live process when a linked revision/retry started, for single-copy review. */
   reviewSource?: string
   sourceGroup?: {
@@ -303,6 +319,8 @@ const splitFlow = ref<{
   autoFilled?: boolean
   applied?: boolean
   appliedVersion?: number
+  /** stage_v3: the saved process still equals the split baseline. */
+  savedWithoutAdaptation?: boolean
   cancelled?: boolean
   /** The current candidate can no longer be adopted for this draft. */
   adoptionBlocked?: boolean
@@ -588,6 +606,7 @@ function onInlineInput(): void {
 function materializeReviewedProcess(): void {
   const reviewed = activeReviewedProcess.value
   if (!reviewed) return
+  reviewed.flow.reviewTouched = true
   if (form.value.group_activity.process === reviewed.text) return
   form.value = {
     ...form.value,
@@ -869,6 +888,12 @@ async function confirmLayoutEdit(): Promise<void> {
   if (blocked) {
     ElMessage.warning(blocked)
     return
+  }
+  if (origin.section === 'group' && splitFlow.value) {
+    const reviewed = activeReviewedProcess.value
+    if (reviewed && layoutDraft.value.form.group_activity.process !== reviewed.text) {
+      splitFlow.value.reviewTouched = true
+    }
   }
   form.value = applyDailyLayoutSection(
     layoutDraft.value,
@@ -2304,6 +2329,13 @@ const activeReviewedProcess = computed<{
   // revision was started from.
   const wasReviewSource = flow.reviewSource !== undefined && live === flow.reviewSource
   if (live !== flow.originalProcess && live !== flow.process && !wasReviewSource) return null
+  // Once the teacher has materialized the suggestion and edits it back to the
+  // baseline, show their text, never silently re-apply the model result.
+  if (
+    flow.reviewTouched
+    && live === flow.originalProcess
+    && flow.process !== flow.originalProcess
+  ) return null
   return { flow, text: flow.process }
 })
 /**
@@ -2344,6 +2376,44 @@ const splitProcessHasChanges = computed(
   () => splitProcessSegments.value.some((segment) => segment.changed),
 )
 
+/**
+ * The teacher opened the reviewed process and changed it back to the exact
+ * split baseline. The model suggestion must not be counted as adopted.
+ */
+const splitReviewReverted = computed(() => {
+  const flow = splitFlow.value
+  if (!flow || flow.status !== 'ready' || !flow.reviewTouched || !flow.adaptNewRule) return false
+  if (typeof flow.originalProcess !== 'string' || typeof flow.process !== 'string') return false
+  if (flow.process === flow.originalProcess) return false
+  return form.value.group_activity.process === flow.originalProcess
+})
+
+const splitRequirementNote = computed(() => {
+  const flow = splitFlow.value
+  if (!flow || flow.status !== 'ready' || flow.applied) return ''
+  if (splitReviewReverted.value) {
+    return '你已将过程改回拆分基准：本次适龄结果未生效，不能以适龄完成采用。可重新调整、手工修改或保存草稿。'
+  }
+  if (flow.requirementUnmet) {
+    return '本次适龄结果未达标：必须新增或实际修改一个教学一级环节。请重新调整或手工修改；可先保存草稿。'
+  }
+  return ''
+})
+
+/**
+ * After an explicit save/adoption, keep a visible warning while the live
+ * process still equals the split baseline. It disappears as soon as the
+ * teacher makes a real edit.
+ */
+const splitStillWithoutAdaptation = computed(() => {
+  const flow = splitFlow.value
+  if (!flow?.applied || !flow.savedWithoutAdaptation) return false
+  const baseline = flow.originalProcess ?? ''
+  return baseline.trim() !== '' && sameAdaptProcess(
+    form.value.group_activity.process,
+    baseline,
+  )
+})
 
 /** Keep compact progress/actions only while the split result still needs them. */
 const splitProcessStatusVisible = computed(() => {
@@ -2427,6 +2497,7 @@ const splitReviewStale = computed(() => {
   // review result; both are acceptable until a local process edit.
   const wasReviewSource = flow.reviewSource !== undefined && liveProcess === flow.reviewSource
   if (liveProcess !== originalProcess && liveProcess !== reviewProcess && !wasReviewSource) return true
+  if (flow.adaptNewRule && flow.reviewTouched && liveProcess === originalProcess && reviewProcess !== originalProcess) return true
   if (!sameSplitGroup(form.value.group_activity, {
     ...flow.sourceGroup,
     process: liveProcess,
@@ -3857,6 +3928,11 @@ async function fillGenericAdaptCandidate(task: AiTask): Promise<void> {
       ? excerpt.revision_instruction
       : ''
     const sourceProcess = typeof excerpt.process === 'string' ? excerpt.process : ''
+    const adaptProtocol = candidateAdaptProtocol(detail)
+    const adaptNewRule = adaptProtocol === 'stage_v3'
+    const baseline = candidateAdaptBaseline(detail)
+    const requirementUnmet = adaptNewRule
+      && adaptRequirementUnmet(nextProcess, baseline)
     const explicit = parseProcessRevisionInstruction(revision)
     if (change) {
       explicitProcessDisplay.value = sourceProcess.trim() !== ''
@@ -3893,7 +3969,11 @@ async function fillGenericAdaptCandidate(task: AiTask): Promise<void> {
     }
     focusLayoutSection('group')
     genericAdaptAuto.value = null
-    if (noChange) {
+    if (requirementUnmet) {
+      ElMessage.warning(
+        '本次适龄结果未达标：必须新增或实际修改一个教学一级环节。当前过程已保留；可保存草稿、重新调整或手工修改。',
+      )
+    } else if (noChange) {
       ElMessage.info('模型判断当前过程已适合目标年级：无需调整，整个过程保留')
     } else {
       ElMessage.success('修改结果已自动填入集体活动草稿；请核对后保存')
@@ -3995,6 +4075,11 @@ async function onAdaptUpdated(task: AiTask): Promise<void> {
       ?? detail.source.source_excerpt.source_split_candidate_id
     const process = adaptEditFromRaw(detail.raw_candidate)
     const processChange = candidateProcessChange(detail)
+    const adaptProtocol = candidateAdaptProtocol(detail)
+    const adaptNewRule = adaptProtocol === 'stage_v3'
+    const baseline = candidateAdaptBaseline(detail) || current.originalProcess || ''
+    const requirementUnmet = adaptNewRule
+      && adaptRequirementUnmet(process, baseline)
     if (
       sourceCandidate !== current.splitCandidateId
       || process.trim() === ''
@@ -4012,9 +4097,16 @@ async function onAdaptUpdated(task: AiTask): Promise<void> {
       status: 'ready',
       process,
       processChange: processChange ?? null,
-      message: processChange?.operation === 'no_change'
-        ? '无需调整：当前过程已适合目标年级。'
-        : '已按拆分原过程自动接续一次适龄调整；请核对后点击「同意修改」。',
+      adaptCandidateId: detail.id,
+      adaptProtocol,
+      adaptNewRule,
+      requirementUnmet,
+      savedWithoutAdaptation: false,
+      message: requirementUnmet
+        ? '本次适龄结果未达标：必须新增或实际修改一个教学一级环节。请重新调整或手工修改；可先保存草稿。'
+        : processChange?.operation === 'no_change'
+          ? '无需调整：当前过程已适合目标年级。'
+          : '已按拆分原过程自动接续一次适龄调整；请核对后点击「同意修改」。',
     }
     // 2026-12-09: the reviewed result is shown in the split status as a
     // read-only preview. The live draft keeps the split original until the
@@ -4098,8 +4190,14 @@ async function retrySplitAdapt(): Promise<void> {
     ...flow,
     status: 'pending',
     adaptTaskId: undefined,
+    adaptCandidateId: undefined,
+    adaptProtocol: '',
+    adaptNewRule: false,
     process: undefined,
     processChange: null,
+    requirementUnmet: false,
+    reviewTouched: false,
+    savedWithoutAdaptation: false,
     reviewSource: flow.process ?? form.value.group_activity.process,
     message: '正在重新按拆分原过程生成适龄过程…',
   }
@@ -4209,6 +4307,9 @@ async function reviseSplitAdaptInline(instruction: string): Promise<void> {
     splitFlow.value = {
       ...current,
       adaptTaskId: accepted.id,
+      adaptCandidateId: undefined,
+      adaptProtocol: '',
+      adaptNewRule: false,
       status: 'pending',
       reviewSource: current.process ?? form.value.group_activity.process,
       message: '正在按原拆分基准应用修改要求…',
@@ -4507,11 +4608,18 @@ async function applySplitAdoptionResult(
       // A saved reviewed draft uses the teacher's six fields, not a pending
       // adapt result; its change metadata must not color a later process edit.
       if (pending.reviewKind === 'draft') flow.processChange = null
-      flow.message = pending.reviewKind === 'draft'
-        ? `已采用拆分并保存（内容版本 v${result.content_version}）；已建立拆分来源与初始基准。`
-        : flow.processChange?.operation === 'no_change'
-          ? `已采用并保存（内容版本 v${result.content_version}）；适龄结果无需调整。`
-          : `已采用并保存适龄结果（内容版本 v${result.content_version}）`
+      const splitBaseline = flow.originalProcess ?? ''
+      flow.savedWithoutAdaptation = flow.adaptNewRule === true
+        && splitBaseline.trim() !== ''
+        && sameAdaptProcess(serverGroup.process, splitBaseline)
+      flow.message = flow.savedWithoutAdaptation
+        ? `已采用并保存（内容版本 v${result.content_version}）；当前过程仍与拆分基准相同，尚未完成教学调整。`
+        : pending.reviewKind === 'draft'
+          ? `已采用拆分并保存（内容版本 v${result.content_version}）；已建立拆分来源与初始基准。`
+          : flow.processChange?.operation === 'no_change'
+            && flow.adaptNewRule !== true
+            ? `已采用并保存（内容版本 v${result.content_version}）；适龄结果无需调整。`
+            : `已采用并保存适龄结果（内容版本 v${result.content_version}）`
     }
     const splitExplicit = splitExplicitDisplay.value
     explicitProcessDisplay.value = splitExplicit
@@ -4529,9 +4637,15 @@ async function applySplitAdoptionResult(
     focusLayoutSection('group')
     splitAdoptPending.value = null
     splitAdoptError.value = ''
-    ElMessage.success(pending.reviewKind === 'draft'
-      ? `已采用拆分并保存（内容版本 v${result.content_version}）`
-      : `已采用并保存适龄结果（内容版本 v${result.content_version}）`)
+    if (splitFlow.value?.savedWithoutAdaptation) {
+      ElMessage.warning(
+        '已保存草稿：当前过程仍与拆分基准相同，尚未完成本园要求的教学调整。可重新调整或手工修改后再次保存。',
+      )
+    } else {
+      ElMessage.success(pending.reviewKind === 'draft'
+        ? `已采用拆分并保存（内容版本 v${result.content_version}）`
+        : `已采用并保存适龄结果（内容版本 v${result.content_version}）`)
+    }
     scheduleAutoShare(server)
   } catch (err) {
     splitAdoptError.value = err instanceof ApiError
@@ -4592,6 +4706,22 @@ async function performSplitAdaptAdoption(): Promise<void> {
     || splitAdoptBusy.value
   ) return
   if (editDisabled.value || !plan.value) return
+  if (flow.adaptNewRule && adaptRequirementUnmet(
+    flow.process,
+    flow.originalProcess ?? '',
+  )) {
+    flow.requirementUnmet = true
+    splitAdoptError.value =
+      '本次适龄结果未达标：必须新增或实际修改一个教学一级环节。请重新调整或手工修改后再采用。'
+    return
+  }
+  const sourceAdaptCandidateId = flow.adaptNewRule
+    ? flow.adaptCandidateId
+    : undefined
+  if (flow.adaptNewRule && !sourceAdaptCandidateId) {
+    splitAdoptError.value = '未找到本次适龄候选：请重新生成适龄结果后再合并采用'
+    return
+  }
   const edited = splitEditedCandidate(flow)
   if (!edited) return
   const planId = flow.planId
@@ -4608,6 +4738,9 @@ async function performSplitAdaptAdoption(): Promise<void> {
         expected_content_version: expectedVersion,
         selected_targets: ['group_activity'],
         edited_candidate: edited,
+        ...(sourceAdaptCandidateId
+          ? { source_adapt_candidate_id: sourceAdaptCandidateId }
+          : {}),
       },
     )
     if (
@@ -6177,6 +6310,13 @@ onBeforeUnmount(() => {
                   {{ splitFlow?.message || '正在生成适龄修改…' }}
                 </p>
                 <p
+                  v-else-if="splitRequirementNote"
+                  class="warn"
+                  data-d1="split-adapt-requirement"
+                >
+                  {{ splitRequirementNote }}
+                </p>
+                <p
                   v-else-if="splitFlow?.message"
                   class="muted"
                   data-d1="split-process-status-text"
@@ -6218,11 +6358,21 @@ onBeforeUnmount(() => {
                     type="primary"
                     size="small"
                     :loading="splitAdoptBusy"
-                    :disabled="editDisabled || splitFlow?.applied || splitReviewStale || splitAdoptBusy || !!splitAdoptPending"
+                    :disabled="editDisabled || splitFlow?.applied || splitFlow?.requirementUnmet || splitReviewReverted || splitReviewStale || splitAdoptBusy || !!splitAdoptPending"
                     data-d1="split-adapt-accept"
                     @click="adoptSplitAdaptInline"
                   >
                     同意修改
+                  </el-button>
+                  <el-button
+                    v-if="splitFlow?.requirementUnmet || splitReviewReverted"
+                    size="small"
+                    type="warning"
+                    :disabled="editDisabled"
+                    data-d1="split-adapt-requirement-retry"
+                    @click="retrySplitAdapt"
+                  >
+                    重新生成适龄过程
                   </el-button>
                   <el-button
                     size="small"
@@ -6256,6 +6406,14 @@ onBeforeUnmount(() => {
                   </el-button>
                 </div>
               </div>
+              <el-alert
+                v-if="splitStillWithoutAdaptation"
+                type="warning"
+                :closable="false"
+                class="section"
+                data-d1="split-saved-without-adaptation"
+                title="当前过程仍与拆分基准相同：已保存的是草稿，尚未完成本园要求的教学调整。可重新调整或手工修改后再次保存。"
+              />
             </div>
             </div>
           </section>

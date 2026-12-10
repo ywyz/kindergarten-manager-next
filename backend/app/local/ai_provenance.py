@@ -50,6 +50,7 @@ from app.local.models import (
     LocalDailyPlanContent,
 )
 from app.local.prompt_bundles import (
+    ADAPT_REVIEW_CONTRACT_VERSION,
     DAILY_REVIEW_CONTRACT_VERSION,
     PACKAGE_CONTRACT_VERSION,
     TASK_TYPES,
@@ -140,11 +141,16 @@ def validate_candidate_body(candidate: LocalAICandidate) -> dict[str, Any]:
         raise LocalStorageError("候选内容损坏")
     if _digest(raw) != candidate.candidate_hash:
         raise LocalStorageError("候选摘要与内容不一致")
-    supported = (
-        _DAILY_REVIEW_CONTRACT_VERSIONS
-        if candidate.task_type in _DAILY_REVIEW_TASK_TYPES
-        else _SUPPORTED_CONTRACT_VERSIONS
-    )
+    if candidate.task_type == "daily_process_adapt":
+        supported = (
+            PACKAGE_CONTRACT_VERSION,
+            DAILY_REVIEW_CONTRACT_VERSION,
+            ADAPT_REVIEW_CONTRACT_VERSION,
+        )
+    elif candidate.task_type in _DAILY_REVIEW_TASK_TYPES:
+        supported = _DAILY_REVIEW_CONTRACT_VERSIONS
+    else:
+        supported = _SUPPORTED_CONTRACT_VERSIONS
     if candidate.contract_version in supported:
         try:
             normalized = validate_candidate(candidate.task_type, raw)

@@ -492,7 +492,11 @@ def project_input(
             if include_adapt_activity:
                 payload["activity"] = activity
                 dependencies["activity"] = activity
-                dependencies["adapt_protocol"] = "stage_v2"
+                dependencies["adapt_protocol"] = (
+                    "stage_v3"
+                    if int(include_adapt_source) >= 5
+                    else "stage_v2"
+                )
             if include_adapt_source:
                 source_raw = dict(source_input.payload_json or {}).get(
                     "raw_lesson_plan"
@@ -534,7 +538,11 @@ def project_input(
                 activity = _adapt_activity(group)
                 payload["activity"] = activity
                 dependencies["activity"] = activity
-                dependencies["adapt_protocol"] = "stage_v2"
+                dependencies["adapt_protocol"] = (
+                    "stage_v3"
+                    if int(include_adapt_source) >= 5
+                    else "stage_v2"
+                )
             if include_adapt_source:
                 raw_source = getattr(content, "raw_lesson_plan", "")
                 if not isinstance(raw_source, str):

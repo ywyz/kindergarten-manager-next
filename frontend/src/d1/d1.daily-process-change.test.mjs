@@ -296,6 +296,25 @@ function newAdaptCandidate(overrides = {}) {
     ...overrides,
   }
 }
+function newStageV3AdaptCandidate(overrides = {}) {
+  return newAdaptCandidate({
+    contract_version: 2,
+    source: {
+      content_version: 3,
+      target_grade: 'middle',
+      dependency_hash: 'dep',
+      dependencies: {
+        adapt_protocol: 'stage_v3',
+        adapt_source_revision: 5,
+      },
+      source_excerpt: {
+        process: BEFORE,
+        split_baseline: { group_activity_process: BEFORE },
+      },
+    },
+    ...overrides,
+  })
+}
 function previewResponse(candidate, body) {
   const edited = body.edited_candidate ?? {}
   const text = typeof edited.process === 'string' ? edited.process : ''
@@ -350,6 +369,7 @@ async function mountCandidate(candidate, extra = {}) {
     saveBody: extra.saveBody ?? (async () => 'unchanged'),
     hasUnsavedChanges: extra.hasUnsavedChanges,
     captureEpoch: () => 7,
+    ...(extra.props ?? {}),
   })
   await waitReady(built.state)
   return { harness, api, ...built }
@@ -485,6 +505,243 @@ async function testLegacyCandidateKeepsOldBehavior() {
   mounted.harness.unmount()
   ok('legacy candidate without metadata keeps old rows and the same adoption DTO')
 }
+async function testAdaptRequirementHelpers() {
+  assert.equal(dpc.candidateAdaptProtocol({
+    source: { dependencies: { adapt_protocol: 'stage_v3', adapt_source_revision: 5 } },
+  }), 'stage_v3')
+  assert.equal(dpc.candidateAdaptProtocol({
+    source: { dependencies: { adapt_protocol: 'stage_v2' } },
+  }), 'stage_v2')
+  assert.equal(dpc.candidateAdaptProtocol({
+    source: { dependencies: {} },
+  }), '')
+  assert.equal(dpc.adaptUsesNewRule({
+    source: { dependencies: { adapt_protocol: 'stage_v3' } },
+  }), true)
+  assert.equal(dpc.adaptUsesNewRule({
+    source: { dependencies: { adapt_protocol: 'stage_v2' } },
+  }), false)
+  assert.equal(dpc.candidateAdaptBaseline({
+    source: { source_excerpt: { split_baseline: { group_activity_process: BEFORE } } },
+  }), BEFORE)
+  assert.equal(dpc.candidateAdaptBaseline({
+    source: { source_excerpt: { source_split_candidate_process: BEFORE } },
+  }), BEFORE)
+  assert.equal(dpc.candidateAdaptBaseline({
+    source: { source_excerpt: { process: BEFORE } },
+  }), '', 'model input alone is not a split baseline')
+  assert.equal(dpc.candidateAdaptInputProcess({
+    source: { source_excerpt: { process: BEFORE } },
+  }), BEFORE)
+  assert.equal(dpc.candidateAdaptBaseline(null), '')
+  assert.equal(dpc.sameAdaptProcess(BEFORE, BEFORE.replace(/\n/g, '\r\n')), true)
+  assert.equal(dpc.adaptRequirementUnmet(BEFORE, BEFORE), true)
+  assert.equal(dpc.adaptRequirementUnmet(INSERTED, BEFORE), false)
+  assert.match(ai.TASK_TYPE_HINTS.daily_lesson_split, /拆分完成后自动/)
+  assert.match(ai.TASK_TYPE_HINTS.daily_lesson_split, /人工审核/)
+  assert.match(ai.TASK_TYPE_HINTS.daily_process_adapt, /拆分完成后/)
+  assert.doesNotMatch(ai.TASK_TYPE_HINTS.daily_process_adapt, /拆分采用后/)
+  assert.match(ai.TASK_TYPE_HINTS.daily_process_adapt, /必须新增或实际修改一个一级环节/)
+  ok('stage_v3: protocol/baseline/equality helpers; split hint auto-continues into review')
+}
+async function testV3NoChangeIsIncomplete() {
+  const candidate = newStageV3AdaptCandidate({
+    id: 'cand-v3-nochange',
+    raw_candidate: {
+      process_change: { operation: 'no_change' },
+      group_activity: { process: BEFORE },
+    },
+  })
+  const mounted = await mountCandidate(candidate)
+  const { state, api } = mounted
+  assert.equal(state.adaptRequiresTeachingChange.value, true)
+  assert.equal(state.adaptBaselineProcess.value, BEFORE)
+  assert.equal(state.adaptRequirementUnmetNow.value, true)
+  assert.match(state.adaptRequirementMessage.value, /未达标/)
+  assert.match(state.adaptRequirementMessage.value, /必须新增或实际修改/)
+  assert.match(state.adaptProcessLabel.value, /未达标/)
+  assert.doesNotMatch(state.adaptProcessLabel.value, /无需调整/)
+  assert.equal(state.splitAdaptRequirementUnmet.value, false)
+  await state.adopt()
+  assert.match(state.errorText.value, /未达标/)
+  assert.equal(
+    api.calls.filter(
+      (call) => call.method === 'POST' && call.url.endsWith('/adopt'),
+    ).length,
+    0,
+    'an unchanged v3 result is never adopted',
+  )
+  mounted.harness.unmount()
+  ok('v3 no_change: teacher sees 未达标 and adoption is blocked without a request')
+}
+async function testV3TeacherEditBackToBaselineBlocksAdoption() {
+  const changed = BEFORE.replace(
+    '二、探索\n师：观察。',
+    '二、探索\n师：两人一组摸一摸，说出一个触感差异。',
+  )
+  const candidate = newStageV3AdaptCandidate({
+    id: 'cand-v3-replace',
+    raw_candidate: {
+      process_change: { operation: 'replace', step_index: 2 },
+      group_activity: { process: changed },
+    },
+  })
+  const mounted = await mountCandidate(candidate)
+  const { state, api } = mounted
+  assert.equal(state.adaptRequirementUnmetNow.value, false)
+  state.adaptForm.value = BEFORE
+  assert.equal(state.adaptRequirementUnmetNow.value, true)
+  await state.adopt()
+  assert.match(state.errorText.value, /当前过程仍与拆分基准相同/)
+  assert.equal(
+    api.calls.filter(
+      (call) => call.method === 'POST' && call.url.endsWith('/adopt'),
+    ).length,
+    0,
+  )
+  state.adaptForm.value = changed
+  assert.equal(state.adaptRequirementUnmetNow.value, false)
+  await state.requestPreview()
+  await state.adopt()
+  assert.equal(
+    api.calls.filter(
+      (call) => call.method === 'POST' && call.url.endsWith('/adopt'),
+    ).length,
+    1,
+  )
+  mounted.harness.unmount()
+  ok('v3 teacher edit: reverting to the split baseline is blocked; a real stage change can be adopted')
+}
+async function testStageV3ServerValidationReasonIsReadable() {
+  const changed = BEFORE.replace(
+    '二、探索\n师：观察。',
+    '二、探索\n\n师：观察。',
+  )
+  const candidate = newStageV3AdaptCandidate({
+    id: 'cand-v3-server',
+    raw_candidate: {
+      process_change: { operation: 'replace', step_index: 2 },
+      group_activity: { process: changed },
+    },
+  })
+  const mounted = await mountCandidate(candidate, {
+    postHandler: async (url) => {
+      if (url.endsWith('/preview-adoption')) {
+        throw new ApiError(
+          422,
+          '拆分适龄校验未通过：第二环节没有实际教学调整',
+          'VALIDATION_ERROR',
+        )
+      }
+      throw new Error('adopt must not be called after a preview 422')
+    },
+  })
+  const { state, api } = mounted
+  assert.equal(
+    state.adaptRequirementUnmetNow.value,
+    false,
+    'the client does not guess that an internal layout-only edit is substantive',
+  )
+  await state.requestPreview()
+  assert.match(state.errorText.value, /拆分适龄校验未通过/)
+  assert.match(state.errorText.value, /第二环节没有实际教学调整/)
+  assert.equal(state.adaptForm.value, changed, 'the current teacher text remains editable')
+  assert.equal(state.resultText.value, '', 'a 422 is never presented as adopted')
+  assert.equal(
+    api.calls.filter((call) => call.method === 'POST' && call.url.endsWith('/adopt')).length,
+    0,
+  )
+  mounted.harness.unmount()
+  ok('stage_v3 same text with an internal layout change: real 422 VALIDATION_ERROR reason is shown, no success')
+}
+async function testStageV2NoChangeKeepsHistoricalBehavior() {
+  const candidate = newAdaptCandidate({
+    id: 'cand-stage-v2-nochange',
+    contract_version: 2,
+    raw_candidate: {
+      process_change: { operation: 'no_change' },
+      group_activity: { process: BEFORE },
+    },
+    source: {
+      content_version: 3,
+      target_grade: 'middle',
+      dependency_hash: 'dep',
+      dependencies: { adapt_protocol: 'stage_v2', adapt_source_revision: 4 },
+      source_excerpt: {
+        process: BEFORE,
+        split_baseline: { group_activity_process: BEFORE },
+      },
+    },
+  })
+  const mounted = await mountCandidate(candidate)
+  const { state } = mounted
+  assert.equal(state.adaptRequiresTeachingChange.value, false)
+  assert.equal(state.adaptRequirementUnmetNow.value, false)
+  assert.match(state.adaptProcessLabel.value, /无需调整/)
+  mounted.harness.unmount()
+  ok('stage_v2 no_change: historical readable 无需调整 behavior remains')
+}
+async function testManualSplitBaselineAndModelInputAreDistinct() {
+  const modelInput = [
+    '一、导入', '师：看纸筒。', '二、探索', '师：摸一摸。', '三、结束',
+  ].join('\n')
+  const final = modelInput.replace(
+    '二、探索\n师：摸一摸。',
+    '二、探索\n师：两人一组摸一摸。',
+  )
+  const candidate = newStageV3AdaptCandidate({
+    id: 'cand-source-distinct',
+    raw_candidate: {
+      process_change: { operation: 'replace', step_index: 2 },
+      group_activity: { process: final },
+    },
+    source: {
+      content_version: 3,
+      target_grade: 'middle',
+      dependency_hash: 'dep',
+      dependencies: { adapt_protocol: 'stage_v3', adapt_source_revision: 5 },
+      source_excerpt: {
+        process: modelInput,
+        split_baseline: { group_activity_process: BEFORE },
+      },
+    },
+  })
+  const mounted = await mountCandidate(candidate)
+  const { state } = mounted
+  assert.equal(state.adaptBaselineProcess.value, BEFORE)
+  assert.equal(state.explicitProcessBaseline.value, modelInput)
+  assert.equal(state.adaptRequirementUnmetNow.value, false)
+  assert.equal(joined(state.explicitProcessDiff.value), final)
+  assert.equal(
+    changed(state.explicitProcessDiff.value),
+    '二、探索\n师：两人一组摸一摸。',
+  )
+  mounted.harness.unmount()
+  ok('manual adapt: split baseline validates completion while redline uses the model input')
+}
+async function testV3SameTextDifferentLayoutIsUnmet() {
+  const candidate = newStageV3AdaptCandidate({
+    id: 'cand-v3-layout',
+    raw_candidate: {
+      process_change: { operation: 'replace', step_index: 2 },
+      group_activity: { process: BEFORE.replace(/\n/g, '\r\n') },
+    },
+  })
+  const mounted = await mountCandidate(candidate)
+  const { state, api } = mounted
+  state.adaptForm.value = `  ${BEFORE.replace(/\n/g, '\r\n')}  `
+  assert.equal(state.adaptRequirementUnmetNow.value, true)
+  await state.adopt()
+  assert.match(state.errorText.value, /当前过程仍与拆分基准相同/)
+  assert.equal(
+    api.calls.filter(
+      (call) => call.method === 'POST' && call.url.endsWith('/adopt'),
+    ).length,
+    0,
+  )
+  mounted.harness.unmount()
+  ok('v3 same text with different line endings/outer spacing is still incomplete')
+}
 function testSourceWiring() {
   assert.match(candidateSource, /daily-process-change/, 'CandidatePreview reads the dedicated adapter module')
   assert.match(candidateSource, /buildAdaptCandidate\(adaptForm\.value\)/, 'adoption DTO has no candidate-shape argument')
@@ -535,7 +792,26 @@ function testSourceWiring() {
   )
   assert.match(inlineBlock, /saveCurrent\(\{ adoptReviewedSplit: true \}\)/)
   assert.match(editorSource, /return saveCurrent\(\)/, 'bridge/leave saves keep the non-adopting default')
-  ok('wiring: read metadata feeds redline/no-change; only explicit save/direct-edit paths adopt')
+  assert.match(candidateSource, /adaptRequirementUnmetNow/)
+  assert.match(candidateSource, /data-d1="adapt-requirement-warning"/)
+  assert.match(candidateSource, /splitAdaptRequirementUnmet/)
+  assert.match(editorSource, /splitRequirementNote/)
+  assert.match(editorSource, /splitReviewReverted/)
+  assert.match(editorSource, /splitStillWithoutAdaptation/)
+  assert.match(editorSource, /data-d1="split-adapt-requirement"/)
+  assert.match(editorSource, /data-d1="split-saved-without-adaptation"/)
+  assert.match(editorSource, /splitFlow\?\.requirementUnmet/)
+  assert.match(candidateSource, /adaptUsesNewRule/)
+  assert.match(editorSource, /candidateAdaptProtocol\(detail\)/)
+  assert.match(editorSource, /adaptNewRule/)
+  assert.match(editorSource, /source_adapt_candidate_id/)
+  assert.match(editorSource, /const sourceAdaptCandidateId = flow\.adaptNewRule/)
+  assert.doesNotMatch(candidateSource, /adaptContractRequiresTeachingChange/)
+  assert.doesNotMatch(editorSource, /adaptContractRequiresTeachingChange/)
+  assert.doesNotMatch(editorSource, /contractVersion/)
+  assert.doesNotMatch(candidateSource, /AI_ADAPT_REQUIREMENT|AI_ADAPT_UNCHANGED|adaptation_required/)
+  assert.doesNotMatch(editorSource, /AI_ADAPT_REQUIREMENT|AI_ADAPT_UNCHANGED|adaptation_required/)
+  ok('wiring: stage_v3/draft states are readable; only explicit save/direct-edit paths adopt')
 }
 async function main() {
   testPureMetadata()
@@ -546,6 +822,13 @@ async function main() {
   await testNoChangeAndCancel()
   await testEditingDuringPreviewWait()
   await testLegacyCandidateKeepsOldBehavior()
+  await testAdaptRequirementHelpers()
+  await testV3NoChangeIsIncomplete()
+  await testV3TeacherEditBackToBaselineBlocksAdoption()
+  await testStageV3ServerValidationReasonIsReadable()
+  await testStageV2NoChangeKeepsHistoricalBehavior()
+  await testManualSplitBaselineAndModelInputAreDistinct()
+  await testV3SameTextDifferentLayoutIsUnmet()
   console.log(`daily-process-change: ${passed} checks passed`)
 }
 

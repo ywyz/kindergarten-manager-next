@@ -146,7 +146,7 @@ class AdaptRegenerateContractTests(unittest.TestCase):
             prompt_bundles.initial_prompt_seed()["daily_process_adapt"][
                 "contract_version"
             ],
-            2,
+            3,
         )
         self.assertEqual(
             prompt_bundles.initial_prompt_seed()["daily_process_adapt"][

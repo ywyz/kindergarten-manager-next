@@ -507,6 +507,10 @@ async function loadAiHelpers() {
   const harness = new Harness()
   return harness._require('../ai', path.join(d1Dir, 'views', 'X.vue'))
 }
+async function loadEditorHelpers() {
+  const harness = new Harness()
+  return harness._require('../editor', path.join(d1Dir, 'views', 'X.vue'))
+}
 
 async function testSplitEditFormRoundTrip() {
   const ai = await loadAiHelpers()
@@ -2465,7 +2469,7 @@ async function testAdaptRequiresSavedSplitBaselineAndExplainsRedline() {
   assert.equal(callsTo(calls, 'POST', '/api/daily-plans/p1/ai-tasks').length, 0)
   assert.match(state.createError.value.daily_process_adapt, /采用并保存教案拆分/)
   const ai = await loadAiHelpers()
-  assert.match(ai.TASK_TYPE_HINTS.daily_lesson_split, /采用并保存后.*自动.*目标年级/)
+  assert.match(ai.TASK_TYPE_HINTS.daily_lesson_split, /拆分完成后自动.*目标年级.*人工审核/)
   assert.match(ai.TASK_TYPE_HINTS.daily_process_adapt, /结果需比较并采用.*Word.*标红/)
   ok('tasks: adaptation requires a saved split baseline and explains when redline appears')
 }
@@ -5985,6 +5989,45 @@ function splitReviewPlan({ version = 1, group = null, raw = '合成原教案', b
   })
 }
 
+function v3AdaptDetail({
+  id = 'cand-v3-adapt',
+  taskId = 'v3-adapt',
+  executionId = 'exec-v3',
+  process,
+  sourceProcess,
+  baselineProcess = sourceProcess,
+  change = { operation: 'no_change' },
+  overrides = {},
+} = {}) {
+  return adaptCandidate({
+    id,
+    task_id: taskId,
+    execution_id: executionId,
+    contract_version: 2,
+    latest_content_version: 1,
+    raw_candidate: {
+      process_change: change,
+      group_activity: { process },
+    },
+    source: {
+      content_version: 1,
+      target_grade: 'middle',
+      dependency_hash: 'dep-v3',
+      dependencies: {
+        source_split_candidate_id: 'cand-split',
+        adapt_protocol: 'stage_v3',
+        adapt_source_revision: 5,
+      },
+      source_excerpt: {
+        source_split_candidate_id: 'cand-split',
+        source_split_candidate_process: baselineProcess,
+        process: sourceProcess,
+        split_baseline: { group_activity_process: baselineProcess },
+      },
+    },
+    ...overrides,
+  })
+}
 async function mountReviewedSplitDraft(options = {}) {
   const sourceGroup = options.sourceGroup ?? splitReviewGroup('8个纸筒')
   const draftGroup = options.draftGroup ?? sourceGroup
@@ -5997,6 +6040,10 @@ async function mountReviewedSplitDraft(options = {}) {
   const routes = {
     'GET /api/daily-plans/by-date': () => jsonResponse(200, server),
     'GET /api/daily-plans/p1': () => jsonResponse(200, server),
+    ...(options.adaptDetail ? {
+      [`GET /api/daily-plans/p1/ai-candidates/${options.adaptDetail.id}`]: () =>
+        jsonResponse(200, options.adaptDetail),
+    } : {}),
     'POST /api/daily-plans/p1/ai-candidates/cand-split/preview-adoption': ({ body }) => {
       previewCalls += 1
       previews.push(body)
@@ -6073,6 +6120,296 @@ async function mountReviewedSplitDraft(options = {}) {
   state.touchEpoch()
   await settle()
   return { state, previews, adopts, patches, sourceGroup, getServer: () => server }
+}
+async function testV3SplitAdaptNoChangeIsIncomplete() {
+  const plan = splitReviewPlan()
+  const sourceGroup = splitReviewGroup()
+  const task = taskFixture({
+    id: 'v3-adapt',
+    task_type: 'daily_process_adapt',
+    status: 'succeeded',
+    candidate_id: 'cand-v3-adapt',
+    execution: {
+      id: 'exec-v3', generation: 1, ai_config_version: 1,
+      personal_revision: 1, contract_version: 2, default_revision: 1, attempt_no: 1,
+    },
+    input_summary: {
+      content_version: 1,
+      target_grade: 'middle',
+      dependency_hash: 'dep-v3',
+      source_split_candidate_id: 'cand-split',
+    },
+  })
+  const detail = v3AdaptDetail({
+    process: sourceGroup.process,
+    sourceProcess: sourceGroup.process,
+  })
+  const { state, calls } = await mountEditor({
+    routes: {
+      'GET /api/daily-plans/by-date': () => jsonResponse(200, plan),
+      'GET /api/daily-plans/p1': () => jsonResponse(200, plan),
+      'GET /api/daily-plans/p1/ai-candidates/cand-v3-adapt': () => jsonResponse(200, detail),
+    },
+  })
+  await settle()
+  state.form.value.group_activity = { ...sourceGroup }
+  state.splitFlow.value = {
+    splitTaskId: 'split-task',
+    splitCandidateId: 'cand-split',
+    planId: 'p1',
+    contentVersion: 1,
+    targetGrade: 'middle',
+    adaptTaskId: 'v3-adapt',
+    status: 'pending',
+    sourceGroup: { ...sourceGroup },
+    originalProcess: sourceGroup.process,
+    autoFilled: true,
+    sourceRawLesson: plan.content.raw_lesson_plan ?? '',
+  }
+  await state.onAdaptUpdated(task)
+  await settle()
+  const flow = state.splitFlow.value
+  assert.equal(flow.status, 'ready')
+  assert.equal(flow.adaptProtocol, 'stage_v3')
+  assert.equal(flow.adaptNewRule, true)
+  assert.equal(flow.adaptCandidateId, 'cand-v3-adapt')
+  assert.equal(flow.requirementUnmet, true)
+  assert.match(state.splitRequirementNote.value, /未达标/)
+  assert.equal(state.splitReviewStale.value, false)
+  assert.equal(
+    state.splitProcessSegments.value.map((segment) => segment.text).join(''),
+    sourceGroup.process,
+  )
+  assert.equal(state.splitProcessHasChanges.value, false)
+  await state.adoptSplitAdaptInline()
+  await settle()
+  assert.equal(
+    callsTo(calls, 'POST', '/api/daily-plans/p1/ai-candidates/cand-split/preview-adoption').length,
+    0,
+  )
+  assert.match(state.splitAdoptError.value, /未达标/)
+  ok('v3 split chain: no_change is visible as 未达标, unred, and not adopted')
+}
+
+async function testV3MergedAdoptionLinksAdaptCandidate() {
+  const sourceGroup = splitReviewGroup()
+  const changed = sourceGroup.process + '\n四、分享\n师：说说你的发现。'
+  const detail = v3AdaptDetail({
+    id: 'cand-v3-adapt',
+    taskId: 'v3-adapt',
+    executionId: 'exec-v3',
+    process: changed,
+    sourceProcess: sourceGroup.process,
+  })
+  const task = taskFixture({
+    id: 'v3-adapt',
+    task_type: 'daily_process_adapt',
+    status: 'succeeded',
+    candidate_id: 'cand-v3-adapt',
+    execution: {
+      id: 'exec-v3', generation: 1, ai_config_version: 1,
+      personal_revision: 1, contract_version: 2, default_revision: 1, attempt_no: 1,
+    },
+    input_summary: {
+      content_version: 1,
+      target_grade: 'middle',
+      dependency_hash: 'dep-v3',
+      source_split_candidate_id: 'cand-split',
+    },
+  })
+  const { state, previews, adopts } = await mountReviewedSplitDraft({
+    sourceGroup,
+    adaptDetail: detail,
+  })
+  state.splitFlow.value = {
+    ...state.splitFlow.value,
+    status: 'pending',
+    adaptTaskId: 'v3-adapt',
+    process: undefined,
+    processChange: null,
+  }
+  await state.onAdaptUpdated(task)
+  await settle()
+  assert.equal(state.splitFlow.value.status, 'ready')
+  assert.equal(state.splitFlow.value.adaptProtocol, 'stage_v3')
+  assert.equal(state.splitFlow.value.adaptNewRule, true)
+  assert.equal(state.splitFlow.value.adaptCandidateId, 'cand-v3-adapt')
+  await state.adoptSplitAdaptInline()
+  await settle()
+  assert.equal(previews.length, 1)
+  assert.equal(previews[0].source_adapt_candidate_id, 'cand-v3-adapt')
+  assert.equal(previews[0].edited_candidate.group_activity.process, changed)
+  assert.equal(adopts.length, 1)
+  assert.equal(adopts[0].preview_token, 'tok-1')
+  assert.equal(state.splitFlow.value.applied, true)
+  assert.equal(state.splitFlow.value.savedWithoutAdaptation, false)
+  ok('stage_v3 merged adoption: onAdaptUpdated propagates the link; preview carries it; its token is adopted')
+}
+async function testStageV2MergedAdoptionOmitsNewLink() {
+  const { state, previews, adopts, sourceGroup } = await mountReviewedSplitDraft()
+  const changed = sourceGroup.process + '\n四、分享\n师：说说你的发现。'
+  state.splitFlow.value = {
+    ...state.splitFlow.value,
+    adaptProtocol: 'stage_v2',
+    adaptNewRule: false,
+    process: changed,
+  }
+  await settle()
+  await state.adoptSplitAdaptInline()
+  await settle()
+  assert.equal(previews.length, 1)
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(previews[0], 'source_adapt_candidate_id'),
+    false,
+    'stage_v2 never sends the new merged link',
+  )
+  assert.equal(adopts.length, 1)
+  assert.equal(state.splitFlow.value.applied, true)
+  ok('stage_v2 merged adoption: old protocol keeps the historical no-link path')
+}
+async function testStageV3MergedValidation422KeepsReview() {
+  const reason = '拆分适龄校验未通过：第二环节没有实际教学调整'
+  const { state, previews, adopts, sourceGroup } = await mountReviewedSplitDraft({
+    previewOverride: () => apiError(422, 'VALIDATION_ERROR', reason),
+  })
+  const changed = sourceGroup.process + '\n四、分享\n师：说说你的发现。'
+  state.splitFlow.value = {
+    ...state.splitFlow.value,
+    adaptProtocol: 'stage_v3',
+    adaptNewRule: true,
+    adaptCandidateId: 'cand-v3-adapt',
+    process: changed,
+  }
+  await settle()
+  await state.adoptSplitAdaptInline()
+  await settle()
+  assert.equal(previews.length, 1)
+  assert.equal(adopts.length, 0)
+  assert.equal(state.splitFlow.value.applied, undefined)
+  assert.match(state.splitAdoptError.value, /拆分适龄校验未通过/)
+  assert.match(state.splitAdoptError.value, /第二环节没有实际教学调整/)
+  assert.equal(
+    state.form.value.group_activity.process,
+    sourceGroup.process,
+    'the live draft is retained',
+  )
+  assert.equal(
+    state.splitProcessSegments.value.map((segment) => segment.text).join(''),
+    changed,
+    'the review is retained for further editing',
+  )
+  ok('stage_v3 merged 422: backend reason shown; review/draft retained; no adopted success')
+}
+async function testV3DraftSaveKeepsDraftWithoutSourceLink() {
+  const changedSuffix = '\n四、分享\n师：说说你的发现。'
+  const first = await mountReviewedSplitDraft()
+  const changed = first.sourceGroup.process + changedSuffix
+  first.state.splitFlow.value = {
+    ...first.state.splitFlow.value,
+    adaptProtocol: 'stage_v3',
+    adaptNewRule: true,
+    adaptCandidateId: 'cand-v3-adapt',
+    process: changed,
+  }
+  await settle()
+  const saved = await first.state.saveCurrent({ adoptReviewedSplit: true })
+  assert.equal(saved, 'saved')
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(
+      first.previews[0],
+      'source_adapt_candidate_id',
+    ),
+    false,
+    'a normal split draft save never sends the merged adapt link',
+  )
+  assert.equal(first.previews[0].edited_candidate.group_activity.process, changed)
+  assert.equal(first.state.form.value.group_activity.process, changed)
+  assert.equal(first.state.splitFlow.value.applied, true)
+
+  const second = await mountReviewedSplitDraft()
+  const original = second.sourceGroup.process
+  second.state.splitFlow.value = {
+    ...second.state.splitFlow.value,
+    adaptProtocol: 'stage_v3',
+    adaptNewRule: true,
+    adaptCandidateId: 'cand-v3-adapt',
+    requirementUnmet: true,
+    process: changed,
+    reviewTouched: true,
+  }
+  second.state.form.value.group_activity.process = original
+  second.state.touchEpoch()
+  await settle()
+  assert.equal(second.state.activeReviewedProcess.value, null)
+  assert.equal(second.state.splitReviewReverted.value, true)
+  const reverted = await second.state.saveCurrent({ adoptReviewedSplit: true })
+  assert.equal(reverted, 'saved')
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(
+      second.previews[0],
+      'source_adapt_candidate_id',
+    ),
+    false,
+  )
+  assert.equal(
+    second.previews[0].edited_candidate.group_activity.process,
+    original,
+    'the reverted baseline is saved as a draft',
+  )
+  assert.equal(second.state.form.value.group_activity.process, original)
+  assert.equal(second.state.splitFlow.value.savedWithoutAdaptation, true)
+  assert.equal(second.state.splitStillWithoutAdaptation.value, true)
+  ok('v3 draft save: no source link is sent and a reverted baseline is preserved as a draft')
+}
+
+async function testV3GenericAdaptNoChangeWarnsAndKeepsDraft() {
+  const plan = splitReviewPlan({ group: splitReviewGroup() })
+  const sourceGroup = splitReviewGroup()
+  const editor = await loadEditorHelpers()
+  const task = taskFixture({
+    id: 'generic-v3',
+    task_type: 'daily_process_adapt',
+    status: 'succeeded',
+    candidate_id: 'cand-generic-v3',
+    execution: {
+      id: 'exec-generic-v3', generation: 1, ai_config_version: 1,
+      personal_revision: 1, contract_version: 2, default_revision: 1, attempt_no: 1,
+    },
+    input_summary: {
+      content_version: 1,
+      target_grade: 'middle',
+      dependency_hash: 'dep-generic',
+    },
+  })
+  const detail = v3AdaptDetail({
+    id: 'cand-generic-v3',
+    taskId: 'generic-v3',
+    executionId: 'exec-generic-v3',
+    process: sourceGroup.process,
+    sourceProcess: sourceGroup.process,
+  })
+  const { state, harness } = await mountEditor({
+    routes: {
+      'GET /api/daily-plans/by-date': () => jsonResponse(200, plan),
+      'GET /api/daily-plans/p1': () => jsonResponse(200, plan),
+      'GET /api/daily-plans/p1/ai-candidates/cand-generic-v3': () => jsonResponse(200, detail),
+    },
+  })
+  await settle()
+  state.genericAdaptAuto.value = {
+    taskId: 'generic-v3',
+    planId: 'p1',
+    version: 1,
+    epoch: state.editEpoch.value,
+    content: editor.contentProjection(state.form.value),
+    instruction: '请调整',
+  }
+  await state.onAdaptUpdated(task)
+  await settle()
+  assert.ok(harness.messages.some((message) => /未达标/.test(message)))
+  assert.equal(state.form.value.group_activity.process, sourceGroup.process)
+  assert.equal(state.genericAdaptAuto.value, null)
+  ok('v3 generic adapt: no_change warns as 未达标 and keeps the draft')
 }
 async function testReviewedSplitSaveAdoptsEditedSixFields() {
   const { state, previews, adopts, patches, sourceGroup } = await mountReviewedSplitDraft()
@@ -6400,6 +6737,12 @@ const tests = [
   testSplitSourceContinuationCarriesCandidateWithoutSavedBaselineGate,
   testOtherSectionGateKeepsOneLiveTaskPerPlanType,
   testTargetSectionSelectionAndInlineDiff,
+  testV3SplitAdaptNoChangeIsIncomplete,
+  testV3MergedAdoptionLinksAdaptCandidate,
+  testStageV2MergedAdoptionOmitsNewLink,
+  testStageV3MergedValidation422KeepsReview,
+  testV3DraftSaveKeepsDraftWithoutSourceLink,
+  testV3GenericAdaptNoChangeWarnsAndKeepsDraft,
   testReviewedSplitSaveAdoptsEditedSixFields,
   testReviewedProcessReplacesPriorReviewedDraft,
   testReviewedSplitSaveAdoptsAfterPlainAutosave,

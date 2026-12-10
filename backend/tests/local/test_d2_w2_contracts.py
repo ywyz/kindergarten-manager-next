@@ -373,12 +373,13 @@ class BundleSeedTests(LocalTestCase):
         new_daily_keys = {
             ("daily_lesson_split", 2, 1),
             ("daily_process_adapt", 2, 1),
+            ("daily_process_adapt", 3, 1),
             ("daily_other_activities", 1, 3),
             ("daily_reflection_generate", 1, 1),
             ("daily_reflection_generate", 1, 2),
             ("daily_reflection_generate", 1, 3),
         }
-        self.assertEqual(len(rows), 13)
+        self.assertEqual(len(rows), 14)
         daily_by_key = {
             (row["task_type"], row["contract_version"], row["default_revision"]): row[
                 "bundle_hash"
@@ -404,7 +405,7 @@ class BundleSeedTests(LocalTestCase):
             latest,
             {
                 "daily_lesson_split": (2, 1),
-                "daily_process_adapt": (2, 1),
+                "daily_process_adapt": (3, 1),
                 "daily_other_activities": (1, 3),
                 "daily_reflection_generate": (1, 3),
             },

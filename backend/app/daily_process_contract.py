@@ -995,6 +995,31 @@ ADAPT_PATCH_SCHEMA = {
     ],
 }
 
+ADAPT_PATCH_SCHEMA_V3 = {
+    "type": "object",
+    "properties": {
+        "operation": {
+            "type": "string",
+            "enum": ["replace", "insert"],
+        },
+        "step_index": {"type": "integer", "minimum": 1},
+        "after_step_index": {"type": "integer", "minimum": 0},
+        "text": {"type": "string", "minLength": 1},
+    },
+    "required": ["operation"],
+    "additionalProperties": False,
+    "allOf": [
+        {
+            "if": {"properties": {"operation": {"const": "replace"}}},
+            "then": {"required": ["step_index", "text"]},
+        },
+        {
+            "if": {"properties": {"operation": {"const": "insert"}}},
+            "then": {"required": ["after_step_index", "text"]},
+        },
+    ],
+}
+
 _PATCH_KEYS = frozenset({"operation", "step_index", "after_step_index", "text"})
 _EXPLICIT_ROLE_MARKER_RE = re.compile(
     r"^([ \t\u3000]*)(教师|幼儿|师|幼)[ \t\u3000]*[（(][ \t\u3000]*"
@@ -1206,7 +1231,10 @@ def explicit_adapt_wire_payload(
         if target is not None:
             wire["anchor_step"] = target.title
         if explicit.stage_index < len(stages):
-            wire["next_step"] = stages[explicit.stage_index].title
+            # Do not send the next stage's title: it can contain a material or
+            # answer that only belongs after this insertion point.  The anchor
+            # plus a boolean is enough for stable placement.
+            wire["has_next_stage"] = True
     return wire
 
 
@@ -3506,3 +3534,277 @@ def validate_adapt_change(
     if modified + added > 1:
         raise DailyProcessContractError("适龄调整仅可修改或新增一个环节")
     validate_adapt_dependencies(saved, final)
+
+
+_ADAPT_NO_CHANGE_META_RE = re.compile(
+    r"(?:无需|不需要|不用|不必)(?:再|做|进行)?(?:调整|修改|改动|改变)|"
+    r"(?:保持|维持)原样|原样保留|不做(?:任何)?(?:调整|修改|改动)|"
+    r"无(?:变化|改动)"
+)
+_ADAPT_META_FILLER_RE = re.compile(
+    r"(?:这个|本次|该|当前|现在|目前)?(?:活动|课|教案|内容|过程|环节|"
+    r"班级|本班|幼儿|孩子|所有|全部|现有|已经|已|完全|都|很|适合|合适|"
+    r"因此|所以|可以|能够|直接|使用|进行|保持|维持|原样|不用|不需要|"
+    r"无需|不必|再|做|调整|修改|改动|改变|的|了|是|也|就|按)"
+)
+# Only a placeholder title/declaration, not a teaching action.  Teaching
+# actions of any length (for example “闻橙皮”) are accepted.
+_ADAPT_GENERIC_STAGE_RE = re.compile(
+    r"^(?:(?:新|新增|补充|调整|修改|优化|提升)?"
+    r"(?:环节|活动|内容|教学|步骤|过程|方案|设计)|"
+    r"导入|结束|开始|准备|整理|待定|略|无|同上|未定)$"
+)
+# Comparison-only: the teacher's stored text is never rewritten.  Known source
+# watermarks and decorative symbols must not create a fake adaptation.
+_ADAPT_SOURCE_WATERMARK_RE = re.compile(
+    r"(?:本教案来自于屈老师教案网|本教案来自屈老师教案网|"
+    r"教案来自[:：]?屈;?老师教;?案网[.。]?)"
+)
+_ADAPT_DECORATION_ONLY_RE = re.compile(r"[◆◇■□●○★☆▲△▶►✓✔•·※]")
+
+
+def _adapt_stage_text(text: str) -> str:
+    """Formatting-insensitive stage content, preserving teaching facts.
+
+    Only structural line numbers, speaker labels, decorative bullets,
+    Markdown markers, whitespace and punctuation are removed.  Teaching
+    quantities and durations (for example “一片叶子” or “两分钟”) stay in the
+    signature, so a real numeric edit is substantive.  No verb lexicon is used.
+    """
+    if not isinstance(text, str):
+        return ""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    normalized = _WORD_BULLET_RE.sub("", normalized)
+    normalized = _WORD_SECTION_DECORATION_RE.sub("", normalized)
+    normalized = _ADAPT_DECORATION_ONLY_RE.sub("", normalized)
+    normalized = _ADAPT_SOURCE_WATERMARK_RE.sub("", normalized)
+    normalized = _NUMBER_RE.sub("", normalized)
+    normalized = _SPLIT_DIALOGUE_LABEL_RE.sub("", normalized)
+    normalized = normalized.replace("*", "").replace("#", "").replace("`", "")
+    return _CLEANUP_DROP.sub("", normalized)
+
+
+def _adapt_stage_teaching_text(body: str) -> str:
+    """Stage body without its first non-empty title line."""
+    lines = [
+        line
+        for line in body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        if _adapt_stage_text(line)
+    ]
+    if len(lines) <= 1:
+        return ""
+    return _adapt_stage_text("\n".join(lines[1:]))
+
+
+def _adapt_process_signature(process: str) -> tuple[str, ...]:
+    return tuple(_adapt_stage_text(stage.body) for stage in process_stages(process))
+
+
+def _adapt_copy_of_other_stage(body: str, others: list[str]) -> bool:
+    full = _adapt_stage_text(body)
+    teaching = _adapt_stage_teaching_text(body)
+    for other in others:
+        if full and full == _adapt_stage_text(other):
+            return True
+        other_teaching = _adapt_stage_teaching_text(other)
+        if teaching and other_teaching and teaching == other_teaching:
+            return True
+    return False
+
+
+def _validate_changed_stage(
+    body: str,
+    others: list[str],
+    original_body: str | None = None,
+) -> None:
+    content = _adapt_stage_text(body)
+    if not content:
+        raise DailyProcessContractError(
+            "适龄调整的新增或替换环节没有实际教学内容，请写出可实施的教学动作"
+        )
+    if _ADAPT_GENERIC_STAGE_RE.fullmatch(content):
+        raise DailyProcessContractError(
+            "适龄调整不能只写空泛环节标题或声明，请写出实际教学动作"
+        )
+    if original_body is not None:
+        teaching = _adapt_stage_teaching_text(body)
+        original_teaching = _adapt_stage_teaching_text(original_body)
+        if (
+            teaching
+            and original_teaching
+            and teaching == original_teaching
+        ):
+            raise DailyProcessContractError(
+                "适龄调整只改了环节标题，教学正文没有实际变化，请重试"
+            )
+    if _ADAPT_NO_CHANGE_META_RE.search(content):
+        remainder = _ADAPT_NO_CHANGE_META_RE.sub("", content)
+        remainder = _ADAPT_META_FILLER_RE.sub("", remainder)
+        if len(remainder) < 6:
+            raise DailyProcessContractError(
+                "适龄调整必须给出实际教学改动，不能只写“无需调整”或保持原样"
+            )
+    if _adapt_copy_of_other_stage(body, others):
+        raise DailyProcessContractError(
+            "适龄调整不能复制已有环节冒充新增或替换，请写出本班实际调整"
+        )
+
+
+def _changed_stage_pairs(
+    saved: list[ProcessStage], final: list[ProcessStage]
+) -> list[tuple[ProcessStage, ProcessStage | None]]:
+    matcher = difflib.SequenceMatcher(
+        None,
+        [_adapt_stage_text(stage.body) for stage in saved],
+        [_adapt_stage_text(stage.body) for stage in final],
+        autojunk=False,
+    )
+    pairs: list[tuple[ProcessStage, ProcessStage | None]] = []
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        if tag == "delete":
+            raise DailyProcessContractError("适龄调整不得删除活动环节")
+        paired = min(i2 - i1, j2 - j1)
+        for offset in range(paired):
+            pairs.append((final[j1 + offset], saved[i1 + offset]))
+        for offset in range(paired, j2 - j1):
+            pairs.append((final[j1 + offset], None))
+    return pairs
+
+
+def validate_adapt_patch_result(
+    saved_process: str,
+    candidate_process: str,
+    *,
+    baseline_process: str | None = None,
+    process_change: dict[str, Any] | None = None,
+) -> None:
+    """A generated/edited adapt result must change a real stage.
+
+    This is the v3 and adoption gate.  It rejects no_change, copies, title-only
+    edits, formatting/numbering/punctuation-only edits, empty stages and meta
+    “无需调整” text, while accepting genuine content changes such as changing a
+    teaching quantity.  Old revisions only use this at adoption, never to
+    rewrite stored content.
+    """
+    if not isinstance(saved_process, str) or not saved_process.strip():
+        raise DailyProcessContractError("教师已保存过程为空，无法验收适龄调整")
+    if not isinstance(candidate_process, str) or not candidate_process.strip():
+        raise DailyProcessContractError("适龄调整结果为空，请重新调整")
+    saved_sig = _adapt_process_signature(saved_process)
+    candidate_sig = _adapt_process_signature(candidate_process)
+    if candidate_sig == saved_sig:
+        raise DailyProcessContractError(
+            "适龄调整没有产生实际变化，请重新调整或手工修改"
+        )
+    if baseline_process and candidate_sig == _adapt_process_signature(
+        baseline_process
+    ):
+        raise DailyProcessContractError(
+            "适龄结果退回了拆分基准，必须保留本班的实际调整"
+        )
+    operation = (
+        process_change.get("operation")
+        if isinstance(process_change, dict)
+        else None
+    )
+    saved_stages = process_stages(saved_process)
+    final_stages = process_stages(candidate_process)
+    baseline_stages = (
+        process_stages(baseline_process)
+        if isinstance(baseline_process, str) and baseline_process.strip()
+        else []
+    )
+    if not saved_stages or not final_stages:
+        raise DailyProcessContractError("活动过程结构无法安全识别，请交教师核对")
+    if operation == "no_change":
+        raise DailyProcessContractError("新适龄任务不能返回 no_change，必须实际调整")
+    if operation in ("replace", "insert"):
+        index = (
+            process_change.get("step_index")
+            if operation == "replace"
+            else process_change.get("after_step_index")
+        )
+        if not isinstance(index, int) or isinstance(index, bool):
+            raise DailyProcessContractError("适龄结果缺少有效的环节索引")
+        validate_explicit_adapt_change(
+            saved_process,
+            candidate_process,
+            ExplicitAdaptInstruction(str(operation), index, ""),
+        )
+        if operation == "replace":
+            changed = final_stages[index - 1]
+            original = saved_stages[index - 1]
+            others = [
+                stage.body
+                for position, stage in enumerate(saved_stages)
+                if position != index - 1
+            ] + [stage.body for stage in baseline_stages]
+            _validate_changed_stage(changed.body, others, original.body)
+        else:
+            changed = final_stages[index]
+            _validate_changed_stage(
+                changed.body,
+                [stage.body for stage in saved_stages]
+                + [stage.body for stage in baseline_stages],
+            )
+        return
+
+    # Historical full-process candidate: keep the old one-step rule when a
+    # baseline is available, then the substantive/content checks above.
+    if isinstance(baseline_process, str) and baseline_process.strip():
+        validate_adapt_change(baseline_process, saved_process, candidate_process)
+    pairs = _changed_stage_pairs(saved_stages, final_stages)
+    if not pairs:
+        raise DailyProcessContractError(
+            "适龄调整没有产生实际变化，请重新调整或手工修改"
+        )
+    for changed, original in pairs:
+        others = [
+            stage.body
+            for stage in saved_stages
+            if original is None or stage.index != original.index
+        ] + [stage.body for stage in baseline_stages]
+        _validate_changed_stage(
+            changed.body, others, original.body if original is not None else None
+        )
+
+
+def validate_split_adaptation_result(
+    baseline_process: str, candidate_process: str
+) -> None:
+    """Merged split adoption must keep a real adaptation over its baseline.
+
+    The teacher may edit several stages at adoption; the case only requires at
+    least one substantive change.  Reverting the process to the split baseline,
+    formatting-only edits, copies and empty/meta stages are refused.
+    """
+    if not isinstance(baseline_process, str) or not baseline_process.strip():
+        raise DailyProcessContractError("缺少拆分基准，无法验收本班调整")
+    if not isinstance(candidate_process, str) or not candidate_process.strip():
+        raise DailyProcessContractError("活动过程为空，无法验收本班调整")
+    baseline_sig = _adapt_process_signature(baseline_process)
+    candidate_sig = _adapt_process_signature(candidate_process)
+    if candidate_sig == baseline_sig:
+        raise DailyProcessContractError(
+            "活动过程仍与拆分基准相同，必须新增或实质修改一个教学环节"
+        )
+    baseline_stages = process_stages(baseline_process)
+    candidate_stages = process_stages(candidate_process)
+    if not baseline_stages or not candidate_stages:
+        raise DailyProcessContractError("活动过程结构无法安全识别，请交教师核对")
+    pairs = _changed_stage_pairs(baseline_stages, candidate_stages)
+    if not pairs:
+        raise DailyProcessContractError(
+            "活动过程仍与拆分基准相同，必须新增或实质修改一个教学环节"
+        )
+    for changed, original in pairs:
+        others = [
+            stage.body
+            for stage in baseline_stages
+            if original is None or stage.index != original.index
+        ]
+        _validate_changed_stage(
+            changed.body, others, original.body if original is not None else None
+        )

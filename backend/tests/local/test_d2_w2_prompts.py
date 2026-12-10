@@ -309,7 +309,7 @@ class PromptReadTests(PromptCase):
         seed = prompt_bundles.initial_prompt_seed()
         self.assertEqual(seed["daily_lesson_split"]["contract_version"], 2)
         self.assertEqual(seed["daily_lesson_split"]["default_revision"], 1)
-        self.assertEqual(seed["daily_process_adapt"]["contract_version"], 2)
+        self.assertEqual(seed["daily_process_adapt"]["contract_version"], 3)
         self.assertEqual(seed["daily_process_adapt"]["default_revision"], 1)
         self.assertEqual(seed["daily_other_activities"]["default_revision"], 3)
         # r3 only changes the reflection wording/voice; r1/r2 stay frozen.
@@ -1213,6 +1213,114 @@ class FreshArchiveSyncTests(LocalTestCase):
             finally:
                 session.close()
             self.assertEqual(after["personal_revision"], before)
+
+
+class InstalledSignedAdaptPackageUpgradeTests(LocalTestCase):
+    """An installed signed contract-2 adapt package must survive the v3 build."""
+
+    def test_signed_contract2_package_does_not_block_contract3_upgrade(self):
+        data_dir = self.tmp_root / "installed-signed-adapt"
+        signed = tuple(
+            b
+            for b in PROMPT_BUNDLE_MANIFEST
+            if not (
+                b["task_type"] == "daily_process_adapt"
+                and b["contract_version"] == 3
+            )
+        ) + (
+            make_bundle(
+                "daily_process_adapt",
+                2,
+                2,
+                text={
+                    "process": (
+                        "已安装签名适龄指导：先判断是否适合；无需调整时返回 "
+                        "no_change。"
+                    )
+                },
+            ),
+        )
+        with mock.patch.object(prompt_bundles, "PROMPT_BUNDLE_MANIFEST", signed):
+            runtime = self.make_runtime(data_dir=data_dir)
+            self.assertIsNone(runtime.prompt_sync_error)
+            session = runtime.session()
+            try:
+                from app.local import profile_service
+                from app.local.normalize import normalize_initialization
+
+                profile_service.initialize(
+                    session, normalize_initialization(**initialize_body())
+                )
+                bundle = session.get(
+                    LocalPromptBundle, ("daily_process_adapt", 2, 2)
+                )
+                self.assertIsNotNone(bundle)
+                old_hash = bundle.bundle_hash
+            finally:
+                session.close()
+            runtime.dispose()
+
+        runtime2 = LocalRuntime(
+            data_dir=data_dir, credential_root=self.credential_root
+        )
+        self.addCleanup(runtime2.dispose)
+        runtime2.prepare()
+        self.assertIsNone(runtime2.prompt_sync_error)
+        session = runtime2.session()
+        try:
+            head = session.get(
+                LocalPersonalPromptHead,
+                (
+                    query_scalar(
+                        runtime2.db_path, "SELECT id FROM local_profile"
+                    ),
+                    "daily_process_adapt",
+                ),
+            )
+            self.assertIsNotNone(head)
+            self.assertEqual(head.required_contract_version, 3)
+            signed_bundle = session.get(
+                LocalPromptBundle, ("daily_process_adapt", 2, 2)
+            )
+            self.assertIsNotNone(signed_bundle)
+            self.assertEqual(signed_bundle.bundle_hash, old_hash)
+            self.assertEqual(
+                ai_task_service._adapt_source_revision_expected(
+                    session, "daily_process_adapt"
+                ),
+                5,
+            )
+            prompt = prompt_service.get_prompt(
+                session, task_type="daily_process_adapt"
+            )
+            self.assertEqual(prompt["contract_version"], 3)
+            self.assertEqual(prompt["based_default_revision"], 1)
+            self.assertIn("不得返回 no_change", prompt["guidance"]["process"])
+            new_bundle = session.get(
+                LocalPromptBundle, ("daily_process_adapt", 3, 1)
+            )
+            self.assertIsNotNone(new_bundle)
+            wire = json.loads(
+                ai_task_service._render_system_text(
+                    "daily_process_adapt",
+                    3,
+                    new_bundle.output_schema_json,
+                    prompt["guidance"],
+                    adapt_source=5,
+                )
+            )
+            self.assertEqual(
+                wire["output_contract"]["properties"]["operation"]["enum"],
+                ["replace", "insert"],
+            )
+            instructions = "\n".join(wire["instructions"])
+            self.assertIn("不得返回 no_change", instructions)
+            self.assertNotIn("无需调整返回 no_change", instructions)
+            self.assertEqual(
+                wire["guidance"]["process"], prompt["guidance"]["process"]
+            )
+        finally:
+            session.close()
 
 
 if __name__ == "__main__":

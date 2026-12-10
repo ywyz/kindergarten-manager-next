@@ -145,6 +145,10 @@ PACKAGE_LATEST_DEFAULT_REVISION = 2
 # Historical contract-1 rows stay untouched; new tasks use this contract.
 DAILY_REVIEW_CONTRACT_VERSION = 2
 DAILY_REVIEW_DEFAULT_REVISION = 1
+# The 2026-12-10 requirement applies only to adapt: every lesson must add or
+# substantively change one top-level stage.  Adapt gets an independent contract
+# so the already-signed contract-2 package bytes never move; split stays on 2.
+ADAPT_REVIEW_CONTRACT_VERSION = 3
 # Other-activities r3 only tightens the post-group-games wording; the output
 # schema and every other board stay identical to r2.
 PACKAGE_OTHER_DEFAULT_REVISION = 3
@@ -293,6 +297,11 @@ _ADAPT_GUIDANCE_R3 = {
 # the product prompt; the local expander keeps every other stage byte-for-byte.
 _ADAPT_GUIDANCE_R4 = {
     "process": "阅读活动六栏、适用年级和系统给出的一级环节位置。先判断活动过程是否适合该年龄。已经适合时只返回 {\"operation\":\"no_change\"}。确需调整时，选最有价值的一处：替换用 replace 和 step_index，插入用 insert 和 after_step_index（0 表示最前），text 写完整的新环节正文。一级环节从 1 起算，保留其余环节，只返回 JSON。每个新增或替换的环节写出教师可直接说的具体话语，简短自然、衔接操作、适合目标年龄；不虚构已经发生的课堂事实或幼儿实际回答。",
+}
+# 2026-12-10: every lesson must be adjusted for the class.  This is a new
+# default revision for the same contract; r4 stays frozen for old archives.
+_ADAPT_GUIDANCE_R5 = {
+    "process": "阅读活动六栏、适用年级和系统给出的一级环节位置。每篇活动都必须结合本班幼儿实际新增或实质修改一个一级教学环节；即使原教案标注年龄相同，也要给出本班可实施的调整。不得返回 no_change，只能返回 replace 或 insert 一个操作：替换用 replace 和 step_index，插入用 insert 和 after_step_index（0 表示最前），text 写完整的新环节正文；一级环节从 1 起算，保留其余环节。不得照抄原环节、只改编号/标点/换行/错别字或来源水印，也不得复制原稿已有步骤冒充新增；新增或替换的环节必须有实际教学内容和教师可直接说的具体话语，不能只改标题或只写“无需调整”。保留原文的数字、时长、角色分工、每一次/每一句/最后一次、节拍或动作切换点、范围、频次和前后依赖，不得把“每一句/每次”改成“最后一句/最后一次”，不得改变核心规则或事实。提供本班组织或支持方式时，不得编造班级人数、幼儿已有行为、观察或既成事实；只调整参与方式、支持语、分组和材料呈现等。原文明确交给幼儿选择、决定或表达的主体必须保留；备选例子不能改成教师指定，可让幼儿自己指选，再猜测、观察和比较。原文先写幼儿选择、紧接一个具体例子时，把该例子写成可替换例子，不因例子本身有歧义就判整段错误。显式插入只提供定位锚点或标题时，不得猜写未提供的具体图案、颜色、材料、角色或答案；应使用当前插入点已有的真实教学线索，或写开放可操作指令（如看眼前实物、指认、复述次序），不得预支下一环节材料。普通自由适龄涉及多种材料时，只按当前环节实际可用的材料核对。短动作也可以是有效调整，不用字数门槛或动词白名单判断。只返回 JSON。",
 }
 _SPLIT_GUIDANCE_R3 = {
     "theme": "整理集体活动的活动主题名称。优先使用原文已有的主题或活动名称；原文没有单列时，可根据目标、准备或过程归纳一个简短明确的主题。主题是短单值，不编号，不超过 256 UTF-8 字节。",
@@ -1174,6 +1183,14 @@ PROMPT_BUNDLE_MANIFEST: tuple[dict, ...] = (
         _ADAPT_OUTPUT_SCHEMA,
         _ADAPT_GUIDANCE_R4,
         contract_version=DAILY_REVIEW_CONTRACT_VERSION,
+        default_revision=DAILY_REVIEW_DEFAULT_REVISION,
+    ),
+    _bundle(
+        "daily_process_adapt",
+        _ADAPT_INPUT_SCHEMA,
+        _ADAPT_OUTPUT_SCHEMA,
+        _ADAPT_GUIDANCE_R5,
+        contract_version=ADAPT_REVIEW_CONTRACT_VERSION,
         default_revision=DAILY_REVIEW_DEFAULT_REVISION,
     ),
     _bundle(
@@ -2968,6 +2985,7 @@ __all__ = [
     "PACKAGE_LATEST_DEFAULT_REVISION",
     "DAILY_REVIEW_CONTRACT_VERSION",
     "DAILY_REVIEW_DEFAULT_REVISION",
+    "ADAPT_REVIEW_CONTRACT_VERSION",
     "PACKAGE_OTHER_DEFAULT_REVISION",
     "PACKAGE_OBSERVATION_DEFAULT_REVISION",
     "PACKAGE_REFLECTION_DEFAULT_REVISION",

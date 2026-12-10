@@ -39,6 +39,7 @@ from sqlalchemy.orm import Session
 from app.ids import new_opaque_id
 from app.daily_process_contract import (
     ADAPT_PATCH_SCHEMA,
+    ADAPT_PATCH_SCHEMA_V3,
     DailyProcessContractError,
     ExplicitAdaptInstruction,
     adapt_stage_index,
@@ -52,6 +53,7 @@ from app.daily_process_contract import (
     parse_explicit_adapt_instruction,
     raw_has_explicit_key_difficult,
     validate_adapt_change,
+    validate_adapt_patch_result,
     validate_explicit_adapt_change,
     validate_inferred_points,
     validate_split_cleanup,
@@ -97,6 +99,7 @@ from app.local import config_ai_contracts
 from app.local import release_profile as release_profiles
 from app.local import weekly_activity_domain_contracts
 from app.local.prompt_bundles import (
+    ADAPT_REVIEW_CONTRACT_VERSION,
     DAILY_REVIEW_CONTRACT_VERSION,
     PACKAGE_CONTRACT_VERSION,
     TASK_TYPES,
@@ -116,9 +119,14 @@ TERMINAL_STATUSES = ("succeeded", "failed", "outcome_unknown", "cancelled")
 DAILY_REVIEW_TASK_TYPES = frozenset(
     {"daily_lesson_split", "daily_process_adapt"}
 )
-DAILY_SUPPORTED_CONTRACT_VERSIONS = (
+DAILY_SPLIT_CONTRACT_VERSIONS = (
     PACKAGE_CONTRACT_VERSION,
     DAILY_REVIEW_CONTRACT_VERSION,
+)
+DAILY_ADAPT_CONTRACT_VERSIONS = (
+    PACKAGE_CONTRACT_VERSION,
+    DAILY_REVIEW_CONTRACT_VERSION,
+    ADAPT_REVIEW_CONTRACT_VERSION,
 )
 SUPPORTED_CONTRACT_VERSIONS = (PACKAGE_CONTRACT_VERSION,)
 
@@ -126,12 +134,14 @@ SUPPORTED_CONTRACT_VERSIONS = (PACKAGE_CONTRACT_VERSION,)
 def supported_contract_versions(task_type: object) -> tuple[int, ...]:
     """Contract versions this build executes for one task type.
 
-    Only the 2026-12-09 split/adapt review tasks use the independent v2
-    identity.  Other daily tasks stay on frozen v1; historical v1 tasks and
-    saved candidates therefore keep their original semantics.
+    Split keeps the 2026-12-09 contract-2 identity.  Adapt has its own
+    contract-3 identity so the already-signed contract-2 adapt package and its
+    historical tasks stay byte-compatible.
     """
-    if isinstance(task_type, str) and task_type in DAILY_REVIEW_TASK_TYPES:
-        return DAILY_SUPPORTED_CONTRACT_VERSIONS
+    if task_type == "daily_lesson_split":
+        return DAILY_SPLIT_CONTRACT_VERSIONS
+    if task_type == "daily_process_adapt":
+        return DAILY_ADAPT_CONTRACT_VERSIONS
     return SUPPORTED_CONTRACT_VERSIONS
 
 
@@ -833,7 +843,13 @@ def _adapt_source_revision_expected(session: Session, task_type: str) -> int:
     _head, version = _current_prompt(
         session, _profile_id(session), task_type
     )
-    return 4 if version is not None and version.contract_version >= 2 else 0
+    if version is None:
+        return 0
+    if version.contract_version >= ADAPT_REVIEW_CONTRACT_VERSION:
+        return 5
+    if version.contract_version >= DAILY_REVIEW_CONTRACT_VERSION:
+        return 4
+    return 0
 
 
 def _adapt_activity_expected(session: Session, task_type: str) -> bool:
@@ -2395,6 +2411,31 @@ _ADAPT_SOURCE_R4_INSTRUCTION = (
     "该动作的全部练习。可以调整速度、距离、幅度、难度、分组和支持语，但"
     "核心动作类别和目标不能消失。"
 )
+_ADAPT_SOURCE_R5_INSTRUCTION = _ADAPT_SOURCE_R4_INSTRUCTION.replace(
+    "其余环节保持原样；只有确需调整时才替换或新增一个环节，无需调整返回 no_change；"
+    "不得为了满足“必须新增”而强行插入或改写其他环节。",
+    "其余环节保持原样；本任务必须新增或实质修改一个一级教学环节，不得返回 "
+    "no_change，也不得只改编号、标点、换行、错别字或来源水印。",
+) + (
+    "即使原文标注的年龄与目标年级相同，也要给出本班可实施的调整。只能返回"
+    "replace 或 insert 其中一个操作，保留其余原环节。不得照抄原环节、只改"
+    "编号、标点、换行、错别字或来源水印，也不得复制原稿已有步骤冒充新增。"
+    "新增或替换的环节必须有实际教学内容和教师可直接说的具体话语；不得只改"
+    "环节标题、只写“无需调整”或保持原样来充当调整。"
+    "保留原文明确写出的数字、时长、角色分工、每一次/每一句/最后一次、节拍"
+    "或动作切换点、范围、频次和前后依赖；不得把“每一句/每次”改成“最后一句/"
+    "最后一次”，不得改变核心规则或事实。提供本班组织或支持"
+    "方式时，不得编造班级人数、幼儿已有行为、观察或既成事实；只调整参与方式、"
+    "支持语、分组和材料呈现等。原文明确交给幼儿选择、决定或表达的主体必须"
+    "保留；备选例子不能改成教师指定，可让幼儿自己指选，再猜测、观察和比较。"
+    "不得用空泛表述替换真实教学细节；短动作也可以是有效调整，不用动词白名单"
+    "或字数门槛判断。显式插入只提供定位锚点或标题时，不得猜写未提供的具体"
+    "图案、颜色、材料、角色或答案；应使用当前插入点已有的真实教学线索，或写"
+    "开放可操作指令（如看眼前实物、指认、复述次序），不得预支下一环节材料。"
+    "普通自由适龄涉及多种材料时，只按当前环节实际可用的材料核对。原文先写"
+    "幼儿选择、紧接一个具体例子时，保留幼儿选择主体，把该例子写成可替换例子，"
+    "不改成教师指定，也不因例子本身有歧义就判整段错误。"
+)
 _V1_SPLIT_BOUNDARY_INSTRUCTION = (
     "活动过程只收录集体教学活动正文中实际实施的一级环节和子步骤；"
     "正文的最后一个实际教学步骤也必须保留。正文结束后的“建议”“活动建议”"
@@ -2465,12 +2506,12 @@ _V6_SPLIT_BOUNDARY_INSTRUCTION = _V5_SPLIT_BOUNDARY_INSTRUCTION.replace(
 _V7_SPLIT_BOUNDARY_INSTRUCTION = (
     _V6_SPLIT_BOUNDARY_INSTRUCTION
     + "校对只允许修正上下文能确定的明显错别字、标点和排版；不得为了通顺增删"
-    "或替换字词，不得改变教师口令中的动作关系、先后顺序、同时性或动作方向。"
-    "动作短语和动词之间的连词、重复标记必须逐字保留；原文未明确同时进行时，"
-    "不得新增“边……边……”或“一边……一边……”等同时性并列，也不得把先后"
-    "或交替动作合并为同时进行。只有原文明确同时进行时才可写成并列。"
-    "不得把来源网站、版权署名、水印或“本教案来自……”等非教学文字写入"
-    "任何栏目。"
+    "或替换字词。动作原短句和动词之间的连词、重复标记必须逐字保留，不得补写"
+    "连词、助词或重复标记；不得改变教师口令中的动作关系、先后顺序、同时性"
+    "或动作方向。原文未明确同时进行时，不得新增“边……边……”或“一边……"
+    "一边……”等同时性并列，也不得把先后或交替动作合并为同时进行。只有原文"
+    "明确同时进行时才可写成并列。不得把来源网站、版权署名、水印或“本教案"
+    "来自……”等非教学文字写入任何栏目。"
 )
 _V1_ADAPT_PATCH_RULE = (
     "本任务只返回一个局部补丁 JSON，不返回完整过程；自由输入时 patch 的 text 只写一个实际步骤的正文，"
@@ -2519,6 +2560,23 @@ _V1_ADAPT_INSTRUCTIONS = [
     "自由输入（payload 没有 operation）时，patch 的 text 只写该环节的正文，不带“一、”“（1）”“1.”等标题或编号，也不要回抄其他步骤；显式环节输入时，text 写整个一级环节，可含一级标题和子步骤编号。用真实换行保留“师：/幼：”等话语。编号、父标题、子项层级、空行和其余原文由本机按已保存过程保留；正文数字、单位、事实和顺序不得变化。",
     "个人指导只决定当前这一个环节的教学调整内容；结构、编号和保真以本局部补丁协议为准。旧个人指导中要求回抄完整过程、补齐所有环节或重新编号的文字，不适用于本任务输出。",
     "如果无法安全识别环节结构或无法确定只改哪一处，返回 no_change，交教师核对；不要擅自选择多个环节。显式索引时不得用 no_change 冒充改写成功。",
+]
+_V3_ADAPT_INSTRUCTIONS = [
+    "阅读活动六栏、适用年级和 payload.adapt_steps 给出的一级环节位置。每篇活动都必须结合本班幼儿实际新增或实质修改一个一级教学环节；即使原文标注的年龄与目标年级相同，也要给出本班可实施的调整。",
+    "不得返回 no_change。必须且只能返回 replace 或 insert 其中一个操作：替换第二环节返回 {\"operation\":\"replace\",\"step_index\":2,\"text\":\"完整的新环节正文\"}；在第一环节后新增返回 {\"operation\":\"insert\",\"after_step_index\":1,\"text\":\"完整的新增环节正文\"}。一级环节从 1 起算，插在首位时填写 after_step_index:0。",
+    "text 只写一个一级环节的完整正文，可含“一、”标题、“1.”子步骤和“师：/幼：/小结：”行；不要输出完整过程、多个补丁、额外键或 Markdown。保留其余环节，只因插入而顺延的编号由本机处理。",
+    "不得照抄原环节，不得只改编号、标点、换行、错别字或来源水印，不得只改环节标题，也不得复制原稿已有步骤冒充新增。新增或替换的环节必须有实际教学内容和实际教学动作，不能只写“无需调整”“保持原样”或空泛标题。",
+    "保留原文明确写出的数字、时长、角色分工、每一次/每一句/最后一次、节拍或动作切换点、范围、频次和前后依赖；不得把“每一句/每次”改成“最后一句/最后一次”，不得改变核心规则或事实。短动作也可以是有效调整，不用字数门槛或动词白名单判断。",
+    "提供本班组织或支持方式时，只调整参与方式、支持语、分组和材料呈现等，不得编造班级人数、幼儿已有行为、观察或既成事实。原文明确交给幼儿选择、决定或表达的主体必须保留；备选例子不能改成教师指定，可让幼儿自己指选，再猜测、观察和比较。原文先写幼儿选择、紧接一个具体例子时，把该例子写成可替换例子，不因例子本身有歧义就判整段错误。",
+    "显式插入只提供定位锚点或标题时，不得猜写未提供的具体图案、颜色、材料、角色或答案；应使用当前插入点已有的真实教学线索，或写开放可操作指令（如看眼前实物、指认、复述次序），不得预支下一环节材料。普通自由适龄涉及多种材料时，只按当前环节实际可用的材料核对。",
+    "新增或替换的环节可调整年龄适宜性，并写出教师可直接说的具体话语：在关键处包含引导语、提问和教师的预设回应或支持语，简短自然、衔接操作；不得虚构课堂事实或幼儿实际回答。",
+    "按环节索引定位，不按文字匹配；相同文字的两个环节也由索引区分。若无法安全识别环节结构，仍须在本环节内给出一个实际、可实施的教学调整，不得用 no_change 或纯格式改动代替。",
+    "自由输入时，输入包含本次绑定活动的六栏和已保存过程；显式操作时只提供目标环节或锚点，其他环节和拆分基准由本机保留。两者都是真实基准，不得改写基准本身。",
+    "当输入 payload 含 operation=replace 与 step_index 时，本次是教师显式选择的一级环节：text 必须返回该环节的完整层级正文，step_index 必须原样返回；不得返回 no_change、其它索引或改动其它环节。",
+    "当输入 payload 含 operation=insert 与 after_step_index 时，本次是教师显式选择的新增位置：text 必须返回一个完整的新环节，after_step_index 必须原样返回；不得返回 no_change、其它索引或改动其它环节。",
+    "自由输入时必须核对整个已保存过程的前后依赖：如果本环节要取消、替换或否定其他未变步骤仍要求幼儿完成的核心动作，应改为局部的支持语、步骤或表达调整，保留其他环节；不得用 no_change 回避。显式索引时只调整目标环节，其他环节的前后依赖由本机保留和校验。",
+    "个人指导只决定当前这一个环节的教学调整内容；结构、编号和保真以本局部补丁协议为准。旧个人指导或旧默认指导中要求回抄完整过程、补齐所有环节、重新编号或允许无需调整的内容，不适用于本任务输出。",
+    "只返回 JSON；不得输出完整过程、多个补丁、审核说明或 Markdown。",
 ]
 
 
@@ -2714,6 +2772,12 @@ def _render_system_text(
         per_task["daily_lesson_split"] = _V1_SPLIT_INSTRUCTIONS
     elif contract_version == 1 and task_type == "daily_process_adapt":
         per_task["daily_process_adapt"] = _V1_ADAPT_INSTRUCTIONS
+    elif (
+        task_type == "daily_process_adapt"
+        and contract_version >= DAILY_REVIEW_CONTRACT_VERSION
+        and int(adapt_source) >= 5
+    ):
+        per_task["daily_process_adapt"] = _V3_ADAPT_INSTRUCTIONS
     if task_type in (
         "daily_lesson_split",
         "daily_process_adapt",
@@ -2763,7 +2827,9 @@ def _render_system_text(
         task_type == "daily_process_adapt"
         and contract_version >= DAILY_REVIEW_CONTRACT_VERSION
     ):
-        if source_revision >= 4:
+        if source_revision >= 5:
+            common.append(_ADAPT_SOURCE_R5_INSTRUCTION)
+        elif source_revision == 4:
             common.append(_ADAPT_SOURCE_R4_INSTRUCTION)
         elif source_revision == 3:
             common.append(_ADAPT_SOURCE_R3_INSTRUCTION)
@@ -2772,9 +2838,13 @@ def _render_system_text(
         elif source_revision == 1:
             common.append(_ADAPT_SOURCE_R1_INSTRUCTION)
     contract = (
-        ADAPT_PATCH_SCHEMA
-        if task_type == "daily_process_adapt"
-        else output_schema
+        ADAPT_PATCH_SCHEMA_V3
+        if task_type == "daily_process_adapt" and int(adapt_source) >= 5
+        else (
+            ADAPT_PATCH_SCHEMA
+            if task_type == "daily_process_adapt"
+            else output_schema
+        )
     )
     return canonical_json(
         {
@@ -3667,6 +3737,46 @@ def validate_daily_candidate_contract(
         process_source = str(payload.get("process_source") or "")
         change = candidate.get("process_change")
         group = candidate.get("group_activity")
+        if dependencies.get("adapt_protocol") == "stage_v3":
+            if not isinstance(change, dict):
+                explicit = parse_explicit_adapt_instruction(
+                    payload.get("revision_instruction")
+                )
+                if explicit is not None and explicit.operation in (
+                    "replace",
+                    "insert",
+                ):
+                    change = (
+                        {
+                            "operation": "replace",
+                            "step_index": explicit.stage_index,
+                        }
+                        if explicit.operation == "replace"
+                        else {
+                            "operation": "insert",
+                            "after_step_index": explicit.stage_index,
+                        }
+                    )
+            candidate_process = (
+                group.get("process")
+                if isinstance(group, dict)
+                else candidate.get("process")
+            )
+            if (
+                not isinstance(change, dict)
+                or change.get("operation") not in ("replace", "insert")
+                or not isinstance(candidate_process, str)
+            ):
+                raise DailyProcessContractError(
+                    "新适龄任务必须返回 replace 或 insert 一个真实教学环节"
+                )
+            validate_adapt_patch_result(
+                process_source,
+                candidate_process,
+                baseline_process=payload.get("split_baseline_process"),
+                process_change=change,
+            )
+            return
         if isinstance(change, dict) and isinstance(group, dict):
             candidate_process = str(group.get("process") or "")
             operation = change.get("operation")

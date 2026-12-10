@@ -1349,6 +1349,7 @@ def preview_ai_adoption(
             expected_content_version=data.expected_content_version,
             selected_targets=data.selected_targets,
             edited_candidate=data.edited_candidate,
+            source_adapt_candidate_id=data.source_adapt_candidate_id,
             launch_id=_launch_id(request),
             session_scope=_session_scope(request),
         )

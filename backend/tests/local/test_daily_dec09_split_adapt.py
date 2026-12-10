@@ -32,6 +32,7 @@ from app.local import (
 )
 from app.local.ai_provenance import BASELINE_KEY
 from app.local.base import utc_now
+from app.local.errors import LocalValidationError
 from app.local.models import LocalAICandidate, LocalAIInput
 from app.local.normalize import normalize_initialization
 from app.local.prompt_bundles import (
@@ -91,13 +92,15 @@ class Dec09PromptWireTests(unittest.TestCase):
         adapt = seed["daily_process_adapt"]
         self.assertEqual(split["contract_version"], 2)
         self.assertEqual(split["default_revision"], 1)
-        self.assertEqual(adapt["contract_version"], 2)
+        self.assertEqual(adapt["contract_version"], 3)
         self.assertEqual(adapt["default_revision"], 1)
         joined_split = "\n".join(split["guidance"].values())
         self.assertIn("先纠正上下文能确定的明显错别字", joined_split)
         self.assertIn("依据本课活动和目标归纳一点", joined_split)
         self.assertIn("一、", joined_split)
-        self.assertIn('"operation":"no_change"', adapt["guidance"]["process"])
+        self.assertNotIn('"operation":"no_change"', adapt["guidance"]["process"])
+        self.assertIn("不得返回 no_change", adapt["guidance"]["process"])
+        self.assertIn("实质修改一个一级教学环节", adapt["guidance"]["process"])
         self.assertIn("after_step_index", adapt["guidance"]["process"])
         bounded = json.loads(
             ai_task_service._render_system_text(
@@ -125,7 +128,8 @@ class Dec09PromptWireTests(unittest.TestCase):
         self.assertIn("只在原文存在明确准备栏时忠实提取该栏", bounded_text)
         self.assertNotIn("正文明确引用的本班课堂器材", bounded_text)
         self.assertIn("不得改变教师口令中的动作关系", bounded_text)
-        self.assertIn("动作短语和动词之间的连词、重复标记必须逐字保留", bounded_text)
+        self.assertIn("动作原短句和动词之间的连词、重复标记必须逐字保留", bounded_text)
+        self.assertIn("不得补写连词、助词或重复标记", bounded_text)
         self.assertIn("不得新增“边……边……”", bounded_text)
         self.assertNotIn("边走跑边看", bounded_text)
         self.assertNotIn("边走边跑边看", bounded_text)
@@ -138,7 +142,7 @@ class Dec09PromptWireTests(unittest.TestCase):
         r6_text = "\n".join(r6_boundary["instructions"])
         self.assertIn("只在原文存在明确准备栏时忠实提取该栏", r6_text)
         self.assertNotIn("不得改变教师口令中的动作关系", r6_text)
-        self.assertNotIn("动作短语和动词之间的连词", r6_text)
+        self.assertNotIn("动作原短句和动词之间的连词", r6_text)
         r4_boundary = json.loads(
             ai_task_service._render_system_text(
                 "daily_lesson_split", 2, {}, {}, split_boundary=4
@@ -206,17 +210,42 @@ class Dec09PromptWireTests(unittest.TestCase):
             )
         )
         adapt = json.loads(
-            ai_task_service._render_system_text("daily_process_adapt", 2, {}, {})
+            ai_task_service._render_system_text(
+                "daily_process_adapt", 3, {}, {}, adapt_source=5
+            )
+        )
+        old_adapt = json.loads(
+            ai_task_service._render_system_text(
+                "daily_process_adapt", 2, {}, {}, adapt_source=4
+            )
         )
         split_text = "\n".join(split["instructions"])
         adapt_text = "\n".join(adapt["instructions"])
+        old_adapt_text = "\n".join(old_adapt["instructions"])
         self.assertIn("先纠正上下文能确定的明显错别字", split_text)
         self.assertIn("可能遗漏或无法逐段对应都不构成拆分失败", split_text)
         self.assertIn("不要按教材模板回填", split_text)
-        self.assertIn('"operation":"no_change"', adapt_text)
+        self.assertIn("不得返回 no_change", adapt_text)
+        self.assertNotIn("无需调整返回 no_change", adapt_text)
+        self.assertIn("必须且只能返回 replace 或 insert", adapt_text)
+        self.assertIn("不得只改环节标题", adapt_text)
+        self.assertIn("每一次/每一句/最后一次", adapt_text)
+        self.assertIn("不得编造班级人数", adapt_text)
+        self.assertIn("幼儿选择、决定或表达的主体", adapt_text)
+        self.assertIn("节拍或动作切换点", adapt_text)
+        self.assertIn("不得预支下一环节材料", adapt_text)
+        self.assertIn("开放可操作指令", adapt_text)
+        self.assertIn("可替换例子", adapt_text)
+        self.assertIn("只按当前环节实际可用的材料核对", adapt_text)
+        self.assertEqual(
+            adapt["output_contract"]["properties"]["operation"]["enum"],
+            ["replace", "insert"],
+        )
         self.assertIn("after_step_index:0", adapt_text)
         self.assertIn("只因插入而顺延的编号由本机处理", adapt_text)
         self.assertIn("按环节索引定位", adapt_text)
+        self.assertIn('"operation":"no_change"', old_adapt_text)
+        self.assertIn("不得返回 no_change", old_adapt_text)
         sourced = json.loads(
             ai_task_service._render_system_text(
                 "daily_process_adapt",
@@ -251,8 +280,14 @@ class Dec09PromptWireTests(unittest.TestCase):
         )
         r2_text = "\n".join(r2_source["instructions"])
         self.assertNotIn("开放性问题、猜测和多种可能回答", r2_text)
+        plain_adapt = json.loads(
+            ai_task_service._render_system_text(
+                "daily_process_adapt", 2, {}, {}
+            )
+        )
         self.assertNotIn(
-            "不得新增或替换原文、准备和附录中", adapt_text
+            "不得新增或替换原文、准备和附录中",
+            "\n".join(plain_adapt["instructions"]),
         )
 
     def test_word_top_bullets_form_a_conservative_outline(self):
@@ -470,13 +505,72 @@ class Dec09Case(LocalTestCase):
         self.assertIsNotNone(candidate_id)
         return candidate_id
 
+    def assert_generation_rejected(self, task_type: str, candidate: dict, **kwargs) -> str:
+        task, _created = ai_task_service.create_task(
+            self.session,
+            plan_id=self.plan["id"],
+            task_type=task_type,
+            expected_content_version=self.content_version(self.plan["id"]),
+            target_grade="middle",
+            request_id=str(uuid.uuid4()),
+            **kwargs,
+        )
+        claim = ai_task_service.claim_next(
+            self.runtime, now=utc_now(), started_ticks=1
+        )
+        self.assertIsNotNone(claim, task)
+        self.assertTrue(
+            ai_task_service.commit_dispatch_mark(self.session, claim, utc_now())
+        )
+        self.assertTrue(
+            ai_task_service.finalize_success(
+                self.session,
+                claim,
+                {
+                    "kind": "success",
+                    "candidate_text": json.dumps(candidate, ensure_ascii=False),
+                },
+                utc_now(),
+            )
+        )
+        status, reason = self.session.execute(
+            __import__("sqlalchemy").text(
+                "SELECT status, reason FROM local_ai_tasks WHERE id = :id"
+            ),
+            {"id": task["id"]},
+        ).one()
+        self.assertIn(status, ("retry_wait", "failed"))
+        self.assertEqual(reason, "output_invalid")
+        self.assertEqual(
+            query_scalar(
+                self.db,
+                "SELECT count(*) FROM local_ai_candidates WHERE task_id = ?",
+                (task["id"],),
+            ),
+            0,
+        )
+        # This test helper deliberately runs several rejected attempts against
+        # one synthetic plan.  Make each attempt terminal so the next one is not
+        # blocked by the real single-live-task guard.
+        self.session.execute(
+            __import__("sqlalchemy").text(
+                "UPDATE local_ai_tasks SET status = 'failed', reason = 'output_invalid' "
+                "WHERE id = :id"
+            ),
+            {"id": task["id"]},
+        )
+        self.session.commit()
+        return task["id"]
+
     def detail(self, candidate_id: str) -> dict:
         self.session.expire_all()
         return ai_candidates.get_candidate(
             self.session, plan_id=self.plan["id"], candidate_id=candidate_id
         )
 
-    def preview(self, candidate_id: str, selected: list[str], edited: dict) -> dict:
+    def preview(
+        self, candidate_id: str, selected: list[str], edited: dict, **kwargs
+    ) -> dict:
         self.session.expire_all()
         return ai_adoption.preview_adoption(
             self.session,
@@ -485,6 +579,7 @@ class Dec09Case(LocalTestCase):
             expected_content_version=self.content_version(self.plan["id"]),
             selected_targets=selected,
             edited_candidate=edited,
+            **kwargs,
         )
 
     def adopt(self, candidate_id: str, token: str) -> dict:
@@ -742,8 +837,97 @@ class SplitReviewFlowTests(Dec09Case):
             split_id,
         )
         self.assertEqual(
-            input_row.dependencies_json["adapt_source_revision"], 4
+            input_row.dependencies_json["adapt_source_revision"], 5
         )
+        self.assertEqual(
+            input_row.dependencies_json["adapt_protocol"], "stage_v3"
+        )
+
+    def test_split_continuation_rejects_no_change(self):
+        split_candidate = json.loads(json.dumps(SPLIT_REVIEW))
+        split_candidate["group_activity"]["process"] = SAVED_PROCESS
+        split_id = self.generate("daily_lesson_split", split_candidate)
+        self.assert_generation_rejected(
+            "daily_process_adapt",
+            {"operation": "no_change"},
+            source_candidate_id=split_id,
+        )
+
+    def test_merged_split_adoption_binds_a_v3_adapt_candidate(self):
+        split_candidate = json.loads(json.dumps(SPLIT_REVIEW))
+        split_candidate["group_activity"]["process"] = SAVED_PROCESS
+        split_id = self.generate("daily_lesson_split", split_candidate)
+        adapt_id = self.generate(
+            "daily_process_adapt",
+            {
+                "operation": "replace",
+                "step_index": 2,
+                "text": "观察\n师：请用放大镜看看叶脉。",
+            },
+            source_candidate_id=split_id,
+        )
+        adapt_process = self.detail(adapt_id)["raw_candidate"]["group_activity"][
+            "process"
+        ]
+        edited = json.loads(json.dumps(split_candidate))
+        edited["group_activity"]["process"] = adapt_process
+
+        with self.assertRaises(LocalValidationError):
+            self.preview(
+                split_id,
+                ["group_activity"],
+                json.loads(json.dumps(split_candidate)),
+                source_adapt_candidate_id=adapt_id,
+            )
+        with self.assertRaises(LocalValidationError):
+            renumbered = json.loads(json.dumps(split_candidate))
+            renumbered["group_activity"]["process"] = SAVED_PROCESS.replace(
+                "。", "！"
+            )
+            self.preview(
+                split_id,
+                ["group_activity"],
+                renumbered,
+                source_adapt_candidate_id=adapt_id,
+            )
+
+        preview = self.preview(
+            split_id,
+            ["group_activity"],
+            edited,
+            source_adapt_candidate_id=adapt_id,
+        )
+        self.adopt(split_id, preview["preview_token"])
+        content = self.plan_content()
+        self.assertEqual(
+            content["adopted_content"]["group_activity"]["process"],
+            adapt_process,
+        )
+        self.assertEqual(
+            content["split_baseline"][BASELINE_KEY], SAVED_PROCESS
+        )
+
+    def test_merged_split_adoption_rejects_a_foreign_adapt_candidate(self):
+        split_candidate = json.loads(json.dumps(SPLIT_REVIEW))
+        split_candidate["group_activity"]["process"] = SAVED_PROCESS
+        first_split = self.generate("daily_lesson_split", split_candidate)
+        second_split = self.generate("daily_lesson_split", split_candidate)
+        adapt_id = self.generate(
+            "daily_process_adapt",
+            {
+                "operation": "replace",
+                "step_index": 2,
+                "text": "观察\n师：请用放大镜看看叶脉。",
+            },
+            source_candidate_id=first_split,
+        )
+        with self.assertRaises(LocalValidationError):
+            self.preview(
+                second_split,
+                ["group_activity"],
+                split_candidate,
+                source_adapt_candidate_id=adapt_id,
+            )
 
     def test_split_review_keeps_model_result_and_raw_plan(self):
         candidate_id = self.generate("daily_lesson_split", SPLIT_REVIEW)
@@ -965,15 +1149,22 @@ class AdaptStageFlowTests(Dec09Case):
             input_row.dependencies_json["raw_lesson_plan"], RAW_LESSON
         )
         self.assertEqual(
-            input_row.dependencies_json["adapt_source_revision"], 4
+            input_row.dependencies_json["adapt_source_revision"], 5
+        )
+        self.assertEqual(
+            input_row.dependencies_json["adapt_protocol"], "stage_v3"
         )
         claim = ai_task_service.claim_next(
             self.runtime, now=utc_now(), started_ticks=1
         )
         self.assertIsNotNone(claim)
-        instructions = "\n".join(
-            json.loads(claim.system_text)["instructions"]
+        system = json.loads(claim.system_text)
+        self.assertEqual(
+            system["output_contract"]["properties"]["operation"]["enum"],
+            ["replace", "insert"],
         )
+        instructions = "\n".join(system["instructions"])
+        self.assertNotIn("无需调整返回 no_change", instructions)
         self.assertIn("不得新增或替换原文、准备和附录中", instructions)
         self.assertIn("未准备的材料或图片", instructions)
         self.assertIn("原有因果关系、动作方向、动作方法", instructions)
@@ -983,6 +1174,9 @@ class AdaptStageFlowTests(Dec09Case):
         self.assertIn("附操谱、歌曲、动作说明或图示", instructions)
         self.assertIn("指认、触摸、演示等操作必须有已准备或在场的对象", instructions)
         self.assertIn("核心动作类别", instructions)
+        self.assertIn("不得返回 no_change", instructions)
+        self.assertIn("必须且只能返回 replace 或 insert", instructions)
+        self.assertIn("不得只改环节标题", instructions)
 
     def test_old_adapt_task_without_source_marker_keeps_old_rule(self):
         result, _created = ai_task_service.create_task(
@@ -1004,6 +1198,9 @@ class AdaptStageFlowTests(Dec09Case):
         for key in ("raw_lesson_plan", "adapt_source_revision"):
             payload.pop(key, None)
             dependencies.pop(key, None)
+        # This simulates a task frozen by the previous contract revision:
+        # no source-bound v3 marker and the historical stage_v2 protocol.
+        dependencies["adapt_protocol"] = "stage_v2"
         input_row.payload_json = payload
         input_row.dependencies_json = dependencies
         input_row.dependency_hash = ai_task_service._digest(
@@ -1033,6 +1230,9 @@ class AdaptStageFlowTests(Dec09Case):
         )
         detail = self.detail(candidate_id)
         self.assertEqual(
+            detail["source"]["dependencies"]["adapt_protocol"], "stage_v3"
+        )
+        self.assertEqual(
             detail["raw_candidate"]["process_change"],
             {"operation": "replace", "step_index": 2},
         )
@@ -1053,30 +1253,185 @@ class AdaptStageFlowTests(Dec09Case):
             process,
         )
 
-    def test_no_change_keeps_the_whole_process(self):
-        candidate_id = self.generate(
-            "daily_process_adapt", {"operation": "no_change"}
-        )
-        detail = self.detail(candidate_id)
-        self.assertEqual(
-            detail["raw_candidate"],
+    def test_format_only_copy_title_only_empty_and_meta_are_rejected(self):
+        cases = (
             {
-                "process_change": {"operation": "no_change"},
-                "group_activity": {"process": SAVED_PROCESS},
+                "operation": "replace",
+                "step_index": 2,
+                "text": "观察\n师：再摸一摸树叶！",
+            },
+            {
+                "operation": "replace",
+                "step_index": 2,
+                "text": "新的观察\n师：再摸一摸树叶。",
+            },
+            {
+                "operation": "replace",
+                "step_index": 2,
+                "text": "整理\n师：把树叶放回原处。",
+            },
+            {
+                "operation": "replace",
+                "step_index": 2,
+                "text": "新的环节\n师：再摸一摸树叶。",
+            },
+            {
+                "operation": "replace",
+                "step_index": 2,
+                "text": "无需调整",
+            },
+            {
+                "operation": "insert",
+                "after_step_index": 1,
+                "text": "新标题\n师：再摸一摸树叶。",
             },
         )
-        preview = self.preview(
-            candidate_id, ["group_activity.process"], {"process": SAVED_PROCESS}
+        for patch in cases:
+            with self.subTest(patch=patch):
+                self.assert_generation_rejected("daily_process_adapt", patch)
+
+    def test_real_change_and_teaching_quantity_edit_are_accepted(self):
+        candidate_id = self.generate(
+            "daily_process_adapt",
+            {
+                "operation": "replace",
+                "step_index": 2,
+                "text": "观察\n师：请用两片树叶拼一拼。",
+            },
         )
-        result = self.adopt(candidate_id, preview["preview_token"])
-        self.assertFalse(result["changed"])
-        self.assertEqual(
+        process = self.detail(candidate_id)["raw_candidate"]["group_activity"][
+            "process"
+        ]
+        self.assertIn("两片树叶", process)
+        self.assertIn("一、观察\n师：看看树叶。", process)
+        self.assertIn("三、整理", process)
+
+    def test_multi_substep_whole_stage_edit_uses_trusted_source_index(self):
+        candidate_id = self.generate(
+            "daily_process_adapt",
+            {
+                "operation": "replace",
+                "step_index": 2,
+                "text": (
+                    "观察\n1. 请用放大镜看看叶脉。\n"
+                    "师：你看到了什么？\n幼：有一条一条的线。\n"
+                    "2. 和同伴说一说。"
+                ),
+            },
+        )
+        final_process = self.detail(candidate_id)["raw_candidate"][
+            "group_activity"
+        ]["process"]
+        with self.assertRaises(LocalValidationError):
+            self.preview(
+                candidate_id,
+                ["group_activity.process"],
+                {
+                    "process_change": {
+                        "operation": "replace",
+                        "step_index": 1,
+                    },
+                    "group_activity": {"process": final_process},
+                },
+            )
+        preview = self.preview(
+            candidate_id,
+            ["group_activity.process"],
+            {"process": final_process},
+        )
+        self.adopt(candidate_id, preview["preview_token"])
+        self.assertIn(
+            "和同伴说一说",
             self.plan_content()["adopted_content"]["group_activity"]["process"],
-            SAVED_PROCESS,
         )
 
-    def test_replace_with_the_same_second_stage_is_no_change(self):
+    def test_preview_rejects_reverting_or_formatting_the_adapt_result(self):
         candidate_id = self.generate(
+            "daily_process_adapt",
+            {
+                "operation": "replace",
+                "step_index": 2,
+                "text": "观察\n师：请用放大镜看看叶脉。",
+            },
+        )
+        final_process = self.detail(candidate_id)["raw_candidate"][
+            "group_activity"
+        ]["process"]
+        with self.assertRaises(LocalValidationError):
+            self.preview(
+                candidate_id,
+                ["group_activity.process"],
+                {"process": SAVED_PROCESS},
+            )
+        with self.assertRaises(LocalValidationError):
+            self.preview(
+                candidate_id,
+                ["group_activity.process"],
+                {"process": SAVED_PROCESS.replace("。", "！")},
+            )
+        preview = self.preview(
+            candidate_id,
+            ["group_activity.process"],
+            {"process": final_process},
+        )
+        self.adopt(candidate_id, preview["preview_token"])
+        self.assertIn(
+            "放大镜看看叶脉",
+            self.plan_content()["adopted_content"]["group_activity"]["process"],
+        )
+
+    def test_old_no_change_candidate_cannot_be_adopted_after_reopen(self):
+        candidate_id = self.generate(
+            "daily_process_adapt",
+            {
+                "operation": "replace",
+                "step_index": 2,
+                "text": "观察\n师：请用放大镜看看叶脉。",
+            },
+        )
+        self.session.expire_all()
+        candidate = self.session.get(LocalAICandidate, candidate_id)
+        self.assertIsNotNone(candidate)
+        old_candidate = {
+            "process_change": {"operation": "no_change"},
+            "group_activity": {"process": SAVED_PROCESS},
+        }
+        candidate.raw_candidate_json = old_candidate
+        candidate.candidate_hash = hashlib.sha256(
+            canonical_json(old_candidate).encode("utf-8")
+        ).hexdigest()
+        self.session.commit()
+        ai_adoption.reset_tokens()
+        with self.assertRaises(LocalValidationError):
+            self.preview(
+                candidate_id,
+                ["group_activity.process"],
+                {"process": SAVED_PROCESS},
+            )
+
+    def test_normal_manual_save_is_still_a_draft(self):
+        content = self.plan_content()
+        edited = json.loads(json.dumps(content["adopted_content"]))
+        edited["group_activity"]["process"] = edited["group_activity"][
+            "process"
+        ].replace("。", "！")
+        saved = daily_plan_service.save(
+            self.session,
+            plan_id=self.plan["id"],
+            expected_content_version=content["version"],
+            adopted_content=edited,
+        )
+        self.assertEqual(
+            saved["current_content_version"], content["version"] + 1
+        )
+
+    def test_no_change_is_not_a_valid_new_adaptation(self):
+        self.assert_generation_rejected(
+            "daily_process_adapt", {"operation": "no_change"}
+        )
+
+    def test_copying_the_same_second_stage_is_not_a_valid_new_adaptation(self):
+        self.assert_generation_rejected(
             "daily_process_adapt",
             {
                 "operation": "replace",
@@ -1084,19 +1439,6 @@ class AdaptStageFlowTests(Dec09Case):
                 "text": "观察\n师：再摸一摸树叶。",
             },
         )
-        detail = self.detail(candidate_id)
-        self.assertEqual(
-            detail["raw_candidate"],
-            {
-                "process_change": {"operation": "no_change"},
-                "group_activity": {"process": SAVED_PROCESS},
-            },
-        )
-        preview = self.preview(
-            candidate_id, ["group_activity.process"], {"process": SAVED_PROCESS}
-        )
-        result = self.adopt(candidate_id, preview["preview_token"])
-        self.assertFalse(result["changed"])
 
     def test_insert_at_front_and_middle_renumbers_later_stages(self):
         front_id = self.generate(
@@ -1195,7 +1537,12 @@ class AdaptStageFlowTests(Dec09Case):
         # with the historical {process} shape to prove saved-candidate reads,
         # previews and adoption remain compatible.
         candidate_id = self.generate(
-            "daily_process_adapt", {"operation": "no_change"}
+            "daily_process_adapt",
+            {
+                "operation": "replace",
+                "step_index": 2,
+                "text": "观察\n师：请用放大镜看看叶脉。",
+            },
         )
         old_candidate = {"process": SAVED_PROCESS + "\n师：谢谢树叶。"}
         self.session.expire_all()

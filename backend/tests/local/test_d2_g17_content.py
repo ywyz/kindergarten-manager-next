@@ -135,7 +135,7 @@ class G17ContentTests(LocalTestCase):
             for task_type in TASKS:
                 expected = {
                     "daily_lesson_split": (2, 1),
-                    "daily_process_adapt": (2, 1),
+                    "daily_process_adapt": (3, 1),
                     "daily_other_activities": (1, 3),
                 }[task_type]
                 out = prompt_service.get_prompt(session, task_type=task_type)
@@ -163,15 +163,20 @@ class G17ContentTests(LocalTestCase):
         session = runtime.session()
         try:
             prompt_bundles.sync_prompt_bundles(session)
-            for task_type in ("daily_lesson_split", "daily_process_adapt"):
+            for task_type, contract in (
+                ("daily_lesson_split", 2),
+                ("daily_process_adapt", 3),
+            ):
                 before = prompt_service.get_prompt(session, task_type=task_type)
-                self.assertEqual(before["contract_version"], 2)
+                self.assertEqual(before["contract_version"], contract)
                 self.assertEqual(before["personal_revision"], 2)
                 self.assertEqual(before["based_default_revision"], 1)
                 self.assertEqual(before["latest_default_revision"], 1)
                 self.assertEqual(
                     before["guidance"],
-                    _bundle_ct(task_type, 2, 1)["guidance_defaults_json"],
+                    _bundle_ct(task_type, contract, 1)[
+                        "guidance_defaults_json"
+                    ],
                 )
             other = prompt_service.get_prompt(
                 session, task_type="daily_other_activities"
@@ -204,14 +209,14 @@ class G17ContentTests(LocalTestCase):
                 session,
                 task_type=adapt,
                 expected_personal_revision=2,
-                target_contract_version=2,
+                target_contract_version=3,
                 target_default_revision=1,
                 request_id=str(uuid.uuid4()),
             )
             self.assertEqual(rejected["rejected_default_revision"], 1)
             self.assertEqual(
                 rejected["guidance"],
-                _bundle_ct(adapt, 2, 1)["guidance_defaults_json"],
+                _bundle_ct(adapt, 3, 1)["guidance_defaults_json"],
             )
         finally:
             session.close()
@@ -224,6 +229,7 @@ class G17ContentTests(LocalTestCase):
                 bundle["contract_version"],
                 bundle["output_schema_json"],
                 bundle["guidance_defaults_json"],
+                adapt_source=5 if task_type == "daily_process_adapt" else 0,
             )
             payload = json.loads(text)
             self.assertEqual(payload["contract_version"], bundle["contract_version"])
@@ -238,7 +244,8 @@ class G17ContentTests(LocalTestCase):
                 self.assertIn("不要按教材模板回填", instructions)
             if task_type == "daily_process_adapt":
                 self.assertIn("按环节索引定位", instructions)
-                self.assertIn("已经适合时只返回", instructions)
+                self.assertIn("不得返回 no_change", instructions)
+                self.assertIn("必须且只能返回 replace 或 insert", instructions)
                 self.assertIn("只因插入而顺延的编号由本机处理", instructions)
                 self.assertIn("教师可直接说的具体话语", instructions)
                 self.assertIn("教师的预设回应或支持语", instructions)

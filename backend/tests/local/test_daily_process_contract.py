@@ -8,13 +8,16 @@ from app.daily_process_contract import (
     ADAPT_PATCH_SCHEMA,
     DailyProcessContractError,
     expand_adapt_patch,
+    expand_adapt_stage_patch,
     extract_labeled_split_fields,
     merge_split_source_fields,
     parse_explicit_adapt_instruction,
     process_stages,
     raw_has_explicit_key_difficult,
+    validate_adapt_patch_result,
     validate_inferred_points,
     validate_adapt_change,
+    validate_split_adaptation_result,
     validate_split_cleanup,
     validate_split_process_boundary,
 )
@@ -301,6 +304,163 @@ class AdaptOneStepTests(unittest.TestCase):
     def test_unidentifiable_structure_fails(self):
         with self.assertRaises(DailyProcessContractError):
             validate_adapt_change(BASE, "只有一个环节", "只改一个环节")
+
+
+class RequiredAdaptationTests(unittest.TestCase):
+    SAVED = (
+        "一、观察\n师：每人一片叶子。\n二、整理\n师：把叶子放回原处。"
+    )
+
+    def _expanded(self, patch: dict) -> tuple[str, dict]:
+        expanded, change = expand_adapt_stage_patch(patch, self.SAVED)
+        assert change is not None
+        return expanded["group_activity"]["process"], change
+
+    def test_teaching_quantity_change_is_substantive(self):
+        final, change = self._expanded(
+            {"operation": "replace", "step_index": 1, "text": "观察\n师：每人两片叶子。"}
+        )
+        validate_adapt_patch_result(
+            self.SAVED, final, baseline_process=self.SAVED, process_change=change
+        )
+
+    def test_teaching_duration_change_is_substantive(self):
+        saved = "一、观察\n师：观察两分钟。\n二、整理\n师：收材料。"
+        final, change = self._expanded_for(
+            saved,
+            {
+                "operation": "replace",
+                "step_index": 1,
+                "text": "观察\n师：观察三分钟。",
+            },
+        )
+        validate_adapt_patch_result(
+            saved, final, baseline_process=saved, process_change=change
+        )
+
+    def _expanded_for(self, saved: str, patch: dict) -> tuple[str, dict]:
+        expanded, change = expand_adapt_stage_patch(patch, saved)
+        assert change is not None
+        return expanded["group_activity"]["process"], change
+
+    def test_format_only_copy_title_only_and_meta_are_rejected(self):
+        cases = (
+            {
+                "operation": "replace",
+                "step_index": 1,
+                "text": "观察\n师：每人一片叶子！",
+            },
+            {
+                "operation": "replace",
+                "step_index": 1,
+                "text": "整理\n师：把叶子放回原处。",
+            },
+            {
+                "operation": "replace",
+                "step_index": 1,
+                "text": "新的观察\n师：每人一片叶子。",
+            },
+            {
+                "operation": "replace",
+                "step_index": 1,
+                "text": "无需调整",
+            },
+            {
+                "operation": "replace",
+                "step_index": 1,
+                "text": "本次活动无需调整",
+            },
+            {
+                "operation": "insert",
+                "after_step_index": 1,
+                "text": "新标题\n师：把叶子放回原处。",
+            },
+        )
+        for patch in cases:
+            with self.subTest(patch=patch):
+                final, change = self._expanded(patch)
+                with self.assertRaises(DailyProcessContractError):
+                    validate_adapt_patch_result(
+                        self.SAVED,
+                        final,
+                        baseline_process=self.SAVED,
+                        process_change=change,
+                    )
+
+    def test_whole_no_change_sentence_is_rejected_but_teacher_dialogue_passes(self):
+        with self.assertRaises(DailyProcessContractError):
+            final, change = self._expanded_for(
+                self.SAVED,
+                {
+                    "operation": "replace",
+                    "step_index": 1,
+                    "text": (
+                        "这个活动已完全适合本班幼儿，所有现有环节无需调整，"
+                        "因此可以直接使用。"
+                    ),
+                },
+            )
+            validate_adapt_patch_result(
+                self.SAVED,
+                final,
+                baseline_process=self.SAVED,
+                process_change=change,
+            )
+        final, change = self._expanded_for(
+            self.SAVED,
+            {
+                "operation": "replace",
+                "step_index": 1,
+                "text": (
+                    "观察\n师：位置已经合适，无需调整，再闭上眼比较正反面。"
+                ),
+            },
+        )
+        validate_adapt_patch_result(
+            self.SAVED, final, baseline_process=self.SAVED, process_change=change
+        )
+
+    def test_watermark_and_decoration_are_not_a_substantive_change(self):
+        saved = (
+            "一、观察\n师：每人一片叶子。\n本教案来自于屈老师教案网\n"
+            "二、整理\n师：收材料。"
+        )
+        for candidate in (
+            "一、观察\n师：每人一片叶子。\n二、整理\n师：收材料。",
+            "一、观察\n师：每人一片叶子。\n◆◆\n本教案来自于屈老师教案网\n"
+            "二、整理\n师：收材料。",
+            "一、观察\n师：每人一片叶子。\n二、整理\n师：收材料。\n"
+            "本教案来自于屈老师教案网",
+        ):
+            with self.subTest(candidate=candidate):
+                with self.assertRaises(DailyProcessContractError):
+                    validate_split_adaptation_result(saved, candidate)
+
+    def test_short_action_insert_is_accepted(self):
+        saved = "一、闻花香。\n二、说一说气味。"
+        final, change = self._expanded_for(
+            saved,
+            {
+                "operation": "insert",
+                "after_step_index": 1,
+                "text": "闻橙皮。",
+            },
+        )
+        validate_adapt_patch_result(
+            saved, final, baseline_process=saved, process_change=change
+        )
+
+    def test_merged_split_adoption_rejects_revert_and_format_only(self):
+        with self.assertRaises(DailyProcessContractError):
+            validate_split_adaptation_result(self.SAVED, self.SAVED)
+        with self.assertRaises(DailyProcessContractError):
+            validate_split_adaptation_result(
+                self.SAVED, self.SAVED.replace("。", "！")
+            )
+        validate_split_adaptation_result(
+            self.SAVED,
+            "一、观察\n师：每人两片叶子。\n二、整理\n师：把叶子放回原处。",
+        )
 
 
 class AdaptDependencyConsistencyTests(unittest.TestCase):
@@ -671,6 +831,29 @@ class AdaptWireTests(unittest.TestCase):
     MIXED = (
         "一、导入\r\n\r\n二、探索\r\n（1）铺纸板\r\n（2）摆纸杯\r\n\r\n三、结束\r\n"
     )
+
+    def test_explicit_insert_does_not_send_next_stage_title(self):
+        import json
+
+        from app.local import ai_task_service
+
+        process = (
+            "一、看头饰\n师：这是红色正方形、黄色圆形。\n"
+            "二、打开第二盒\n师：这里有三角形。"
+        )
+        wire = ai_task_service.adapt_wire_payload(
+            {
+                "process_source": process,
+                "grade": "middle",
+                "revision_instruction": "【新增环节:1】增加按眼前头饰指认",
+            }
+        )
+        text = json.dumps(wire, ensure_ascii=False)
+        self.assertEqual(wire["anchor_step"], "看头饰")
+        self.assertTrue(wire["has_next_stage"])
+        self.assertNotIn("next_step", wire)
+        self.assertNotIn("三角形", text)
+        self.assertNotIn("打开第二盒", text)
 
     def test_step_index_matches_expander_and_marks_parents(self):
         from app.daily_process_contract import adapt_step_index
@@ -1686,8 +1869,9 @@ class ExplicitStepSelectionTests(unittest.TestCase):
         insert_text = json.dumps(wire, ensure_ascii=False)
         self.assertEqual(wire["after_step_index"], 1)
         self.assertEqual(wire["anchor_step"], "导入")
-        self.assertEqual(wire["next_step"], "创作")
-        self.assertNotIn("二、创作", insert_text)
+        self.assertTrue(wire["has_next_stage"])
+        self.assertNotIn("next_step", wire)
+        self.assertNotIn("创作", insert_text)
 
 
 class ModelRuleTests(unittest.TestCase):

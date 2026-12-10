@@ -41,6 +41,12 @@ from typing import Any
 from sqlalchemy import update
 from sqlalchemy.orm import Session
 
+from app.daily_process_contract import (
+    DailyProcessContractError,
+    parse_explicit_adapt_instruction,
+    validate_adapt_patch_result,
+    validate_split_adaptation_result,
+)
 from app.ids import new_opaque_id
 from app.local import ai_candidates, ai_inputs
 from app.local.ai_provenance import (
@@ -210,6 +216,172 @@ def _validate_edit(task_type: str, edited: object) -> dict[str, Any]:
         return validate_candidate(task_type, edited)
     except CandidateInvalid as exc:
         # ``validate_candidate`` only carries safe field locations / rule types.
+        raise LocalValidationError(str(exc)) from None
+
+
+def _trusted_adapt_change(
+    input_row: Any, trusted_candidate: dict[str, Any]
+) -> dict[str, Any] | None:
+    """The operation/location the server accepted with the source candidate."""
+    change = trusted_candidate.get("process_change")
+    if isinstance(change, dict):
+        return change
+    payload = dict(getattr(input_row, "payload_json", None) or {})
+    explicit = parse_explicit_adapt_instruction(
+        payload.get("revision_instruction")
+    )
+    if explicit is not None and explicit.operation in ("replace", "insert"):
+        return (
+            {"operation": "replace", "step_index": explicit.stage_index}
+            if explicit.operation == "replace"
+            else {
+                "operation": "insert",
+                "after_step_index": explicit.stage_index,
+            }
+        )
+    return None
+
+
+def _validate_adaptation_result(
+    input_row: Any,
+    candidate: dict[str, Any],
+    trusted_candidate: dict[str, Any],
+) -> None:
+    """Re-check one adapt result at preview/adoption time.
+
+    Generated v3 candidates have already passed finalization, but the teacher
+    may edit the candidate before adoption.  The operation and index come from
+    the server-accepted source candidate (or the source input's explicit
+    instruction), never from the teacher-editable body.  This gate also refuses
+    a historical no-change candidate (including after reopening), and it never
+    rewrites the saved process or baseline.
+    """
+    payload = dict(getattr(input_row, "payload_json", None) or {})
+    process_source = payload.get("process_source")
+    candidate_process = _adapt_process(candidate)
+    if not isinstance(candidate_process, str):
+        raise LocalValidationError("适龄结果缺少活动过程")
+    change = _trusted_adapt_change(input_row, trusted_candidate)
+    edited_change = candidate.get("process_change")
+    if isinstance(edited_change, dict) and isinstance(change, dict):
+        same_index = (
+            edited_change.get("step_index") == change.get("step_index")
+            if change.get("operation") == "replace"
+            else edited_change.get("after_step_index")
+            == change.get("after_step_index")
+        )
+        if (
+            edited_change.get("operation") != change.get("operation")
+            or not same_index
+        ):
+            raise LocalValidationError(
+                "编辑候选不能更改来源候选的操作或环节位置"
+            )
+    try:
+        validate_adapt_patch_result(
+            str(process_source or ""),
+            candidate_process,
+            baseline_process=payload.get("split_baseline_process"),
+            process_change=change,
+        )
+    except DailyProcessContractError as exc:
+        raise LocalValidationError(str(exc)) from None
+
+
+def _validate_merged_split_adaptation(
+    session: Session,
+    plan: LocalDailyPlan,
+    content: LocalDailyPlanContent,
+    split_candidate: LocalAICandidate,
+    split_raw: dict[str, Any],
+    split_input: Any,
+    edited: dict[str, Any],
+    source_adapt_candidate_id: str | None,
+) -> None:
+    """Validate the split+adapt merged adoption intent.
+
+    The frontend may submit the split candidate's six fields together with the
+    id of the v3 adapt candidate that produced the process.  The adapt candidate
+    must belong to the same plan and the same split candidate; the final process
+    must still differ substantively from the split baseline.  A normal split
+    draft omits the source id and keeps the old draft behavior.
+    """
+    if source_adapt_candidate_id is None:
+        return
+    if split_candidate.task_type != "daily_lesson_split":
+        raise LocalValidationError("source_adapt_candidate_id 只适用于拆分合并采用")
+    source = ai_candidates._require_candidate(
+        session, plan, source_adapt_candidate_id
+    )
+    if source.task_type != "daily_process_adapt":
+        raise LocalValidationError("来源候选不是过程适龄调整")
+    if not ai_candidates.contract_adoptable(
+        session, _profile_id(session), source
+    ):
+        raise LocalValidationError("来源适龄候选已过期或契约不可用")
+    source_raw, _execution, source_input = require_candidate_chain(
+        session, plan, source
+    )
+    dependencies = dict(getattr(source_input, "dependencies_json", None) or {})
+    payload = dict(getattr(source_input, "payload_json", None) or {})
+    if dependencies.get("adapt_protocol") != "stage_v3":
+        raise LocalValidationError("只接受新版适龄候选合并采用")
+    source_change = source_raw.get("process_change")
+    if not isinstance(source_change, dict):
+        explicit = parse_explicit_adapt_instruction(
+            payload.get("revision_instruction")
+        )
+        if explicit is not None and explicit.operation in ("replace", "insert"):
+            source_change = (
+                {"operation": "replace", "step_index": explicit.stage_index}
+                if explicit.operation == "replace"
+                else {
+                    "operation": "insert",
+                    "after_step_index": explicit.stage_index,
+                }
+            )
+    if (
+        not isinstance(source_change, dict)
+        or source_change.get("operation") not in ("replace", "insert")
+    ):
+        raise LocalValidationError("来源适龄候选没有实际修改或新增教学环节")
+    if (
+        dependencies.get("source_split_candidate_id") != split_candidate.id
+        or dependencies.get("pre_adoption_split") is not True
+    ):
+        raise LocalValidationError("来源适龄候选不属于本次拆分")
+    split_process = _raw_process(split_raw)
+    if not isinstance(split_process, str) or not split_process.strip():
+        raise LocalStorageError("拆分候选过程字段损坏")
+    if (
+        payload.get("process_source") != split_process
+        or payload.get("split_baseline_process") != split_process
+    ):
+        raise LocalValidationError("来源适龄候选绑定的拆分过程不一致")
+    if (
+        dependencies.get("source_split_content_version")
+        != getattr(split_input, "content_version", None)
+        or dependencies.get("source_split_dependency_hash")
+        != getattr(split_input, "dependency_hash", None)
+    ):
+        raise LocalValidationError("来源适龄候选与本次拆分输入不一致")
+    if not ai_inputs.dependency_matches(
+        session,
+        plan=plan,
+        content=content,
+        input_row=source_input,
+    ):
+        raise LocalAiSourceChanged(
+            details={"changed_fields": ["source_adapt_candidate"]}
+        )
+    _validate_adaptation_result(source_input, source_raw, source_raw)
+    final_process = _raw_process(edited)
+    try:
+        validate_split_adaptation_result(
+            str(payload.get("split_baseline_process") or ""),
+            str(final_process or ""),
+        )
+    except DailyProcessContractError as exc:
         raise LocalValidationError(str(exc)) from None
 
 
@@ -387,6 +559,7 @@ def preview_adoption(
     expected_content_version: object,
     selected_targets: object,
     edited_candidate: object,
+    source_adapt_candidate_id: str | None = None,
     launch_id: str = "",
     session_scope: str = "",
     holiday_provider: ai_inputs.HolidayProvider | None = None,
@@ -414,6 +587,28 @@ def preview_adoption(
             raise LocalAiContractObsolete()
         validated = _validate_edit(candidate.task_type, edited_candidate)
         selected = _validate_targets(candidate.task_type, raw, selected_targets)
+        source_adapt_id = (
+            source_adapt_candidate_id.strip()
+            if isinstance(source_adapt_candidate_id, str)
+            else source_adapt_candidate_id
+        )
+        if source_adapt_id is not None and (
+            not isinstance(source_adapt_id, str) or not source_adapt_id
+        ):
+            raise LocalValidationError("source_adapt_candidate_id 必须是非空字符串")
+        if candidate.task_type == "daily_process_adapt":
+            _validate_adaptation_result(input_row, validated, raw)
+        elif source_adapt_id is not None:
+            _validate_merged_split_adaptation(
+                session,
+                plan,
+                content,
+                candidate,
+                raw,
+                input_row,
+                validated,
+                source_adapt_id,
+            )
         if candidate.task_type == "daily_other_activities":
             for target in selected:
                 if validated.get(target) is None:
@@ -457,6 +652,7 @@ def preview_adoption(
         "candidate_id": candidate.id,
         "task_type": candidate.task_type,
         "contract_version": candidate.contract_version,
+        "source_adapt_candidate_id": source_adapt_id,
         "content_version": current_version,
         "selected_targets": selected,
         "edit_hash": _digest(validated),
@@ -621,6 +817,21 @@ def adopt(
         raw, _execution, input_row = require_candidate_chain(
             session, plan, candidate
         )
+        if candidate.task_type == "daily_process_adapt":
+            _validate_adaptation_result(input_row, edited, raw)
+        else:
+            source_adapt_id = payload.get("source_adapt_candidate_id")
+            if source_adapt_id is not None:
+                _validate_merged_split_adaptation(
+                    session,
+                    plan,
+                    content,
+                    candidate,
+                    raw,
+                    input_row,
+                    edited,
+                    source_adapt_id,
+                )
         if bool((input_row.dependencies_json or {}).get("pre_adoption_split")):
             raise LocalValidationError(
                 "该适龄候选只用于拆分确认，不能单独采用"

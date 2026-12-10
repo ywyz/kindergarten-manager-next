@@ -1080,6 +1080,9 @@ class LocalAIAdoptionPreviewIn(BaseModel):
     expected_content_version: int = Field(..., ge=1, strict=True)
     selected_targets: list[str]
     edited_candidate: dict[str, Any]
+    # Split+adapt merged adoption only.  A normal split draft omits it and
+    # keeps the historical preview/adoption behavior.
+    source_adapt_candidate_id: str | None = Field(default=None, max_length=64)
 
 
 class LocalAIAdoptionPreviewOut(BaseModel):

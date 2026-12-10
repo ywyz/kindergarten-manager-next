@@ -42,3 +42,84 @@ export function previewProcessText(
   const record = asRecord(group)
   return typeof record.process === 'string' ? record.process : null
 }
+
+/**
+ * The current paid daily tasks keep top-level contract_version at 2. The only
+ * real marker for the new adaptation rule is the task dependency
+ * ``adapt_protocol = stage_v3`` (paired with ``adapt_source_revision = 5``).
+ * stage_v2 or an absent marker keeps the historical readable behavior.
+ */
+export function candidateAdaptProtocol(candidate: {
+  source?: {
+    dependencies?: Record<string, unknown> | null
+  } | null
+} | null | undefined): 'stage_v3' | 'stage_v2' | '' {
+  const protocol = candidate?.source?.dependencies?.adapt_protocol
+  if (protocol === 'stage_v3') return 'stage_v3'
+  if (protocol === 'stage_v2') return 'stage_v2'
+  return ''
+}
+
+export function adaptUsesNewRule(candidate: {
+  source?: {
+    dependencies?: Record<string, unknown> | null
+  } | null
+} | null | undefined): boolean {
+  return candidateAdaptProtocol(candidate) === 'stage_v3'
+}
+
+/**
+ * The frozen split baseline a candidate is checked against. New adapt tasks
+ * carry it in ``split_baseline.group_activity_process``; the pre-adoption
+ * split chain carries ``source_split_candidate_process``. The model input
+ * process is deliberately not substituted here; without a frozen baseline the
+ * server remains the authority.
+ */
+export function candidateAdaptBaseline(candidate: {
+  source?: {
+    source_excerpt?: Record<string, unknown> | null
+  } | null
+} | null | undefined): string {
+  const excerpt = asRecord(candidate?.source?.source_excerpt)
+  const baseline = asRecord(excerpt.split_baseline)
+  const candidates = [
+    baseline.group_activity_process,
+    excerpt.source_split_candidate_process,
+  ]
+  for (const value of candidates) {
+    if (typeof value === 'string' && value.trim() !== '') return value
+  }
+  return ''
+}
+
+/** The process the model actually received for this adapt request. This is
+ * the redline source, not the frozen split baseline used for completion. */
+export function candidateAdaptInputProcess(candidate: {
+  source?: {
+    source_excerpt?: Record<string, unknown> | null
+  } | null
+} | null | undefined): string {
+  const excerpt = asRecord(candidate?.source?.source_excerpt)
+  return typeof excerpt.process === 'string' ? excerpt.process : ''
+}
+
+/** Compare line endings and outer whitespace only; semantic teaching changes
+ * stay with the server, never a client-side NLP guess. */
+export function sameAdaptProcess(left: string, right: string): boolean {
+  return left.replace(/\r\n?/g, '\n').trim()
+    === right.replace(/\r\n?/g, '\n').trim()
+}
+
+/**
+ * True only when a stage_v3 candidate's current process is still exactly the
+ * frozen split baseline. This catches ``no_change``, a copied baseline, and a
+ * teacher who changed the suggestion back to the baseline. Formatting-only
+ * semantic validation remains the server's responsibility.
+ */
+export function adaptRequirementUnmet(
+  process: string,
+  baseline: string,
+): boolean {
+  if (baseline.trim() === '' || process.trim() === '') return false
+  return sameAdaptProcess(process, baseline)
+}

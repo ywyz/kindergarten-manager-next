@@ -61,7 +61,14 @@ import {
   type PostGroupEdit,
   type SplitEditForm,
 } from '../ai'
-import { candidateProcessChange, previewProcessText } from '../daily-process-change'
+import {
+  adaptRequirementUnmet,
+  adaptUsesNewRule,
+  candidateAdaptBaseline,
+  candidateAdaptInputProcess,
+  candidateProcessChange,
+  previewProcessText,
+} from '../daily-process-change'
 
 const props = defineProps<{
   open: boolean
@@ -98,6 +105,8 @@ const props = defineProps<{
     processChange?: ProcessChangeMeta | null
     message?: string
     historical?: boolean
+    /** stage_v3: this result left the process identical to the split baseline. */
+    requirementUnmet?: boolean
   } | null
 }>()
 
@@ -249,6 +258,33 @@ const processChange = computed<ProcessChangeMeta | null>(() =>
     : null,
 )
 const processChangeTarget = computed(() => processTargetFromChange(processChange.value))
+/**
+ * Contract 3 requires one first-level step to be added or actually changed
+ * against the split baseline. No-change and an exactly copied/reverted process
+ * are visibly incomplete; formatting-only semantic checks stay server-side.
+ */
+const adaptRequiresTeachingChange = computed(() =>
+  taskType.value === 'daily_process_adapt'
+    && adaptUsesNewRule(candidate.value),
+)
+const adaptBaselineProcess = computed(() => candidateAdaptBaseline(candidate.value))
+const adaptOutputProcess = computed(() =>
+  adaptForm.value || previewProcessText(preview.value?.after) || '',
+)
+const adaptRequirementUnmetNow = computed(() =>
+  adaptRequiresTeachingChange.value
+    && adaptRequirementUnmet(
+      adaptOutputProcess.value,
+      adaptBaselineProcess.value,
+    ),
+)
+const adaptRequirementMessage = computed(() => {
+  if (!adaptRequirementUnmetNow.value) return ''
+  if (processChange.value?.operation === 'no_change') {
+    return '本次适龄结果未达标：模型返回无需调整，但本园要求必须新增或实际修改一个教学一级环节。请重新调整或直接修改过程后再采用；可先保存草稿。'
+  }
+  return '本次适龄结果未达标：当前过程仍与拆分基准相同，尚未形成实际教学调整。请重新调整或直接修改过程后再采用；可先保存草稿。'
+})
 
 /** #21: align the whole process text into per-step before/after rows. */
 const adaptProcessRows = computed<ProcessCompareRow[]>(() => {
@@ -280,7 +316,9 @@ const explicitProcessTarget = computed<ProcessTarget | null>(() =>
 )
 const explicitProcessBaseline = computed(() => {
   if (!processChange.value && !explicitProcessTarget.value) return ''
-  return previewProcessText(preview.value?.before) ?? sourceExcerpt.value?.value ?? ''
+  return previewProcessText(preview.value?.before)
+    ?? candidateAdaptInputProcess(candidate.value)
+    ?? ''
 })
 /** Explicit one-step result: one current process, changed row(s) red as a whole. */
 const explicitProcessDiff = computed<DiffSegment[]>(() => {
@@ -300,6 +338,9 @@ const splitAdaptNoChange = computed(
   () => props.splitAdapt?.status === 'ready'
     && splitAdaptChange.value?.operation === 'no_change',
 )
+const splitAdaptRequirementUnmet = computed(
+  () => props.splitAdapt?.requirementUnmet === true,
+)
 /** Split review compares the frozen split process with the adapted result. */
 const splitInlineDiff = computed(() => {
   const before = originalProcessText.value ?? ''
@@ -315,7 +356,14 @@ const splitInlineDiff = computed(() => {
 const adaptProcessLabel = computed(() => {
   const change = processChange.value
   if (change?.operation === 'no_change') {
-    return '调整后的活动过程（模型判断无需调整，保留整个过程）'
+    return adaptRequiresTeachingChange.value
+      ? (adaptRequirementUnmetNow.value
+        ? '调整后的活动过程（模型未提出教学调整；本次未达标）'
+        : '调整后的活动过程（模型未提出调整；教师已手工修改）')
+      : '调整后的活动过程（模型判断无需调整，保留整个过程）'
+  }
+  if (adaptRequirementUnmetNow.value) {
+    return '调整后的活动过程（当前仍与拆分基准相同；本次未达标）'
   }
   if (change) {
     const action = change.operation === 'insert' ? '新增' : '修改'
@@ -587,6 +635,10 @@ function inlineEligible(): boolean {
 
 async function adoptDirect(): Promise<void> {
   if (!inlineEligible() || previewing.value || adopting.value || pendingAdopt.value) return
+  if (adaptRequirementUnmetNow.value) {
+    errorText.value = adaptRequirementMessage.value
+    return
+  }
   const planId = props.planId
   const candidateId = props.candidateId
   const seq = ++operationSeq
@@ -664,6 +716,12 @@ function invalidatePreview(): void {
 
 function handlePreviewError(err: unknown): void {
   if (err instanceof ApiError) {
+    if (err.status === 422 || err.code === 'VALIDATION_ERROR') {
+      invalidatePreview()
+      errorText.value = err.message
+        || '服务器未接受本次修改：请检查具体内容后重试；当前文字仍可修改或普通保存'
+      return
+    }
     if (err.code === 'AI_SOURCE_CHANGED') {
       if (candidate.value) candidate.value = { ...candidate.value, adoption_state: 'source_changed' }
       errorText.value = '生成输入已变化：只能重新发起对应任务，不能采用本候选'
@@ -696,6 +754,10 @@ function handlePreviewError(err: unknown): void {
 async function adopt(): Promise<void> {
   if (adopting.value || previewing.value || pendingAdopt.value) return
   if (!editable.value) return
+  if (adaptRequirementUnmetNow.value) {
+    errorText.value = adaptRequirementMessage.value
+    return
+  }
   const adoptedCandidate = candidate.value
   if (!adoptedCandidate) return
   const context = previewContext.value
@@ -850,6 +912,11 @@ function handleAdoptError(err: unknown): void {
   pendingAdopt.value = null
   invalidatePreview()
   if (err instanceof ApiError) {
+    if (err.status === 422 || err.code === 'VALIDATION_ERROR') {
+      errorText.value = err.message
+        || '服务器未接受本次修改：请检查具体内容后重试；当前文字仍可修改或普通保存'
+      return
+    }
     if (err.code === 'AI_PREVIEW_EXPIRED') {
       errorText.value = '预览已过期：请重新预览并确认后再采用'
       return
@@ -1248,6 +1315,11 @@ onMounted(() => {
     explicitProcessDiff: () => explicitProcessDiff.value,
     splitInlineDiff: () => splitInlineDiff.value,
     splitAdaptNoChange: () => splitAdaptNoChange.value,
+    splitAdaptRequirementUnmet: () => splitAdaptRequirementUnmet.value,
+    adaptRequiresTeachingChange: () => adaptRequiresTeachingChange.value,
+    adaptBaselineProcess: () => adaptBaselineProcess.value,
+    adaptRequirementUnmet: () => adaptRequirementUnmetNow.value,
+    adaptRequirementMessage: () => adaptRequirementMessage.value,
     adaptEditProcess: () => adaptEditProcess.value,
     setAdaptEditProcess: (value: boolean) => {
       adaptEditProcess.value = value
@@ -1407,21 +1479,26 @@ onBeforeUnmount(() => {
         <div class="split-adapt-review" data-d1="split-adapt-review">
           <el-alert
             v-if="splitAdapt"
-            :type="splitAdapt.status === 'ready' ? 'success' : splitAdapt.status === 'pending' ? 'info' : 'warning'"
+            :type="splitAdapt.status === 'ready' ? (splitAdaptRequirementUnmet ? 'warning' : 'success') : splitAdapt.status === 'pending' ? 'info' : 'warning'"
             :closable="false"
             class="section"
             data-d1="split-adapt-status"
             :title="splitAdapt.status === 'ready'
-              ? (splitAdaptNoChange
-                ? '适龄结果：无需调整，当前过程已适合目标年级；整个过程保留原色。'
-                : '已按拆分原过程自动接续一次适龄调整；下方可核对、修改后随拆分一起采用。')
+              ? (splitAdaptRequirementUnmet
+                ? '本次适龄结果未达标：当前过程仍与拆分基准相同，必须新增或实际修改一个教学一级环节。请重新生成、手工修改或先保存草稿。'
+                : splitAdaptNoChange
+                  ? '适龄结果：无需调整，当前过程已适合目标年级；整个过程保留原色。'
+                  : '已按拆分原过程自动接续一次适龄调整；下方可核对、修改后随拆分一起采用。')
               : splitAdapt.status === 'pending'
                 ? '正在按拆分原过程和目标年级自动生成适龄过程…'
                 : splitAdapt.message || '适龄结果尚未完成：可先按原拆分采用，或显式重试。'"
           />
           <el-button
-            v-if="splitAdapt && splitAdapt.status !== 'pending' && splitAdapt.status !== 'ready'
-              && (splitAdapt.status === 'unknown' || !splitAdapt.historical)"
+            v-if="splitAdapt && (
+              (splitAdapt.status !== 'pending' && splitAdapt.status !== 'ready'
+                && (splitAdapt.status === 'unknown' || !splitAdapt.historical))
+              || (splitAdapt.status === 'ready' && splitAdaptRequirementUnmet)
+            )"
             size="small"
             type="warning"
             data-d1="split-adapt-retry"
@@ -1440,7 +1517,7 @@ onBeforeUnmount(() => {
             </div>
             <div>
               <div class="split-process-head">
-                <span class="muted">{{ splitAdaptNoChange ? '适龄结果：无需调整（保留整个过程）' : '适龄后完整过程（仅替换过程）' }}</span>
+                <span class="muted">{{ splitAdaptRequirementUnmet ? '适龄结果：未达标（当前过程仍与拆分基准相同）' : splitAdaptNoChange ? '适龄结果：无需调整（保留整个过程）' : '适龄后完整过程（仅替换过程）' }}</span>
                 <el-button
                   size="small"
                   text
@@ -1486,7 +1563,15 @@ onBeforeUnmount(() => {
       <template v-else-if="taskType === 'daily_process_adapt'">
         <template v-if="explicitProcessTarget || processChange">
           <el-alert
-            v-if="processChange?.operation === 'no_change'"
+            v-if="adaptRequirementUnmetNow"
+            type="warning"
+            :closable="false"
+            class="section"
+            data-d1="adapt-requirement-warning"
+            :title="adaptRequirementMessage"
+          />
+          <el-alert
+            v-else-if="processChange?.operation === 'no_change' && !adaptRequiresTeachingChange"
             type="success"
             :closable="false"
             class="section"
@@ -1726,7 +1811,7 @@ onBeforeUnmount(() => {
           data-d1="candidate-adopt"
           type="primary"
           :loading="adopting || ((inline || directAdopt) && previewing)"
-          :disabled="disabled || !editable || operationBlocked || (!inline && !directAdopt && !preview) || ((inline || directAdopt) && !inlineEligible())"
+          :disabled="disabled || !editable || operationBlocked || adaptRequirementUnmetNow || (!inline && !directAdopt && !preview) || ((inline || directAdopt) && !inlineEligible())"
           @click="inline || directAdopt ? adoptDirect() : adopt()"
         >
           采用并保存

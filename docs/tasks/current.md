@@ -1,5 +1,9 @@
 # 当前任务
 
+## 2026-12-10 日计划集体活动调整要求
+
+本园要求每篇采用原教案的集体活动至少新增或实质修改一个一级教学环节。仅整理文字格式不能计入。已发布的 12 月 10 日 v1 仍允许模型判断「无需调整」。本项作为后续实现和验收要求，原预览的历史复验结果按当时规则解读。[产品规格及验收用例](../specs/desktop-ai-daily-plan.md#日计划集体活动必须调整一个教学环节)
+
 ## 2026-12-10 日计划教案签名预览
 
 已从 `dev/0.1` 提交 `89a5a75455ea` 构建并发布 Windows x64 预览 `1.0.3-test.20261210v1`。已从上一签名预览升级并重开合成档案。[发行与校验记录](../bootstrap/desktop-preview-20261210-review.md) · [GitHub Release](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.3-test.20261210v1)
