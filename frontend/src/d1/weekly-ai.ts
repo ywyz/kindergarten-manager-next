@@ -1,5 +1,5 @@
 import { ApiError, apiGet, apiPost, pathSegment } from './client'
-import { newWeeklyRequestId, type WeeklyDetail } from './weekly'
+import { newWeeklyRequestId, type WeeklyDay, type WeeklyDetail, type WeeklyDraftContent, type WeeklySlot } from './weekly'
 import type { AiTaskProgress } from './types'
 
 export type WeeklyAITarget = 'games' | 'key_week_focus' | 'environment_setup' | 'habit_culture' | 'home_cooperation' | 'materials'
@@ -8,6 +8,75 @@ export const WEEKLY_AI_COLUMNS = ['key_week_focus', 'environment_setup', 'habit_
 export type WeeklyAiColumn = (typeof WEEKLY_AI_COLUMNS)[number]
 export const WEEKLY_GAME_SCOPES = ['collective_1', 'collective_2', 'free_choice_1', 'focus_area'] as const
 export type WeeklyGameScope = (typeof WEEKLY_GAME_SCOPES)[number]
+
+const WEEKLY_AI_REASON_LABELS: Record<string, string> = {
+  auth_rejected: '供应商拒绝鉴权：请核对地址、模型与密钥',
+  rate_limited: '供应商限流：请稍后再试',
+  provider_error: '供应商返回错误',
+  output_invalid: '供应商输出不符合约定结构：首次已自动重试一次，仍失败后可手动重试',
+  endpoint_blocked: '地址未通过安全校验，已拒绝连接',
+  tls_invalid: 'TLS 证书校验失败，已终止本次请求',
+  connection_unavailable: '无法连接供应商：请检查网络与地址',
+  timeout_after_dispatch: '发送后超时：结果不明，不会自动重发',
+  response_header_timeout: '已发出请求，但等待供应商响应头超时：结果不明，不会自动重发',
+  malformed_response: '供应商响应格式异常，无法解析：不会自动重发',
+  incomplete_transfer: '响应传输中断：结果不明，不会自动重发',
+  wire_framing_invalid: '响应分帧无效，传输未完整结束：结果不明，不会自动重发',
+  reasoning_only: '只收到推理内容，没有可用的最终正文：首次已自动重试一次，仍失败后可手动重试',
+  output_length: '供应商输出达到长度上限，内容已被截断：首次已自动重试一次，仍失败后可手动重试',
+  candidate_contract_invalid: '已收到完整响应，但候选结构校验未通过：首次已自动重试一次，仍失败后可手动重试',
+  source_changed: '生成输入已变化：只能重新发起，不会暗中换输入',
+  user_stop: '已按你的要求停止等待（不表示供应商已停止处理）',
+  restart: '应用重启后暂停：需手动继续',
+}
+
+export function taskReasonLabel(reason: string | null | undefined): string {
+  if (!reason) return ''
+  return WEEKLY_AI_REASON_LABELS[reason] ?? reason
+}
+
+export interface MissingWeeklyAiContent {
+  games: WeeklySlot[]
+  focusArea: boolean
+  columns: WeeklyAiColumn[]
+  talks: WeeklyDay[]
+  materials: boolean
+  total: number
+}
+
+/**
+ * Pure "fill only blanks" plan for the one-click weekly AI action.
+ *
+ * Games: only empty outdoor slots (null) plus an unselected focus area are
+ * filled; an existing source/manual choice is left untouched (a cleared slot
+ * has no separate marker in the current schema). Columns: only empty text.
+ * Materials: only the never-adopted null state; an explicit empty string is
+ * the teacher's clear and is not regenerated. Morning talk: only a teaching
+ * day whose effective text is empty and whose override is still null (an
+ * explicit empty override is a clear, not a blank).
+ */
+export function missingWeeklyAiContent(
+  content: WeeklyDraftContent | null | undefined,
+): MissingWeeklyAiContent {
+  if (!content) {
+    return { games: [], focusArea: false, columns: [], talks: [], materials: false, total: 0 }
+  }
+  const games = (['collective_1', 'collective_2', 'free_choice_1'] as const)
+    .filter((slot) => content.outdoor_game_slots[slot] === null)
+  const focusArea = content.focus_area === null
+  const columns = WEEKLY_AI_COLUMNS.filter(
+    (key) => (content.weekly_columns[key] ?? '').trim() === '',
+  )
+  const talks = content.deterministic.filter((day) => (
+    day.day_state === 'teaching'
+    && day.effective.morning_talk_topic.trim() === ''
+    && day.override.morning_talk_topic === null
+    && Boolean(day.source || day.effective.group_activity_theme.trim())
+  ))
+  const materials = content.materials === null
+  const total = games.length + (focusArea ? 1 : 0) + columns.length + talks.length + (materials ? 1 : 0)
+  return { games, focusArea, columns, talks, materials, total }
+}
 
 export interface WeeklyAiCreateTask { target: WeeklyAITarget; task_id: string }
 export interface WeeklyAiCreateOut { request_id: string; operation_kind: string; weekly_plan_id: string; draft: { id: string; version: number }; tasks: WeeklyAiCreateTask[]; replayed: boolean }
@@ -153,6 +222,9 @@ const AI_ERRORS: Record<string, WeeklyAiUiError> = {
 export function projectWeeklyAiError(error: unknown): WeeklyAiUiError {
   if (error instanceof ApiError) {
     if (error.status === 0) return { code: 'WEEKLY_AI_UNKNOWN', message: 'AI 请求结果未确认，请只读核对原请求', retry: 'query' }
+    if (error.code === 'VALIDATION_ERROR' && typeof error.message === 'string' && error.message.trim()) {
+      return { code: 'VALIDATION_ERROR', message: error.message, retry: 'none' }
+    }
     const known = error.code ? AI_ERRORS[error.code] : undefined
     if (known) return { ...known }
   }

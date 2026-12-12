@@ -489,6 +489,8 @@ const inlineItems = computed<AiInlineItem[]>(() => {
       summary: inlineSummaryFor(task),
       elapsedSeconds: progress ? progressElapsedSeconds(progress) : undefined,
       attemptNo: task.execution?.attempt_no ?? null,
+      completionPending: task.status === 'succeeded',
+      runKey: `${task.task_id}:${task.execution?.id ?? ''}`,
       actions: inlineActionsFor(task),
       dismissible: !taskIsLive(task),
       ...inlineReasoningFor(task),
@@ -513,6 +515,8 @@ const inlineItems = computed<AiInlineItem[]>(() => {
             : 'succeeded',
       detail: `${batchDone.value} / ${batchJobs.value.length} 项已结束`,
       summary: `${batchMessage.value || '按顺序发送；每项完成后继续下一项。'} 已完成项和候选保留在对应领域；未采用的候选不会自动写入。`,
+      completionPending: !batchRunning.value,
+      runKey: `listening-batch:${batchMessage.value}`,
       dismissible: !batchRunning.value,
     })
   }

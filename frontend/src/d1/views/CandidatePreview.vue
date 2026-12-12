@@ -1655,7 +1655,7 @@ onBeforeUnmount(() => {
               <el-input v-model="group.games[0].name" placeholder="游戏名称" :disabled="!editable" class="game-input" />
               <div class="field-grid">
                 <div class="field"><label>重点指导（游戏名称）</label><el-input v-model="group.focus_guidance" placeholder="填写本组游戏名称；晨间仅选一组填写" :disabled="!editable" /></div>
-                <div class="field"><label>共用目标</label><el-input v-model="group.shared_objectives" :disabled="!editable" /></div>
+                <div class="field"><label>{{ group.group_kind === 'collective' ? '集体目标' : '自选游戏目标（仅周计划使用）' }}</label><el-input v-model="group.shared_objectives" :disabled="!editable" /></div>
                 <div class="field"><label>指导要点</label><el-input v-model="group.guidance_points" :disabled="!editable" /></div>
               </div>
             </div>

@@ -818,11 +818,10 @@ def _fill_weekly_outdoor(cell, slots):
             return
         name = slot.get("name") or ""
         objectives = slot.get("shared_objectives") or ""
+        # Weekly Word keeps the game name and its objective only.  Guidance
+        # and focus text stay in the stored weekly content for review/AI
+        # provenance, but are not part of this fixed table row.
         writer.line(f"{prefix}《{name}》（目标：{objectives}）")
-        if slot.get("guidance_points"):
-            writer.field("指导要点：", slot.get("guidance_points"))
-        if slot.get("focus_guidance"):
-            writer.field("重点指导：", slot.get("focus_guidance"))
 
     slot_line("集体游戏：1.", collective_1)
     slot_line("2.", collective_2)
@@ -877,7 +876,9 @@ def _fill_weekly_focus(cell, focus, materials):
     else:
         writer.line("材料：")
     writer.field("指导：", focus.get("guidance") if focus else None)
-    writer.field("支持策略：", focus.get("support_strategy") if focus else None)
+    # The weekly focus row shows area, objective, materials and guidance only.
+    # Support strategy remains in the stored draft/AI candidate for review,
+    # but is not printed in this fixed table row.
 
 
 def _set_cant_split(row) -> None:

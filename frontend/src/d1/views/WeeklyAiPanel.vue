@@ -8,7 +8,7 @@ import { getSessionEpoch } from '../client'
 import { isIndeterminate } from '../operations'
 import { acceptedProgress, progressElapsedSeconds, progressMatchesTask, progressPhaseLabel, type AiProgressView } from '../ai-progress'
 import AiInlineProgress, { type AiInlineItem } from '../ai-inline-progress.vue'
-import { WEEKLY_AI_COLUMNS, candidateLines, createWeeklyAiApi, gameScopeLabel, groupStatus, groupStatusLabel, eligibilityLabel, taskStatusLabel, certaintyLabel, targetLabel, projectWeeklyAiError, weeklyEditSignature, type WeeklyAiCandidate, type WeeklyAiColumn, type WeeklyAiCreateOut, type WeeklyAiSelection, type WeeklyAiTask, type WeeklyAiAdoptionPreview, type WeeklyAiAdoptionResult } from '../weekly-ai'
+import { WEEKLY_AI_COLUMNS, candidateLines, createWeeklyAiApi, gameScopeLabel, groupStatus, groupStatusLabel, eligibilityLabel, taskStatusLabel, taskReasonLabel, certaintyLabel, targetLabel, projectWeeklyAiError, weeklyEditSignature, type WeeklyAiCandidate, type WeeklyAiColumn, type WeeklyAiCreateOut, type WeeklyAiSelection, type WeeklyAiTask, type WeeklyAiAdoptionPreview, type WeeklyAiAdoptionResult } from '../weekly-ai'
 import DirectionalRevisionDialog from '../components/DirectionalRevisionDialog.vue'
 import DirectionalRevisionTrigger from '../components/DirectionalRevisionTrigger.vue'
 import {
@@ -106,6 +106,9 @@ const pendingCreate = ref<{ kind: 'games' | 'columns' | 'materials'; body: Recor
 const pendingAdopt = ref<{ body: Record<string, unknown>; planId: string; preview: WeeklyAiAdoptionPreview; guard: { identity: string; input_revision: number; sequence: number }; submitted: WeeklyDraftContent; epoch: PanelEpoch } | null>(null)
 const adoptCommitted = ref<WeeklyAiAdoptionResult | null>(null)
 const pendingAction = ref<{ taskId: string; kind: 'cancel' | 'resume' | 'retry'; body: Record<string, unknown>; planId: string; epoch: PanelEpoch } | null>(null)
+type OneClickState = 'running' | 'failed' | 'succeeded'
+const oneClickFeedback = ref<{ serial: number; status: OneClickState; text: string } | null>(null)
+let oneClickSerial = 0
 
 const visibleCandidates = computed(() => {
   const byId = new Map<string, WeeklyAiCandidate>()
@@ -765,6 +768,177 @@ async function retryCreate(): Promise<void> {
     fail(errorValue)
   } finally { release(); endAiBusy(busyToken) }
 }
+
+interface MissingWeeklyAiRequest {
+  games: string[]
+  focusArea: boolean
+  columns: WeeklyAiColumn[]
+  materials: boolean
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/**
+ * Wait for one teacher-started create batch to finish and settle its automatic
+ * adoption.  Bounded: a timeout keeps all original tasks/candidates and never
+ * resubmits.  Explicit failures remain visible through the page/inline notice.
+ */
+async function waitForCreateBatch(
+  created: WeeklyAiCreateOut,
+  label: string,
+): Promise<{ ok: boolean; message: string }> {
+  const ctx = epoch()
+  const expected = new Set(created.tasks.map((task) => task.task_id))
+  const deadline = Date.now() + 8 * 60 * 1000
+  let lastRefresh = 0
+  while (Date.now() < deadline) {
+    if (!alive || !currentEpoch(ctx)) {
+      return { ok: false, message: `${label}页面或档案已变化，原任务保留；请到 AI 任务与候选核对，不会自动重发` }
+    }
+    if (!pendingCreate.value && !pendingAdopt.value && !pendingAction.value) {
+      const rows = tasks.value.filter((task) => expected.has(task.task_id))
+      if (rows.length === expected.size && rows.every((task) => !LIVE_TASK_STATUSES.has(task.status))) {
+        const failed = rows.filter((task) => task.status !== 'succeeded')
+        if (failed.length) {
+          const first = failed[0]
+          const reason = first.reason ? `：${taskReasonLabel(first.reason)}` : ''
+          return {
+            ok: false,
+            message: `${label}未完成（${taskStatusLabel(first.status)}${reason}）；原内容已保留，请到 AI 任务与候选查看，不会自动重发`,
+          }
+        }
+        if (!pendingAdopt.value && !autoAdoptFlight) {
+          const auto = autoAdoptState.value
+          if (auto?.requestId === created.request_id) {
+            if (auto.state === 'adopted') return { ok: true, message: '' }
+            if (auto.state === 'blocked') {
+              return {
+                ok: false,
+                message: `${label}已生成候选但未自动带入：${auto.message ?? '请核对候选后手动采用'}。不会自动重发`,
+              }
+            }
+          }
+        }
+      }
+    }
+    await sleep(1500)
+    if (!alive || !currentEpoch(ctx)) continue
+    if (Date.now() - lastRefresh >= 1500 && !pendingCreate.value && !pendingAdopt.value && !pendingAction.value) {
+      lastRefresh = Date.now()
+      await refreshBatch()
+    }
+  }
+  return {
+    ok: false,
+    message: `${label}等待超过限定时间，仍未确认完成；原任务和候选保留，请到 AI 任务与候选只读核对，不会自动重发`,
+  }
+}
+
+/**
+ * One-click "fill only blank content": runs the same individual create
+ * operations in order, keeps filled fields untouched, and never confirms a
+ * version.  Each step waits for its own batch; a failure stops the chain with
+ * the specific reason and never resubmits an unknown request.
+ */
+async function generateMissing(
+  request: MissingWeeklyAiRequest,
+  report?: (text: string) => void,
+): Promise<{ ok: boolean; message: string }> {
+  if (!alive || props.disabled) {
+    return { ok: false, message: '当前页面不可用，未发起 AI 生成' }
+  }
+  if (aiBusy.value || panelRequestFlight || pendingCreate.value || pendingAdopt.value || pendingAction.value) {
+    return { ok: false, message: '已有尚未处理完的 AI 请求：本次未发起新生成，请先核对原任务' }
+  }
+  if (!request.games.length && !request.focusArea && !request.columns.length && !request.materials) {
+    return { ok: true, message: '没有需要补齐的空白内容' }
+  }
+  type Step = { label: string; kind: 'games' | 'columns' | 'materials'; columns?: WeeklyAiColumn[]; scope?: string }
+  const steps: Step[] = [
+    ...request.games.map((scope) => ({
+      label: `游戏 ${gameScopeLabel(scope)}`,
+      kind: 'games' as const,
+      scope,
+    })),
+    ...(request.focusArea
+      ? [{ label: '本周重点区域', kind: 'games' as const, scope: 'focus_area' }]
+      : []),
+    ...(request.columns.length
+      ? [{ label: '本周栏目', kind: 'columns' as const, columns: [...request.columns] }]
+      : []),
+    ...(request.materials
+      ? [{ label: '材料准备', kind: 'materials' as const }]
+      : []),
+  ]
+  let completed = 0
+  const skipped: string[] = []
+  for (const original of steps) {
+    if (!alive) return { ok: false, message: '页面已关闭，已保留原任务与候选' }
+    // Re-read the live form before every request.  A field the teacher filled
+    // while an earlier batch was running is never overwritten by a stale
+    // "blank" snapshot; an explicit clear stays a clear.
+    const liveContent = props.controller.getContent()
+    let step = original
+    if (step.kind === 'games') {
+      const scope = step.scope ?? ''
+      const filled = scope === 'focus_area'
+        ? liveContent.focus_area !== null
+        : liveContent.outdoor_game_slots[scope as keyof typeof liveContent.outdoor_game_slots] !== null
+      if (filled) {
+        skipped.push(step.label)
+        report?.(`${step.label}已有内容，保留不覆盖`)
+        continue
+      }
+    } else if (step.kind === 'columns') {
+      const remaining = (step.columns ?? []).filter(
+        (key) => (liveContent.weekly_columns[key] ?? '').trim() === '',
+      )
+      if (!remaining.length) {
+        skipped.push(step.label)
+        report?.(`${step.label}已有内容，保留不覆盖`)
+        continue
+      }
+      step = { ...step, columns: remaining }
+    } else if (step.kind === 'materials') {
+      if (liveContent.materials !== null) {
+        skipped.push(step.label)
+        report?.(`${step.label}已有内容，保留不覆盖`)
+        continue
+      }
+    }
+    report?.(`正在补齐：${step.label}…`)
+    const previousBatch = batch.value?.request_id ?? null
+    await create(step.kind, step.columns, step.scope)
+    if (!alive) return { ok: false, message: '页面已关闭，已保留原任务与候选' }
+    if (pendingCreate.value) {
+      const message = `${step.label}提交结果未确认：原请求已保留，请先核对，不会自动重发`
+      report?.(message)
+      return { ok: false, message }
+    }
+    if (error.value) {
+      report?.(`${step.label}未开始：${error.value}`)
+      return { ok: false, message: error.value }
+    }
+    const created = batch.value
+    if (!created || created.request_id === previousBatch) {
+      return { ok: false, message: `${step.label}未产生可读取的生成任务；未继续后续项` }
+    }
+    const outcome = await waitForCreateBatch(created, step.label)
+    if (!outcome.ok) {
+      report?.(outcome.message)
+      return outcome
+    }
+    completed += 1
+    report?.(`已补齐：${step.label}`)
+  }
+  const message = completed
+    ? `已补齐 ${completed} 项 AI 内容并写入当前草稿（尚未确认版本）；请核对后保存或确认。`
+    : `没有需要新生成的内容${skipped.length ? `（${skipped.join('、')}已有内容或已由教师填写）` : ''}。`
+  notice.value = message
+  return { ok: true, message }
+}
 function progressFor(task: WeeklyAiTask): AiProgressView | null {
   const stored = progress.value[task.task_id]
   if (!stored) return null
@@ -974,6 +1148,13 @@ function inlineActionsFor(task: WeeklyAiTask): AiInlineItem['actions'] {
       disabled: aiBusy.value,
     })
   }
+  if (
+    task.status === 'succeeded'
+    && autoAdoptState.value?.requestId === (batch.value?.request_id ?? '')
+    && autoAdoptState.value.state === 'blocked'
+  ) {
+    actions.push({ key: 'show-candidates', label: '核对候选' })
+  }
   if (task.status === 'outcome_unknown') {
     actions.push({ key: 'show-candidates', label: '核对任务' })
   }
@@ -1009,10 +1190,81 @@ const inlineTasks = computed(() =>
     .slice(0, 4),
 )
 
-const inlineItems = computed<AiInlineItem[]>(() =>
-  inlineTasks.value.map((task) => {
+const inlineFeedbackItems = computed<AiInlineItem[]>(() => {
+  const items: AiInlineItem[] = []
+  const oneClick = oneClickFeedback.value
+  if (oneClick) {
+    items.push({
+      key: 'weekly-ai-one-click',
+      title: '周计划 · 一键补齐',
+      phase: oneClick.status === 'succeeded'
+        ? 'completed'
+        : oneClick.status === 'failed'
+          ? 'failed'
+          : 'dispatching',
+      status: oneClick.status === 'succeeded'
+        ? 'succeeded'
+        : oneClick.status === 'failed'
+          ? 'failed'
+          : 'dispatching',
+      summary: oneClick.text,
+      runKey: `one-click:${oneClick.serial}`,
+      completionPending: false,
+      actions: oneClick.status === 'failed'
+        ? [{ key: 'show-candidates', label: '查看 AI 任务与候选' }]
+        : [],
+      dismissible: oneClick.status !== 'running',
+    })
+  }
+  if (error.value) {
+    const actions: NonNullable<AiInlineItem['actions']> = []
+    if (pendingCreate.value) {
+      actions.push({ key: 'query-create', label: '核对原请求' }, { key: 'retry-create', label: '明确重试' })
+    }
+    actions.push({ key: 'show-candidates', label: '打开 AI 任务与候选' })
+    items.push({
+      key: 'weekly-ai-error',
+      title: '周计划 · AI 操作未完成',
+      phase: 'failed',
+      status: 'failed',
+      summary: error.value,
+      runKey: `error:${error.value}:${pendingCreate.value?.requestId ?? ''}`,
+      actions,
+      dismissible: true,
+    })
+  } else if (readError.value) {
+    items.push({
+      key: 'weekly-ai-read-error',
+      title: '周计划 · AI 状态读取失败',
+      phase: 'failed',
+      status: 'failed',
+      summary: readError.value,
+      runKey: `read-error:${readError.value}`,
+      actions: [{ key: 'refresh-batch', label: '重新读取任务与候选' }],
+      dismissible: true,
+    })
+  } else if (notice.value && !inlineTasks.value.length) {
+    items.push({
+      key: 'weekly-ai-notice',
+      title: '周计划 · AI 状态',
+      phase: 'completed',
+      status: 'succeeded',
+      summary: notice.value,
+      runKey: `notice:${notice.value}:${batch.value?.request_id ?? ''}`,
+      dismissible: true,
+    })
+  }
+  return items
+})
+
+const inlineItems = computed<AiInlineItem[]>(() => [
+  ...inlineTasks.value.map((task) => {
     const progress = progressFor(task)
     const reasoning = progressReasoningFor(task)
+    const auto = autoAdoptState.value
+    const autoPending = task.status === 'succeeded'
+      && auto?.requestId === (batch.value?.request_id ?? '')
+      && auto.state !== 'adopted'
     return {
       key: task.task_id,
       title: inlineTitleFor(task),
@@ -1025,17 +1277,46 @@ const inlineItems = computed<AiInlineItem[]>(() =>
       reasoningUnavailable: progressReasoningUnavailableFor(task) || undefined,
       elapsedSeconds: progress ? progressElapsedSeconds(progress) : undefined,
       attemptNo: progressAttemptFor(task),
+      completionPending: autoPending,
+      runKey: `${task.task_id}:${task.execution?.id ?? ''}:${batch.value?.request_id ?? ''}`,
       actions: inlineActionsFor(task),
       dismissible: !LIVE_TASK_STATUSES.has(task.status),
     }
   }),
-)
+  ...inlineFeedbackItems.value,
+])
 
 function dismissInline(taskId: string): void {
+  if (taskId === 'weekly-ai-error') error.value = ''
+  if (taskId === 'weekly-ai-read-error') readError.value = ''
+  if (taskId === 'weekly-ai-notice') notice.value = ''
+  if (taskId === 'weekly-ai-one-click') oneClickFeedback.value = null
   inlineDismissed.value = { ...inlineDismissed.value, [taskId]: true }
 }
 
 async function onInlineAction(taskId: string, actionKey: string): Promise<void> {
+  if (taskId === 'weekly-ai-one-click') {
+    if (actionKey === 'show-candidates') emit('show-candidates')
+    return
+  }
+  if (taskId === 'weekly-ai-error' || taskId === 'weekly-ai-read-error') {
+    if (actionKey === 'show-candidates') {
+      emit('show-candidates')
+      return
+    }
+    if (actionKey === 'query-create') {
+      await queryCreate()
+      return
+    }
+    if (actionKey === 'retry-create') {
+      await retryCreate()
+      return
+    }
+    if (actionKey === 'refresh-batch') {
+      await refreshBatch()
+    }
+    return
+  }
   const task = tasks.value.find((item) => item.task_id === taskId)
   if (!task) return
   if (actionKey === 'show-candidates') {
@@ -1704,7 +1985,11 @@ const batchStatus = computed(() => groupStatus(tasks.value))
  * already written into the draft.
  */
 const pageStatus = computed<{ text: string; tone: 'info' | 'success' | 'warning' | 'error' } | null>(() => {
-  if (!batch.value && !tasks.value.length && !visibleCandidates.value.length) return null
+  if (error.value) return { text: error.value, tone: 'error' }
+  if (!batch.value && !tasks.value.length && !visibleCandidates.value.length) {
+    if (notice.value) return { text: notice.value, tone: 'info' }
+    return null
+  }
   if (batchReadPending.value) {
     return { text: 'AI 任务已提交，正在读取排队、尝试和候选状态…', tone: 'info' }
   }
@@ -1749,11 +2034,27 @@ const pageStatus = computed<{ text: string; tone: 'info' | 'success' | 'warning'
   }
 })
 watch(pageStatus, (value) => emit('status', value), { immediate: true })
+function oneClickProgress(
+  mode: 'begin' | 'update' | 'success' | 'failure',
+  text: string,
+): void {
+  if (mode === 'begin') oneClickSerial += 1
+  else if (oneClickSerial === 0) oneClickSerial = 1
+  const status: OneClickState = mode === 'success'
+    ? 'succeeded'
+    : mode === 'failure'
+      ? 'failed'
+      : 'running'
+  oneClickFeedback.value = { serial: oneClickSerial, status, text }
+}
+
 const materialEditable = computed(() => Boolean(props.detail?.draft.content.materials_provenance))
 defineExpose({
   startGames: (scope?: string) => create('games', undefined, scope),
   startColumns: (fields?: WeeklyAiColumn[]) => create('columns', fields),
   startMaterials: () => create('materials'),
+  generateMissing,
+  oneClickProgress,
   refreshBatch,
   create,
   materialText,

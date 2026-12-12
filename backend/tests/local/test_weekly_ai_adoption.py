@@ -21,6 +21,7 @@ from app.local import (
 )
 from app.local.errors import (
     LocalStorageError,
+    LocalValidationError,
     LocalWeeklyAiContractObsolete,
     LocalWeeklyAiPreviewExpired,
     LocalWeeklyAiRequestConflict,
@@ -330,6 +331,107 @@ class WeeklyAIAdoptionTests(WeeklyAIServiceFixture):
         self.assertNotIn("game_scopes", provenance)
         self.assertEqual(
             provenance["games"]["candidate_id"], full_candidate.id
+        )
+
+    def test_duplicate_scoped_game_preview_is_business_error_and_keeps_candidate(self):
+        detail = weekly_plan_service.get_detail(
+            self.session, profile_id=self.profile.id, plan_id=self.plan_id
+        )
+        source = next(
+            item for item in detail["source_candidates"] if item["category"] == "collective"
+        )
+        selector = {
+            key: source[key]
+            for key in (
+                "source_kind",
+                "daily_plan_id",
+                "content_id",
+                "content_version",
+                "content_hash",
+                "section",
+                "group_id",
+                "game_id",
+            )
+        }
+        saved = weekly_plan_service.save_draft(
+            self.session,
+            profile_id=self.profile.id,
+            request_id=str(uuid.uuid4()),
+            plan_id=self.plan_id,
+            expected_draft_version=self.version,
+            patch={"outdoor_game_slots": {"collective_1": selector}},
+        )
+        self.version = saved["draft"]["version"]
+        occupied_name = source["name"]
+
+        result, created = weekly_ai_service.create_weekly_tasks(
+            self.session,
+            runtime=self.runtime,
+            profile_id=self.profile.id,
+            plan_id=self.plan_id,
+            request_id=str(uuid.uuid4()),
+            expected_draft_version=self.version,
+            operation_kind=weekly_ai_service.GAMES,
+            task_specs=[weekly_ai_service.WeeklyTaskSpec("weekly_games_select", "games")],
+            game_scope="collective_2",
+        )
+        self.assertTrue(created)
+        claim = ai_task_service.claim_next(
+            self.runtime, now=ai_task_service._now(), started_ticks=1
+        )
+        self.assertIsNotNone(claim)
+        self.assertEqual(claim.payload.get("game_scope"), "collective_2")
+        self.assertTrue(
+            ai_task_service.commit_dispatch_mark(
+                self.session, claim, ai_task_service._now()
+            )
+        )
+        scoped_value = {
+            "kind": "ai_supplement",
+            "name": occupied_name,
+            "shared_objectives": "目标",
+            "guidance_points": "指导",
+            "focus_guidance": "关注",
+            "basis_handles": [],
+        }
+        text = json.dumps(
+            {
+                "outdoor_game_slots": {
+                    "collective_1": None,
+                    "collective_2": scoped_value,
+                    "free_choice_1": None,
+                },
+                "focus_area": None,
+            },
+            ensure_ascii=False,
+        )
+        self.assertTrue(
+            ai_task_service.finalize_success(
+                self.session,
+                claim,
+                {"kind": "success", "candidate_text": text},
+                ai_task_service._now(),
+            )
+        )
+        candidate = self.session.scalars(
+            select(LocalAICandidate).where(LocalAICandidate.task_id == claim.task_id)
+        ).one()
+        with self.assertRaises(LocalValidationError) as caught:
+            weekly_ai_adoption.preview_adoption(
+                self.session,
+                runtime=self.runtime,
+                profile_id=self.profile.id,
+                plan_id=self.plan_id,
+                expected_draft_version=self.version,
+                selections=[{"candidate_id": candidate.id, "target": "games"}],
+                launch_id=self.runtime.launch_id,
+                session_scope_hash="scope",
+            )
+        self.assertEqual(caught.exception.code, "VALIDATION_ERROR")
+        self.assertIn("同类别同名游戏不能占两个集体槽", caught.exception.message)
+        self.assertIsNotNone(
+            self.session.get(LocalAICandidate, candidate.id),
+            "the generated candidate is kept for explicit review",
         )
 
     def test_preview_token_allows_unrelated_newer_draft(self):

@@ -51,23 +51,20 @@ class DailyActivityFeedbackTests(W4Case):
             preview_token=preview["preview_token"],
         )
 
-    def test_either_morning_group_can_hold_the_only_focus(self):
-        for selected in (0, 1):
-            with self.subTest(selected=selected):
+    def test_new_generated_morning_always_focuses_collective_and_keeps_both_objectives(self):
+        for supplied_focus in (0, 1):
+            with self.subTest(supplied_focus=supplied_focus):
                 candidate = copy.deepcopy(OTHER_CANDIDATE)
                 for index, group in enumerate(candidate["morning_games"]):
                     group.pop("focus_guidance", None)
                     group["shared_objectives"] = f"第{index + 1}组游戏目标"
                     group["guidance_points"] = f"第{index + 1}组游戏指导"
-                candidate["morning_games"][selected]["focus_guidance"] = "观察轮流与等待。"
+                candidate["morning_games"][supplied_focus]["focus_guidance"] = "观察轮流与等待。"
                 candidate_id = self.generate(self.plan["id"], "daily_other_activities", candidate)
-                expected = copy.deepcopy(candidate)
-                expected["morning_games"][selected]["focus_guidance"] = candidate["morning_games"][selected]["games"][0]["name"]
-                other = expected["morning_games"][1 - selected]
-                del other["shared_objectives"]
-                del other["guidance_points"]
                 normalized = self.detail(candidate_id)
-                self.assertEqual(normalized, expected)
+                self.assertEqual(normalized["morning_games"][0]["focus_guidance"], candidate["morning_games"][0]["games"][0]["name"])
+                self.assertNotIn("focus_guidance", normalized["morning_games"][1])
+                self.assertEqual(normalized["morning_games"][1]["shared_objectives"], "第2组游戏目标")
                 preview = self.preview(self.plan["id"], candidate_id, ["morning_games"], normalized)
                 self.adopt(self.plan["id"], candidate_id, preview["preview_token"])
                 stored = self.plan_content(self.plan["id"])["adopted_content"]["morning_games"]
@@ -75,10 +72,35 @@ class DailyActivityFeedbackTests(W4Case):
                     [[game["name"] for game in group["games"]] for group in stored],
                     [["阳光体育"], ["积木搭建"]],
                 )
-                self.assertEqual(stored[selected]["shared_objectives"], f"第{selected + 1}组游戏目标")
-                self.assertEqual(stored[selected]["guidance_points"], f"第{selected + 1}组游戏指导")
-                self.assertFalse(stored[1 - selected].get("shared_objectives"))
-                self.assertFalse(stored[1 - selected].get("guidance_points"))
+                self.assertEqual(stored[0]["focus_guidance"], "阳光体育")
+                for index, group in enumerate(stored):
+                    self.assertEqual(group["shared_objectives"], f"第{index + 1}组游戏目标")
+                    self.assertEqual(group["guidance_points"], f"第{index + 1}组游戏指导")
+
+    def test_generated_morning_keeps_collective_and_free_choice_objectives_separate(self):
+        candidate = copy.deepcopy(OTHER_CANDIDATE)
+        candidate["morning_games"][0]["focus_guidance"] = "集体重点观察轮流。"
+        candidate["morning_games"][0]["shared_objectives"] = "集体目标"
+        candidate["morning_games"][1]["shared_objectives"] = "自选目标"
+        candidate["morning_games"][1]["guidance_points"] = "自选指导"
+        candidate_id = self.generate(self.plan["id"], "daily_other_activities", candidate)
+        normalized = self.detail(candidate_id)
+        self.assertEqual(normalized["morning_games"][0]["shared_objectives"], "集体目标")
+        self.assertEqual(normalized["morning_games"][1]["shared_objectives"], "自选目标")
+        self.assertEqual(normalized["morning_games"][1]["guidance_points"], "自选指导")
+        preview = self.preview(self.plan["id"], candidate_id, ["morning_games"], normalized)
+        self.adopt(self.plan["id"], candidate_id, preview["preview_token"])
+        stored = self.plan_content(self.plan["id"])["adopted_content"]["morning_games"]
+        from app.local.weekly_plan_sources import _morning_groups
+
+        sources = _morning_groups({"morning_games": stored})
+        by_kind = {group["group_kind"]: group for group in sources}
+        self.assertEqual(by_kind["collective"]["shared_objectives"], "集体目标")
+        self.assertEqual(by_kind["free_choice"]["shared_objectives"], "自选目标")
+        self.assertNotEqual(
+            by_kind["collective"]["shared_objectives"],
+            by_kind["free_choice"]["shared_objectives"],
+        )
 
     def test_two_generated_focuses_become_one_through_adoption_and_word(self):
         candidate = copy.deepcopy(OTHER_CANDIDATE)
@@ -89,7 +111,6 @@ class DailyActivityFeedbackTests(W4Case):
         expected = copy.deepcopy(candidate)
         expected["morning_games"][0]["focus_guidance"] = candidate["morning_games"][0]["games"][0]["name"]
         expected["morning_games"][1].pop("focus_guidance")
-        expected["morning_games"][1].pop("guidance_points")
         self.assertEqual(normalized, expected)
         preview = self.preview(self.plan["id"], candidate_id, ["morning_games"], normalized)
         self.adopt(self.plan["id"], candidate_id, preview["preview_token"])
@@ -106,9 +127,9 @@ class DailyActivityFeedbackTests(W4Case):
         candidate["morning_games"][1]["focus_guidance"] = "观察自选活动中的轮流。"
         candidate_id = self.generate(self.plan["id"], "daily_other_activities", candidate)
         normalized = self.detail(candidate_id)
-        self.assertNotIn("focus_guidance", normalized["morning_games"][0])
-        self.assertNotIn("shared_objectives", normalized["morning_games"][0])
-        self.assertEqual(normalized["morning_games"][1]["focus_guidance"], candidate["morning_games"][1]["games"][0]["name"])
+        self.assertEqual(normalized["morning_games"][0]["focus_guidance"], candidate["morning_games"][0]["games"][0]["name"])
+        self.assertNotIn("focus_guidance", normalized["morning_games"][1])
+        self.assertEqual(normalized["morning_games"][0]["shared_objectives"], "共同目标")
         self.assertEqual(normalized["morning_games"][1]["guidance_points"], "指导要点")
 
     def test_missing_morning_focus_selects_one_real_game_name(self):
@@ -120,7 +141,8 @@ class DailyActivityFeedbackTests(W4Case):
         self.assertEqual(groups[0]["focus_guidance"], groups[0]["games"][0]["name"])
         self.assertEqual(groups[0]["shared_objectives"], "共同目标")
         self.assertNotIn("focus_guidance", groups[1])
-        self.assertNotIn("guidance_points", groups[1])
+        self.assertNotIn("shared_objectives", groups[1])
+        self.assertEqual(groups[1]["guidance_points"], "指导要点")
         self.assertEqual(groups[1]["games"], candidate["morning_games"][1]["games"])
 
     def test_teacher_can_add_second_focus_when_editing_new_candidate(self):
@@ -319,10 +341,12 @@ class DailyActivityFeedbackTests(W4Case):
         system = json.loads(claim.system_text)
         rules = "\n".join(system["instructions"])
         self.assertIn("晨间只需要一份重点指导", rules)
-        self.assertIn("仅重点指导所选游戏所在组填写活动目标 shared_objectives 和指导要点 guidance_points", rules)
-        self.assertIn("另一组省略 focus_guidance、shared_objectives 和 guidance_points", rules)
+        self.assertIn("集体组保留集体目标 shared_objectives", rules)
+        self.assertIn("自选组还必须单独填写当天一条自选游戏目标 shared_objectives", rules)
+        self.assertIn("不得互相复制或把自选目标当成集体目标", rules)
+        self.assertIn("日计划 Word 不显示自选游戏目标", rules)
         self.assertIn("两组 games 及游戏名称都保留", rules)
-        self.assertNotIn("两组原有的共用目标、指导要点仍按要求填写", rules)
+        self.assertNotIn("另一组省略 focus_guidance", rules)
         self.assertIn("不得声称未收到户外配置", rules)
         self.assertIn("instructions 中的硬约束优先于 guidance", system["rule_precedence"])
 

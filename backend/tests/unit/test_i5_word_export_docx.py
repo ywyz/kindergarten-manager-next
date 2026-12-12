@@ -939,6 +939,23 @@ class R18DailyFormatDocxTests(unittest.TestCase):
 
 
 class WeeklyDocxTests(unittest.TestCase):
+    def test_w4_weekly_outdoor_and_focus_keep_only_confirmed_labels(self):
+        content = _weekly_content()
+        data = docx.generate_weekly_export_docx([_weekly_view(content=content)])
+        _, root = _open(data)
+        text = _text(root)
+        self.assertIn("集体游戏：1.《老狼》（目标：目标1）", text)
+        self.assertIn("自主游戏：《圈圈乐》（目标：目标2）", text)
+        self.assertNotIn("指导1", text)
+        self.assertNotIn("重点1", text)
+        self.assertNotIn("指导要点：", text)
+        self.assertIn("本周重点指导区域：攀爬区", text)
+        self.assertIn("目标：区域目标", text)
+        self.assertIn("材料：纸杯、托盘", text)
+        self.assertIn("指导：区域指导", text)
+        self.assertNotIn("区域支持", text)
+        self.assertNotIn("支持策略：", text)
+
     def test_w4_five_columns_holiday_and_missing_plan(self):
         week_days = {
             date(2026, 8, 31): "teaching",
@@ -1100,17 +1117,20 @@ class WeeklyDocxTests(unittest.TestCase):
         _, root = _open(data)
         table = _tables(root)[0]
         text = _text(table)
-        # Two collective + one free choice slot from the confirmed snapshot.
+        # Two collective + one free choice slot from the confirmed snapshot;
+        # weekly Word keeps the names and objectives only.
         self.assertIn("集体游戏：1.《老狼》", text)
         self.assertIn("自主游戏：《圈圈乐》", text)
         self.assertIn("目标1", text)
-        self.assertIn("指导1", text)
-        self.assertIn("重点1", text)
-        # Focus area, materials and weekly columns map field by field.
+        self.assertNotIn("指导1", text)
+        self.assertNotIn("重点1", text)
+        # Focus area, materials and weekly columns map field by field; the
+        # fixed focus row has no support-strategy line.
         self.assertIn("攀爬区", text)
         self.assertIn("区域目标", text)
         self.assertIn("区域指导", text)
-        self.assertIn("区域支持", text)
+        self.assertNotIn("区域支持", text)
+        self.assertNotIn("支持策略：", text)
         self.assertIn("纸杯、托盘", text)
         self.assertIn("本周重点内容", text)
         self.assertIn("环境创设内容", text)

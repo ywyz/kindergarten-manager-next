@@ -651,6 +651,69 @@ def _roundtrip(task: str, raw: dict, content: dict) -> inputs.ProjectedWeeklyInp
     return projected
 
 
+def test_single_collective_scope_excludes_the_other_occupied_source_and_name():
+    snapshot, content = selected_content()
+    raw = make_raw(snapshot, content)
+    occupied_name = content["outdoor_game_slots"]["collective_1"]["name"]
+    projection = inputs.project_weekly_input(
+        "weekly_games_select", raw, content, game_scope="collective_2"
+    )
+    instruction = projection.payload["scope_instruction"]
+    assert occupied_name in instruction
+    assert "不得重复" in instruction
+    assert 'kind="ai_supplement"' in instruction
+    assert "basis_handles" in instruction
+    assert "计划ID" in instruction
+    for day in projection.payload["days"]:
+        for group in day["morning_games"]:
+            assert group["games"] == [], "the occupied daily source is not offered to the second collective slot"
+            assert occupied_name not in [game["name"] for game in group["games"]]
+    assert inputs._scope_exclusions(content, "free_choice_1") is None
+
+    dependencies = dict(projection.dependencies, _game_scope="collective_2")
+    validated = inputs.validate_stored_weekly_input(
+        "weekly_games_select",
+        projection.payload,
+        dependencies,
+        content,
+        plan_identity=projection.server_manifest["plan"],
+    )
+    assert validated.payload == projection.payload
+
+    # An already-paid input created before this exclusion still reads back
+    # against the exact older payload shape; only the frozen content rebuilds it.
+    legacy = copy.deepcopy(projection.payload)
+    legacy["scope_instruction"] = (
+        "本次只生成“集体游戏二”。其它户外槽和重点区域必须输出 null，"
+        "不得补写、替换或建议其他栏目。"
+    )
+    handles = projection.server_manifest["handles"]
+    for day in legacy["days"]:
+        raw_day = next(item for item in raw["days"] if item["date"] == day["date"])
+        raw_groups = [group for group in raw_day["morning_groups"] if group["group_kind"] == "collective"]
+        for raw_group, payload_group in zip(raw_groups, day["morning_games"]):
+            existing = {game["source_handle"] for game in payload_group["games"]}
+            for game in raw_group["games"]:
+                handle = next(
+                    name
+                    for name, source in handles.items()
+                    if source["kind"] == "morning_game"
+                    and source["date"] == day["date"]
+                    and source["group_id"] == raw_group["group_id"]
+                    and source["game_id"] == game["game_id"]
+                )
+                if handle not in existing:
+                    payload_group["games"].append({"source_handle": handle, "name": game["name"]})
+    validated = inputs.validate_stored_weekly_input(
+        "weekly_games_select",
+        legacy,
+        dependencies,
+        content,
+        plan_identity=projection.server_manifest["plan"],
+    )
+    assert validated.payload == legacy
+
+
 def test_validate_stored_input_roundtrip_six_tasks():
     snapshot, content = selected_content()
     raw = make_raw(snapshot, content)

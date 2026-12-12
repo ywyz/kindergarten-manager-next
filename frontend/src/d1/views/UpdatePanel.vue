@@ -15,6 +15,7 @@ import {
   effectiveInstallFailure,
   formatBytes,
   fullInstallerName,
+  installFailureHelperVersion,
   installFailureReason,
   installHandoffText,
   isInstallRequested,
@@ -104,11 +105,17 @@ const closeNotice = ref('')
 const lastInstallFailure = computed(() =>
   effectiveInstallFailure(props.status),
 )
-const lastInstallFailureReason = computed(() =>
-  lastInstallFailure.value
-    ? installFailureReason(lastInstallFailure.value.code)
-    : '',
-)
+const lastInstallFailureReason = computed(() => {
+  const failure = lastInstallFailure.value
+  if (!failure) return ''
+  const base = installFailureReason(failure.code)
+  if (failure.code !== 'UPDATE_METADATA_INVALID' && failure.code !== 'UPDATE_INSTALL_HELPER_TOO_OLD') {
+    return base
+  }
+  const version = installFailureHelperVersion(props.status)
+  if (!version) return base
+  return `当前安装的独立更新器（v${version}）已被确认不认识该目标版本编号。${base}`
+})
 const helperUpgradeRequired = computed(() =>
   updateTargetNeedsNewHelper(props.status),
 )
@@ -184,7 +191,7 @@ const installBlockedText = computed(() => {
     return '安装交接仍在进行；完成前不会重复安装。'
   }
   if (reason === 'UPDATE_INSTALL_HELPER_TOO_OLD') {
-    return `当前安装的独立更新器${helperVersionText.value}不能识别本目标的版本编号；应用内安装不会开始。请退出程序后运行 ${fullInstaller.value}，同时更新应用与更新器。`
+    return `当前安装的独立更新器${helperVersionText.value}不能识别本目标的版本编号；应用内安装不会开始，当前程序、档案和数据未被替换。无需卸载或删除档案；建议先备份。请保留当前渠道档案，退出程序后用当前渠道的完整安装程序覆盖升级更新器，再重新检查预览；直接安装预览版时使用预览完整安装程序并作为独立档案处理。`
   }
   return '更新包已校验，但当前没有可用的安装交接；请关闭面板后重新打开，或用完整安装包手工安装。'
 })
@@ -401,11 +408,10 @@ function requestChannel(value: string | number | boolean | undefined): void {
         >
           <p>
             当前安装的独立更新器{{ helperVersionText }}不能识别目标
-            <strong>v{{ target?.version }}</strong> 的版本编号；应用内安装不会开始，当前程序不会被替换。
+            <strong>v{{ target?.version }}</strong> 的版本编号；应用内安装不会开始，当前程序、档案和数据未被替换。
           </p>
           <p>
-            请先退出程序，运行本次发布的完整安装程序
-            <strong>{{ fullInstaller }}</strong>，同时更新应用与独立更新器。
+            无需卸载应用或删除档案；建议先做一次完整备份。请保留当前渠道档案，退出程序后用当前渠道的完整安装程序覆盖升级更新器（正式版 KGNext-Windows-x64-Setup.exe；预览版 KGNext-Windows-x64-Preview-Setup.exe），再重新检查预览；直接安装预览版时使用预览完整安装程序，并把预览安装作为独立档案处理。
             不要重复下载或应用内安装。
           </p>
         </el-alert>

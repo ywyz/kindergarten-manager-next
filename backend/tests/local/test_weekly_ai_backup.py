@@ -17,16 +17,41 @@ from tests.local.backup_fixture_support import (
 )
 PROMPT_TABLES = {"local_prompt_bundles", "local_personal_prompt_heads",
                   "local_personal_prompt_versions"}
-# The two observation tasks and daily_other_activities are the only frozen 0007
-# heads allowed to advance in one ordinary runtime sync.  Current published
-# defaults are r3; an old r1/r2 pointer may jump directly to r3, but no other
-# task or revision is permitted here.
-DEFAULT_HEAD_TARGET_REVISIONS = {
-    "daily_other_activities": 3,
-    "game_observation_generate": 3,
-    "game_observation_rewrite": 3,
+# Original 0007 fixture prompt heads and the exact sync outcome of this build.
+# The 2026-12-09 daily split/adapt contract upgrade is program-owned: the head
+# moves to the new contract, a new personal revision is appended, and the
+# existing default/edited text policy decides "initial" versus "edit".  Other
+# tasks only advance their published default pointer.
+DEFAULT_HEAD_TARGETS = {
+    "daily_lesson_split": {
+        "required_contract_version": 2,
+        "current_revision": 3,
+        "latest_default_revision": 1,
+        "new_action": "edit",
+    },
+    "daily_process_adapt": {
+        "required_contract_version": 3,
+        "current_revision": 2,
+        "latest_default_revision": 1,
+        "new_action": "initial",
+    },
+    "daily_other_activities": {
+        "required_contract_version": 1,
+        "current_revision": 1,
+        "latest_default_revision": 3,
+    },
+    "game_observation_generate": {
+        "required_contract_version": 1,
+        "current_revision": 1,
+        "latest_default_revision": 3,
+    },
+    "game_observation_rewrite": {
+        "required_contract_version": 1,
+        "current_revision": 1,
+        "latest_default_revision": 3,
+    },
 }
-DEFAULT_HEAD_BUMP_TASKS = set(DEFAULT_HEAD_TARGET_REVISIONS)
+DEFAULT_HEAD_BUMP_TASKS = set(DEFAULT_HEAD_TARGETS)
 # The six original weekly generation tasks plus the later activity-domain
 # judgement task.  Keep this explicit so a new/removed task cannot silently
 # change what an old archive is expected to register.
@@ -88,28 +113,19 @@ def _old_head_rows_preserved(old_rows: list[str], new_rows: list[str]) -> None:
         assert after_row is not None, key
         task_type = before_row["task_type"]
         if task_type in DEFAULT_HEAD_BUMP_TASKS:
-            # Only the published default pointer and update stamp may advance.
-            # Old r1/r2 heads may jump directly to the current catalog default
-            # (currently r3); the chosen personal revision (customised or not)
-            # stays put.  The existing personal version row is checked by the
-            # additive table assertion below.  Migration-only paths
-            # legitimately leave the head unchanged.
-            assert after_row["current_revision"] == before_row["current_revision"], key
-            assert (
-                after_row["required_contract_version"]
-                == before_row["required_contract_version"]
-            ), key
+            target = DEFAULT_HEAD_TARGETS[task_type]
+            assert after_row["required_contract_version"] == target["required_contract_version"], key
+            assert after_row["current_revision"] == target["current_revision"], key
+            assert after_row["latest_default_revision"] == target["latest_default_revision"], key
             assert after_row["created_at"] == before_row["created_at"], key
-            assert (
-                after_row["latest_default_revision"]
-                == DEFAULT_HEAD_TARGET_REVISIONS[task_type]
-            ), key
             changed_columns = {
                 column
                 for column in after_row
                 if after_row[column] != before_row[column]
             }
             assert changed_columns <= {
+                "current_revision",
+                "required_contract_version",
                 "latest_default_revision",
                 "updated_at",
             }, (key, changed_columns)
@@ -343,7 +359,39 @@ def test_0007_aligned_runtime_sync_registers_weekly_prompts_and_default_heads(tm
     assert {
         before_heads[key]["task_type"] for key in changed_head_keys
     } == DEFAULT_HEAD_BUMP_TASKS
-    assert len(changed_head_keys) == 3
+    assert len(changed_head_keys) == len(DEFAULT_HEAD_BUMP_TASKS)
+
+    before_versions = {
+        (row["task_type"], row["revision"]): row
+        for row in map(_row_value, before["tables"]["local_personal_prompt_versions"]["rows"])
+    }
+    after_versions = {
+        (row["task_type"], row["revision"]): row
+        for row in map(_row_value, after["tables"]["local_personal_prompt_versions"]["rows"])
+    }
+    lesson = after_versions[("daily_lesson_split", 3)]
+    assert lesson["contract_version"] == 2
+    assert lesson["based_default_revision"] == 1
+    assert lesson["action"] == "edit"
+    assert json.loads(lesson["guidance_json"]) == json.loads(
+        before_versions[("daily_lesson_split", 2)]["guidance_json"]
+    )
+    assert ("daily_lesson_split", 1) in after_versions
+    assert ("daily_lesson_split", 2) in after_versions
+    process = after_versions[("daily_process_adapt", 2)]
+    assert process["contract_version"] == 3
+    assert process["based_default_revision"] == 1
+    assert process["action"] == "initial"
+    assert ("daily_process_adapt", 1) in after_versions
+    from app.local.prompt_bundles import PROMPT_BUNDLE_MANIFEST
+    process_default = next(
+        bundle["guidance_defaults_json"]
+        for bundle in PROMPT_BUNDLE_MANIFEST
+        if bundle["task_type"] == "daily_process_adapt"
+        and bundle["contract_version"] == 3
+        and bundle["default_revision"] == 1
+    )
+    assert json.loads(process["guidance_json"]) == process_default
     # The frozen archive may already carry this build's current defaults; the
     # meaningful invariant is that no old bundle is removed and the full
     # weekly set is registered below.

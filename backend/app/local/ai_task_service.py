@@ -2666,7 +2666,7 @@ def _render_system_text(
             "若输入含 revision_instruction，只能在现有候选板块/游戏组结构内调整，不得绕过结构、编造日计划事实或新增未提供的板块。",
             "base_candidate 是上一候选的只读文字参照，不是日计划事实；不得复制出未提供的板块、冒用其它计划/任务内容或把候选说成已保存记录。",
             "晨间游戏的一项集体与一项自选/自主均为户外活动，不含区域游戏、室内或专用室活动；优先使用 game_config 中 kind=outdoor 的场地及限制，没有户外配置时只给一般户外建议并明确未结合配置，不冒充已配置场地。",
-            "晨间只需要一份重点指导：从集体游戏或自选/自主游戏中任选一个，focus_guidance 只填写该游戏的完整名称，必须等于本组 games[0].name，不写1、2、3条指导正文。仅重点指导所选游戏所在组填写活动目标 shared_objectives 和指导要点 guidance_points，内容对应这个游戏；另一组省略 focus_guidance、shared_objectives 和 guidance_points，不生成第二套活动目标、指导要点。两组 games 及游戏名称都保留。个人旧指导中两组都写重点指导、活动目标或指导要点，以及在重点指导写正文的要求不适用。",
+            "晨间只需要一份重点指导：以集体游戏作为唯一重点指导，focus_guidance 只填写集体游戏的完整名称，必须等于本组 games[0].name，不写1、2、3条指导正文；自选组不填 focus_guidance。集体组保留集体目标 shared_objectives，自选组还必须单独填写当天一条自选游戏目标 shared_objectives；两者内容各自对应本组游戏，不得互相复制或把自选目标当成集体目标。两组可分别填写 guidance_points，两组 games 及游戏名称都保留。日计划 Word 不显示自选游戏目标，它只供周计划带入。个人旧指导中两组都写同一份重点指导、把自选目标并入集体目标，或要求在重点指导写正文的内容不适用。",
             "如果 game_config.locations 已提供 kind=outdoor 的场地，晨间游戏与下午户外必须结合实际提供的户外场地名称及限制，不得声称未收到户外配置，不得用“户外平整场地（一般建议）”等泛称代替已有配置。",
             "post_group_games 只生成一组 context_kind=area 的室内区域活动，不生成专用室或额外户外组。area 选两个不同的 kind=area 已配置区域名称，用顿号连接；focus_guidance 只写其中一个区域名称，不写具体游戏名或条目正文。games 保留实际游戏建议供来源使用，不能把区域名称冒充游戏名称。",
             "afternoon_outdoor 是唯一的下午户外栏：area 选两个不同的 kind=outdoor 已配置场地名称，用顿号连接；observation_focus 只写其中一个场地名称，不写游戏名或观察条目。具体教学文字仍分别写入 objectives、guidance、support_strategy；不得使用专用室。",
@@ -3606,10 +3606,24 @@ def _finish_attempt(attempt: LocalAIAttempt, state: str, result: dict[str, Any],
 
 
 def _normalize_generated_morning_focus(candidate: dict[str, Any]) -> None:
-    """Keep one game's focus and teaching detail, only for a new result."""
+    """Keep one focus name while preserving each group's own teaching text.
+
+    The morning board always has a collective group and a free-choice group.
+    The collective group's shared objective is the daily plan's own objective;
+    the free-choice group's shared objective is the separate, once-per-day
+    self-choice objective that only the weekly plan consumes.  Earlier builds
+    deleted the non-focus group's objective/guidance here, which dropped the
+    self-choice objective and could also drop the collective objective when
+    the model happened to focus the free-choice game.  New results now keep
+    both groups' own ``shared_objectives``/``guidance_points``; only the
+    single focus game name is normalized.  Historical candidates and stored
+    content are never re-normalized by this function.
+    """
     groups = candidate.get("morning_games") or []
     eligible = [g for g in groups if any(game.get("name", "").strip() for game in g.get("games") or [])]
-    selected = next((g for g in eligible if (g.get("focus_guidance") or "").strip()), None)
+    selected = next((g for g in eligible if g.get("group_kind") == "collective"), None)
+    if selected is None:
+        selected = next((g for g in eligible if (g.get("focus_guidance") or "").strip()), None)
     if selected is None and eligible:
         selected = eligible[0]
     for group in groups:
@@ -3617,9 +3631,6 @@ def _normalize_generated_morning_focus(candidate: dict[str, Any]) -> None:
         if group is selected:
             names = [game["name"].strip() for game in group["games"] if game.get("name", "").strip()]
             group["focus_guidance"] = previous if previous in names else names[0]
-        else:
-            group.pop("shared_objectives", None)
-            group.pop("guidance_points", None)
 
 
 def _generated_region_names(values: list[str], configured: list[str]) -> list[str]:

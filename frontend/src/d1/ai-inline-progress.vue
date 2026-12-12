@@ -33,6 +33,14 @@ export interface AiInlineItem {
   detail?: string
   elapsedSeconds?: number
   attemptNo?: number | null
+  /**
+   * A completed status may still wait for teacher review/adoption (for example
+   * a weekly candidate whose auto-adopt is pending or blocked).  Such a card
+   * never auto-hides until this becomes false or the item is removed.
+   */
+  completionPending?: boolean
+  /** New operation identity with the same visible key; a change re-shows it. */
+  runKey?: string
   actions?: AiInlineAction[]
   dismissible?: boolean
   /** Provider-returned displayable reasoning for the current snapshot. */
@@ -49,32 +57,23 @@ const props = defineProps<{
 
 const HIDE_AFTER_MS = 10_000
 const hiddenKeys = ref<Record<string, boolean>>({})
-const hideTimers = new Map<string, ReturnType<typeof setTimeout>>()
-
-function itemSignature(item: AiInlineItem): string {
-  // elapsedSeconds intentionally excluded: a ticking clock is not progress.
-  return JSON.stringify({
-    key: item.key,
-    title: item.title,
-    phase: item.phase,
-    status: item.status,
-    summary: item.summary ?? '',
-    detail: item.detail ?? '',
-    attemptNo: item.attemptNo ?? null,
-    actions: item.actions ?? [],
-    dismissible: item.dismissible === true,
-  })
+interface HideTimer {
+  timer: ReturnType<typeof setTimeout>
+  identity: string
 }
+const hideTimers = new Map<string, HideTimer>()
+const lastStatuses = new Map<string, string>()
+const lastIdentities = new Map<string, string>()
 
 function clearHideTimer(key: string): void {
-  const timer = hideTimers.get(key)
-  if (timer !== undefined) {
-    clearTimeout(timer)
+  const entry = hideTimers.get(key)
+  if (entry !== undefined) {
+    clearTimeout(entry.timer)
     hideTimers.delete(key)
   }
 }
 
-function startHideTimer(key: string): void {
+function startHideTimer(key: string, identity: string): void {
   clearHideTimer(key)
   const timer = setTimeout(() => {
     hideTimers.delete(key)
@@ -83,10 +82,16 @@ function startHideTimer(key: string): void {
   // Node-based component/source harnesses must not stay alive for 10s just
   // because a synthetic progress card was rendered.
   ;(timer as unknown as { unref?: () => void }).unref?.()
-  hideTimers.set(key, timer)
+  hideTimers.set(key, { timer, identity })
 }
 
-const signatures = new Map<string, string>()
+function isCompletedSuccess(item: AiInlineItem): boolean {
+  return item.status === 'succeeded' && item.completionPending !== true
+}
+
+function attemptIdentity(item: AiInlineItem): string {
+  return `${item.runKey ?? ''}|${item.attemptNo ?? ''}`
+}
 
 watch(
   () => props.items,
@@ -95,19 +100,46 @@ watch(
     for (const key of [...hideTimers.keys()]) {
       if (!present.has(key)) clearHideTimer(key)
     }
-    for (const key of [...signatures.keys()]) {
-      if (!present.has(key)) signatures.delete(key)
+    for (const key of [...lastStatuses.keys()]) {
+      if (!present.has(key)) lastStatuses.delete(key)
+    }
+    for (const key of [...lastIdentities.keys()]) {
+      if (!present.has(key)) lastIdentities.delete(key)
     }
     const nextHidden = { ...hiddenKeys.value }
     for (const key of Object.keys(nextHidden)) {
       if (!present.has(key)) delete nextHidden[key]
     }
     for (const item of items) {
-      const signature = itemSignature(item)
-      if (signatures.get(item.key) === signature) continue
-      signatures.set(item.key, signature)
-      delete nextHidden[item.key]
-      startHideTimer(item.key)
+      const previousStatus = lastStatuses.get(item.key)
+      const previousIdentity = lastIdentities.get(item.key)
+      const identity = attemptIdentity(item)
+      if (!isCompletedSuccess(item)) {
+        // Queued/thinking/waiting/retrying/reviewing/unknown/failed/paused
+        // cards never disappear on their own.  A new live attempt also
+        // restores a card that was already auto-hidden after an earlier
+        // success.
+        clearHideTimer(item.key)
+        delete nextHidden[item.key]
+        lastStatuses.set(item.key, item.status)
+        lastIdentities.set(item.key, identity)
+        continue
+      }
+      const timer = hideTimers.get(item.key)
+      const alreadyHidden = nextHidden[item.key] === true
+      const newAttempt = previousIdentity !== identity
+      if (previousStatus !== 'succeeded' || newAttempt) {
+        delete nextHidden[item.key]
+        startHideTimer(item.key, identity)
+      } else if (!timer && !alreadyHidden) {
+        // First completed-success observation for this attempt, including a
+        // waiting-to-adopt success that has just been marked complete.
+        startHideTimer(item.key, identity)
+      }
+      // Repeated polling, elapsed ticks or summary updates within the same
+      // completed attempt keep the existing timer and never restart it.
+      lastStatuses.set(item.key, item.status)
+      lastIdentities.set(item.key, identity)
     }
     hiddenKeys.value = nextHidden
   },
@@ -119,7 +151,7 @@ const visibleItems = computed(() =>
 )
 
 onBeforeUnmount(() => {
-  for (const timer of hideTimers.values()) clearTimeout(timer)
+  for (const entry of hideTimers.values()) clearTimeout(entry.timer)
   hideTimers.clear()
 })
 

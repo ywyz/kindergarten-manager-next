@@ -251,8 +251,10 @@ function nodeByClass(nodes, className) {
   assert.match(source, /overflow-wrap:\s*anywhere/, 'long provider text wraps')
   assert.match(templateSource, /tabindex="0"/, 'the scrollable text is keyboard reachable')
   assert.match(templateSource, /aria-label="供应商思考过程/, 'the text block has an accessible name')
-  const signature = source.match(/function itemSignature[\s\S]*?\n}/)?.[0] ?? ''
-  assert.doesNotMatch(signature, /reasoning/, 'provider text never resets the auto-hide timer')
+  const lifecycle = source.match(/function isCompletedSuccess[\s\S]*?watch\(/)?.[0] ?? ''
+  assert.ok(lifecycle.length > 0)
+  assert.doesNotMatch(lifecycle, /reasoning/, 'provider text never resets the auto-hide timer')
+  assert.match(source, /item\.status === 'succeeded'/, 'only completed success starts auto-hide')
   const emits = source.match(/const emit = defineEmits<\{[\s\S]*?\}>\(\)/)?.[0] ?? ''
   assert.doesNotMatch(emits, /reasoning/, 'provider text never travels through component events')
   assert.match(template.code, /_toDisplayString\([^)]*reasoningText/, 'compiled output escapes reasoning text')

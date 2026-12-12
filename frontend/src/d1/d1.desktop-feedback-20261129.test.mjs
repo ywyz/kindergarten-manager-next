@@ -310,11 +310,15 @@ function ok(name) {
   assert.match(candidate, /process-row\.is-modified/)
   const inline = read('ai-inline-progress.vue')
   assert.match(inline, /HIDE_AFTER_MS = 10_000/)
-  assert.match(inline, /elapsedSeconds intentionally excluded/)
+  assert.match(inline, /item\.status === 'succeeded'/)
+  assert.match(inline, /completionPending !== true/)
+  assert.match(inline, /function attemptIdentity/)
+  assert.match(inline, /previousIdentity !== identity/)
+  assert.doesNotMatch(inline, /elapsedSeconds intentionally excluded/)
   assert.match(inline, /visibleItems/)
   assert.match(inline, /hiddenKeys/)
   assert.match(inline, /v-if="visibleItems\.length"/)
-  ok('daily: persisted share consent, two-line reflection label, split focus, live adapt columns and 10s progress hide')
+  ok('daily: 10s auto-hide starts only after a real completed success, never while waiting/retrying/failed')
 }
 
 console.log(`desktop-feedback-20261129: ${passed} checks passed`)

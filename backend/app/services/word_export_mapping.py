@@ -396,7 +396,15 @@ def _raw_game_names(group: Any) -> list[str]:
 
 
 def daily_morning_focus_group(groups: Any) -> dict | None:
-    """Locate the group selected by current or legacy focus text, read-only."""
+    """Locate the group selected by current or legacy focus text, read-only.
+
+    A new AI result is normalized to the collective game, so its daily Word
+    row shows the collective objective while the separate self-choice
+    objective stays on the free-choice group for the weekly plan.  A
+    historical hand-filled plan keeps its original focus semantics, including
+    a free-choice focus, instead of incorrectly switching to the collective
+    project.
+    """
     available = [
         group for group in groups or []
         if isinstance(group, dict)

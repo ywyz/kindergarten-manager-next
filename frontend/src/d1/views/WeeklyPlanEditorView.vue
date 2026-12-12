@@ -35,7 +35,7 @@ import {
   weeklyTitleDomain,
   weeklyTitleWithDomain,
 } from '../weekly'
-import { WEEKLY_AI_COLUMNS, type WeeklyAiColumn } from '../weekly-ai'
+import { WEEKLY_AI_COLUMNS, missingWeeklyAiContent, type WeeklyAiColumn } from '../weekly-ai'
 import {
   WEEKLY_COLUMN_KEYS,
   WEEKLY_COLUMN_LABELS,
@@ -69,11 +69,18 @@ import WeeklyCollaborationPanel from './WeeklyCollaborationPanel.vue'
 import WeeklyHistoryPanel from './WeeklyHistoryPanel.vue'
 import DirectionalRevisionDialog from '../components/DirectionalRevisionDialog.vue'
 import {
+  buildDirectionalRevisionBody,
+  createDirectionalRevision,
+  directionalReasonLabel,
+  directionalTaskIsLive,
+  getDirectionalRevision,
+  newDirectionalRequestId,
   wholeDirectionalSelection,
   type DirectionalAdoptPayload,
   type DirectionalApplyResult,
   type DirectionalOpenRequest,
   type DirectionalScope,
+  type DirectionalTask,
 } from '../directional-revision'
 
 const props = withDefaults(defineProps<{
@@ -147,7 +154,48 @@ const aiPanel = ref<{
   startGames: (scope?: string) => Promise<void>
   startColumns: (fields?: WeeklyAiColumn[]) => Promise<void>
   startMaterials: () => Promise<void>
+  generateMissing: (request: { games: string[]; focusArea: boolean; columns: WeeklyAiColumn[]; materials: boolean }, report?: (text: string) => void) => Promise<{ ok: boolean; message: string }>
+  oneClickProgress: (mode: 'begin' | 'update' | 'success' | 'failure', text: string) => void
 } | null>(null)
+const allAiConfirmOpen = ref(false)
+const allAiBusy = ref(false)
+const allAiNotice = ref('')
+const allAiNoticeTone = ref<'info' | 'success' | 'warning'>('info')
+let allAiNoticeTimer: ReturnType<typeof setTimeout> | null = null
+let aiStatusTimer: ReturnType<typeof setTimeout> | null = null
+function clearAllAiNoticeTimer(): void {
+  if (allAiNoticeTimer !== null) {
+    clearTimeout(allAiNoticeTimer)
+    allAiNoticeTimer = null
+  }
+}
+function clearAiStatusTimer(): void {
+  if (aiStatusTimer !== null) {
+    clearTimeout(aiStatusTimer)
+    aiStatusTimer = null
+  }
+}
+function clearAllAiNotice(): void {
+  clearAllAiNoticeTimer()
+  allAiNotice.value = ''
+  allAiNoticeTone.value = 'info'
+}
+function showAllAiNotice(
+  text: string,
+  tone: 'info' | 'success' | 'warning',
+  hideAfterMs: number | null = null,
+): void {
+  clearAllAiNoticeTimer()
+  allAiNotice.value = text
+  allAiNoticeTone.value = tone
+  if (hideAfterMs !== null) {
+    allAiNoticeTimer = setTimeout(() => {
+      allAiNoticeTimer = null
+      allAiNotice.value = ''
+      allAiNoticeTone.value = 'info'
+    }, hideAfterMs)
+  }
+}
 const materialNotice = ref('')
 const currentDirectionalOpen = ref(false)
 const currentDirectionalBusy = ref(false)
@@ -806,8 +854,11 @@ function syncState(): void {
   factsPending.value = controller.isFactsPending()
   factsStale.value = controller.factsAreStale()
   controllerBusy.value = controller.isBusy()
-  busy.value = controller.isBusy() || exportBusy.value || aiBusy.value || sharedBusy.value || currentDirectionalBusy.value || morningTalkBusy.value
+  busy.value = controller.isBusy() || exportBusy.value || aiBusy.value || sharedBusy.value || currentDirectionalBusy.value || morningTalkBusy.value || allAiBusy.value
   blocking.value = controller.blockingDraft()
+    ?? (allAiBusy.value
+      ? { kind: 'weekly', message: '一键补齐正在生成或核对结果：请等待完成后再离开' }
+      : null)
     ?? (currentDirectionalBusy.value
       ? { kind: 'weekly', message: '当前正文定向修改正在生成或结果待核对：请先处理后再离开' }
       : null)
@@ -1133,6 +1184,10 @@ function resetForContext(): void {
   aiBusy.value = false
   aiBlocking.value = null
   aiStatus.value = null
+  clearAiStatusTimer()
+  clearAllAiNotice()
+  allAiConfirmOpen.value = false
+  allAiBusy.value = false
   sharedOpen.value = false
   sharedBusy.value = false
   sharedBlocking.value = null
@@ -1210,6 +1265,8 @@ onMounted(() => {
 onBeforeUnmount(() => {
   alive = false
   clearDraftAutoSaveTimer()
+  clearAiStatusTimer()
+  clearAllAiNoticeTimer()
   if (controller) controller.resetForContext('retire', ++editorEpoch)
   controller = null
   unsubscribe?.()
@@ -1359,18 +1416,43 @@ async function startAi(
   kind: 'games' | 'columns' | 'materials',
   columns?: WeeklyAiColumn[],
 ): Promise<void> {
-  if (props.disabled || !aiPanel.value || sectionDialogOpen.value) return
+  if (props.disabled) {
+    notice.value = '当前页面不可用，未发起 AI 生成'
+    return
+  }
+  if (!aiPanel.value) {
+    notice.value = 'AI 面板尚未就绪，未发起生成；请稍后重试或从“任务”入口查看'
+    return
+  }
+  if (sectionDialogOpen.value) {
+    notice.value = '栏目编辑弹窗尚未关闭：请先确定或取消后再发起 AI 生成'
+    return
+  }
+  if (allAiBusy.value) {
+    notice.value = '一键补齐正在进行：请等待完成或查看右下角 AI 状态'
+    return
+  }
+  clearAllAiNotice()
+  clearAiStatusTimer()
+  aiStatus.value = null
   // Keep the teacher's current column on screen. The panel reports live
   // progress in the page-level inline card; the AI pane opens only when the
   // teacher explicitly asks to review a generated candidate.
-  if (kind === 'games') await aiPanel.value.startGames()
-  else if (kind === 'columns') await aiPanel.value.startColumns(columns)
-  else await aiPanel.value.startMaterials()
+  try {
+    if (kind === 'games') await aiPanel.value.startGames()
+    else if (kind === 'columns') await aiPanel.value.startColumns(columns)
+    else await aiPanel.value.startMaterials()
+  } catch (error) {
+    notice.value = `AI 生成未发起：${projectWeeklyError(error).message}`
+  }
 }
 
 /** Scoped game generation: only the current slot or focus area. */
 async function startScopedGame(scope: string): Promise<void> {
   if (props.disabled || !aiPanel.value || sectionDialogOpen.value) return
+  clearAllAiNotice()
+  clearAiStatusTimer()
+  aiStatus.value = null
   await aiPanel.value.startGames(scope)
 }
 
@@ -1655,6 +1737,324 @@ async function startColumnAi(field: WeeklyColumnKey): Promise<void> {
 
 async function startAllColumnsAi(): Promise<void> {
   await startAi('columns', [...WEEKLY_AI_COLUMNS])
+}
+
+const MISSING_AI_GAME_LABELS: Record<string, string> = {
+  collective_1: '集体游戏一',
+  collective_2: '集体游戏二',
+  free_choice_1: '自选游戏',
+}
+
+const missingAiSummary = computed(() => {
+  const missing = missingWeeklyAiContent(content.value)
+  const lines: string[] = []
+  if (missing.games.length) lines.push(`户外游戏：${missing.games.map((slot) => MISSING_AI_GAME_LABELS[slot] ?? slot).join('、')}`)
+  if (missing.focusArea) lines.push('本周重点区域')
+  if (missing.talks.length) lines.push(`晨间谈话：${missing.talks.map((day) => day.date).join('、')}`)
+  if (missing.columns.length) lines.push(`本周栏目：${missing.columns.map((key) => WEEKLY_COLUMN_LABELS[key]).join('、')}`)
+  if (missing.materials) lines.push('材料准备')
+  return { ...missing, lines }
+})
+
+function openGenerateAll(): void {
+  if (props.disabled || busy.value || !controller || !content.value) return
+  if (!missingAiSummary.value.total) {
+    showAllAiNotice('当前周计划没有可补齐的空白游戏、晨谈、本周栏目或材料', 'info', 10_000)
+    return
+  }
+  clearAllAiNotice()
+  allAiConfirmOpen.value = true
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+interface PendingMorningTalk {
+  day: WeeklyDay
+  task: DirectionalTask
+  fieldText: string
+  theme: string
+}
+
+/**
+ * Fill only blank teaching-day morning talks from each day's saved collective
+ * activity.  The same directional task and explicit result checks as the
+ * individual "AI 生成晨谈" action are used; all tasks are created first, then
+ * results are polled with a bound, and only still-blank days with the same
+ * source basis are written.  Nothing is confirmed and an unknown/failed
+ * request is never resent.
+ */
+async function generateMissingMorningTalks(
+  days: WeeklyDay[],
+  report?: (text: string) => void,
+): Promise<{ ok: boolean; message: string }> {
+  if (!days.length) return { ok: true, message: '' }
+  const current = controller
+  if (!current) return { ok: false, message: '周计划尚未就绪，未生成晨谈' }
+  const savedVersion = current.savedDraftRef().version
+  const pending: PendingMorningTalk[] = []
+  for (const [index, day] of days.entries()) {
+    if (!alive) return { ok: false, message: '页面已关闭，未继续生成晨谈' }
+    const liveDay = content.value?.deterministic.find((row) => row.date === day.date)
+    if (
+      !liveDay
+      || liveDay.day_state !== 'teaching'
+      || liveDay.effective.morning_talk_topic.trim()
+      || liveDay.override.morning_talk_topic !== null
+    ) {
+      report?.(`晨谈 ${day.date} 已有内容或已明确清空，保留不覆盖`)
+      continue
+    }
+    report?.(`正在生成晨谈（${index + 1}/${days.length}）：${day.date}…`)
+    let context
+    try {
+      context = await api.activityContext(props.planId, day.date)
+    } catch (error) {
+      return { ok: false, message: `${day.date} 晨谈依据读取失败：${projectWeeklyError(error).message}；未写入任何晨谈` }
+    }
+    if (!context.can_generate) {
+      return {
+        ok: false,
+        message: `${day.date} 晨谈未生成：${context.reason || '当日活动依据不完整'}；未写入任何晨谈`,
+      }
+    }
+    const lines = morningTalkBasisLines(context)
+    const fieldText = lines.join('\n')
+    const scope: DirectionalScope = {
+      kind: 'weekly_record',
+      record_id: props.planId,
+      version: savedVersion,
+      field: `morning_talk.${day.date}`,
+    }
+    try {
+      const task = await createDirectionalRevision(buildDirectionalRevisionBody({
+        requestId: newDirectionalRequestId(),
+        scope,
+        fieldText,
+        selection: wholeDirectionalSelection(fieldText),
+        instruction: MORNING_TALK_INSTRUCTION,
+      }))
+      pending.push({
+        day,
+        task,
+        fieldText,
+        theme: context.group_activity_theme?.trim() || '',
+      })
+    } catch (error) {
+      return {
+        ok: false,
+        message: `${day.date} 晨谈提交结果未确认：${projectWeeklyError(error).message}；不会自动重发，请先核对原请求`,
+      }
+    }
+  }
+  if (!pending.length) return { ok: true, message: '' }
+
+  report?.(`正在等待晨谈结果：${pending.length} 天…`)
+  const latest = new Map<string, DirectionalTask>()
+  for (const item of pending) latest.set(item.task.id, item.task)
+  const deadline = Date.now() + 8 * 60 * 1000
+  while (Date.now() < deadline) {
+    if (!alive) return { ok: false, message: '页面已关闭；晨谈原任务保留，未写入草稿' }
+    let live = false
+    for (const item of pending) {
+      const task = latest.get(item.task.id) ?? item.task
+      if (!directionalTaskIsLive(task.status)) continue
+      live = true
+      try {
+        latest.set(item.task.id, await getDirectionalRevision(item.task.id))
+      } catch {
+        // Keep the last known live state and retry only this read next tick.
+      }
+    }
+    if (!live) break
+    await delay(1500)
+  }
+
+  const failures: string[] = []
+  const ready: Array<PendingMorningTalk & { replacement: string }> = []
+  for (const item of pending) {
+    const task = latest.get(item.task.id) ?? item.task
+    if (task.status !== 'succeeded') {
+      const why = task.status === 'outcome_unknown'
+        ? '结果不明（可能已发送，不会自动重发）'
+        : directionalReasonLabel(task.reason) || task.status
+      failures.push(`${item.day.date}：${why}`)
+      continue
+    }
+    if (task.candidate?.status !== 'proposed' || !task.candidate.replacement?.trim()) {
+      const why = task.candidate?.question?.trim()
+        || task.candidate?.notice?.trim()
+        || (task.candidate?.status === 'no_change' ? 'AI 判断无需修改' : 'AI 未返回可用晨谈正文')
+      failures.push(`${item.day.date}：${why}`)
+      continue
+    }
+    ready.push({ ...item, replacement: task.candidate.replacement.trim() })
+  }
+  if (!ready.length) {
+    return { ok: false, message: `晨谈未生成：${failures.join('；')}。不会自动重发` }
+  }
+
+  report?.(`正在核对晨谈来源：${ready.length} 天…`)
+  const verified: typeof ready = []
+  for (const item of ready) {
+    if (!alive) return { ok: false, message: '页面已关闭；晨谈结果未写入' }
+    let currentContext
+    try {
+      currentContext = await api.activityContext(props.planId, item.day.date)
+    } catch (error) {
+      failures.push(`${item.day.date}：晨谈依据读取失败（${projectWeeklyError(error).message}）`)
+      continue
+    }
+    const currentBasis = currentContext.can_generate
+      ? morningTalkBasisLines(currentContext).join('\n')
+      : ''
+    if (
+      !currentContext.can_generate
+      || currentBasis !== item.fieldText
+      || (currentContext.group_activity_theme?.trim() || '') !== item.theme
+    ) {
+      failures.push(`${item.day.date}：当日晨谈依据已变化，未写入`)
+      continue
+    }
+    verified.push(item)
+  }
+  if (!verified.length) {
+    return { ok: false, message: `晨谈结果未写入：${failures.join('；')}` }
+  }
+
+  if (current.savedDraftRef().version !== savedVersion) {
+    return { ok: false, message: '晨谈生成期间草稿已保存或变化，结果未写入；请核对后重新生成' }
+  }
+  const liveContent = content.value
+  if (!liveContent) return { ok: false, message: '周计划内容已变化，晨谈结果未写入' }
+  const writable: typeof verified = []
+  for (const item of verified) {
+    const liveDay = liveContent.deterministic.find((row) => row.date === item.day.date)
+    if (
+      !liveDay
+      || liveDay.day_state !== 'teaching'
+      || liveDay.effective.morning_talk_topic.trim()
+      || liveDay.override.morning_talk_topic !== null
+      || liveDay.effective.group_activity_theme.trim() !== item.theme
+    ) {
+      failures.push(`${item.day.date}：当日晨谈或集体活动依据已变化，未覆盖`)
+      continue
+    }
+    writable.push(item)
+  }
+  if (!writable.length) {
+    return { ok: false, message: `晨谈结果未写入：${failures.join('；')}` }
+  }
+  report?.(`正在写入晨谈：${writable.length} 天…`)
+  edit((draft) => {
+    for (const item of writable) {
+      const row = draft.deterministic.find((value) => value.date === item.day.date)
+      if (row) row.override.morning_talk_topic = item.replacement
+    }
+  })
+  const outcome = await current.saveCurrent()
+  if (outcome !== 'saved' && outcome !== 'unchanged') {
+    return {
+      ok: false,
+      message: `晨谈已生成但保存未完成：${current.getLastFailure()?.message ?? weeklySaveNotice(outcome, current.getLastFailure())}`,
+    }
+  }
+  report?.(`已写入晨谈：${writable.length} 天`)
+  return {
+    ok: failures.length === 0,
+    message: failures.length
+      ? `已写入 ${writable.length} 条晨谈；未生成：${failures.join('；')}`
+      : `已写入 ${writable.length} 条晨谈。`,
+  }
+}
+
+async function confirmGenerateAll(): Promise<void> {
+  const current = controller
+  const panel = aiPanel.value
+  if (props.disabled || !current || !panel || allAiBusy.value) return
+  const missing = missingAiSummary.value
+  if (!missing.total) {
+    allAiConfirmOpen.value = false
+    notice.value = '当前周计划没有可补齐的空白内容'
+    return
+  }
+  allAiConfirmOpen.value = false
+  showAllAiNotice('正在核对空白并保存当前草稿…', 'info')
+  panel.oneClickProgress('begin', allAiNotice.value)
+  aiStatus.value = null
+  clearAiStatusTimer()
+  allAiBusy.value = true
+  const release = current.beginExternalBusy('weekly-ai-all')
+  syncState()
+  try {
+    if (current.isDirty()) {
+      const outcome = await current.saveCurrent()
+      if (outcome !== 'saved' && outcome !== 'unchanged') {
+        const message = `一键补齐前的保存未完成：${current.getLastFailure()?.message ?? weeklySaveNotice(outcome, current.getLastFailure())}；未发起 AI`
+        showAllAiNotice(message, 'warning')
+        panel.oneClickProgress('failure', message)
+        return
+      }
+    }
+    const weeklyRequest = {
+      games: missing.games as string[],
+      focusArea: missing.focusArea,
+      columns: missing.columns,
+      materials: missing.materials,
+    }
+    const hasWeeklyAi = weeklyRequest.games.length > 0
+      || weeklyRequest.focusArea
+      || weeklyRequest.columns.length > 0
+      || weeklyRequest.materials
+    if (hasWeeklyAi) {
+      const result = await panel.generateMissing(
+        weeklyRequest,
+        (text) => {
+          showAllAiNotice(text, 'info')
+          panel.oneClickProgress('update', text)
+        },
+      )
+      if (!result.ok) {
+        showAllAiNotice(result.message, 'warning')
+        panel.oneClickProgress('failure', result.message)
+        return
+      }
+    }
+    const talkResult = await generateMissingMorningTalks(
+      missing.talks,
+      (text) => {
+        showAllAiNotice(text, 'info')
+        panel.oneClickProgress('update', text)
+      },
+    )
+    if (!talkResult.ok) {
+      const prefix = hasWeeklyAi
+        ? '游戏、本周栏目或材料已按空白补齐；'
+        : ''
+      const message = prefix + talkResult.message
+      showAllAiNotice(message, 'warning')
+      panel.oneClickProgress('failure', message)
+      return
+    }
+    const summary = [
+      hasWeeklyAi
+        ? '游戏、本周栏目或材料已按空白补齐'
+        : '',
+      missing.talks.length ? `晨谈已补齐 ${missing.talks.length} 天` : '',
+    ].filter(Boolean).join('；')
+    const message = `${summary || '没有需要补齐的内容'}。尚未确认版本，请核对后保存或确认。`
+    showAllAiNotice(message, 'success', 10_000)
+    panel.oneClickProgress('success', message)
+  } catch (error) {
+    const message = `一键补齐失败：${projectWeeklyError(error).message}；原内容已保留`
+    showAllAiNotice(message, 'warning')
+    panel.oneClickProgress('failure', message)
+  } finally {
+    allAiBusy.value = false
+    release()
+    syncState()
+  }
 }
 function candidateGame(candidate: WeeklySourceCandidate): WeeklyDailyGame | null {
   if (candidate.section !== 'morning_games' || (candidate.category !== 'collective' && candidate.category !== 'free_choice')) return null
@@ -2301,7 +2701,18 @@ function openExport(): void {
 function onAiBusy(value: boolean): void { aiBusy.value = value; syncState() }
 function onAiBlocking(value: BlockingDraft | null): void { aiBlocking.value = value; syncState() }
 function onAiStatus(value: { text: string; tone: 'info' | 'success' | 'warning' | 'error' } | null): void {
+  clearAiStatusTimer()
+  if (allAiBusy.value || allAiNotice.value) {
+    aiStatus.value = null
+    return
+  }
   aiStatus.value = value
+  if (value?.tone === 'success') {
+    aiStatusTimer = setTimeout(() => {
+      aiStatusTimer = null
+      aiStatus.value = null
+    }, 10_000)
+  }
 }
 function onAiFocusArea(): void { requestFocusArea() }
 function onExportBusy(value: boolean): void { exportBusy.value = value; syncState() }
@@ -2368,6 +2779,13 @@ defineExpose({ resetForContext })
       :type="aiStatus.tone"
       :closable="false"
       data-d1="weekly-ai-page-status"
+    />
+    <el-alert
+      v-if="allAiNotice"
+      :title="allAiNotice"
+      :type="allAiNoticeTone"
+      :closable="false"
+      data-d1="weekly-ai-all-status"
     />
     <el-alert v-if="unknown" title="提交结果未确认。原始请求已保留；请先只读核对，或明确再次提交同一请求。" type="warning" :closable="false" />
     <div v-if="unknown" class="actions">
@@ -2969,6 +3387,27 @@ defineExpose({ resetForContext })
             </el-button>
           </div>
           <div class="rail-card">
+            <h3>一键补齐</h3>
+            <p class="muted">
+              只补齐空白的户外游戏、晨谈、本周栏目和材料；已有内容、明确清空与手工编辑不覆盖，不会自动确认版本。
+            </p>
+            <el-button
+              type="primary"
+              plain
+              data-d1="weekly-ai-all"
+              :disabled="disabled || busy || !controller || !aiPanel"
+              @click="openGenerateAll"
+            >
+              一键生成所有空白内容
+            </el-button>
+            <p v-if="missingAiSummary.total" class="muted" data-d1="weekly-ai-all-summary">
+              待补齐：{{ missingAiSummary.lines.join('；') }}
+            </p>
+            <p v-else class="muted" data-d1="weekly-ai-all-summary">
+              当前没有可补齐的空白项
+            </p>
+          </div>
+          <div class="rail-card">
             <h3>清空</h3>
             <p class="muted">只清空本周草稿；已确认版本、来源历史与其它周保留。</p>
             <el-popconfirm
@@ -2988,6 +3427,31 @@ defineExpose({ resetForContext })
 
       <div v-if="busy" class="muted">正在处理保存/刷新/AI/确认/导出；仍可继续编辑表单。</div>
     </template>
+
+    <el-dialog
+      :model-value="allAiConfirmOpen"
+      title="一键补齐空白内容"
+      width="560px"
+      :close-on-click-modal="false"
+      data-d1="weekly-ai-all-dialog"
+      @update:model-value="(value: boolean) => { if (!value) allAiConfirmOpen = false }"
+    >
+      <p>
+        将按顺序为下列空白项发起 AI 生成，已有内容保持不变；完成后只写入当前草稿，不会自动确认版本。
+      </p>
+      <ul data-d1="weekly-ai-all-dialog-lines">
+        <li v-for="line in missingAiSummary.lines" :key="line">{{ line }}</li>
+      </ul>
+      <p class="muted">
+        若任一请求结果不明或失败，会停止后续步骤并保留原请求，不会自动重发。
+      </p>
+      <template #footer>
+        <el-button :disabled="allAiBusy" @click="allAiConfirmOpen = false">取消</el-button>
+        <el-button type="primary" :disabled="allAiBusy" data-d1="weekly-ai-all-confirm" @click="confirmGenerateAll">
+          确认补齐
+        </el-button>
+      </template>
+    </el-dialog>
 
     <el-dialog
       :model-value="sectionDialogOpen"

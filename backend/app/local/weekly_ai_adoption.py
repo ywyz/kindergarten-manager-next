@@ -558,18 +558,27 @@ def preview_adoption(
         new_id = new_opaque_id()
         new_version = content.version + 1
         ai_ids = _ai_ids(selected, candidates)
-        new_content = _apply(
-            content.content_json,
-            selections=selected,
-            candidate_by_id=candidates,
-            input_by_id=inputs,
-            new_draft_id=new_id,
-            new_draft_version=new_version,
-            profile_id=profile_id,
-            adopted_at=datetime.now(timezone.utc).isoformat(),
-            ai_ids_by_target=ai_ids,
-            edited_values=edited_values,
-        )
+        try:
+            new_content = _apply(
+                content.content_json,
+                selections=selected,
+                candidate_by_id=candidates,
+                input_by_id=inputs,
+                new_draft_id=new_id,
+                new_draft_version=new_version,
+                profile_id=profile_id,
+                adopted_at=datetime.now(timezone.utc).isoformat(),
+                ai_ids_by_target=ai_ids,
+                edited_values=edited_values,
+            )
+        except weekly_plan_content.WeeklyContentError as exc:
+            raise LocalValidationError(
+                f"AI 候选与当前周计划冲突：{exc.message}",
+                details={
+                    "reason": "weekly_content_conflict",
+                    "field_path": exc.field_path,
+                },
+            ) from None
         before, after = _before_after(content.content_json, new_content, selected, inputs)
         target_hashes = _target_hashes(content.content_json, selected, inputs)
         after_hashes = _target_hashes(new_content, selected, inputs)
@@ -744,18 +753,27 @@ def adopt(
         new_id = new_opaque_id()
         new_version = content.version + 1
         adopted_at = datetime.now(timezone.utc).isoformat()
-        new_content = _apply(
-            content.content_json,
-            selections=selected,
-            candidate_by_id=candidates,
-            input_by_id=inputs,
-            new_draft_id=new_id,
-            new_draft_version=new_version,
-            profile_id=profile_id,
-            adopted_at=adopted_at,
-            ai_ids_by_target=payload.get("ai_item_ids") or {},
-            edited_values=edited_values,
-        )
+        try:
+            new_content = _apply(
+                content.content_json,
+                selections=selected,
+                candidate_by_id=candidates,
+                input_by_id=inputs,
+                new_draft_id=new_id,
+                new_draft_version=new_version,
+                profile_id=profile_id,
+                adopted_at=adopted_at,
+                ai_ids_by_target=payload.get("ai_item_ids") or {},
+                edited_values=edited_values,
+            )
+        except weekly_plan_content.WeeklyContentError as exc:
+            raise LocalValidationError(
+                f"AI 候选与当前周计划冲突：{exc.message}",
+                details={
+                    "reason": "weekly_content_conflict",
+                    "field_path": exc.field_path,
+                },
+            ) from None
         if _target_hashes(new_content, selected, inputs) != payload.get("after_hashes"):
             raise LocalWeeklyAiSourceChanged()
         new_hash = weekly_plan_content.content_hash(new_content)

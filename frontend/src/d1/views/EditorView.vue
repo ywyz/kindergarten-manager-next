@@ -5164,7 +5164,11 @@ function morningGroupsText(): string {
         }`,
       ]
       if (group.focus_guidance.trim()) lines.push(`重点指导（游戏名称）：${group.focus_guidance}`)
-      if (group.shared_objectives.trim()) lines.push(`共用目标：${group.shared_objectives}`)
+      if (group.shared_objectives.trim()) {
+        lines.push(
+          `${group.group_kind === 'collective' ? '集体目标' : '自选游戏目标（仅周计划使用）'}：${group.shared_objectives}`,
+        )
+      }
       if (group.guidance_points.trim()) lines.push(`指导要点：${group.guidance_points}`)
       return lines.join('\n')
     })
@@ -6086,7 +6090,7 @@ onBeforeUnmount(() => {
                     <el-input v-model="group.focus_guidance" placeholder="填写本组游戏名称；晨间仅选一组填写" :disabled="inlineInputDisabled" data-d1="inline-morning-focus" @input="onInlineInput" />
                   </div>
                   <div class="field">
-                    <label>共用目标</label>
+                    <label>{{ group.group_kind === 'collective' ? '集体目标' : '自选游戏目标（仅周计划使用，日计划 Word 不显示）' }}</label>
                     <el-input v-model="group.shared_objectives" type="textarea" :rows="2" :disabled="inlineInputDisabled" data-d1="inline-morning-objectives" @input="onInlineInput" />
                   </div>
                   <div class="field">
@@ -6138,7 +6142,7 @@ onBeforeUnmount(() => {
                 <p class="read-value">{{ group.focus_guidance || '（未填写）' }}</p>
               </div>
               <div class="read-field">
-                <span class="read-label">共用目标</span>
+                <span class="read-label">{{ group.group_kind === 'collective' ? '集体目标' : '自选游戏目标（仅周计划使用）' }}</span>
                 <p class="read-value">{{ group.shared_objectives || '（未填写）' }}</p>
               </div>
               <div class="read-field">
@@ -6952,7 +6956,7 @@ onBeforeUnmount(() => {
                 />
               </div>
               <div class="field">
-                <label>共用目标</label>
+                <label>{{ group.group_kind === 'collective' ? '集体目标' : '自选游戏目标（仅周计划使用，日计划 Word 不显示）' }}</label>
                 <el-input v-model="group.shared_objectives" type="textarea" :rows="2" :disabled="editDisabled" />
               </div>
               <div class="field">

@@ -1687,10 +1687,48 @@ async function testPanelExplainsMetadataInstallFailure() {
   })
   const reason = byD1(mountEl, 'update-last-install-failure-reason')
   assert.ok(reason)
-  assert.match(nodeText(reason), /当前程序未被替换/)
-  assert.match(nodeText(reason), /完整安装程序/)
-  assert.match(nodeText(reason), /KGNext-Windows-x64-Preview-Setup\.exe/)
-  ok('update: metadata install failure points to the full installer without claiming replacement')
+  const reasonText = nodeText(reason)
+  assert.match(reasonText, /当前程序、档案和原有数据未被替换/)
+  assert.match(reasonText, /无需卸载应用或删除档案/)
+  assert.match(reasonText, /建议先做一次完整备份/)
+  assert.match(reasonText, /当前渠道的完整安装程序覆盖升级更新器/)
+  assert.match(reasonText, /再重新检查预览/)
+  assert.match(reasonText, /预览安装视为独立档案/)
+  assert.match(reasonText, /KGNext-Windows-x64-Setup\.exe/)
+  assert.match(reasonText, /KGNext-Windows-x64-Preview-Setup\.exe/)
+  assert.doesNotMatch(reasonText, /当前安装的独立更新器（v/, 'metadata failure alone has no helper-version evidence')
+  ok('update: metadata install failure gives actionable backup/overwrite guidance without guessing the helper version')
+}
+
+async function testPanelShowsHelperVersionOnlyForKnownIncompatibleTarget() {
+  const previewTarget = { ...target, channel: 'preview', version: '1.0.3-test.20261211v1' }
+  const known = await mountPanel({
+    status: status({
+      state: 'failed',
+      target: previewTarget,
+      helper_version: '1.0.1',
+      target_helper_grammar: 'date_indexed',
+      helper_preview_capabilities: ['listening'],
+      last_install_failure: lastInstallFailure({ code: 'UPDATE_METADATA_INVALID' }),
+    }),
+  })
+  const knownReason = nodeText(byD1(known.mountEl, 'update-last-install-failure-reason'))
+  assert.match(knownReason, /当前安装的独立更新器（v1\.0\.1）/)
+  assert.match(knownReason, /已被确认不认识该目标版本编号/)
+
+  const generic = await mountPanel({
+    status: status({
+      state: 'failed',
+      target: previewTarget,
+      helper_version: '1.0.2',
+      target_helper_grammar: 'date_indexed',
+      helper_preview_capabilities: ['listening', 'test', 'date', 'date_indexed'],
+      last_install_failure: lastInstallFailure({ code: 'UPDATE_METADATA_INVALID' }),
+    }),
+  })
+  const genericReason = nodeText(byD1(generic.mountEl, 'update-last-install-failure-reason'))
+  assert.doesNotMatch(genericReason, /当前安装的独立更新器（v1\.0\.2）/)
+  ok('update: helper version appears only when the target is proven incompatible, not for every metadata error')
 }
 
 async function testProgressAndCloseStayVisibleWhileDownloading() {
@@ -1847,6 +1885,7 @@ const tests = [
   testAppSwitchFailureReadsExactOldStateNormally,
   testPanelBlocksOnlyProvenIncompatibleHelper,
   testPanelExplainsMetadataInstallFailure,
+  testPanelShowsHelperVersionOnlyForKnownIncompatibleTarget,
 ]
 
 for (const test of tests) {

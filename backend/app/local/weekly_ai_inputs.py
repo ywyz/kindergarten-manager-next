@@ -1121,6 +1121,68 @@ LEGACY_FOCUS_SCOPE_INSTRUCTION = (
 )
 
 
+def _scope_exclusions(
+    content: Mapping[str, Any], game_scope: str | None
+) -> dict | None:
+    """Names/sources already occupying the other outdoor slots.
+
+    A single-slot request must not recycle the only eligible daily source that
+    another slot already owns.  The same trimmed-name normalization used by
+    the duplicate-slot validation is applied here, so the model sees neither
+    the occupied source nor an invitation to repeat its name.
+    """
+    if game_scope not in ("collective_1", "collective_2"):
+        return None
+    slots = content.get("outdoor_game_slots")
+    if not isinstance(slots, Mapping):
+        return None
+    names: list[str] = []
+    sources: list[dict[str, Any]] = []
+    for key in ("collective_1", "collective_2"):
+        if key == game_scope:
+            continue
+        slot = slots.get(key)
+        if not isinstance(slot, Mapping):
+            continue
+        name = slot.get("name")
+        if isinstance(name, str) and name.strip() and name.strip() not in names:
+            names.append(name.strip())
+        if slot.get("source_kind") == "daily_plan":
+            ref = {
+                field: slot.get(field)
+                for field in ("daily_plan_id", "group_id", "game_id")
+            }
+            if all(ref.values()) and ref not in sources:
+                sources.append(ref)
+    if not names and not sources:
+        return None
+    return {"names": names, "sources": sources}
+
+
+def _excluded_morning_game(
+    raw_day: Mapping[str, Any],
+    group: Mapping[str, Any],
+    game: Mapping[str, Any],
+    exclusions: Mapping[str, Any] | None,
+) -> bool:
+    if not exclusions:
+        return False
+    name = game.get("name")
+    if isinstance(name, str) and name.strip() in set(exclusions.get("names") or []):
+        return True
+    source = raw_day.get("source")
+    if not isinstance(source, Mapping):
+        return False
+    for ref in exclusions.get("sources") or []:
+        if (
+            source.get("daily_plan_id") == ref.get("daily_plan_id")
+            and group.get("group_id") == ref.get("group_id")
+            and game.get("game_id") == ref.get("game_id")
+        ):
+            return True
+    return False
+
+
 def _games_payload(
     raw: Mapping[str, Any],
     content: Mapping[str, Any],
@@ -1128,6 +1190,8 @@ def _games_payload(
     post_handles: Mapping[tuple[str, str, str], str],
     config_handles: Mapping[int, str],
     game_scope: str | None = None,
+    scope_exclusions: Mapping[str, Any] | None = None,
+    enhanced_scope_instruction: bool = True,
 ) -> dict:
     days: list[dict] = []
     include_morning = game_scope in (None, "collective_1", "collective_2", "free_choice_1")
@@ -1153,6 +1217,9 @@ def _games_payload(
                                 "name": game["name"],
                             }
                             for game in group["games"]
+                            if not _excluded_morning_game(
+                                raw_day, group, game, scope_exclusions
+                            )
                         ],
                         "shared_objectives": group.get("shared_objectives"),
                         "guidance_points": group.get("guidance_points"),
@@ -1209,10 +1276,37 @@ def _games_payload(
             # asked for.  Outdoor slots are still explicitly excluded.
             payload["scope_instruction"] = FOCUS_SCOPE_INSTRUCTION
         else:
+            occupied_names = [
+                str(name).strip()
+                for name in (scope_exclusions or {}).get("names") or []
+                if str(name).strip()
+            ]
+            exclusion_text = ""
+            if scope_exclusions:
+                if occupied_names:
+                    exclusion_text = (
+                        " 其它已占用槽的游戏名称（不得重复或改槽复用）："
+                        + "、".join(occupied_names)
+                        + "；"
+                    )
+                else:
+                    exclusion_text = " 其它已占用槽的日计划来源已从候选移除；"
+                exclusion_text += (
+                    "已从输入中排除被占用来源。若没有未占用来源，请提出名称不同、"
+                    "内容不同的新游戏建议，不得复制已占用游戏，也不得伪造来源。"
+                )
             payload["scope_instruction"] = (
                 f"本次只生成“{label}”。其它户外槽和重点区域必须输出 null，"
                 "不得补写、替换或建议其他栏目。"
+                + exclusion_text
             )
+            if enhanced_scope_instruction:
+                payload["scope_instruction"] += (
+                    " 游戏不足时明确允许 kind=\"ai_supplement\"；该对象必须输出 "
+                    "kind、name、shared_objectives、guidance_points、focus_guidance、"
+                    "basis_handles 六个字段，basis_handles 只能引用输入中的 c 类配置上下文，"
+                    "不得引用 m/p 来源 handle，不得输出计划ID、内容ID或内部引用。"
+                )
     return payload
 
 
@@ -2130,7 +2224,15 @@ def project_weekly_input(
         config_handles = {
             index: f"c{index + 1}" for index in range(len(config.get("locations") or []))
         }
-        payload = _games_payload(raw, saved, morning_handles, post_handles, config_handles, game_scope)
+        payload = _games_payload(
+            raw,
+            saved,
+            morning_handles,
+            post_handles,
+            config_handles,
+            game_scope,
+            _scope_exclusions(saved, game_scope),
+        )
     elif task_type == "weekly_key_week_focus":
         payload = _focus_payload(raw, saved)
     elif task_type == "weekly_environment_setup":
@@ -2920,11 +3022,29 @@ def _validate_stored_weekly_input_impl(
     else:
         selected = None
     raw_like = _stored_raw_like(business, frozen)
+    legacy_scoped_payload: dict | None = None
     if task_type == "weekly_games_select":
         morning, post, config_handles = _stored_game_handles(manifest, business, game_scope)
         expected_payload = _games_payload(
-            raw_like, frozen, morning, post, config_handles, game_scope
+            raw_like,
+            frozen,
+            morning,
+            post,
+            config_handles,
+            game_scope,
+            _scope_exclusions(frozen, game_scope),
         )
+        if game_scope not in (None, "focus_area"):
+            legacy_scoped_payload = _games_payload(
+                raw_like,
+                frozen,
+                morning,
+                post,
+                config_handles,
+                game_scope,
+                None,
+                False,
+            )
         expected_dependencies = _dependency_view(
             task_type, target, raw_like, frozen, None, manifest
         )
@@ -3014,11 +3134,30 @@ def _validate_stored_weekly_input_impl(
         stored_extras.get("revision_instruction"),
         task_type=task_type,
     )
-    expected_payload = _stored_payload_compare(
-        task_type=task_type,
-        payload=payload,
-        expected=expected_payload,
-    )
+    expected_shapes = [expected_payload]
+    if legacy_scoped_payload is not None:
+        legacy_payload = _with_request_extras(
+            legacy_scoped_payload,
+            stored_extras.get("base_candidate"),
+            stored_extras.get("revision_instruction"),
+            task_type=task_type,
+        )
+        if _canonical(legacy_payload) != _canonical(expected_payload):
+            expected_shapes.append(legacy_payload)
+    matched_payload: dict | None = None
+    for shape in expected_shapes:
+        try:
+            matched_payload = _stored_payload_compare(
+                task_type=task_type,
+                payload=payload,
+                expected=shape,
+            )
+            break
+        except contracts.WeeklyAIContractError:
+            continue
+    if matched_payload is None:
+        _stored_fail("存储输入 payload 与投影不一致", "payload")
+    expected_payload = matched_payload
     expected_manifest = {
         **copy.deepcopy(manifest),
         "plan": copy.deepcopy(plan),

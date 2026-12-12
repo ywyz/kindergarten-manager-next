@@ -191,12 +191,31 @@ export function installFailureReason(code: string): string {
     case 'INSTALL_PACKAGE_INVALID':
       return '更新包内容校验不通过，更新未完成；请先重新检查更新或使用完整安装包。'
     case 'UPDATE_METADATA_INVALID':
-      return '本次更新在独立更新器验证发行清单时停止，当前程序未被替换。若应用曾从更旧的版本应用内升级，独立更新器可能仍是旧版，无法识别本目标的版本编号。请退出程序后运行本次发布的完整安装程序（正式版 KGNext-Windows-x64-Setup.exe；预览版 KGNext-Windows-x64-Preview-Setup.exe），它会同时更新应用与更新器；不要重复应用内安装。'
+      return '本次更新在独立更新器验证发行清单时停止，当前程序、档案和原有数据未被替换。无需卸载应用或删除档案；建议先做一次完整备份。若保留当前渠道档案，请退出程序后先用当前渠道的完整安装程序覆盖升级更新器（正式版 KGNext-Windows-x64-Setup.exe；预览版 KGNext-Windows-x64-Preview-Setup.exe），再重新检查预览。若要直接安装预览版，请使用预览完整安装程序，并把预览安装视为独立档案，不要与当前渠道档案混用。'
     case 'UPDATE_INSTALL_HELPER_TOO_OLD':
-      return '当前安装的独立更新器不能识别本目标的版本编号，应用内安装不会开始，当前程序未被替换。请退出程序后运行本次发布的完整安装程序，同时更新应用与更新器。'
+      return '当前安装的独立更新器不能识别本目标的版本编号，应用内安装不会开始，当前程序、档案和数据未被替换。无需卸载或删除档案；建议先备份。请保留当前渠道档案，退出程序后用当前渠道的完整安装程序覆盖升级更新器（正式版 KGNext-Windows-x64-Setup.exe；预览版 KGNext-Windows-x64-Preview-Setup.exe），再重新检查预览；直接安装预览版时使用预览完整安装程序并作为独立档案处理。'
     default:
       return '上次安装未完成；请查看错误代码并重新检查更新后再决定，不要盲目重复安装。'
   }
+}
+
+/**
+ * Only a verified incompatible-target state may display the concrete helper
+ * version.  A metadata failure alone is not proof that the updater is old, so
+ * callers must not infer one from ``helper_version`` being present.
+ */
+export function installFailureHelperVersion(
+  status: UpdateStatus | null,
+): string | null {
+  const version = status?.helper_version
+  if (!version) return null
+  if (
+    updateTargetNeedsNewHelper(status)
+    || status?.install_block_reason === 'UPDATE_INSTALL_HELPER_TOO_OLD'
+  ) {
+    return version
+  }
+  return null
 }
 
 export function canCheckUpdate(status: UpdateStatus | null): boolean {

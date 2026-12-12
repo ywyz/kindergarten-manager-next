@@ -68,6 +68,9 @@ function detail(version = 8, value = content()) {
   const changed = ai.projectWeeklyAiError(new clientStub.ApiError(409, 'raw', 'WEEKLY_AI_SOURCE_CHANGED'))
   assert.equal(changed.code, 'WEEKLY_AI_SOURCE_CHANGED')
   assert.equal(changed.retry, 'reload')
+  const duplicate = ai.projectWeeklyAiError(new clientStub.ApiError(422, 'AI 候选与当前周计划冲突：同类别同名游戏不能占两个集体槽', 'VALIDATION_ERROR'))
+  assert.equal(duplicate.message, 'AI 候选与当前周计划冲突：同类别同名游戏不能占两个集体槽')
+  assert.equal(duplicate.retry, 'none')
   assert.equal(changed.message, '生成依据已变化，请刷新来源并保存后重新生成')
   assert.equal(changed.message.includes('raw'), false)
   const material = ai.projectWeeklyAiError(new clientStub.ApiError(422, 'raw', 'MATERIAL_CONTEXT_REQUIRED'))
@@ -178,6 +181,41 @@ function detail(version = 8, value = content()) {
   assert.equal(frozen.includes('candidate_id'), false)
   assert.equal(frozen.includes('hash'), false)
   ok('frozen confirmation shows full material text, not current draft or technical fields')
+}
+
+{
+  const blank = content()
+  blank.deterministic[0].source = { daily_plan_id: 'dp', content_id: 'c', content_version: 1, content_hash: 'h', morning_talk_topic: '', group_activity_theme: '活动' }
+  let missing = ai.missingWeeklyAiContent(blank)
+  assert.deepEqual(Array.from(missing.games), ['collective_1', 'collective_2', 'free_choice_1'])
+  assert.deepEqual(Array.from(missing.columns), ['key_week_focus', 'environment_setup', 'habit_culture', 'home_cooperation'])
+  assert.equal(missing.focusArea, true)
+  assert.equal(missing.materials, true)
+  assert.deepEqual(missing.talks.map((day) => day.date), ['2026-11-02'])
+  assert.equal(missing.total, 10)
+
+  const filled = content()
+  filled.outdoor_game_slots.collective_1 = { source_kind: 'manual', manual_item_id: 'm1', name: '已选游戏', shared_objectives: null, guidance_points: null, focus_guidance: null }
+  filled.weekly_columns.key_week_focus = '已有重点'
+  filled.materials = ''
+  filled.focus_area = { source_kind: 'manual', manual_item_id: 'f1', name: '已选区域', objectives: null, guidance: null, support_strategy: null }
+  filled.deterministic[0].source = { daily_plan_id: 'dp', content_id: 'c', content_version: 1, content_hash: 'h', morning_talk_topic: '', group_activity_theme: '活动' }
+  filled.deterministic[0].override.morning_talk_topic = ''
+  missing = ai.missingWeeklyAiContent(filled)
+  assert.deepEqual(Array.from(missing.games), ['collective_2', 'free_choice_1'])
+  assert.deepEqual(Array.from(missing.columns), ['environment_setup', 'habit_culture', 'home_cooperation'])
+  assert.equal(missing.focusArea, false, 'an already selected focus area is kept')
+  assert.equal(missing.materials, false, 'an explicit empty material is a clear, not a blank')
+  assert.deepEqual(missing.talks, [], 'an explicit empty morning-talk override is a clear, not a blank')
+  assert.equal(missing.total, 5)
+  const none = ai.missingWeeklyAiContent(null)
+  assert.equal(none.games.length, 0)
+  assert.equal(none.columns.length, 0)
+  assert.equal(none.focusArea, false)
+  assert.equal(none.talks.length, 0)
+  assert.equal(none.materials, false)
+  assert.equal(none.total, 0)
+  ok('one-click missing-content planner fills only blanks and respects explicit clears')
 }
 
 console.log(`weekly-ai-core: ${passed} checks passed`)

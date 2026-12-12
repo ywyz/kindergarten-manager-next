@@ -58,6 +58,8 @@ let oldDetailGate = null
 let saveGate = null
 let getDelay = false
 let getGate = null
+let autoSuccessMode = false
+let autoFailMode = false
 let busyCount = 0
 let dirtyFlag = false
 let sessionValue = 2
@@ -93,14 +95,15 @@ const aiStub = {
   targetLabel: (value) => value,
   gameScopeLabel: (value) => value,
   taskStatusLabel: (value) => value,
+  taskReasonLabel: (value) => value,
   previewLines: (before, after) => ['采用前：' + JSON.stringify(before), '采用后：' + JSON.stringify(after)],
   projectWeeklyAiError: (error) => ({ message: String(error), retry: String(error).includes('offline') ? 'query' : 'none' }),
   createWeeklyAiApi: () => ({
     games: async (planId, body) => { calls.push({ kind: 'games', planId, body: clone(body) }); if (failGamesOnce) { failGamesOnce = false; throw new Error('offline') }; return clone(createOut) },
     columns: async (planId, body) => { calls.push({ kind: 'columns', planId, body: clone(body) }); if (failColumnsOnce) { failColumnsOnce = false; throw new Error('offline') }; return { request_id: 'req-2', operation_kind: 'columns', weekly_plan_id: 'p1', draft: { id: 'd1', version: 8 }, tasks: [{ target: 'key_week_focus', task_id: 't2' }], replayed: false } },
     materials: async (planId, body) => { calls.push({ kind: 'materials', planId, body: clone(body) }); return { request_id: body.request_id, operation_kind: 'materials', weekly_plan_id: planId, draft: { id: 'd1', version: body.expected_draft_version }, tasks: [], replayed: false } },
-    tasks: async (_planId, query = {}) => { if (tasksErrorOnce) { tasksErrorOnce = false; throw new Error('raw tasks error') }; if (taskDelay && taskGate) await taskGate; if (terminalTaskMode) return { items: [clone(task2)], next_cursor: null }; if (pollLiveMode) return { items: [clone(liveTask)], next_cursor: null }; if (taskPageMode) return query.cursor ? { items: [task2], next_cursor: null } : { items: [task], next_cursor: 'next' }; if (taskReturnAll) return { items: [task, task2], next_cursor: null }; return { items: [task], next_cursor: null } },
-    candidates: async () => { candidateListCalls += 1; return { items: [candidate, { ...candidate, candidate_id: 'c2', task_id: 't2', target: 'key_week_focus', available_targets: ['key_week_focus'], data: { text: '新批候选' } }], next_cursor: null } },
+    tasks: async (_planId, query = {}) => { if (tasksErrorOnce) { tasksErrorOnce = false; throw new Error('raw tasks error') }; if (taskDelay && taskGate) await taskGate; if (autoSuccessMode) return { items: [{ ...clone(task), status: 'succeeded', allowed_actions: ['view'], candidate_id: 'c1' }], next_cursor: null }; if (autoFailMode) return { items: [{ ...clone(task), status: 'failed', reason: 'provider_error', allowed_actions: ['retry'], candidate_id: null }], next_cursor: null }; if (terminalTaskMode) return { items: [clone(task2)], next_cursor: null }; if (pollLiveMode) return { items: [clone(liveTask)], next_cursor: null }; if (taskPageMode) return query.cursor ? { items: [task2], next_cursor: null } : { items: [task], next_cursor: 'next' }; if (taskReturnAll) return { items: [task, task2], next_cursor: null }; return { items: [task], next_cursor: null } },
+    candidates: async () => { candidateListCalls += 1; if (autoSuccessMode) return { items: [clone(candidate)], next_cursor: null }; return { items: [candidate, { ...candidate, candidate_id: 'c2', task_id: 't2', target: 'key_week_focus', available_targets: ['key_week_focus'], data: { text: '新批候选' } }], next_cursor: null } },
     candidate: async (_planId, candidateId) => { if (candidateErrorOnce) { candidateErrorOnce = false; throw new Error('raw candidate error') }; if (oldDetailDelay && candidateId === 'c1') { await oldDetailGate; if (oldDetailFail) throw new Error('raw old detail error') }; return candidateId === 'c2' ? { ...candidate, candidate_id: 'c2', task_id: 't2', target: 'key_week_focus', available_targets: ['key_week_focus'], data: { text: '新批候选' } } : clone(candidate) },
     adoptionPreview: async (planId, body) => { calls.push({ kind: 'preview', planId, body: clone(body) }); if (mutateSessionOnPreview) { mutateSessionOnPreview = false; sessionValue = 3 }; return clone(preview) },
     adopt: async (planId, body) => { calls.push({ kind: 'adopt', planId, body: clone(body) }); if (failAdoptOnce) { failAdoptOnce = false; throw new Error('offline') }; if (malformedAdoptShape === 'null-selections') return { ...clone(adopted), request_id: body.request_id, selections: null }; if (malformedAdoptShape === 'missing-draft') return { ...clone(adopted), request_id: body.request_id, draft: null }; return { ...clone(adopted), request_id: body.request_id } },
@@ -117,7 +120,7 @@ const mounted = []
 const vueStub = { ...vue, onMounted: (fn) => mounted.push(fn), onBeforeUnmount: (fn) => unmounts.push(fn) }
 const requireStub = (spec) => { if (spec === 'vue') return vueStub; if (spec === '../weekly-ai') return aiStub; if (spec === '../ai-progress') return aiProgress; if (spec === '../ai-inline-progress.vue') return { __esModule: true, default: { props: ['items'], emits: ['action', 'close'], setup() { return () => null } } }; if (spec === '../client') return { getSessionEpoch: () => sessionValue }; if (spec === '../weekly') return weeklyStub; if (spec === '../leave') return {}; if (spec === '../operations') return { isIndeterminate: (error) => error?.status === 0 || (typeof error?.status === 'number' && error.status >= 500) }; if (spec === '../components/DirectionalRevisionDialog.vue' || spec === '../components/DirectionalRevisionTrigger.vue') return { default: {} }; if (spec === '../directional-revision') return directionalCore; throw new Error(`unexpected ${spec}`) }
 const js = ts.transpileModule(compiled, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }, fileName: viewFile }).outputText
-vm.runInNewContext(js, { module: mod, exports: mod.exports, require: requireStub, console, Date, JSON, Math, Promise, URLSearchParams, crypto: { randomUUID: () => 'uuid' } }, { filename: viewFile })
+vm.runInNewContext(js, { module: mod, exports: mod.exports, require: requireStub, console, Date, JSON, Math, Promise, setTimeout, clearTimeout, URLSearchParams, crypto: { randomUUID: () => 'uuid' } }, { filename: viewFile })
 const emitted = []
 const props = vue.shallowReactive({ controller: fakeController, planId: 'p1', detail: detail(), disabled: false, profileEpoch: 1, sessionEpoch: 2 })
 const state = mod.exports.default.setup(props, { expose() {}, emit: (...args) => emitted.push(args) })
@@ -1127,4 +1130,94 @@ ok('panel exposes per-form AI entry points without a standalone weekly-game tab'
 assert.equal(source.includes('v-html'), false)
 assert.equal(source.includes('JSON.stringify'), false)
 ok('panel source interpolates teacher text without v-html or JSON dump')
+{
+  autoSuccessMode = true
+  const panelState = mountPanel({ controller: fakeController, planId: 'p1', detail: detail() })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  const beforeGames = calls.filter((item) => item.kind === 'games').length
+  const beforeAdopt = calls.filter((item) => item.kind === 'adopt').length
+  const reports = []
+  const result = await panelState.generateMissing({ games: [], focusArea: true, columns: [], materials: false }, (text) => reports.push(text))
+  assert.equal(result.ok, true, result.message)
+  assert.ok(reports.some((text) => text.includes('正在补齐：本周重点区域')))
+  assert.ok(reports.some((text) => text.includes('已补齐：本周重点区域')))
+  const submitted = calls.filter((item) => item.kind === 'games').slice(beforeGames)
+  assert.equal(submitted.length, 1)
+  assert.equal(submitted[0].body.game_scope, 'focus_area', 'the one-click games stage includes the weekly focus area')
+  assert.ok(calls.filter((item) => item.kind === 'adopt').length > beforeAdopt, 'successful scoped games auto-adopt into the draft')
+  assert.equal(panelState.autoAdoptState.value?.state, 'adopted')
+  assert.match(panelState.notice.value, /已补齐 1 项/)
+  autoSuccessMode = false
+  ok('generateMissing runs the focus-area games step and finishes through the real auto-adopt path')
+}
+{
+  const target = focusController('p3', { focus: focusChoice })
+  const panelState = mountPanel({ controller: target.controller, planId: 'p3', detail: p2Detail(), focusSelected: true })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  const beforeGames = calls.filter((item) => item.kind === 'games').length
+  const reports = []
+  const result = await panelState.generateMissing(
+    { games: [], focusArea: true, columns: [], materials: false },
+    (text) => reports.push(text),
+  )
+  assert.equal(result.ok, true)
+  assert.equal(calls.filter((item) => item.kind === 'games').length, beforeGames, 'a filled field is never requested from a stale missing snapshot')
+  assert.ok(reports.some((text) => text.includes('已有内容，保留不覆盖')))
+  ok('generateMissing rechecks the live form before each step and keeps later teacher input')
+}
+{
+  autoFailMode = true
+  const panelState = mountPanel({ controller: fakeController, planId: 'p1', detail: detail() })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  const beforeGames = calls.filter((item) => item.kind === 'games').length
+  const result = await panelState.generateMissing({ games: ['collective_2'], focusArea: false, columns: [], materials: false })
+  assert.equal(result.ok, false)
+  assert.match(result.message, /未完成|provider_error/)
+  assert.equal(
+    calls.filter((item) => item.kind === 'games').length,
+    beforeGames + 1,
+    'a failed step stops the chain and never resubmits',
+  )
+  assert.equal(panelState.pendingCreate.value, null)
+  autoFailMode = false
+  ok('generateMissing stops on the first failed task with its reason and no automatic resend')
+}
+
+{
+  const panelState = mountPanel({ controller: fakeController, planId: 'p1', detail: detail() })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  panelState.oneClickProgress('begin', '正在生成晨谈（1/2）：2026-11-02…')
+  let oneClick = panelState.inlineItems.value.find((entry) => entry.key === 'weekly-ai-one-click')
+  assert.equal(oneClick?.status, 'dispatching')
+  assert.match(oneClick?.summary ?? '', /正在生成晨谈/)
+  panelState.oneClickProgress('failure', '晨谈 2026-11-02 失败：来源已变化')
+  oneClick = panelState.inlineItems.value.find((entry) => entry.key === 'weekly-ai-one-click')
+  assert.equal(oneClick?.status, 'failed')
+  assert.ok(oneClick?.actions?.some((action) => action.key === 'show-candidates'))
+  panelState.oneClickProgress('begin', '正在生成晨谈（2/2）：2026-11-03…')
+  oneClick = panelState.inlineItems.value.find((entry) => entry.key === 'weekly-ai-one-click')
+  assert.equal(oneClick?.status, 'dispatching')
+  assert.match(oneClick?.runKey ?? '', /one-click:2/)
+  ok('one-click morning-talk progress uses the shared lower-right card and a new run restores it')
+}
+{
+  const panelState = mountPanel({ controller: fakeController, planId: 'p1', detail: detail() })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  panelState.batch.value = { request_id: 'req-auto', operation_kind: 'games', weekly_plan_id: 'p1', draft: { id: 'd1', version: 8 }, tasks: [{ target: 'games', task_id: 't-auto' }], replayed: false }
+  panelState.tasks.value = [{ ...task, task_id: 't-auto', status: 'succeeded', allowed_actions: ['view'], candidate_id: 'c1', execution: { id: 'e-auto' } }]
+  panelState.inlineTaskIds.value = { ...panelState.inlineTaskIds.value, 't-auto': true }
+  panelState.autoAdoptState.value = { requestId: 'req-auto', state: 'pending' }
+  let item = panelState.inlineItems.value.find((entry) => entry.key === 't-auto')
+  assert.equal(item?.completionPending, true, 'succeeded-but-waiting-for-adoption never auto-hides')
+  assert.match(item?.runKey ?? '', /e-auto/)
+  panelState.autoAdoptState.value = { requestId: 'req-auto', state: 'blocked', message: '需要核对候选' }
+  item = panelState.inlineItems.value.find((entry) => entry.key === 't-auto')
+  assert.equal(item?.completionPending, true)
+  assert.ok(item?.actions?.some((action) => action.key === 'show-candidates'))
+  panelState.autoAdoptState.value = { requestId: 'req-auto', state: 'adopted' }
+  item = panelState.inlineItems.value.find((entry) => entry.key === 't-auto')
+  assert.equal(item?.completionPending, false, 'only the completed adopted batch may start the countdown')
+  ok('weekly succeeded tasks wait for auto-adopt before they become completable')
+}
+
 console.log(`weekly-ai-ui: ${passed} checks passed`)

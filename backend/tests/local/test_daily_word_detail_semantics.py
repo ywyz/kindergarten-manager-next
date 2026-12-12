@@ -105,7 +105,7 @@ def _block_text(rows, label: str, count: int) -> str:
 
 
 class DailyWordDetailSemanticsTests(unittest.TestCase):
-    def test_morning_only_selected_group_objectives_and_guidance_are_displayed(self):
+    def test_morning_collective_detail_is_displayed_and_free_choice_detail_is_hidden(self):
         content = {
             "morning_games": [
                 {
@@ -174,7 +174,7 @@ class DailyWordDetailSemanticsTests(unittest.TestCase):
             "指导要点：1. 集体要点一",
             "2. 集体要点二",
         ]
-        # Only the selected group's numbered text is exported, with real
+        # The collective group's numbered text is exported, with real
         # paragraphs and without an additional group-name prefix.
         self.assertEqual(detail, expected)
         for paragraph in detail:
@@ -372,28 +372,45 @@ class DailyWordDetailSemanticsTests(unittest.TestCase):
                     self.assertNotIn("\r", paragraph)
                 self.assertFalse(any(line.startswith("观察要点：") for line in rows[1][1]))
 
-    def test_morning_selects_one_actual_game_name_with_legacy_fallback(self):
+    def test_morning_historical_free_choice_focus_keeps_its_own_detail(self):
         groups = [
             {"group_kind": "collective", "games": [{"name": "集体甲"}, {"name": "集体乙"}], "shared_objectives": "集体目标", "guidance_points": "集体要点"},
             {"group_kind": "free_choice", "games": [{"name": "自选甲"}, {"name": "自选乙"}], "shared_objectives": "自选目标", "guidance_points": "自选要点"},
         ]
-        for focus, expected in (("自选乙", "自选乙"), ("1. 教师旧指导\n2. 继续观察", "自选甲"), ("", "集体甲")):
+        for focus, expected_name, expected_kind in (
+            ("自选乙", "自选乙", "自选"),
+            ("1. 教师旧指导\n2. 继续观察", "自选甲", "自选"),
+            ("", "集体甲", "集体"),
+        ):
             with self.subTest(focus=focus):
                 content = {"morning_games": copy.deepcopy(groups)}
                 content["morning_games"][1]["focus_guidance"] = focus
                 before = copy.deepcopy(content)
                 detail = _morning_detail_paragraphs(_rows(_payload(content)))
-                self.assertEqual([line for line in detail if line.startswith("重点指导：")], ["重点指导：" + expected])
-                selected = "自选" if focus else "集体"
-                other = "集体" if focus else "自选"
-                self.assertIn(f"活动目标：{selected}目标", detail)
-                self.assertIn(f"指导要点：{selected}要点", detail)
-                self.assertNotIn(f"{other}目标", "\n".join(detail))
-                self.assertNotIn(f"{other}要点", "\n".join(detail))
+                self.assertEqual([line for line in detail if line.startswith("重点指导：")], ["重点指导：" + expected_name])
+                self.assertIn(f"活动目标：{expected_kind}目标", detail)
+                self.assertIn(f"指导要点：{expected_kind}要点", detail)
                 self.assertEqual(content, before)
                 self.assertNotIn("教师旧指导", "\n".join(detail))
 
-    def test_same_game_name_in_two_groups_keeps_selected_group_identity(self):
+    def test_new_generated_morning_shows_collective_and_keeps_self_choice_for_weekly(self):
+        content = {"morning_games": [
+            {"group_kind": "collective", "games": [{"name": "集体甲"}], "focus_guidance": "集体甲", "shared_objectives": "集体目标", "guidance_points": "集体要点"},
+            {"group_kind": "free_choice", "games": [{"name": "自选甲"}], "shared_objectives": "仅周计划自选目标"},
+        ]}
+        detail = _morning_detail_paragraphs(_rows(_payload(content)))
+        self.assertEqual(detail, ["重点指导：集体甲", "活动目标：集体目标", "指导要点：集体要点"])
+        self.assertNotIn("仅周计划自选目标", "\n".join(detail))
+
+    def test_morning_without_collective_detail_keeps_legacy_focus_fallback(self):
+        content = {"morning_games": [
+            {"group_kind": "collective", "games": [{"name": "集体甲"}]},
+            {"group_kind": "free_choice", "games": [{"name": "自选甲"}], "focus_guidance": "自选甲", "shared_objectives": "旧自选目标", "guidance_points": "旧自选要点"},
+        ]}
+        detail = _morning_detail_paragraphs(_rows(_payload(content)))
+        self.assertEqual(detail, ["重点指导：自选甲", "活动目标：旧自选目标", "指导要点：旧自选要点"])
+
+    def test_same_game_name_in_two_groups_keeps_legacy_focus_identity(self):
         content = {"morning_games": [
             {"group_kind": "collective", "games": [{"name": "滚球"}], "shared_objectives": "集体目标", "guidance_points": "集体要点"},
             {"group_kind": "free_choice", "games": [{"name": "滚球"}], "focus_guidance": "滚球", "shared_objectives": "自选目标", "guidance_points": "自选要点"},
@@ -535,20 +552,33 @@ class DailyWordDetailSemanticsTests(unittest.TestCase):
         content["post_group_games"][2]["guidance"] = "指导"
         self.assertEqual(content, before)
 
-    def test_morning_missing_details_are_only_checked_for_selected_group(self):
+    def test_morning_missing_details_distinguish_legacy_free_choice_focus_from_new_objective_only(self):
         from app.local.export_service import collect_daily_missing_facts
 
-        content = {"morning_games": [
+        legacy = {"morning_games": [
             {"group_id": "collective-id", "group_kind": "collective", "games": [{"name": "集体游戏"}]},
             {"group_id": "selected-id", "group_kind": "free_choice", "games": [{"name": "自选游戏"}], "focus_guidance": "旧重点正文", "shared_objectives": "自选目标", "guidance_points": "自选要点"},
         ]}
-        original = copy.deepcopy(content)
-        facts = collect_daily_missing_facts(content)
-        self.assertFalse(any(f["section"] == "morning_games" for f in facts))
-        self.assertEqual(content, original)
-        del content["morning_games"][1]["guidance_points"]
-        facts = [f for f in collect_daily_missing_facts(content) if f["section"] == "morning_games"]
-        self.assertEqual(facts, [{"kind": "empty_field", "field": "morning_games[1].guidance_points", "section": "morning_games", "group_kind": "free_choice", "group_index": 1, "group_id": "selected-id"}])
+        original = copy.deepcopy(legacy)
+        facts = [f for f in collect_daily_missing_facts(legacy) if f["section"] == "morning_games"]
+        self.assertEqual(facts, [], "an old hand-filled free-choice focus keeps its historical daily Word detail")
+        self.assertEqual(legacy, original)
+
+        generated = {"morning_games": [
+            {"group_id": "collective-id", "group_kind": "collective", "games": [{"name": "集体游戏"}]},
+            {"group_id": "self-choice-id", "group_kind": "free_choice", "games": [{"name": "自选游戏"}], "shared_objectives": "仅周计划使用的自选目标"},
+        ]}
+        facts = [f for f in collect_daily_missing_facts(generated) if f["section"] == "morning_games"]
+        self.assertEqual(
+            [f["field"] for f in facts],
+            ["morning_games[0].shared_objectives", "morning_games[0].guidance_points"],
+            "a new self-choice objective alone does not replace the daily Word collective detail",
+        )
+        self.assertTrue(all(f["group_kind"] == "collective" and f["group_index"] == 0 for f in facts))
+        generated["morning_games"][0]["shared_objectives"] = "集体目标"
+        generated["morning_games"][0]["guidance_points"] = "集体要点"
+        facts = [f for f in collect_daily_missing_facts(generated) if f["section"] == "morning_games"]
+        self.assertEqual(facts, [], "the free-choice-only objective is not a daily Word required field")
 
     def test_legacy_afternoon_missing_facts_point_to_original_group(self):
         from app.local.export_service import collect_daily_missing_facts

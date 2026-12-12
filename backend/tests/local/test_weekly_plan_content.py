@@ -352,6 +352,42 @@ def test_selector_materializes_full_text_and_hash():
     assert "client_key" not in slot
 
 
+def test_collective_and_free_choice_objectives_stay_separate_for_weekly_sources():
+    snap = _snapshot()
+    day = next(day for day in snap["days"] if day["source"] is not None)
+    collective, free_choice = day["morning_groups"]
+    collective["shared_objectives"] = "集体目标"
+    free_choice["shared_objectives"] = "自选游戏目标"
+
+    candidates = w.build_source_candidates(snap)
+    by_kind = {
+        item["group_kind"]: item
+        for item in candidates
+        if item["section"] == "morning_games" and item["date"] == day["date"]
+    }
+    assert by_kind["collective"]["shared_objectives"] == "集体目标"
+    assert by_kind["free_choice"]["shared_objectives"] == "自选游戏目标"
+
+    content = w.apply_patch(
+        w.new_content(snap),
+        {"outdoor_game_slots": {
+            "collective_1": _selector(by_kind["collective"]),
+            "free_choice_1": _selector(by_kind["free_choice"]),
+        }},
+        snap,
+    )
+    assert content["outdoor_game_slots"]["collective_1"]["shared_objectives"] == "集体目标"
+    assert content["outdoor_game_slots"]["free_choice_1"]["shared_objectives"] == "自选游戏目标"
+
+    newer = copy.deepcopy(snap)
+    newer_day = next(day for day in newer["days"] if day["date"] == day["date"])
+    newer_day["source"]["content_version"] = 2
+    newer_day["morning_groups"][1]["shared_objectives"] = "更新后的自选目标"
+    refreshed = w.refresh_content(content, newer)["content"]
+    assert refreshed["outdoor_game_slots"]["collective_1"]["shared_objectives"] == "集体目标"
+    assert refreshed["outdoor_game_slots"]["free_choice_1"]["shared_objectives"] == "更新后的自选目标"
+
+
 def test_selector_hash_mismatch_rejected():
     snap = _snapshot()
     content = w.new_content(snap)
