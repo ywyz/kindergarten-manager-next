@@ -102,6 +102,13 @@ function requestFocusArea(): void {
   emit('focus-area')
 }
 type PanelEpoch = { session: number; profile: number; plan: string; identity: string; controller: object }
+interface WeeklyBatchSnapshot {
+  requestId: string | null
+  taskIds: string[]
+  tasks: WeeklyAiTask[]
+  candidates: WeeklyAiCandidate[]
+  generation: number
+}
 const pendingCreate = ref<{ kind: 'games' | 'columns' | 'materials'; body: Record<string, unknown>; planId: string; requestId: string; epoch: PanelEpoch; preservePrevious: boolean } | null>(null)
 const pendingAdopt = ref<{ body: Record<string, unknown>; planId: string; preview: WeeklyAiAdoptionPreview; guard: { identity: string; input_revision: number; sequence: number }; submitted: WeeklyDraftContent; epoch: PanelEpoch } | null>(null)
 const adoptCommitted = ref<WeeklyAiAdoptionResult | null>(null)
@@ -626,35 +633,37 @@ function activateBatch(response: WeeklyAiCreateOut, preservePrevious = false): v
   batchReadPending.value = true
   readError.value = ''
 }
-function knownTaskIds(): Set<string> | null {
-  return batch.value
-    ? new Set(batch.value.tasks.map((item) => item.task_id))
-    : null
-}
-function scopedTaskRows(rows: WeeklyAiTask[]): WeeklyAiTask[] {
-  const known = knownTaskIds()
-  return known ? rows.filter((item) => known.has(item.task_id)) : rows
-}
-async function refreshBatch(): Promise<void> {
+async function refreshBatch(): Promise<WeeklyBatchSnapshot | null> {
   const ctx = epoch()
   const planId = ctx.plan
   const generation = ++refreshGeneration
   const currentGeneration = (): boolean => generation === refreshGeneration
+  const batchAtStart = batch.value
+  const requestIdAtStart = batchAtStart?.request_id ?? null
+  const scopeAtStart = batchAtStart
+    ? new Set(batchAtStart.tasks.map((item) => item.task_id))
+    : null
+  const sameBatch = (): boolean => (
+    (batch.value?.request_id ?? null) === requestIdAtStart
+  )
   try {
     const allTaskRows = await allTasks(planId, ctx)
-    if (!allTaskRows || !currentEpoch(ctx) || !currentGeneration()) return
-    const taskRows = scopedTaskRows(allTaskRows)
+    if (!allTaskRows || !currentEpoch(ctx) || !currentGeneration() || !sameBatch()) return null
+    const taskRows = scopeAtStart
+      ? allTaskRows.filter((item) => scopeAtStart.has(item.task_id))
+      : allTaskRows
     const listed = await allCandidates(planId, ctx)
-    if (!listed || !currentEpoch(ctx) || !currentGeneration()) return
-    const known = knownTaskIds()
-    const candidatesInScope = known ? listed.filter((item) => known.has(item.task_id)) : listed
+    if (!listed || !currentEpoch(ctx) || !currentGeneration() || !sameBatch()) return null
+    const candidatesInScope = scopeAtStart
+      ? listed.filter((item) => scopeAtStart.has(item.task_id))
+      : listed
     const details: WeeklyAiCandidate[] = []
     for (const item of candidatesInScope) {
       const detail = await api.candidate(planId, item.candidate_id)
-      if (!currentEpoch(ctx) || !currentGeneration()) return
+      if (!currentEpoch(ctx) || !currentGeneration() || !sameBatch()) return null
       details.push(detail)
     }
-    if (!currentEpoch(ctx) || !currentGeneration()) return
+    if (!currentEpoch(ctx) || !currentGeneration() || !sameBatch()) return null
     tasks.value = taskRows
     const marked: Record<string, boolean> = { ...inlineTaskIds.value }
     for (const task of taskRows) {
@@ -669,12 +678,23 @@ async function refreshBatch(): Promise<void> {
     batchReadPending.value = false
     readError.value = ''
     scheduleTaskPoll()
-    await autoAdoptCompletedBatch()
-    if (!currentEpoch(ctx) || !currentGeneration()) return
+    const snapshot: WeeklyBatchSnapshot = {
+      requestId: requestIdAtStart,
+      taskIds: scopeAtStart
+        ? [...scopeAtStart]
+        : taskRows.map((item) => item.task_id),
+      tasks: taskRows.slice(),
+      candidates: details.slice(),
+      generation,
+    }
+    await autoAdoptCompletedBatch(snapshot)
+    if (!currentEpoch(ctx) || !currentGeneration()) return null
     await loadTerminalProgressRows(taskRows, ctx, currentGeneration)
+    return snapshot
   } catch {
-    if (!currentEpoch(ctx) || !currentGeneration()) return
+    if (!currentEpoch(ctx) || !currentGeneration()) return null
     readError.value = 'AI 任务与候选读取失败，请刷新后重试；原任务和候选不会被修改'
+    return null
   }
 }
 onMounted(() => { void refreshBatch() })
@@ -1409,7 +1429,11 @@ function scheduleTaskPoll(): void {
 async function pollLiveTasks(): Promise<void> {
   const ctx = epoch()
   const generation = taskPollGeneration
-  const batchKey = batch.value?.request_id ?? null
+  const batchAtStart = batch.value
+  const batchKey = batchAtStart?.request_id ?? null
+  const scopeAtStart = batchAtStart
+    ? new Set(batchAtStart.tasks.map((task) => task.task_id))
+    : null
   const refreshAtStart = refreshGeneration
   const stillCurrent = (): boolean => (
     currentEpoch(ctx)
@@ -1421,7 +1445,9 @@ async function pollLiveTasks(): Promise<void> {
   try {
     const allTaskRows = await allTasks(ctx.plan, ctx)
     if (!allTaskRows || !stillCurrent()) return
-    const taskRows = scopedTaskRows(allTaskRows)
+    const taskRows = scopeAtStart
+      ? allTaskRows.filter((task) => scopeAtStart.has(task.task_id))
+      : allTaskRows
     tasks.value = taskRows
     const marked: Record<string, boolean> = { ...inlineTaskIds.value }
     for (const task of taskRows) {
@@ -1460,8 +1486,10 @@ async function pollLiveTasks(): Promise<void> {
       )
     })
     if (transitioned) {
+      // refreshBatch applies one complete batch snapshot and only then may
+      // auto-adopt that same snapshot.  This poll must never decide adoption
+      // from its terminal task rows plus candidates from a previous batch.
       await refreshBatch()
-      await autoAdoptCompletedBatch()
       return
     }
     scheduleTaskPoll()
@@ -1921,16 +1949,25 @@ function blockAutoAdopt(requestId: string, message: string): void {
   autoAdoptState.value = { requestId, state: 'blocked', message }
 }
 
-async function autoAdoptCompletedBatch(): Promise<void> {
+async function autoAdoptCompletedBatch(snapshot?: WeeklyBatchSnapshot): Promise<void> {
   const pendingAuto = autoAdoptRequest.value
   if (!pendingAuto || autoAdoptFlight || !alive || props.disabled) return
-  if (batch.value?.request_id !== pendingAuto.requestId) return
+  const snap: WeeklyBatchSnapshot = snapshot ?? {
+    requestId: batch.value?.request_id ?? null,
+    taskIds: batch.value?.tasks.map((task) => task.task_id) ?? [],
+    tasks: tasks.value.slice(),
+    candidates: candidates.value.slice(),
+    generation: refreshGeneration,
+  }
+  if (snap.requestId !== pendingAuto.requestId) return
+  if ((batch.value?.request_id ?? null) !== snap.requestId) return
+  if (snapshot && snapshot.generation !== refreshGeneration) return
   if (aiBusy.value || panelRequestFlight || pendingCreate.value || pendingAdopt.value || pendingAction.value || preview.value) {
     autoAdoptState.value = { requestId: pendingAuto.requestId, state: 'pending' }
     return
   }
-  const scope = new Set(batch.value.tasks.map((task) => task.task_id))
-  const rows = tasks.value.filter((task) => scope.has(task.task_id))
+  const scope = new Set(snap.taskIds)
+  const rows = snap.tasks.filter((task) => scope.has(task.task_id))
   if (rows.length !== scope.size || rows.some((task) => LIVE_TASK_STATUSES.has(task.status))) {
     autoAdoptState.value = { requestId: pendingAuto.requestId, state: 'pending' }
     return
@@ -1942,7 +1979,7 @@ async function autoAdoptCompletedBatch(): Promise<void> {
     )
     return
   }
-  const chosen = visibleCandidates.value.filter(
+  const chosen = snap.candidates.filter(
     (candidate) => scope.has(candidate.task_id) && candidate.eligibility === 'eligible',
   )
   if (chosen.length !== scope.size) {

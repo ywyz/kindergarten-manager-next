@@ -60,6 +60,15 @@ let getDelay = false
 let getGate = null
 let autoSuccessMode = false
 let autoFailMode = false
+let raceMode = false
+let raceTaskRows = []
+let raceCandidateRows = []
+let raceTaskCalls = 0
+let raceCandidateCalls = 0
+let raceTaskGateAt = 0
+let raceTaskGate = null
+let raceCandidateGateAt = 0
+let raceCandidateGate = null
 let busyCount = 0
 let dirtyFlag = false
 let sessionValue = 2
@@ -108,9 +117,9 @@ const aiStub = {
     games: async (planId, body) => { calls.push({ kind: 'games', planId, body: clone(body) }); if (failGamesOnce) { failGamesOnce = false; throw new Error('offline') }; return clone(createOut) },
     columns: async (planId, body) => { calls.push({ kind: 'columns', planId, body: clone(body) }); if (failColumnsOnce) { failColumnsOnce = false; throw new Error('offline') }; return { request_id: 'req-2', operation_kind: 'columns', weekly_plan_id: 'p1', draft: { id: 'd1', version: 8 }, tasks: [{ target: 'key_week_focus', task_id: 't2' }], replayed: false } },
     materials: async (planId, body) => { calls.push({ kind: 'materials', planId, body: clone(body) }); return { request_id: body.request_id, operation_kind: 'materials', weekly_plan_id: planId, draft: { id: 'd1', version: body.expected_draft_version }, tasks: [], replayed: false } },
-    tasks: async (_planId, query = {}) => { if (tasksErrorOnce) { tasksErrorOnce = false; throw new Error('raw tasks error') }; if (taskDelay && taskGate) await taskGate; if (autoSuccessMode) return { items: [{ ...clone(task), status: 'succeeded', allowed_actions: ['view'], candidate_id: 'c1' }], next_cursor: null }; if (autoFailMode) return { items: [{ ...clone(task), status: 'failed', reason: 'provider_error', allowed_actions: ['retry'], candidate_id: null }], next_cursor: null }; if (terminalTaskMode) return { items: [clone(task2)], next_cursor: null }; if (pollLiveMode) return { items: [clone(liveTask)], next_cursor: null }; if (taskPageMode) return query.cursor ? { items: [task2], next_cursor: null } : { items: [task], next_cursor: 'next' }; if (taskReturnAll) return { items: [task, task2], next_cursor: null }; return { items: [task], next_cursor: null } },
-    candidates: async () => { candidateListCalls += 1; if (autoSuccessMode) return { items: [clone(candidate)], next_cursor: null }; return { items: [candidate, { ...candidate, candidate_id: 'c2', task_id: 't2', target: 'key_week_focus', available_targets: ['key_week_focus'], data: { text: '新批候选' } }], next_cursor: null } },
-    candidate: async (_planId, candidateId) => { if (candidateErrorOnce) { candidateErrorOnce = false; throw new Error('raw candidate error') }; if (oldDetailDelay && candidateId === 'c1') { await oldDetailGate; if (oldDetailFail) throw new Error('raw old detail error') }; return candidateId === 'c2' ? { ...candidate, candidate_id: 'c2', task_id: 't2', target: 'key_week_focus', available_targets: ['key_week_focus'], data: { text: '新批候选' } } : clone(candidate) },
+    tasks: async (_planId, query = {}) => { if (tasksErrorOnce) { tasksErrorOnce = false; throw new Error('raw tasks error') }; if (raceMode) { raceTaskCalls += 1; if (raceTaskGateAt === raceTaskCalls && raceTaskGate) await raceTaskGate; return { items: clone(raceTaskRows), next_cursor: null } }; if (taskDelay && taskGate) await taskGate; if (autoSuccessMode) return { items: [{ ...clone(task), status: 'succeeded', allowed_actions: ['view'], candidate_id: 'c1' }], next_cursor: null }; if (autoFailMode) return { items: [{ ...clone(task), status: 'failed', reason: 'provider_error', allowed_actions: ['retry'], candidate_id: null }], next_cursor: null }; if (terminalTaskMode) return { items: [clone(task2)], next_cursor: null }; if (pollLiveMode) return { items: [clone(liveTask)], next_cursor: null }; if (taskPageMode) return query.cursor ? { items: [task2], next_cursor: null } : { items: [task], next_cursor: 'next' }; if (taskReturnAll) return { items: [task, task2], next_cursor: null }; return { items: [task], next_cursor: null } },
+    candidates: async () => { candidateListCalls += 1; if (raceMode) { raceCandidateCalls += 1; if (raceCandidateGateAt === raceCandidateCalls && raceCandidateGate) await raceCandidateGate; return { items: clone(raceCandidateRows), next_cursor: null } }; if (autoSuccessMode) return { items: [clone(candidate)], next_cursor: null }; return { items: [candidate, { ...candidate, candidate_id: 'c2', task_id: 't2', target: 'key_week_focus', available_targets: ['key_week_focus'], data: { text: '新批候选' } }], next_cursor: null } },
+    candidate: async (_planId, candidateId) => { if (candidateErrorOnce) { candidateErrorOnce = false; throw new Error('raw candidate error') }; if (raceMode) return clone(raceCandidateRows.find((item) => item.candidate_id === candidateId) ?? raceCandidateRows[0]); if (oldDetailDelay && candidateId === 'c1') { await oldDetailGate; if (oldDetailFail) throw new Error('raw old detail error') }; return candidateId === 'c2' ? { ...candidate, candidate_id: 'c2', task_id: 't2', target: 'key_week_focus', available_targets: ['key_week_focus'], data: { text: '新批候选' } } : clone(candidate) },
     adoptionPreview: async (planId, body) => { calls.push({ kind: 'preview', planId, body: clone(body) }); if (mutateSessionOnPreview) { mutateSessionOnPreview = false; sessionValue = 3 }; return clone(preview) },
     adopt: async (planId, body) => { calls.push({ kind: 'adopt', planId, body: clone(body) }); if (failAdoptOnce) { failAdoptOnce = false; throw new Error('offline') }; if (malformedAdoptShape === 'null-selections') return { ...clone(adopted), request_id: body.request_id, selections: null }; if (malformedAdoptShape === 'missing-draft') return { ...clone(adopted), request_id: body.request_id, draft: null }; return { ...clone(adopted), request_id: body.request_id } },
     operation: async (planId, requestId) => requestId === 'req-test' ? { request_id: 'req-test', operation_kind: 'games', status: 'committed', result: clone(createOut) } : { request_id: requestId, operation_kind: 'weekly_ai_adopt', status: 'committed', result: { ...clone(adopted), request_id: requestId } },
@@ -280,6 +289,95 @@ assert.equal(
   progressAttempt = null
   liveTask.status = 'pending'
   ok('live polling follows paginated task generations, refreshes matching progress and candidates only on transition')
+}
+{
+  const columns = [
+    ['tc1', 'key_week_focus'],
+    ['tc2', 'environment_setup'],
+    ['tc3', 'habit_culture'],
+    ['tc4', 'home_cooperation'],
+  ]
+  raceTaskRows = columns.map(([id, target]) => ({
+    ...clone(task),
+    task_id: id,
+    target,
+    task_type: target,
+    status: 'succeeded',
+    allowed_actions: ['view'],
+    candidate_id: `cc-${id}`,
+    execution: { id: `e-${id}` },
+  }))
+  raceCandidateRows = columns.map(([id, target], index) => ({
+    ...clone(candidate),
+    candidate_id: `cc-${id}`,
+    task_id: id,
+    target,
+    available_targets: [target],
+    create_operation_id: 'op-columns',
+    data: { text: `栏目${index + 1}` },
+  }))
+  state.batch.value = {
+    request_id: 'req-columns',
+    operation_kind: 'columns',
+    weekly_plan_id: 'p1',
+    draft: { id: 'd1', version: 8 },
+    tasks: columns.map(([id, target]) => ({ target, task_id: id })),
+    replayed: false,
+  }
+  state.tasks.value = raceTaskRows.map((item) => ({ ...item, status: 'pending' }))
+  state.candidates.value = [{
+    ...clone(candidate),
+    candidate_id: 'c-old',
+    task_id: 't-old',
+    create_operation_id: 'op-games',
+  }]
+  state.autoAdoptRequest.value = { requestId: 'req-columns' }
+  state.autoAdoptState.value = { requestId: 'req-columns', state: 'pending' }
+  state.batchReadPending.value = false
+  state.error.value = ''
+  state.notice.value = ''
+  raceMode = true
+  raceTaskCalls = 0
+  raceCandidateCalls = 0
+  let releaseR1
+  const r1Gate = new Promise((resolve) => { releaseR1 = resolve })
+  let releaseR2
+  const r2Gate = new Promise((resolve) => { releaseR2 = resolve })
+  raceTaskGateAt = 2
+  raceTaskGate = r1Gate
+  raceCandidateGateAt = 1
+  raceCandidateGate = r2Gate
+  const poll = state.pollLiveTasks()
+  while (raceTaskCalls < 2) await new Promise((resolve) => setTimeout(resolve, 0))
+  const newer = state.refreshBatch()
+  while (raceCandidateCalls < 1) await new Promise((resolve) => setTimeout(resolve, 0))
+  releaseR1()
+  await poll
+  assert.equal(
+    state.autoAdoptState.value?.state,
+    'pending',
+    'an invalidated poll refresh must not decide auto-adoption from terminal tasks plus old candidates',
+  )
+  assert.equal(state.autoAdoptRequest.value?.requestId, 'req-columns')
+  sessionValue = 3
+  releaseR2()
+  await newer
+  sessionValue = 2
+  raceMode = false
+  raceTaskGateAt = 0
+  raceCandidateGateAt = 0
+  raceTaskGate = null
+  raceCandidateGate = null
+  state.stopTaskPoll()
+  state.batch.value = null
+  state.tasks.value = []
+  state.candidates.value = []
+  state.autoAdoptRequest.value = null
+  state.autoAdoptState.value = null
+  state.batchReadPending.value = false
+  state.error.value = ''
+  state.notice.value = ''
+  ok('overlapping refresh cannot auto-adopt terminal task rows with a previous batch candidate snapshot')
 }
   ok('reentered panel loads persisted tasks and candidate details through paginated APIs')
 {
