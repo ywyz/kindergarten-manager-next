@@ -1,5 +1,9 @@
 # 当前任务
 
+## 2026-12-12 第 16 周生成与双安装包预览
+
+本轮修复第 16 周周计划生成、主题补填、窗口关闭、升级状态、快捷方式与备份导航。正式版保持 1.0.3。常规预览使用 Inno Setup，单独提供的 NSIS 包仅用于 360 沙箱云测试。[复验与发行记录](../bootstrap/desktop-feedback-20261212-v2-review.md)
+
 ## 2026-12-12 Windows 正式版和周计划联动
 
 [正式版 1.0.3](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.3) 和 [签名预览 1.0.4-test.20261212v1](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.4-test.20261212v1) 已发布。完成第 15 周日计划、周计划一键补齐、AI 提示及 Word 复验。从 1.0.3 正式版和 12 月 11 日预览版使用各自随包更新器升级成功。旧正式版曾保留更早更新器时，切换预览可能需要先覆盖安装正式版。[升级处理、签名与复验记录](../bootstrap/desktop-feedback-20261212-review.md)
