@@ -39,6 +39,19 @@ Inno Setup 完整安装程序为 `KGNext-Windows-x64-Setup.exe`，49,877,680 字
 
 扩展周 AI 回归初测 202 项通过，两项旧档案用例未通过。以正式版相同提交对照，两项均同样失败。两个构建均保留旧提示词版本行，12 月 9 日起教案拆分和教学过程的合同已升级。同步测试精确校验新合同、个人版本、编辑文字延续及默认文本更新，未改变迁移逻辑。旧库运行时同步与明文、加密恢复两项复验通过。
 
+## 签名预览 1.0.4-test.20261212v1
+
+[GitHub 预览发行](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.4-test.20261212v1) · [发行源码](https://github.com/ywyz/kindergarten-manager-next/commit/63b2e68fb4f95e37df3cd2b1d4be48aa9a97ed55)
+
+修复提交 `69328c571fd6`，从 dev/0.1 的 `63b2e68fb4f9` 独立构建。构建标识 `c7c9f9f2-cae6-4430-a076-b83fdd1caa38`。旧备份专项在最终测试代码上完整重跑，19 项通过。应用静态 63 项、便携归档 74 项通过，更新 ZIP 内 352 个文件全部核对。应用与更新器新签 29 项，另保留 138 个原厂签名。Inno Setup 安装及卸载程序签名、时间戳均通过。
+
+| 文件 | 字节数 | SHA-256 |
+| --- | ---: | --- |
+| KGNext-Windows-x64-Preview-Setup.exe | 49,880,328 | `401463dd02944204aaa45dec579b7ca4262e7a8014daa9c6c36388f7aa03aafd` |
+| KindergartenManager-windows-x64.zip | 47,020,247 | `2aff45174349216d2dff357d2be8d2405085d6079adbf5789518723cbe93a222` |
+
+分别从签名正式版 1.0.3 和签名预览 1.0.3-test.20261211v1 使用各自随包独立更新器升级。在独立 Windows 11 测试目录中，两次均正常退出旧程序、校验更新、保留备份、自动启动新进程、打开页面并保留合成档案。GitHub 草稿和公开发行分别验证了四项下载文件，Latest 仍为正式版 1.0.3。
+
 ## 验证范围
 
 本轮教学数据检查来自源码运行的隔离副本。Word 检查读取导出 DOCX 内容，没有逐页检查 Word 或 WPS 排版。Windows 10、新装干净机、教师原电脑和 360 风险提示尚未实测。未将测试原件、凭据或教师库放入发布文件。
