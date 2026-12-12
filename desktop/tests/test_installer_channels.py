@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import shutil
+import struct
 import subprocess
 from pathlib import Path
 
@@ -256,6 +257,14 @@ def test_nsis_sandbox_script_is_isolated_and_uninstall_is_bounded():
     assert "Unicode true" in text
     assert '!include "MUI2.nsh"' in text
     assert 'MUI_LANGUAGE "SimpChinese"' in text
+    assert '!define MUI_ICON "${PreviewIcon}"' in text
+    assert '!define MUI_UNICON "${PreviewIcon}"' in text
+    assert text.index('!define MUI_ICON "${PreviewIcon}"') < text.index(
+        "!insertmacro MUI_PAGE_WELCOME"
+    )
+    assert text.index('!define MUI_UNICON "${PreviewIcon}"') < text.index(
+        "!insertmacro MUI_PAGE_WELCOME"
+    )
     assert "RequestExecutionLevel user" in text
     assert "SetOverwrite off" in text
     assert "UninstallIcon" in text
@@ -407,6 +416,66 @@ def test_inno_both_channels_compile_syntax_only(tmp_path):
         assert (output / expected).is_file()
 
 
+def _ico_frame_hashes(path):
+    data = Path(path).read_bytes()
+    reserved, kind, count = struct.unpack_from("<HHH", data, 0)
+    assert reserved == 0 and kind == 1 and count > 0
+    hashes = set()
+    for index in range(count):
+        _w, _h, _colors, _reserved, _planes, _bpp, size, offset = (
+            struct.unpack_from("<BBBBHHII", data, 6 + index * 16)
+        )
+        hashes.add(hashlib.sha256(data[offset : offset + size]).hexdigest())
+    return hashes
+
+
+def _pe_icon_group_hashes(path):
+    pefile = pytest.importorskip("pefile")
+    pe = pefile.PE(str(path), fast_load=True)
+    try:
+        pe.parse_data_directories(
+            directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_RESOURCE"]]
+        )
+        icons = {}
+        groups = []
+        for entry in pe.DIRECTORY_ENTRY_RESOURCE.entries:
+            if entry.id not in (3, 14):
+                continue
+            for resource in entry.directory.entries:
+                for language in resource.directory.entries:
+                    blob = pe.get_data(
+                        language.data.struct.OffsetToData,
+                        language.data.struct.Size,
+                    )
+                    if entry.id == 3:
+                        icons[resource.id] = blob
+                    else:
+                        groups.append(blob)
+        result = []
+        for group in groups:
+            _reserved, _kind, count = struct.unpack_from("<HHH", group, 0)
+            hashes = set()
+            for index in range(count):
+                _w, _h, _colors, _reserved, _planes, _bpp, _size, icon_id = (
+                    struct.unpack_from("<BBBBHHIH", group, 6 + index * 14)
+                )
+                if icon_id not in icons:
+                    hashes = set()
+                    break
+                hashes.add(hashlib.sha256(icons[icon_id]).hexdigest())
+            if hashes:
+                result.append(hashes)
+        return result
+    finally:
+        pe.close()
+
+
+def _assert_pe_uses_preview_icon(path):
+    expected = _ico_frame_hashes(ASSETS / "app_icon_preview.ico")
+    groups = _pe_icon_group_hashes(path)
+    assert expected in groups, (path, groups, expected)
+
+
 def _synthetic_nsis_payload(tmp_path, build_id="nsis-syntax-check"):
     app = tmp_path / "app"
     updater = tmp_path / "updater"
@@ -475,6 +544,7 @@ def test_nsis_syntax_check_with_synthetic_preview_payload(tmp_path):
     unsigned = output / "KGNext-Windows-x64-NSIS360Sandbox-Preview-Setup-UNSIGNED-SYNTAXCHECK.exe"
     assert unsigned.is_file()
     assert not (output / "KGNext-Windows-x64-NSIS360Sandbox-Preview-Setup.exe").exists()
+    _assert_pe_uses_preview_icon(unsigned)
     summary = json.loads((output / "build-summary.json").read_text(encoding="utf-8"))
     assert summary["channel"] == "preview-nsis-360-sandbox"
     assert summary["syntax_check"] is True
@@ -516,7 +586,10 @@ def test_nsis_uninstfinalize_invokes_external_callback(tmp_path):
     installer = output / "callback-check.exe"
     helper = output / "fake-sign.cmd"
     helper.write_text(
-        "@echo off\r\n> \"%~dp0uninstaller-callback.log\" echo %1\r\nexit /b 0\r\n",
+        "@echo off\r\n"
+        "> \"%~dp0uninstaller-callback.log\" echo %1\r\n"
+        "copy /Y \"%~1\" \"%~dp0generated-uninstaller.exe\" >nul\r\n"
+        "exit /b 0\r\n",
         encoding="ascii",
     )
     sign_command = f'"{helper}" "%1"'
@@ -545,3 +618,6 @@ def test_nsis_uninstfinalize_invokes_external_callback(tmp_path):
     assert installer.is_file()
     assert callback_log.is_file()
     assert callback_log.read_text(encoding="utf-8").strip()
+    uninstaller = output / "generated-uninstaller.exe"
+    assert uninstaller.is_file()
+    _assert_pe_uses_preview_icon(uninstaller)

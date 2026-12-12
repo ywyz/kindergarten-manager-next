@@ -114,6 +114,12 @@ VIAddVersionKey /LANG=2052 "FileDescription" "幼儿园信息管理系统 360 �
 VIAddVersionKey /LANG=2052 "FileVersion" "${AppVersion}"
 VIAddVersionKey /LANG=2052 "ProductVersion" "${AppVersion}"
 
+; MUI2's Interface.nsh supplies its own default icon when a page macro is
+; expanded; define the channel artwork before the first page so both the
+; installer and the generated uninstaller keep the preview purple icon.
+!define MUI_ICON "${PreviewIcon}"
+!define MUI_UNICON "${PreviewIcon}"
+
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_INSTFILES
