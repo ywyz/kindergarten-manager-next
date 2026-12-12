@@ -527,6 +527,10 @@ FakeController.prototype.resetForContext = function () {}
   assert.equal(oneClickCancelHarness.state.allAiConfirmOpen.value, true)
   assert.equal(FakeController.last.saveCalls, 1)
   assert.equal(FakeController.last.content.theme, '一键主题')
+  assert.equal(oneClickCancelHarness.state.notice.value, '本周主题已保存')
+  assert.equal(oneClickCancelHarness.state.notice.value.includes('正在继续'), false)
+  oneClickCancelHarness.state.allAiConfirmOpen.value = false
+  assert.equal(oneClickCancelHarness.state.notice.value, '本周主题已保存', 'canceling one-click confirmation leaves no in-progress theme message')
   ok('one-click fill entry also gates on the theme and only opens its confirmation after a successful save')
 
   resetMessageBox()

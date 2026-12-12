@@ -1513,7 +1513,7 @@ async function ensureWeeklyThemeForGeneration(): Promise<boolean> {
       return false
     }
     setFailureLocation(null)
-    notice.value = '本周主题已保存，正在继续原生成操作…'
+    notice.value = '本周主题已保存'
     return true
   })()
   themeGatePromise = task
