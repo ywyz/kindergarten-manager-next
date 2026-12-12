@@ -1,5 +1,9 @@
 # 当前任务
 
+## 2026-12-12 Windows 正式版和周计划联动
+
+[正式版 1.0.3](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.3) 已发布。已复现旧独立更新器切换预览报错，完成第 15 周日计划、周计划一键补齐、AI 提示及 Word 复验。[更新处理与复验记录](../bootstrap/desktop-feedback-20261212-review.md)
+
 ## 2026-12-11 Windows 签名预览与教师反馈复验
 
 Windows x64 签名预览 `1.0.3-test.20261211v1` 已发布。日计划采用与日期切换、周计划 AI、更新进度与交接、正式在线协作地址已修复并复验。旧更新器已完成实际升级并重开合成档案。[复验记录](../bootstrap/desktop-feedback-20261210-review.md) · [GitHub Release](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.3-test.20261211v1)
