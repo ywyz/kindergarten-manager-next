@@ -51,14 +51,57 @@ from d0_main import (  # noqa: E402
 SELFTEST_DEADLINE_SECONDS = 240.0
 PRODUCT_TITLE = "幼儿园信息管理系统"
 
-# Application icon (2026-11-26 original artwork).  A frozen exe carries the
-# icon as its own resource and pywebview then extracts it automatically, so
-# only source runs need the explicit path.
-def _app_icon_path() -> str | None:
+# Application icon (2026-11-26 original artwork, preview artwork 2026-12-12).
+# A frozen exe carries the channel-specific icon as its own resource and
+# pywebview then extracts it automatically, so only source runs need the
+# explicit path. Preview source runs use the indigo preview artwork.
+def _app_icon_path(identity=None) -> str | None:
     if d0_paths.is_frozen():
         return None
-    candidate = d0_paths.APP_DIR / "assets" / "app_icon.ico"
+    preview = getattr(identity, "channel", None) == "preview"
+    name = "app_icon_preview.ico" if preview else "app_icon.ico"
+    candidate = d0_paths.APP_DIR / "assets" / name
+    if preview and not candidate.is_file():
+        candidate = d0_paths.APP_DIR / "assets" / "app_icon.ico"
     return str(candidate) if candidate.is_file() else None
+
+
+PREVIEW_TITLE_SUFFIX = "（预览版）"
+
+
+def _window_title(base_title: str, identity=None) -> str:
+    """The native window title from the validated packaged identity.
+
+    A missing/damaged identity keeps the plain product name; it must never
+    invent a channel or version. The preview marker is a title-only suffix.
+    The result is passed directly to ``create_window``: a post-shown title
+    update waits for the shown event and can block startup.
+    """
+    if identity is None:
+        return base_title
+    channel = getattr(identity, "channel", None)
+    version = getattr(identity, "version", None)
+    if (
+        channel not in ("stable", "preview")
+        or not isinstance(version, str)
+        or not version
+    ):
+        return base_title
+    suffix = PREVIEW_TITLE_SUFFIX if channel == "preview" else ""
+    return f"{base_title}{suffix} {version}"
+
+
+def _shortcut_channel() -> str | None:
+    """Only a validated frozen package may rename existing shortcuts."""
+    if not d0_paths.is_frozen():
+        return None
+    try:
+        import update_identity
+
+        identity = update_identity.load_app_identity(require_packaged=True)
+    except Exception:  # noqa: BLE001 - shortcut refresh stays best effort
+        return None
+    return identity.channel if identity is not None else None
 
 # Optional startup diagnostics (verification only): when set, each startup
 # step appends one line to this file. Never writes elsewhere and is inert
@@ -7720,6 +7763,17 @@ def _install_close_handlers(
                 return True
             if result.get("intercepted"):
                 return False
+        if coordinator.is_final_closing():
+            # The one-shot allow was already consumed by a real closing
+            # event, yet Windows is asking again because that destruction did
+            # not complete. Every page save/draft/task guard ran before the
+            # allow and the page is frozen, so this can only be a native
+            # destruction retry. Refusing it would leave an open window that
+            # can no longer start a new request (force-kill). Do not notify
+            # the page, clear busy state or release its final freeze.
+            if recovery is not None:
+                recovery.mark_expected_close()
+            return True
         retired_exit = bool(getattr(host_api, "_retired", False))
         recovery_exit = (
             host_api._recovery_required_probe()
@@ -8110,7 +8164,9 @@ def _run_reopen_sequence(
         import webview
 
         window = webview.create_window(
-            PRODUCT_TITLE,
+            _window_title(
+                PRODUCT_TITLE, _load_verified_identity(bundle.runtime)
+            ),
             url=f"http://127.0.0.1:{bundle.service.port}/",
             js_api=bundle.host_api,
             width=1180,
@@ -8218,7 +8274,7 @@ def _run_interactive_session(args, state: dict) -> int:
     import webview
 
     window = webview.create_window(
-        PRODUCT_TITLE,
+        _window_title(PRODUCT_TITLE, _load_verified_identity(runtime)),
         url=f"http://127.0.0.1:{service.port}/",
         js_api=host_api,
         width=1180,
@@ -8259,7 +8315,10 @@ def _run_interactive_session(args, state: dict) -> int:
         window, host_api, lifecycle, bundle, runtime, args, recovery_holder
     )
     try:
-        webview.start(gui="edgechromium", icon=_app_icon_path())
+        webview.start(
+            gui="edgechromium",
+            icon=_app_icon_path(_load_verified_identity(runtime)),
+        )
     except Exception as exc:
         _stop_service(service)
         show_error("窗口失败", f"窗口启动失败：\n{exc}")
@@ -8344,7 +8403,11 @@ def run_interactive(args) -> int:
     try:
         import shortcut_refresh
 
-        shortcut_refresh.startup_refresh(sys.executable)
+        shortcut_refresh.startup_refresh(
+            sys.executable,
+            channel=_shortcut_channel(),
+            product_name=PRODUCT_TITLE
+        )
     except Exception:  # noqa: BLE001 - startup must never fail on this
         pass
     state = {
@@ -8518,7 +8581,11 @@ def main() -> int:
             # only shortcuts already targeting this exe are touched.
             import shortcut_refresh
 
-            shortcut_refresh.startup_refresh(sys.executable)
+            shortcut_refresh.startup_refresh(
+                sys.executable,
+                channel=_shortcut_channel(),
+                product_name=PRODUCT_TITLE
+            )
             return 0
         if args.selftest:
             if args.phase == "w6-resources":

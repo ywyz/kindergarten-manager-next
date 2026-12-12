@@ -426,7 +426,24 @@ def create_weekly_tasks(
                     code == "WEEKLY_AI_INPUT_INVALID"
                     and field_path.startswith("raw_manifest.")
                 ):
-                    raise LocalWeeklyAiSourceChanged() from None
+                    details = getattr(exc, "details", None) or {}
+                    if details.get("reason") == "calendar_week_changed":
+                        raise LocalWeeklyAiSourceChanged(
+                            "本周日历已有变化：请先打开“来源核对”，点击"
+                            "“刷新来源预览”，核对变化并确认后再生成",
+                            details={
+                                "reason": "calendar_week_changed",
+                                "dates": list(details.get("dates") or []),
+                            },
+                        ) from None
+                    raise LocalWeeklyAiSourceChanged(
+                        "周计划生成依据与已保存草稿不一致：请先打开"
+                        "“来源核对”，点击“刷新来源预览”，核对并确认后再生成",
+                        details={
+                            "reason": "weekly_source_changed",
+                            "field": field_path,
+                        },
+                    ) from None
                 raise LocalValidationError("周计划 AI 输入不合法") from None
             projections.append(projection)
             if scope is not None and spec.task_type == "weekly_games_select":

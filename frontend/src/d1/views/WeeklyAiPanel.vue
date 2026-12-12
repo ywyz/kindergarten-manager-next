@@ -8,7 +8,7 @@ import { getSessionEpoch } from '../client'
 import { isIndeterminate } from '../operations'
 import { acceptedProgress, progressElapsedSeconds, progressMatchesTask, progressPhaseLabel, type AiProgressView } from '../ai-progress'
 import AiInlineProgress, { type AiInlineItem } from '../ai-inline-progress.vue'
-import { WEEKLY_AI_COLUMNS, candidateLines, createWeeklyAiApi, gameScopeLabel, groupStatus, groupStatusLabel, eligibilityLabel, taskStatusLabel, taskReasonLabel, certaintyLabel, targetLabel, projectWeeklyAiError, weeklyEditSignature, type WeeklyAiCandidate, type WeeklyAiColumn, type WeeklyAiCreateOut, type WeeklyAiSelection, type WeeklyAiTask, type WeeklyAiAdoptionPreview, type WeeklyAiAdoptionResult } from '../weekly-ai'
+import { WEEKLY_AI_COLUMNS, candidateLines, createWeeklyAiApi, gameScopeLabel, groupStatus, groupStatusLabel, eligibilityLabel, taskStatusLabel, taskReasonLabel, certaintyLabel, targetLabel, projectWeeklyAiError, weeklyEditSignature, weeklyManualOutdoorIsEmpty, type WeeklyAiCandidate, type WeeklyAiColumn, type WeeklyAiCreateOut, type WeeklyAiSelection, type WeeklyAiTask, type WeeklyAiAdoptionPreview, type WeeklyAiAdoptionResult } from '../weekly-ai'
 import DirectionalRevisionDialog from '../components/DirectionalRevisionDialog.vue'
 import DirectionalRevisionTrigger from '../components/DirectionalRevisionTrigger.vue'
 import {
@@ -883,9 +883,12 @@ async function generateMissing(
     let step = original
     if (step.kind === 'games') {
       const scope = step.scope ?? ''
+      const currentSlot = scope === 'focus_area'
+        ? null
+        : liveContent.outdoor_game_slots[scope as keyof typeof liveContent.outdoor_game_slots]
       const filled = scope === 'focus_area'
         ? liveContent.focus_area !== null
-        : liveContent.outdoor_game_slots[scope as keyof typeof liveContent.outdoor_game_slots] !== null
+        : currentSlot !== null && !weeklyManualOutdoorIsEmpty(currentSlot)
       if (filled) {
         skipped.push(step.label)
         report?.(`${step.label}已有内容，保留不覆盖`)
@@ -1221,7 +1224,12 @@ const inlineFeedbackItems = computed<AiInlineItem[]>(() => {
     if (pendingCreate.value) {
       actions.push({ key: 'query-create', label: '核对原请求' }, { key: 'retry-create', label: '明确重试' })
     }
-    actions.push({ key: 'show-candidates', label: '打开 AI 任务与候选' })
+    // A pre-validation rejection creates no task.  Offer the AI pane only when
+    // there is real existing task/candidate feedback to inspect, never as a
+    // dead-end action for a fabricated task.
+    if (!pendingCreate.value && (tasks.value.length > 0 || visibleCandidates.value.length > 0)) {
+      actions.push({ key: 'show-candidates', label: '打开 AI 任务与候选' })
+    }
     items.push({
       key: 'weekly-ai-error',
       title: '周计划 · AI 操作未完成',

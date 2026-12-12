@@ -45,6 +45,8 @@ const props = defineProps<{
   navigationTarget?: string
   /** Optional Nextcloud component; hides its config block when not installed. */
   nextcloudInstalled?: boolean
+  /** True while an embedded backup/restore operation is active. */
+  maintenanceBusy?: boolean
 }>()
 const emit = defineEmits<{
   (e: 'draft-targets', targets: SettingsDraftTarget[]): void
@@ -53,11 +55,25 @@ const emit = defineEmits<{
   (e: 'section', section: 'collaboration' | 'feedback' | null): void
   (e: 'check-update'): void
   (e: 'replay-setup'): void
+  (e: 'backup-section', section: 'transfer' | 'schedule'): void
+  (e: 'backup-open'): void
 }>()
 
 type SettingsSection = 'main' | 'collaboration'
 type SettingsGroup = 'backup' | 'terms' | 'calendar' | 'games'
 type SettingsPage = 'identity' | 'terms' | 'ai' | 'games' | 'backup' | 'feedback' | 'about' | 'software'
+type BackupSection = 'transfer' | 'schedule' | 'todo' | 'update'
+const BACKUP_SECTIONS: Array<{ key: BackupSection; label: string }> = [
+  { key: 'transfer', label: '备份与恢复' },
+  { key: 'schedule', label: '自动备份' },
+  { key: 'todo', label: 'Nextcloud 待办' },
+  { key: 'update', label: '应用更新' },
+]
+const visibleBackupSections = computed(() =>
+  BACKUP_SECTIONS.filter(
+    (item) => item.key !== 'todo' || props.nextcloudInstalled === true,
+  ),
+)
 type SettingsEditor = 'profile' | 'class' | 'term' | 'new-term' | 'override'
 
 const prefs = desktopPreferences.state
@@ -82,6 +98,29 @@ const DAILY_SHARE_OPTIONS: Array<{ label: string; value: DailyShareChoice }> = [
 
 const activeSettingsPage = ref<SettingsPage>(
   props.section === 'feedback' ? 'feedback' : 'identity',
+)
+const activeBackupSection = ref<BackupSection>('transfer')
+function setBackupSection(section: BackupSection): void {
+  if (props.frozen || props.maintenanceBusy) return
+  activeBackupSection.value = section
+}
+watch(
+  activeBackupSection,
+  (section) => {
+    if (section === 'transfer' || section === 'schedule') {
+      emit('backup-section', section)
+    }
+  },
+  { immediate: true, flush: 'sync' },
+)
+watch(
+  () => props.nextcloudInstalled,
+  (installed) => {
+    if (installed !== true && activeBackupSection.value === 'todo') {
+      activeBackupSection.value = 'transfer'
+      emit('backup-section', 'transfer')
+    }
+  },
 )
 
 /**
@@ -155,6 +194,10 @@ function newRequestId(): string {
 
 function setSettingsPage(page: SettingsPage): void {
   activeSettingsPage.value = page
+  // Entering Backup & Updates collapses the main module rail even when the
+  // page was already open and no route change occurs; the selected section
+  // and the mounted panel state are preserved.
+  if (page === 'backup') emit('backup-open')
   // The shell only needs the section for collaboration/feedback routing;
   // moving to another settings page releases the feedback route.
   if (page !== 'feedback' && props.section === 'feedback') {
@@ -563,6 +606,16 @@ interface PendingApplied {
 let pendingAppliedMerge: PendingApplied | null = null
 
 const activeLocalTerm = computed(() => props.context.term)
+
+const installedVersion = computed(
+  () => props.updateStatus?.current?.version ?? '',
+)
+const installedChannel = computed(
+  () =>
+    props.updateStatus?.installed_channel
+    ?? props.updateStatus?.current?.channel
+    ?? '',
+)
 
 const updateStatusText = computed(() => {
   const status = props.updateStatus
@@ -2243,6 +2296,27 @@ defineExpose({
           >
             备份与更新
           </el-button>
+          <div
+            v-if="activeSettingsPage === 'backup'"
+            class="settings-subnav"
+            data-d1="settings-backup-nav"
+            role="group"
+            aria-label="备份与更新分区"
+          >
+            <span class="settings-subnav-label">分区</span>
+            <el-button
+              v-for="item in visibleBackupSections"
+              :key="item.key"
+              size="small"
+              :data-d1="`settings-backup-section-${item.key}`"
+              :type="activeBackupSection === item.key ? 'primary' : ''"
+              :aria-pressed="activeBackupSection === item.key ? 'true' : 'false'"
+              :disabled="frozen || props.maintenanceBusy"
+              @click="setBackupSection(item.key)"
+            >
+              {{ item.label }}
+            </el-button>
+          </div>
           <el-button
             size="small"
             data-d1="settings-page-collaboration"
@@ -2285,7 +2359,11 @@ defineExpose({
           </div>
         </Teleport>
 
-        <div class="kgm-page-layout" data-d1="settings-layout">
+        <div
+          class="kgm-page-layout"
+          :class="{ 'settings-layout-backup': activeSettingsPage === 'backup' }"
+          data-d1="settings-layout"
+        >
           <div class="kgm-page-main" data-d1="settings-page-main">
             <section v-show="activeSettingsPage === 'identity'" data-d1="settings-page-identity-content">
               <div class="kgm-sheet" data-d1="settings-profile">
@@ -2413,7 +2491,43 @@ defineExpose({
 
             <section v-show="activeSettingsPage === 'backup'" data-d1="settings-page-backup-content">
               <div
+                v-show="activeBackupSection === 'transfer' || activeBackupSection === 'schedule'"
+                class="settings-backup-embedded"
+                data-d1="settings-backup-embedded"
+              >
+                <p class="muted settings-backup-intro">
+                  在这里创建备份或选择要恢复的版本。确认恢复前可预览，当前档案会保留保护副本。
+                </p>
+                <slot name="backup-panel" />
+              </div>
+
+              <div v-show="activeBackupSection === 'update'" class="kgm-sheet" data-d1="settings-update">
+                <div class="kgm-sheet-header">应用更新</div>
+                <div class="row-inline">
+                  <el-button data-d1="settings-open-update" :disabled="frozen" @click="emit('check-update')">
+                    检查更新
+                  </el-button>
+                </div>
+                <div class="kgm-preview-wrap">
+                  <table class="kgm-preview-table" data-d1="settings-update-table">
+                    <thead>
+                      <tr><th>项目</th><th>状态</th><th>入口</th></tr>
+                    </thead>
+                    <tbody>
+                      <tr data-d1="settings-update-status-row">
+                        <td>已安装版本</td>
+                        <td>v{{ props.updateStatus?.current?.version ?? '—' }} · {{ updateStatusText }}</td>
+                        <td>右侧检查更新</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+                <p class="muted sheet-note">下载、安装和重启仍在原更新面板中明确确认；只打开本页不会改变程序。</p>
+              </div>
+
+              <div
                 v-if="props.nextcloudInstalled === true"
+                v-show="activeBackupSection === 'todo'"
                 class="kgm-sheet"
                 data-d1="settings-todo-sync-group"
               >
@@ -2439,38 +2553,6 @@ defineExpose({
                   </div>
                 </div>
                 <TodoSyncPanel :frozen="frozen" />
-              </div>
-
-              <div class="kgm-sheet" data-d1="settings-backup-embedded">
-                <div class="kgm-sheet-header">完整备份与恢复</div>
-                <p class="muted">
-                  在这里创建备份或选择要恢复的版本。确认恢复前可预览，当前档案会保留保护副本。
-                </p>
-                <slot name="backup-panel" />
-              </div>
-
-              <div class="kgm-sheet" data-d1="settings-update">
-                <div class="kgm-sheet-header">应用更新</div>
-                <div class="row-inline">
-                  <el-button data-d1="settings-open-update" :disabled="frozen" @click="emit('check-update')">
-                    检查更新
-                  </el-button>
-                </div>
-                <div class="kgm-preview-wrap">
-                  <table class="kgm-preview-table" data-d1="settings-update-table">
-                    <thead>
-                      <tr><th>项目</th><th>状态</th><th>入口</th></tr>
-                    </thead>
-                    <tbody>
-                      <tr data-d1="settings-update-status-row">
-                        <td>已安装版本</td>
-                        <td>v{{ props.updateStatus?.current?.version ?? '—' }} · {{ updateStatusText }}</td>
-                        <td>右侧检查更新</td>
-                      </tr>
-                    </tbody>
-                  </table>
-                </div>
-                <p class="muted sheet-note">下载、安装和重启仍在原更新面板中明确确认；只打开本页不会改变程序。</p>
               </div>
             </section>
 
@@ -2611,7 +2693,10 @@ defineExpose({
             <section v-show="activeSettingsPage === 'software'" data-d1="settings-page-software-content">
               <el-card class="section" shadow="never" data-d1="settings-software-legal">
                 <template #header>关于本软件</template>
-                <AboutLegalNotices />
+                <AboutLegalNotices
+                  :version="installedVersion"
+                  :channel="installedChannel"
+                />
               </el-card>
             </section>
           </div>
@@ -2947,6 +3032,42 @@ defineExpose({
 }
 .settings-page-body {
   min-width: 0;
+}
+.settings-layout-backup {
+  grid-template-columns: minmax(0, 1fr);
+}
+.settings-layout-backup > .kgm-page-rail {
+  display: none;
+}
+.settings-subnav {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 2px 0 4px 6px;
+  padding: 4px 0 4px 10px;
+  border-left: 2px solid var(--kgm-line);
+}
+.settings-subnav-label {
+  padding: 2px 4px;
+  color: var(--kgm-muted);
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+.settings-subnav .el-button {
+  min-height: 32px;
+  padding-top: 4px;
+  padding-bottom: 4px;
+  font-size: 0.78rem;
+}
+.settings-backup-embedded {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.settings-backup-intro {
+  margin: 0;
+  padding: 0 2px;
 }
 .settings-page-body-local {
   display: grid;

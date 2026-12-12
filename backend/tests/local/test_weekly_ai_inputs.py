@@ -841,6 +841,222 @@ def test_validate_stored_input_roundtrip_newer_raw_source_than_saved_manifest():
         _roundtrip(task, raw, content)
 
 
+def _blank_manual_free_choice() -> dict:
+    return {
+        "source_kind": "manual",
+        "manual_item_id": None,
+        "client_key": "blank-free",
+        "name": "",
+        "shared_objectives": "",
+        "guidance_points": "",
+        "focus_guidance": "",
+    }
+
+
+def _selected_with_blank_manual(fields: dict | None = None) -> tuple[dict, dict]:
+    """Real two-collective + focus daily sources plus one manual slot."""
+    snapshot = make_snapshot()
+    # Distinct collective names so both saved daily sources are legal together.
+    snapshot["days"][0]["morning_groups"][0]["games"][0]["name"] = "游戏甲"
+    snapshot["days"][1]["morning_groups"][0]["games"][0]["name"] = "游戏乙"
+    candidates = w.build_source_candidates(snapshot)
+    collectives = [item for item in candidates if item["category"] == "collective"]
+    focus = next(item for item in candidates if item["category"] == "focus")
+    manual = _blank_manual_free_choice()
+    manual.update(fields or {})
+    content = w.new_content(snapshot)
+    content = w.apply_patch(
+        content,
+        {
+            "outdoor_game_slots": {
+                "collective_1": selector(collectives[0]),
+                "collective_2": selector(collectives[1]),
+                "free_choice_1": manual,
+            },
+            "focus_area": selector(focus),
+        },
+        snapshot,
+        manual_ids={"blank-free": "manual-blank-1"},
+    )
+    return snapshot, content
+
+
+def test_fully_blank_manual_slot_is_empty_for_environment_and_materials():
+    snapshot, content = _selected_with_blank_manual()
+    assert w.manual_outdoor_slot_is_empty(content["outdoor_game_slots"]["free_choice_1"])
+    raw = make_raw(snapshot, content)
+
+    for task in ("weekly_environment_setup", "weekly_materials_generate"):
+        projected = inputs.project_weekly_input(task, raw, content)
+        selection = projected.payload["selection"]
+        assert selection["outdoor_game_slots"]["free_choice_1"] is None
+        assert selection["outdoor_game_slots"]["collective_1"] is not None
+        assert selection["outdoor_game_slots"]["collective_2"] is not None
+        assert selection["focus_area"] is not None
+        assert all(
+            entry["kind"] != "manual_outdoor"
+            for entry in projected.server_manifest["handles"].values()
+        )
+        assert (
+            projected.dependencies["selected"]["outdoor_game_slots"]["free_choice_1"]
+            is None
+        )
+
+    facts = w.build_facts(content, snapshot)
+    assert any(
+        item["code"] == "outdoor_slot_missing"
+        and item["field_path"] == "outdoor_game_slots.free_choice_1"
+        for item in facts["missing"]
+    )
+
+
+def test_partial_manual_slot_with_empty_name_remains_selected():
+    snapshot, content = _selected_with_blank_manual(
+        {"shared_objectives": "合作目标"}
+    )
+    slot = content["outdoor_game_slots"]["free_choice_1"]
+    assert not w.manual_outdoor_slot_is_empty(slot)
+    raw = make_raw(snapshot, content)
+
+    for task in ("weekly_environment_setup", "weekly_materials_generate"):
+        projected = inputs.project_weekly_input(task, raw, content)
+        entry = projected.payload["selection"]["outdoor_game_slots"]["free_choice_1"]
+        assert entry["origin"] == "manual"
+        assert entry["name"] == ""
+        assert entry["shared_objectives"] == "合作目标"
+        handle = projected.server_manifest["handles"][entry["source_handle"]]
+        assert handle["kind"] == "manual_outdoor"
+        assert handle["manual_item_id"] == "manual-blank-1"
+        assert handle["name"] == ""
+        assert handle["shared_objectives"] == "合作目标"
+
+    adopted, _ = _adopt_materials(
+        snapshot,
+        content,
+        items=[
+            {
+                "text": "合作材料",
+                "origin": "extracted",
+                "evidence_refs": [
+                    {
+                        "source_handle": sorted(
+                            key
+                            for key, entry in inputs.project_weekly_input(
+                                "weekly_materials_generate", raw, content
+                            ).server_manifest["handles"].items()
+                            if entry["kind"] == "manual_outdoor"
+                        )[0],
+                        "field_path": "shared_objectives",
+                        "start": 0,
+                        "end": 4,
+                        "quote": "合作目标",
+                    }
+                ],
+            }
+        ],
+    )
+    assert adopted["outdoor_game_slots"]["free_choice_1"]["source_kind"] == "manual"
+
+
+def test_fully_blank_manual_handle_is_still_rejected():
+    with pytest.raises(contracts.WeeklyAIContractError) as exc_info:
+        contracts.validate_typed_handle(
+            "h1",
+            {
+                "kind": "manual_outdoor",
+                "manual_item_id": "manual-blank-1",
+                "slot_key": "free_choice_1",
+                "name": "",
+                "shared_objectives": "",
+                "guidance_points": "",
+                "focus_guidance": "",
+            },
+        )
+    assert exc_info.value.code == "WEEKLY_AI_INPUT_INVALID"
+    assert exc_info.value.field_path == "handles.h1.name"
+
+
+def _week_states(changes: dict[str, str] | None = None) -> dict[str, str]:
+    states = {
+        "2026-09-07": "teaching",
+        "2026-09-08": "teaching",
+        "2026-09-09": "rest",
+        "2026-09-10": "teaching",
+        "2026-09-11": "teaching",
+        "2026-09-12": "rest",
+        "2026-09-13": "rest",
+    }
+    states.update(changes or {})
+    return states
+
+
+def _week_source_days(states: dict[str, str]) -> dict[str, bool]:
+    # Only the two default teaching days carry a saved daily source; a
+    # changed-to-rest day must not keep source groups (raw validation forbids).
+    return {
+        "2026-09-07": True,
+        "2026-09-08": states["2026-09-08"] == "teaching",
+        "2026-09-09": False,
+        "2026-09-10": False,
+        "2026-09-11": False,
+        "2026-09-12": False,
+        "2026-09-13": False,
+    }
+
+
+def test_semester_calendar_revision_bump_with_same_week_semantics_is_allowed():
+    snapshot = make_snapshot()
+    content = w.new_content(snapshot)
+    newer = make_snapshot(
+        calendar_revision="cal-2",
+        context_hash="f" * 64,
+    )
+    raw = make_raw(newer, content)
+    assert raw["calendar_revision_id"] != content["source_manifest"]["calendar_revision_id"]
+
+    for task in inputs.TASK_TARGETS:
+        projected = inputs.project_weekly_input(task, raw, content)
+        assert projected.task_type == task
+        assert len(projected.dependency_hash) == 64
+
+
+def test_real_week_calendar_change_still_rejects_with_new_revision():
+    snapshot = make_snapshot()
+    content = w.new_content(snapshot)
+    states = _week_states({"2026-09-08": "rest"})
+    newer = make_snapshot(
+        calendar_revision="cal-2",
+        day_states=states,
+        source_days=_week_source_days(states),
+    )
+    raw = make_raw(newer, content)
+
+    with pytest.raises(contracts.WeeklyAIContractError) as exc_info:
+        inputs.project_weekly_input("weekly_games_select", raw, content)
+    assert exc_info.value.code == "WEEKLY_AI_INPUT_INVALID"
+    assert exc_info.value.field_path == "raw_manifest.calendar_revision_id"
+    assert exc_info.value.details == {
+        "reason": "calendar_week_changed",
+        "dates": ["2026-09-08"],
+    }
+
+
+def test_week_calendar_change_rejects_even_with_same_revision_id():
+    snapshot = make_snapshot()
+    content = w.new_content(snapshot)
+    states = _week_states({"2026-09-08": "rest"})
+    changed = make_snapshot(
+        day_states=states,
+        source_days=_week_source_days(states),
+    )
+    raw = make_raw(changed, content)
+
+    with pytest.raises(contracts.WeeklyAIContractError) as exc_info:
+        inputs.project_weekly_input("weekly_key_week_focus", raw, content)
+    assert exc_info.value.field_path == "raw_manifest.calendar_revision_id"
+    assert exc_info.value.details["reason"] == "calendar_week_changed"
+
+
 def test_validate_stored_input_accepts_audit_source_context_and_batch_hash():
     snapshot, content = selected_content()
     raw = make_raw(snapshot, content)

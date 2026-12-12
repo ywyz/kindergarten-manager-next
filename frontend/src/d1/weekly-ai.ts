@@ -1,5 +1,5 @@
 import { ApiError, apiGet, apiPost, pathSegment } from './client'
-import { newWeeklyRequestId, type WeeklyDay, type WeeklyDetail, type WeeklyDraftContent, type WeeklySlot } from './weekly'
+import { newWeeklyRequestId, type WeeklyDay, type WeeklyDetail, type WeeklyDraftContent, type WeeklyGameChoice, type WeeklySlot } from './weekly'
 import type { AiTaskProgress } from './types'
 
 export type WeeklyAITarget = 'games' | 'key_week_focus' | 'environment_setup' | 'habit_culture' | 'home_cooperation' | 'materials'
@@ -45,11 +45,37 @@ export interface MissingWeeklyAiContent {
 }
 
 /**
+ * The weekly theme is the shared basis of every weekly generation entry.
+ * A missing or whitespace-only theme must be filled and explicitly saved
+ * before the original generation may start; this helper only decides whether
+ * the prompt is needed.
+ */
+export function weeklyThemeNeedsInput(
+  content: Pick<WeeklyDraftContent, 'theme'> | null | undefined,
+): boolean {
+  return !content || content.theme.trim() === ''
+}
+
+/**
+ * A fully blank manual outdoor placeholder is an empty slot for generation.
+ * Any real teacher text (even without a name) is a partial manual selection
+ * and must stay visible, untouched and non-fillable by the one-click action.
+ */
+export function weeklyManualOutdoorIsEmpty(
+  slot: WeeklyGameChoice | null | undefined,
+): boolean {
+  if (!slot || slot.source_kind !== 'manual') return false
+  return [slot.name, slot.shared_objectives, slot.guidance_points, slot.focus_guidance]
+    .every((value) => (value ?? '').trim() === '')
+}
+
+/**
  * Pure "fill only blanks" plan for the one-click weekly AI action.
  *
- * Games: only empty outdoor slots (null) plus an unselected focus area are
- * filled; an existing source/manual choice is left untouched (a cleared slot
- * has no separate marker in the current schema). Columns: only empty text.
+ * Games: only empty outdoor slots (null), an unselected focus area, and a
+ * fully blank manual placeholder are filled; an existing source/manual choice
+ * with any text is left untouched.  A manual placeholder with partial text is
+ * a real selection and is preserved. Columns: only empty text.
  * Materials: only the never-adopted null state; an explicit empty string is
  * the teacher's clear and is not regenerated. Morning talk: only a teaching
  * day whose effective text is empty and whose override is still null (an
@@ -62,7 +88,10 @@ export function missingWeeklyAiContent(
     return { games: [], focusArea: false, columns: [], talks: [], materials: false, total: 0 }
   }
   const games = (['collective_1', 'collective_2', 'free_choice_1'] as const)
-    .filter((slot) => content.outdoor_game_slots[slot] === null)
+    .filter((slot) => (
+      content.outdoor_game_slots[slot] === null
+      || weeklyManualOutdoorIsEmpty(content.outdoor_game_slots[slot])
+    ))
   const focusArea = content.focus_area === null
   const columns = WEEKLY_AI_COLUMNS.filter(
     (key) => (content.weekly_columns[key] ?? '').trim() === '',
@@ -207,7 +236,7 @@ export interface WeeklyAiUiError { code: string; message: string; retry: 'reload
 const AI_ERRORS: Record<string, WeeklyAiUiError> = {
   VALIDATION_ERROR: { code: 'VALIDATION_ERROR', message: '周计划 AI 输入未通过校验，请核对后重试', retry: 'none' },
   WEEKLY_VERSION_CONFLICT: { code: 'WEEKLY_VERSION_CONFLICT', message: '周计划已在其他页面更新，请重新加载后再继续', retry: 'reload' },
-  WEEKLY_AI_SOURCE_CHANGED: { code: 'WEEKLY_AI_SOURCE_CHANGED', message: '生成依据已变化，请刷新来源并保存后重新生成', retry: 'reload' },
+  WEEKLY_AI_SOURCE_CHANGED: { code: 'WEEKLY_AI_SOURCE_CHANGED', message: '生成依据已变化：请先打开左侧“来源核对”，点击“刷新来源预览”，核对并确认后再生成', retry: 'reload' },
   WEEKLY_AI_TARGET_CHANGED: { code: 'WEEKLY_AI_TARGET_CHANGED', message: '待替换的字段已变化，请重新预览', retry: 'reload' },
   WEEKLY_AI_PREVIEW_EXPIRED: { code: 'WEEKLY_AI_PREVIEW_EXPIRED', message: 'AI 预览已失效，请重新预览', retry: 'reload' },
   WEEKLY_AI_CONTRACT_OBSOLETE: { code: 'WEEKLY_AI_CONTRACT_OBSOLETE', message: '该候选使用旧规则，只能查看', retry: 'none' },
@@ -226,7 +255,27 @@ export function projectWeeklyAiError(error: unknown): WeeklyAiUiError {
       return { code: 'VALIDATION_ERROR', message: error.message, retry: 'none' }
     }
     const known = error.code ? AI_ERRORS[error.code] : undefined
-    if (known) return { ...known }
+    if (known) {
+      // Source-changed details use server-owned reason codes, never the raw
+      // response body.  A real this-week calendar change gets its concrete
+      // refresh path; other source changes keep the generic safe label.
+      if (error.code === 'WEEKLY_AI_SOURCE_CHANGED') {
+        const reason = error.details?.reason
+        if (reason === 'calendar_week_changed') {
+          return {
+            ...known,
+            message: '本周日历已有变化：请先打开左侧“来源核对”，点击“刷新来源预览”，核对变化并确认后再生成',
+          }
+        }
+        if (reason === 'weekly_source_changed') {
+          return {
+            ...known,
+            message: '周计划生成依据与已保存草稿不一致：请先打开左侧“来源核对”，点击“刷新来源预览”，核对并确认后再生成',
+          }
+        }
+      }
+      return { ...known }
+    }
   }
   return { code: 'WEEKLY_AI_FAILED', message: '周计划 AI 请求未完成，请核对后重试', retry: 'retry' }
 }

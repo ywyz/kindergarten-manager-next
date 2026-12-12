@@ -45,6 +45,10 @@ SHCNE_UPDATEITEM = 0x00002000
 SHCNF_PATHW = 0x0005
 SW_SHOWNORMAL = 1
 
+PRODUCT_NAME = "幼儿园信息管理系统"
+PREVIEW_TITLE_SUFFIX = "（预览版）"
+STABLE_LEGACY_SUFFIX = "（正式版）"
+
 _SLGP_ITEMIDLIST = 0
 _SLGP_PATH = 2
 
@@ -123,19 +127,24 @@ def _shell32():
     return ctypes.WinDLL("shell32")
 
 
+def _hresult32(value: int) -> int:
+    """Normalize a ctypes ``c_long`` HRESULT to its unsigned 32-bit value."""
+    return int(value) & 0xFFFFFFFF
+
+
 class _ComApartment:
-    """Initialize one STA for this call, tolerating an already-initialized one."""
+    """Initialize one STA, tolerating an already-initialized apartment."""
 
     def __init__(self) -> None:
         self._needs_uninit = False
 
     def __enter__(self) -> "_ComApartment":
-        import ctypes
-
-        hr = _ole32().CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+        raw = _ole32().CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+        hr = _hresult32(raw)
         if hr == RPC_E_CHANGED_MODE:
             # Another apartment model is already active on this thread; COM is
-            # usable, but we must not uninitialize it.
+            # usable, but this call did not acquire an initialization and must
+            # not uninitialize it on exit.
             self._needs_uninit = False
             return self
         if hr not in (0, 1):
@@ -143,7 +152,6 @@ class _ComApartment:
                 "SHORTCUT_COM_UNAVAILABLE", "无法初始化 Windows 快捷方式组件"
             )
         self._needs_uninit = True
-        _ = ctypes
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
@@ -336,20 +344,33 @@ def _redirected_desktop_path() -> Path | None:
 
 def _candidate_shortcuts(user_profile: Path) -> Iterable[Path]:
     """Existing shortcut files where an installer would have created them."""
-    roots: list[Path] = []
+    # Only the Start-menu tree is recursive: Inno places its shortcut inside
+    # an application subfolder. Desktop roots stay shallow so an unrelated
+    # OneDrive tree is not walked at every startup.
+    roots: list[tuple[Path, bool]] = []
     programs = os.environ.get("APPDATA")
     if programs:
         roots.append(
-            Path(programs) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+            (
+                Path(programs)
+                / "Microsoft"
+                / "Windows"
+                / "Start Menu"
+                / "Programs",
+                True,
+            )
         )
     roots.extend(
-        [user_profile / "Desktop", user_profile / "OneDrive" / "Desktop"]
+        [
+            (user_profile / "Desktop", False),
+            (user_profile / "OneDrive" / "Desktop", False),
+        ]
     )
     redirected = _redirected_desktop_path()
     if redirected is not None:
-        roots.append(redirected)
+        roots.append((redirected, False))
     seen: set[str] = set()
-    for root in roots:
+    for root, recursive in roots:
         try:
             if not root.is_dir():
                 continue
@@ -360,7 +381,7 @@ def _candidate_shortcuts(user_profile: Path) -> Iterable[Path]:
             continue
         seen.add(key)
         try:
-            entries = list(root.iterdir())
+            entries = list(root.rglob("*.lnk") if recursive else root.iterdir())
         except OSError:
             continue
         for entry in entries:
@@ -386,19 +407,78 @@ def _same_executable(shortcut_target: str, executable: Path) -> bool:
         return False
 
 
+def _shortcut_names(
+    channel: str | None, product_name: str
+) -> tuple[str | None, tuple[str, ...]]:
+    """Return ``(current_name, legacy_names)`` for this channel only."""
+    if channel == "preview":
+        return (
+            f"{product_name}{PREVIEW_TITLE_SUFFIX}",
+            (product_name,),
+        )
+    if channel == "stable":
+        return (
+            product_name,
+            (f"{product_name}{STABLE_LEGACY_SUFFIX}",),
+        )
+    return None, ()
+
+
+def _read_shortcut_target(path: Path) -> str:
+    """Read one shortcut's target without modifying it; '' when unreadable."""
+    if not _com_available():
+        return ""
+    with _ComApartment():
+        return _read_shortcut_target_in_apartment(path)
+
+
+def _read_shortcut_target_in_apartment(path: Path) -> str:
+    link = None
+    persist = None
+    try:
+        link = _create_shell_link()
+        persist = _persist_file(link)
+        import ctypes
+
+        load = _method(
+            persist, 5, ctypes.c_long, [ctypes.c_wchar_p, ctypes.c_uint]
+        )
+        if load(persist, str(path), STGM_READ) != 0:
+            return ""
+        return _link_get_path(link)
+    except Exception:  # noqa: BLE001 - an unreadable shortcut is not ours
+        return ""
+    finally:
+        _release(persist)
+        _release(link)
+
+
+def _migration_destination(
+    path: Path, current_name: str | None, legacy_names: tuple[str, ...]
+) -> Path | None:
+    """A same-folder rename target only for this channel's old default name."""
+    if current_name is None or path.stem not in legacy_names:
+        return None
+    return path.with_name(f"{current_name}.lnk")
+
+
 def refresh_own_shortcuts(
     executable: str | Path,
     *,
     user_profile: str | Path | None = None,
     icon: str | Path | None = None,
     candidates: Iterable[Path] | None = None,
+    channel: str | None = None,
+    product_name: str = PRODUCT_NAME,
 ) -> list[ShortcutOutcome]:
-    """Refresh the icon of every shortcut this install owns, in place.
+    """Refresh this install's shortcuts and migrate this channel's old names.
 
     ``executable`` is the currently running program; only shortcuts whose
-    target is exactly that file are touched.  ``candidates`` overrides
-    discovery (synthetic verification); the default scans the current user's
-    desktop folders and Start menu.
+    target is exactly that file are touched. A shortcut is renamed in place
+    only when its file name is one of this channel's previous default names
+    and the destination does not already exist. A conflicting destination is
+    never overwritten; the existing shortcut is still icon-refreshed under its
+    old name. ``candidates`` overrides discovery (synthetic verification).
     """
     if not _com_available():
         return [
@@ -412,10 +492,36 @@ def refresh_own_shortcuts(
     paths = list(candidates) if candidates is not None else list(
         _candidate_shortcuts(profile)
     )
+    current_name, legacy_names = _shortcut_names(channel, product_name)
     outcomes: list[ShortcutOutcome] = []
     with _ComApartment():
-        for path in paths:
-            outcomes.append(_refresh_one(Path(path), target, icon_source))
+        for candidate in paths:
+            path = Path(candidate)
+            destination = _migration_destination(
+                path, current_name, legacy_names
+            )
+            conflict = destination is not None and destination.exists()
+            if destination is not None and not conflict:
+                if _same_executable(_read_shortcut_target(path), target):
+                    try:
+                        path.rename(destination)
+                    except OSError:
+                        conflict = True
+                    else:
+                        _notify_shell(path)
+                        result = _refresh_one(destination, target, icon_source)
+                        outcomes.append(
+                            ShortcutOutcome(
+                                str(destination), "migrated", result.code
+                            )
+                        )
+                        continue
+            result = _refresh_one(path, target, icon_source)
+            if conflict and result.action in ("refreshed", "unchanged"):
+                result = ShortcutOutcome(
+                    result.path, result.action, "SHORTCUT_NAME_CONFLICT"
+                )
+            outcomes.append(result)
     return outcomes
 
 
@@ -489,10 +595,17 @@ def _refresh_one(path: Path, executable: Path, icon: Path) -> ShortcutOutcome:
         _release(link)
 
 
-def startup_refresh(executable: str | Path) -> list[ShortcutOutcome]:
+def startup_refresh(
+    executable: str | Path,
+    *,
+    channel: str | None = None,
+    product_name: str = PRODUCT_NAME,
+) -> list[ShortcutOutcome]:
     """The startup entry point: never raises, never blocks the application."""
     try:
-        return refresh_own_shortcuts(executable)
+        return refresh_own_shortcuts(
+            executable, channel=channel, product_name=product_name
+        )
     except Exception:  # noqa: BLE001 - startup must proceed regardless
         return []
 

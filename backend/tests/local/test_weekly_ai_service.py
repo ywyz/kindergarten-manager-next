@@ -49,6 +49,8 @@ from app.local.models import (
     LocalAIAttempt,
     LocalAICandidate,
     LocalAIExecution,
+    LocalCalendarDay,
+    LocalCalendarRevision,
     LocalDailyPlan,
     LocalAIInput,
     LocalAIOperation,
@@ -267,6 +269,64 @@ class WeeklyAIServiceFixture(LocalTestCase):
         )
         self.session.expire_all()
         return result
+
+    def _bump_calendar_revision(
+        self, changes: dict[str, str] | None = None
+    ) -> str:
+        """Append a whole-term revision, optionally changing this week's states.
+
+        Keeps the semester start/end unchanged so a same-week-semantics bump is
+        distinguishable from a real term-range change.  Every day is copied,
+        matching the real calendar service's full-revision behavior.
+        """
+        term = self.session.get(LocalTerm, self.term.id, populate_existing=True)
+        current = self.session.get(
+            LocalCalendarRevision, term.current_calendar_revision_id
+        )
+        self.assertIsNotNone(current)
+        revision = LocalCalendarRevision(
+            id=uuid.uuid4().hex,
+            term_id=term.id,
+            revision_no=current.revision_no + 1,
+            library_version=current.library_version,
+            created_by=current.created_by,
+            created_at=current.created_at,
+        )
+        self.session.add(revision)
+        self.session.flush()
+        rows = self.session.scalars(
+            select(LocalCalendarDay).where(
+                LocalCalendarDay.revision_id == current.id
+            )
+        ).all()
+        for row in rows:
+            base_state = row.base_state
+            override_state = row.override_state
+            override_reason = row.override_reason
+            effective_state = row.effective_state
+            changed = (changes or {}).get(row.date.isoformat())
+            if changed is not None:
+                base_state = (
+                    "teaching" if changed == "teaching" else "non_teaching"
+                )
+                override_state = None
+                override_reason = None
+                effective_state = base_state
+            self.session.add(
+                LocalCalendarDay(
+                    revision_id=revision.id,
+                    date=row.date,
+                    base_state=base_state,
+                    base_library_version=row.base_library_version,
+                    override_state=override_state,
+                    override_reason=override_reason,
+                    effective_state=effective_state,
+                )
+            )
+        term.current_calendar_revision_id = revision.id
+        self.session.commit()
+        self.session.expire_all()
+        return revision.id
 
     def _refresh_plan(self) -> dict:
         detail = weekly_plan_service.get_detail(
@@ -569,8 +629,152 @@ class WeeklyAIServiceTests(WeeklyAIServiceFixture):
             )
         self.assertEqual(raised.exception.code, "WEEKLY_AI_SOURCE_CHANGED")
         self.assertEqual(raised.exception.status_code, 409)
+        self.assertIn("刷新来源预览", raised.exception.message)
         self.session.expire_all()
         self.assertEqual(self._ai_counts(), before)
+
+    def test_week_calendar_change_reports_actionable_refresh_reason(self):
+        before = self._ai_counts()
+        self._bump_calendar_revision({"2026-09-08": "rest"})
+        with self.assertRaises(LocalWeeklyAiSourceChanged) as raised:
+            weekly_ai_service.create_weekly_tasks(
+                self.session,
+                runtime=None,
+                profile_id=self.profile.id,
+                plan_id=self.plan_id,
+                request_id=str(uuid.uuid4()),
+                expected_draft_version=self.version,
+                operation_kind=weekly_ai_service.GAMES,
+                task_specs=[
+                    weekly_ai_service.WeeklyTaskSpec(
+                        "weekly_games_select", "games"
+                    )
+                ],
+            )
+        self.assertEqual(raised.exception.details["reason"], "calendar_week_changed")
+        self.assertEqual(raised.exception.details["dates"], ["2026-09-08"])
+        self.assertIn("本周日历已有变化", raised.exception.message)
+        self.assertIn("刷新来源预览", raised.exception.message)
+        self.session.expire_all()
+        self.assertEqual(self._ai_counts(), before)
+
+    def test_semester_revision_bump_same_week_allows_old_draft_generation(self):
+        plan_before = self.session.get(LocalWeeklyPlan, self.plan_id)
+        old_draft_id = plan_before.current_draft_id
+        old_manifest = weekly_plan_content.validate_content(
+            self.session.get(
+                LocalWeeklyPlanContent, old_draft_id
+            ).content_json
+        )["source_manifest"]
+        new_revision_id = self._bump_calendar_revision()
+        self.assertNotEqual(new_revision_id, old_manifest["calendar_revision_id"])
+
+        before = self._ai_counts()
+        result, created = weekly_ai_service.create_weekly_tasks(
+            self.session,
+            runtime=None,
+            profile_id=self.profile.id,
+            plan_id=self.plan_id,
+            request_id=str(uuid.uuid4()),
+            expected_draft_version=self.version,
+            operation_kind=weekly_ai_service.GAMES,
+            task_specs=[
+                weekly_ai_service.WeeklyTaskSpec("weekly_games_select", "games")
+            ],
+        )
+        self.assertTrue(created)
+        self.assertEqual(result["draft"]["id"], old_draft_id)
+        task = self.session.get(
+            LocalAITask, result["tasks"][0]["task_id"], populate_existing=True
+        )
+        inp = self.session.get(LocalAIInput, task.input_id)
+        self.assertEqual(inp.weekly_draft_id, old_draft_id)
+        plan = self.session.get(LocalWeeklyPlan, self.plan_id, populate_existing=True)
+        raw = weekly_ai_sources.load_raw_manifest(
+            self.session,
+            plan=plan,
+            content=self.session.get(LocalWeeklyPlanContent, old_draft_id),
+        )
+        self.assertEqual(raw["calendar_revision_id"], new_revision_id)
+        self.assertEqual(
+            raw["calendar_revision_id"] != old_manifest["calendar_revision_id"],
+            True,
+        )
+        self.assertEqual(
+            [item["day_state"] for item in raw["days"]],
+            [
+                item["day_state"]
+                for item in weekly_plan_content.validate_content(
+                    self.session.get(
+                        LocalWeeklyPlanContent, old_draft_id
+                    ).content_json
+                )["calendar_basis"]["days"]
+            ],
+        )
+        self.session.expire_all()
+        after = self._ai_counts()
+        self.assertEqual(after["local_ai_inputs"], before["local_ai_inputs"] + 1)
+        self.assertEqual(after["local_ai_tasks"], before["local_ai_tasks"] + 1)
+
+    def test_semester_revision_bump_same_week_keeps_candidate_adoptable(self):
+        _task_id, candidate_id = self._succeed_games()
+        new_revision_id = self._bump_calendar_revision()
+        detail = weekly_ai_candidates.get_candidate(
+            self.session,
+            profile_id=self.profile.id,
+            plan_id=self.plan_id,
+            candidate_id=candidate_id,
+        )
+        self.assertEqual(detail["eligibility"], "eligible")
+        preview = weekly_ai_adoption.preview_adoption(
+            self.session,
+            runtime=self.runtime,
+            profile_id=self.profile.id,
+            plan_id=self.plan_id,
+            expected_draft_version=self.version,
+            selections=[{"candidate_id": candidate_id, "target": "games"}],
+            launch_id=self.runtime.launch_id,
+            session_scope_hash="scope",
+        )
+        adopted = weekly_ai_adoption.adopt(
+            self.session,
+            runtime=self.runtime,
+            profile_id=self.profile.id,
+            plan_id=self.plan_id,
+            request_id=str(uuid.uuid4()),
+            expected_draft_version=self.version,
+            preview_token=preview["preview_token"],
+            launch_id=self.runtime.launch_id,
+            session_scope_hash="scope",
+        )
+        self.assertEqual(adopted["draft"]["version"], self.version + 1)
+        plan = self.session.get(LocalWeeklyPlan, self.plan_id, populate_existing=True)
+        self.assertEqual(
+            self.session.get(LocalTerm, plan.term_id).current_calendar_revision_id,
+            new_revision_id,
+        )
+
+    def test_real_week_calendar_change_keeps_candidate_stale(self):
+        _task_id, candidate_id = self._succeed_games()
+        self._bump_calendar_revision({"2026-09-08": "rest"})
+        detail = weekly_ai_candidates.get_candidate(
+            self.session,
+            profile_id=self.profile.id,
+            plan_id=self.plan_id,
+            candidate_id=candidate_id,
+        )
+        self.assertEqual(detail["eligibility"], "source_changed")
+        with self.assertRaises(LocalWeeklyAiSourceChanged):
+            weekly_ai_adoption.preview_adoption(
+                self.session,
+                runtime=self.runtime,
+                profile_id=self.profile.id,
+                plan_id=self.plan_id,
+                expected_draft_version=self.version,
+                selections=[{"candidate_id": candidate_id, "target": "games"}],
+                launch_id=self.runtime.launch_id,
+                session_scope_hash="scope",
+            )
 
     def test_refreshed_term_calendar_change_allows_games_without_mutating_context(self):
         confirmed = self._confirm_current()
@@ -862,6 +1066,122 @@ class WeeklyAIServiceTests(WeeklyAIServiceFixture):
             reopened["draft"]["content"]["materials_provenance"]["items"][0]["origin"],
             "suggested",
         )
+
+    def test_blank_manual_free_choice_does_not_block_environment_or_materials(self):
+        plan = self.session.get(LocalWeeklyPlan, self.plan_id)
+        snapshot = weekly_plan_service._live_snapshot(self.session, plan)
+        candidates = weekly_plan_content.build_source_candidates(snapshot)
+        morning = next(item for item in candidates if item["category"] == "collective")
+        focus = next(item for item in candidates if item["category"] == "focus")
+
+        def selector(item: dict) -> dict:
+            return {
+                key: item[key]
+                for key in (
+                    "source_kind",
+                    "daily_plan_id",
+                    "content_id",
+                    "content_version",
+                    "content_hash",
+                    "section",
+                    "group_id",
+                    "game_id",
+                )
+            }
+
+        blank_manual = {
+            "source_kind": "manual",
+            "manual_item_id": None,
+            "client_key": "blank-free",
+            "name": "",
+            "shared_objectives": "",
+            "guidance_points": "",
+            "focus_guidance": "",
+        }
+        saved = weekly_plan_service.save_draft(
+            self.session,
+            profile_id=self.profile.id,
+            request_id=str(uuid.uuid4()),
+            plan_id=self.plan_id,
+            expected_draft_version=self.version,
+            patch={
+                "outdoor_game_slots": {
+                    "collective_1": selector(morning),
+                    "free_choice_1": blank_manual,
+                },
+                "focus_area": selector(focus),
+            },
+        )
+        version = saved["draft"]["version"]
+
+        columns, created = self._create(
+            weekly_ai_service.COLUMNS,
+            [
+                weekly_ai_service.WeeklyTaskSpec(
+                    "weekly_key_week_focus", "key_week_focus"
+                ),
+                weekly_ai_service.WeeklyTaskSpec(
+                    "weekly_environment_setup", "environment_setup"
+                ),
+                weekly_ai_service.WeeklyTaskSpec(
+                    "weekly_habit_culture", "habit_culture"
+                ),
+                weekly_ai_service.WeeklyTaskSpec(
+                    "weekly_home_cooperation", "home_cooperation"
+                ),
+            ],
+            version=version,
+        )
+        self.assertTrue(created)
+        self.assertEqual(
+            [item["target"] for item in columns["tasks"]],
+            [
+                "key_week_focus",
+                "environment_setup",
+                "habit_culture",
+                "home_cooperation",
+            ],
+        )
+
+        materials, created = self._create(
+            weekly_ai_service.MATERIALS,
+            [
+                weekly_ai_service.WeeklyTaskSpec(
+                    "weekly_materials_generate", "materials"
+                )
+            ],
+            version=version,
+        )
+        self.assertTrue(created)
+        self.assertEqual(materials["tasks"][0]["target"], "materials")
+
+        self.session.expire_all()
+        inputs = self.session.scalars(
+            select(LocalAIInput).where(
+                LocalAIInput.weekly_plan_id == self.plan_id,
+                LocalAIInput.profile_id == self.profile.id,
+            )
+        ).all()
+        self.assertEqual(len(inputs), 5)
+        selected_inputs = [
+            inp
+            for inp in inputs
+            if inp.task_type
+            in ("weekly_environment_setup", "weekly_materials_generate")
+        ]
+        self.assertEqual(len(selected_inputs), 2)
+        for inp in selected_inputs:
+            selected = inp.dependencies_json["selected"]
+            self.assertIsNone(selected["outdoor_game_slots"]["free_choice_1"])
+            self.assertIsNotNone(selected["outdoor_game_slots"]["collective_1"])
+            self.assertIsNotNone(selected["focus_area"])
+            self.assertIsNone(
+                inp.payload_json["selection"]["outdoor_game_slots"]["free_choice_1"]
+            )
+            self.assertIsNotNone(
+                inp.payload_json["selection"]["outdoor_game_slots"]["collective_1"]
+            )
+            self.assertIsNotNone(inp.payload_json["selection"]["focus_area"])
 
     def test_no_focus_rejects_extracted_even_with_selected_morning_handle(self):
         plan = self.session.get(LocalWeeklyPlan, self.plan_id)

@@ -1054,7 +1054,7 @@ def test_middle_final_fault_real_hook_does_not_prompt():
         host._close_coordinator._cancel_timer()
 
 
-def test_ordinary_close_allow_is_not_reused_without_recovery():
+def test_ordinary_close_allow_is_only_reused_for_native_destruction_retry():
     import d1_main
 
     window = _CloseWindow()
@@ -1073,13 +1073,16 @@ def test_ordinary_close_allow_is_not_reused_without_recovery():
         }
         assert hook() is True
         assert coordinator.handle_closing() is False
-        assert hook() is False
+        # A repeated native closing after the consumed final allow is a
+        # destruction retry, not a new request: no new id or page notice.
+        assert hook() is True
+        assert coordinator._current_id == request_id
         assert coordinator._allow_once is False
     finally:
         coordinator._cancel_timer()
 
 
-def test_ordinary_close_allow_is_not_reused_with_unfaulted_recovery():
+def test_ordinary_close_retry_marks_expected_with_unfaulted_recovery():
     recovery = _RecoveryClose(intercept=False)
     d1_main, window, host, _holder = _install_with_recovery(recovery)
     coordinator = host._close_coordinator
@@ -1094,8 +1097,9 @@ def test_ordinary_close_allow_is_not_reused_with_unfaulted_recovery():
         assert hook() is True
         assert recovery.marked == 1
         assert coordinator.handle_closing() is False
-        assert hook() is False
-        assert recovery.marked == 1
+        assert hook() is True
+        assert recovery.marked == 2
+        assert coordinator._current_id == request_id
         assert coordinator._allow_once is False
     finally:
         coordinator._cancel_timer()

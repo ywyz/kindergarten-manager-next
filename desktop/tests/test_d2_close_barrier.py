@@ -153,6 +153,27 @@ def test_close_intent_freezes_the_executor_and_no_tasks_allows(monkeypatch):
     assert window.destroyed == 1
 
 
+def test_repeated_native_close_after_final_allow_retries_destruction(monkeypatch):
+    window, host_api, _executor, notifications, aborts = _install(monkeypatch, [0])
+    request = _begin(window, notifications)
+    assert host_api.complete_close(
+        {"close_request_id": request, "allow": True}
+    ) == {"accepted": True, "state": "closing"}
+    assert window.destroyed == 1
+    # The fake destroy did not re-enter closing; the page's final allow is
+    # still armed and the first real closing consumes it.
+    assert window.events.fire() is True
+    # A second native closing can only mean the destruction did not finish.
+    # It must be allowed as a retry, without a new request or page notice.
+    before = len(notifications)
+    assert window.events.fire() is True
+    coordinator = host_api._close_coordinator
+    assert coordinator._current_id == request
+    assert coordinator._allow_once is False
+    assert len(notifications) == before
+    assert aborts == []
+
+
 def test_live_tasks_require_task_choice_through_the_real_host(monkeypatch):
     window, host_api, executor, notifications, aborts = _install(monkeypatch, [1])
     request = _begin(window, notifications)

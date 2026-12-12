@@ -177,9 +177,25 @@ const unavailableTitle = computed(() => {
 const installBlocked = computed(
   () =>
     props.status?.state === 'ready'
-    && props.status.install_available !== true,
+    && (props.status.install_available !== true || installResultUnknown.value),
 )
+const installResultUnknown = computed(() => {
+  const result = props.status?.install_result
+  return (
+    props.status?.install_reason === 'INSTALL_RESULT_UNKNOWN'
+    || result?.code === 'INSTALL_RESULT_UNKNOWN'
+    || result?.status === 'unknown'
+  )
+})
 const installBlockedText = computed(() => {
+  if (installResultUnknown.value) {
+    return '上次安装结果尚未确认：当前不会再次发起应用内安装，也不会自动回滚。'
+      + '请先保留现场并关闭、重新打开应用，核对页面上显示的“已安装版本”：'
+      + '若已是目标版本，说明安装已生效，请先做一次完整备份再继续使用；'
+      + `若仍是当前版本 v${currentVersion.value}，请先做完整备份，退出应用后使用同一渠道的完整安装程序覆盖安装`
+      + '（正式版 KGNext-Windows-x64-Setup.exe；预览版 KGNext-Windows-x64-Preview-Setup.exe），'
+      + '不要删除或改名安装目录、不要手工修改更新记录。仍无法确认时请联系维护者，并保留安装目录、更新记录和备份。'
+  }
   const reason = props.status?.install_state ?? ''
   if (reason === 'needs_review') {
     return '上次更新安装状态待核对：当前未开放再次安装。请保留现场并用完整安装包手工安装或联系维护者；程序和数据不会被自动回滚。'

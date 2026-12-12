@@ -167,6 +167,8 @@ const maintenanceLocked = computed(
 const maintenanceMode = computed<'setup' | 'settings'>(() =>
   bootState.value === 'uninitialized' ? 'setup' : 'settings',
 )
+/** Settings mirrors the visible backup section so the panel stays short. */
+const backupPanelView = ref<'transfer' | 'schedule'>('transfer')
 /** Page-level auto-save and optional Nextcloud todo sync runners. */
 const todoSyncRunnerStore = createTodoSyncStore()
 let autoSaveRunner: ReturnType<typeof createEditorAutoSave> | null = null
@@ -445,6 +447,29 @@ async function syncPageBusy(): Promise<void> {
 watch(pageBusy, () => {
   void syncPageBusy()
 })
+
+/**
+ * Make the host's write barrier observe the current idle page before the
+ * final allow.  The host refuses complete_close while it still sees a page
+ * write; a barrier update that was still in flight would otherwise turn an
+ * ordinary close into the misleading 「关闭已取消」 notice.  No allow is sent
+ * unless the host accepted the idle state; content stays untouched either
+ * way.
+ */
+async function flushPageBusyForClose(): Promise<boolean> {
+  if (pageBusy.value) return false
+  const bridge = hostGlobal()?.api?.set_page_busy
+  if (typeof bridge !== 'function' || !pageTicket) return true
+  const seq = ++pageBusySeq
+  try {
+    const result = await bridge({ busy: false, seq, page_ticket: pageTicket })
+    if (!pageBusyAlive) return false
+    if (pageBusy.value) return false
+    return !result || result.accepted !== false
+  } catch {
+    return false
+  }
+}
 /** D3-U U1 update panel; no install action exists in this slice. */
 const updateOpen = ref(false)
 const updateStatus = ref<UpdateStatus | null>(null)
@@ -468,6 +493,41 @@ const activeCloseId = ref<string | null>(null)
  * is never revived and a newer request is never overwritten.
  */
 const closeVerdicts = new Map<string, 'allowed' | 'canceled' | 'unresolved'>()
+/** One user-facing cancel notice per close request (reason may arrive late). */
+const closeCancelNotified = new Set<string>()
+const closeAbortReasons = new Map<string, string>()
+const CLOSE_ABORT_NOTICE_WAIT_MS = 300
+const CLOSE_ABORT_MESSAGES: Record<string, string> = {
+  save_in_flight:
+    '原生保存仍在进行，本次关闭未执行；当前内容和编辑已保留，请等待保存完成后再关闭',
+  ai_tasks_active:
+    '仍有 AI 任务正在进行，本次关闭未执行；当前内容已保留，请稍后重新关闭',
+  ai_keep_waiting:
+    '已选择继续等待 AI 任务，本次关闭未执行；当前内容已保留',
+  ai_drain_failed:
+    'AI 任务未能安全停止，本次关闭未执行；当前内容已保留，请稍后重试',
+  destroy_failed:
+    '窗口未能关闭，本次关闭未执行；当前内容和编辑已保留，请稍后重试',
+  timeout:
+    '关闭确认超时，本次关闭未执行；当前内容已保留，可以继续编辑或重新关闭',
+  superseded:
+    '已有新的关闭请求，本次关闭已撤销；当前内容已保留',
+  renderer_recovery:
+    '窗口恢复期间本次关闭已撤销；当前内容已保留',
+  close_denied:
+    '关闭未完成，窗口仍打开；当前内容已保留',
+}
+function closeAbortMessage(reason: string): string {
+  return CLOSE_ABORT_MESSAGES[reason]
+    ?? '关闭未完成，窗口仍打开；当前内容已保留，请稍后重新关闭'
+}
+/** Give a host abort notice a short chance to replace the generic notice. */
+async function waitForCloseAbortNotice(closeRequestId: string): Promise<void> {
+  const deadline = Date.now() + CLOSE_ABORT_NOTICE_WAIT_MS
+  while (!closeCancelNotified.has(closeRequestId) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+}
 /**
  * Close requests the page is still handling (from the `onRequestClose` entry
  * until this handler answers or defers them). The host treats the request as
@@ -1866,6 +1926,54 @@ async function finishClose(closeRequestId: string): Promise<'left' | 'stayed'> {
       taskChoice = 'stop_and_exit'
     }
   }
+  if (allow) {
+    // The host checks its page-write barrier inside complete_close.  Flush
+    // the current idle state first; a stale in-flight "busy" update would
+    // otherwise cancel an ordinary close and show the wrong notice.
+    const barrierReady = await flushPageBusyForClose()
+    if (!barrierReady) {
+      // A replaced or already canceled request must stay silent.  The
+      // current request is explicitly denied through the existing handshake
+      // so the host does not keep it pending until its 30-second timeout.
+      if (activeCloseId.value !== closeRequestId) return 'stayed'
+      if (
+        abortedCloseIds.has(closeRequestId) ||
+        closeVerdicts.get(closeRequestId) === 'canceled'
+      ) {
+        closeVerdicts.set(closeRequestId, 'canceled')
+        return 'stayed'
+      }
+      try {
+        await hostGlobal()?.api?.complete_close?.({
+          close_request_id: closeRequestId,
+          allow: false,
+        })
+      } catch {
+        // The explicit deny may be lost; the host timeout still cancels and
+        // the page remains unlocked with its content preserved.
+      }
+      closeVerdicts.set(closeRequestId, 'canceled')
+      if (activeCloseId.value !== closeRequestId) return 'stayed'
+      if (installRequested.value) {
+        installRequested.value = false
+        installError.value = '安装已取消：关闭未完成，当前程序未改动'
+      }
+      releaseCloseFreeze()
+      closeCancelNotified.add(closeRequestId)
+      ElMessage.warning(
+        '关闭前写入状态未确认：本次关闭未执行，当前页面和内容已保留；请稍后重试',
+      )
+      return 'stayed'
+    }
+    if (
+      abortedCloseIds.has(closeRequestId) ||
+      closeVerdicts.get(closeRequestId) === 'canceled'
+    ) {
+      closeVerdicts.set(closeRequestId, 'canceled')
+      return 'stayed'
+    }
+    if (activeCloseId.value !== closeRequestId) return 'stayed'
+  }
   const outcome = await completeCloseWithFallback(
     closeRequestId,
     allow,
@@ -1895,12 +2003,25 @@ async function finishClose(closeRequestId: string): Promise<'left' | 'stayed'> {
     closeVerdicts.set(closeRequestId, 'canceled')
     releaseCloseFreeze()
     if (outcome === 'canceled' && keptWaiting) {
+      closeCancelNotified.add(closeRequestId)
       ElMessage.info('已选择继续等待：本次关闭已取消，AI 任务继续运行')
+    } else if (outcome === 'canceled') {
+      // The host usually sends its concrete abort reason on a separate
+      // notification. Never claim a generic cancellation first when a real
+      // reason (save in flight, live AI task, …) is about to explain it.
+      await waitForCloseAbortNotice(closeRequestId)
+      if (!closeCancelNotified.has(closeRequestId)) {
+        const reason = closeAbortReasons.get(closeRequestId)
+        closeCancelNotified.add(closeRequestId)
+        ElMessage.warning(
+          reason
+            ? closeAbortMessage(reason)
+            : '关闭未完成：窗口仍打开，当前内容已保留；请稍后重新关闭',
+        )
+      }
     } else {
       ElMessage.warning(
-        outcome === 'canceled'
-          ? '关闭已取消：窗口仍打开，可以继续编辑'
-          : '宿主未确认本次关闭请求：已解除关闭锁定，可以继续编辑',
+        '宿主未确认本次关闭请求：已解除关闭锁定，当前内容已保留',
       )
     }
     return 'stayed'
@@ -2076,11 +2197,13 @@ async function onRequestClose(
   } finally {
     openCloseIds.delete(closeRequestId)
     abortedCloseIds.delete(closeRequestId)
+    closeAbortReasons.delete(closeRequestId)
   }
 }
 
 function onCloseAborted(closeRequestId: string, reason: string): void {
   cancelCloseChoice(closeRequestId)
+  closeAbortReasons.set(closeRequestId, reason)
   const matchesActive = activeCloseId.value === closeRequestId
   const verifyingAuthority = verifyingCloseIds.has(closeRequestId)
   if (
@@ -2130,11 +2253,17 @@ function onCloseAborted(closeRequestId: string, reason: string): void {
   const newerHandled =
     (activeCloseId.value !== null && activeCloseId.value !== closeRequestId) ||
     [...openCloseIds].some((id) => id !== closeRequestId)
-  if ((matchesActive || releasedWait || followsHandler) && !newerHandled) {
+  if (
+    (matchesActive || releasedWait || followsHandler)
+    && !newerHandled
+    && !closeCancelNotified.has(closeRequestId)
+  ) {
     // Only tell the user the page is editable again when no newer close
     // request is being handled: a stale notification for an already replaced
     // request must not claim "可以继续编辑" while the new one is in flight.
-    ElMessage.info(`关闭已撤销（${reason}），可以继续编辑`)
+    // The concrete reason replaces the old raw-code notice.
+    closeCancelNotified.add(closeRequestId)
+    ElMessage.warning(closeAbortMessage(reason))
   }
 }
 
@@ -2976,6 +3105,9 @@ onMounted(() => {
         :update-status="updateStatus"
         :navigation-target="PAGE_NAVIGATION_TARGET"
         :nextcloud-installed="nextcloudInstalled"
+        :maintenance-busy="maintenanceBusy || maintenanceBlocking"
+        @backup-section="backupPanelView = $event"
+        @backup-open="moduleNavExpanded = false"
         @draft-active="(active) => settingsDraftActive = active"
         @draft-targets="(targets) => settingsDraftTargets = targets"
         @section="onSettingsSection"
@@ -2986,6 +3118,7 @@ onMounted(() => {
         <template #backup-panel>
           <BackupRestorePanel
             embedded
+            :view="backupPanelView"
             :open="true"
             :mode="maintenanceMode"
             :host="maintenanceHost"

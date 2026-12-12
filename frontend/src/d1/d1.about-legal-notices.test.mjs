@@ -139,7 +139,7 @@ const railStart = settings.indexOf('data-d1="settings-page-rail"', softwareStart
 assert.ok(personalStart >= 0 && softwareStart > personalStart && railStart > softwareStart)
 const personalPage = settings.slice(personalStart, softwareStart)
 const softwarePage = settings.slice(softwareStart, railStart)
-assert.doesNotMatch(personalPage, /<AboutLegalNotices \/>/)
+assert.doesNotMatch(personalPage, /<AboutLegalNotices/)
 for (const marker of [
   '使用偏好',
   '本机与在线数据边界',
@@ -155,7 +155,7 @@ for (const marker of [
 }
 assert.match(softwarePage, /v-show="activeSettingsPage === 'software'"/)
 assert.match(softwarePage, /data-d1="settings-software-legal"/)
-assert.match(softwarePage, /<AboutLegalNotices \/>/)
+assert.match(softwarePage, /<AboutLegalNotices/)
 assert.doesNotMatch(softwarePage, /settings-desktop-preferences|settings-start-over|settings-group-about/)
 ok('personal-data keeps its old destination/selectors while a distinct legal page holds About')
 
@@ -212,6 +212,29 @@ assert.match(html, /<summary[^>]*>\s*MIT 许可证全文\s*<\/summary>/)
 assert.match(html, /<summary[^>]*>\s*第三方组件与资源说明\s*<\/summary>/)
 assert.equal((html.match(/<details /g) ?? []).length, 2)
 assert.equal((html.match(/<pre class="legal-text" tabindex="0">/g) ?? []).length, 2)
+assert.match(html, /data-d1="settings-app-title"/)
+assert.match(renderedText, /幼儿园信息管理系统/)
 ok('compiled About component bakes both whole canonical files into native details')
+
+const stableHtml = decodeEntities(
+  await renderToString(
+    vue.createSSRApp(about, { version: '1.0.3', channel: 'stable' }),
+  ),
+)
+assert.match(stableHtml, /幼儿园信息管理系统 v1\.0\.3/)
+assert.doesNotMatch(stableHtml, /（预览版）/)
+const previewHtml = decodeEntities(
+  await renderToString(
+    vue.createSSRApp(about, {
+      version: 'v1.0.4-test.20261212v1',
+      channel: 'preview',
+    }),
+  ),
+)
+assert.match(
+  previewHtml,
+  /幼儿园信息管理系统（预览版） v1\.0\.4-test\.20261212v1/,
+)
+ok('About title shows the real installed version and marks previews only')
 
 console.log(`about-legal-notices: ${passed} checks passed`)

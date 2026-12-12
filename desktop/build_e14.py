@@ -70,9 +70,13 @@ COLLABORATION_RELEASE_FILENAME = "collaboration_release.json"
 PROMPT_TRUST_FILENAME = "prompt_trust.json"
 
 TEMPLATE_DIR = d0_paths.BACKEND_ROOT / "app" / "assets" / "word_templates"
-# The application icon (2026-11-26 original artwork): embedded into the E14
-# exe by PyInstaller, which also gives the frozen window/taskbar its icon.
+# The stable application icon (2026-11-26 original artwork): embedded into the
+# E14 exe by PyInstaller, which also gives the frozen window/taskbar its icon.
 APP_ICON = d0_paths.APP_DIR / "assets" / "app_icon.ico"
+# The preview channel uses the same original book/sprout artwork on a bright
+# indigo-purple tile with a "P" badge, so the exe, taskbar/window, shortcut and
+# installer all identify the channel without changing the stable icon.
+APP_ICON_PREVIEW = d0_paths.APP_DIR / "assets" / "app_icon_preview.ico"
 LISTENING_TEMPLATE_DIR = (
     d0_paths.BACKEND_ROOT / "app" / "assets" / "listening_templates"
 )
@@ -192,6 +196,8 @@ SOURCE_GROUPS: dict[str, tuple[str, ...]] = {
         "desktop/build_e14.py",
         ".github/scripts/windows11-signed-preview-installer.iss",
         ".github/scripts/build-windows11-signed-preview-installer.ps1",
+        ".github/scripts/windows11-nsis-360-sandbox-preview.nsi",
+        ".github/scripts/build-windows11-nsis-360-sandbox-preview.ps1",
         "desktop/e14_online_integration_test_hook.py",
         "desktop/build_d0.py",
         "desktop/build_update_helper.py",
@@ -755,6 +761,25 @@ def require_no_sqlalchemy_cyextension(package_root: Path) -> None:
         )
 
 
+def resolve_app_icon(channel: str) -> Path:
+    """Return the channel-specific exe/installer icon, fail closed if missing.
+
+    Stable builds must keep shipping ``app_icon.ico``; only preview builds may
+    use the indigo ``app_icon_preview.ico`` artwork.  The icon is embedded in
+    the frozen main exe, so the window/taskbar icon and every shortcut pointing
+    at that exe inherit the correct channel identity.
+    """
+    if channel == "stable":
+        icon = APP_ICON
+    elif channel == "preview":
+        icon = APP_ICON_PREVIEW
+    else:
+        raise SystemExit(f"拒绝构建：未知发布渠道 {channel!r}")
+    if not icon.is_file():
+        raise SystemExit(f"拒绝构建：缺少 {channel} 渠道图标 {icon}")
+    return icon
+
+
 def _package_version_info_path(spec_dir: Path) -> Path:
     base = spec_dir / f"{APP_NAME}.version-info.txt"
     if not base.exists():
@@ -805,6 +830,13 @@ def build_package(
         release_version=release_version,
         release_channel=release_channel,
     )
+    try:
+        _version, channel = resolve_release_identity(
+            release_version, release_channel
+        )
+    except ValueError as exc:
+        raise SystemExit(f"拒绝构建：无法确定渠道图标：{exc}") from exc
+    channel_icon = resolve_app_icon(channel)
     separator = os_sep()
     command = [
         sys.executable,
@@ -817,7 +849,7 @@ def build_package(
         "--version-file",
         str(version_file),
         "--icon",
-        str(APP_ICON),
+        str(channel_icon),
         "--name",
         APP_NAME,
         "--distpath",

@@ -9,6 +9,10 @@
 ; skipped. Silent setup never installs it implicitly.
 ; AppSource/UpdaterSource/OutputDir/AppVersion/NumericVersion/BuildId are
 ; injected with /D... by build-windows11-signed-preview-installer.ps1.
+; Channel identity: the stable installer keeps the original app id, roots,
+; app_icon.ico and plain product shortcut; the preview installer keeps its own
+; app id/roots, uses app_icon_preview.ico and adds （预览版） to every visible
+; name so the two channels never share a shortcut path.  Both publish 岳炜.
 ; Signed build: pass /Scertum="<SignTool command containing $f>"; the signed
 ; branch declares SignTool=certum before SignedUninstaller=yes. Inno 6.7.3
 ; otherwise enters manual uninstaller signing and exits non-zero.
@@ -41,38 +45,44 @@
 #endif
 #ifdef Stable
   #define MyAppId "{{D3E6F1A2-7B4C-4D8E-A1F9-5C2B8E6D4A70}"
-  #define MyDisplayName "幼儿园信息管理系统（正式版）"
+  #define MyDisplayName "幼儿园信息管理系统"
   #define MyDefaultDir "{localappdata}\Programs\KindergartenManager"
   #define MyDataDir "{localappdata}\KindergartenManager\data"
   #define MyCredentialDir "{localappdata}\KindergartenManager\credentials"
-  #define MyShortcutGroup "幼儿园信息管理系统（正式版）"
-  #define MyShortcutName "幼儿园信息管理系统（正式版）"
+  #define MyShortcutGroup "幼儿园信息管理系统"
+  #define MyShortcutName "幼儿园信息管理系统"
+  #define MyUninstallKey "Software\Microsoft\Windows\CurrentVersion\Uninstall\{D3E6F1A2-7B4C-4D8E-A1F9-5C2B8E6D4A70}_is1"
   #define MyOutputBase "KGNext-Windows-x64-Setup"
   #define MyComments "Windows 10 / 11 x64; build "
   #define MyOtherDefaultDir "{localappdata}\Programs\KindergartenManagerSignedPreview"
   #define MyOtherDataDir "{localappdata}\KindergartenManagerSignedPreview\data"
   #define MyOtherCredentialDir "{localappdata}\KindergartenManagerSignedPreview\credentials"
   #define MyOtherUninstallKey "Software\Microsoft\Windows\CurrentVersion\Uninstall\{FD74C3C8-0EEB-4C88-9E7D-3F3042CFF823}_is1"
+  ; Stable keeps the original app id/root and the original dark-teal artwork.
+  #define AppIcon "..\..\desktop\assets\app_icon.ico"
 #else
   #define MyAppId "{{FD74C3C8-0EEB-4C88-9E7D-3F3042CFF823}"
-  #define MyDisplayName "幼儿园信息管理系统（签名预览）"
+  ; The channel marker is part of the visible display name, Start-menu group and
+  ; shortcut name so a preview install can never share a shortcut path with the
+  ; stable install.
+  #define MyDisplayName "幼儿园信息管理系统（预览版）"
   #define MyDefaultDir "{localappdata}\Programs\KindergartenManagerSignedPreview"
   #define MyDataDir "{localappdata}\KindergartenManagerSignedPreview\data"
   #define MyCredentialDir "{localappdata}\KindergartenManagerSignedPreview\credentials"
-  #define MyShortcutGroup "幼儿园信息管理系统"
-  #define MyShortcutName "幼儿园信息管理系统"
+  #define MyShortcutGroup "幼儿园信息管理系统（预览版）"
+  #define MyShortcutName "幼儿园信息管理系统（预览版）"
+  #define MyUninstallKey "Software\Microsoft\Windows\CurrentVersion\Uninstall\{FD74C3C8-0EEB-4C88-9E7D-3F3042CFF823}_is1"
   #define MyOutputBase "KGNext-Windows-x64-Preview-Setup"
   #define MyComments "Windows 10 / 11 x64; build "
   #define MyOtherDefaultDir "{localappdata}\Programs\KindergartenManager"
   #define MyOtherDataDir "{localappdata}\KindergartenManager\data"
   #define MyOtherCredentialDir "{localappdata}\KindergartenManager\credentials"
   #define MyOtherUninstallKey "Software\Microsoft\Windows\CurrentVersion\Uninstall\{D3E6F1A2-7B4C-4D8E-A1F9-5C2B8E6D4A70}_is1"
+  ; Preview uses the distinct bright indigo/cream/gold artwork with a "P" badge.
+  #define AppIcon "..\..\desktop\assets\app_icon_preview.ico"
 #endif
 
 #define AppExeName "KindergartenManager.exe"
-; The installer and its uninstall entry share the application icon artwork
-; (repo desktop/assets/app_icon.ico); shortcut icons come from the exe itself.
-#define AppIcon "..\..\desktop\assets\app_icon.ico"
 
 [Setup]
 AppId={#MyAppId}
@@ -80,7 +90,7 @@ SetupIconFile={#AppIcon}
 AppName={#MyDisplayName}
 AppVersion={#AppVersion}
 AppVerName={#MyDisplayName} {#AppVersion} ({#BuildId})
-AppPublisher=Kindergarten Manager
+AppPublisher=岳炜
 AppComments={#MyComments}{#BuildId}
 DefaultDirName={#MyDefaultDir}
 DefaultGroupName={#MyShortcutGroup}
@@ -125,7 +135,7 @@ VersionInfoOriginalFileName={#MyOutputBase}.exe
   #endif
   DisablePrecompiledFileVerifications=setupldr
 #endif
-VersionInfoCompany=Kindergarten Manager
+VersionInfoCompany=岳炜
 VersionInfoCopyright=Copyright © 2026 ywyz
 ; The signed branch must declare SignTool before SignedUninstaller.
 #ifdef UnsignedSyntaxCheck
@@ -170,21 +180,21 @@ Source: "{#UpdaterSource}\*"; DestDir: "{app}\updater"; Flags: ignoreversion rec
 Source: "nextcloud-component.json"; DestDir: "{app}\optional-components"; DestName: "nextcloud-component.json"; Flags: ignoreversion; Tasks: nextcloud
 
 [Icons]
-; New shortcuts point at the canonical payload and preserve signed-preview
-; business and credential roots.  IconFilename is stated explicitly so a
-; shortcut (newly created or refreshed by an overwrite install) never depends
-; on an older icon association: the shell resolves the icon from the current
-; exe resource at this exact path.
-Name: "{userprograms}\{#MyShortcutGroup}\{#MyShortcutName}"; Filename: "{app}\app\{#AppExeName}"; IconFilename: "{app}\app\{#AppExeName}"; IconIndex: 0; WorkingDir: "{app}\app"; Parameters: "--data ""{#MyDataDir}"" --credential-root ""{#MyCredentialDir}"""
-Name: "{userdesktop}\{#MyShortcutName}"; Filename: "{app}\app\{#AppExeName}"; IconFilename: "{app}\app\{#AppExeName}"; IconIndex: 0; WorkingDir: "{app}\app"; Parameters: "--data ""{#MyDataDir}"" --credential-root ""{#MyCredentialDir}"""; Tasks: desktopicon
+; Channel-scoped shortcut paths: stable uses the plain product name while the
+; preview uses the explicit （预览版） marker, so installing or refreshing one
+; channel never re-points the other channel's shortcut.  New shortcuts point at
+; the canonical payload and preserve signed-preview business and credential
+; roots.  IconFilename is stated explicitly so a shortcut (newly created or
+; refreshed by an overwrite install) never depends on an older icon
+; association: the shell resolves the icon from the current exe resource at
+; this exact path, and the preview exe carries app_icon_preview.ico.
+Name: "{userprograms}\{#MyShortcutGroup}\{#MyShortcutName}"; Filename: "{app}\app\{#AppExeName}"; IconFilename: "{app}\app\{#AppExeName}"; IconIndex: 0; WorkingDir: "{app}\app"; Parameters: "--data ""{#MyDataDir}"" --credential-root ""{#MyCredentialDir}"""; Check: CanWriteStartMenuShortcut
+Name: "{userdesktop}\{#MyShortcutName}"; Filename: "{app}\app\{#AppExeName}"; IconFilename: "{app}\app\{#AppExeName}"; IconIndex: 0; WorkingDir: "{app}\app"; Parameters: "--data ""{#MyDataDir}"" --credential-root ""{#MyCredentialDir}"""; Tasks: desktopicon; Check: CanWriteDesktopShortcut
 
 [InstallDelete]
-; Preview may remove only its previously verified legacy Start Menu shortcut.
-; Stable installs remove nothing from an existing preview/data tree. Neither
-; channel deletes app/, updater/, business data or credentials from the other.
-#ifndef Stable
-Type: files; Name: "{userprograms}\KindergartenManager Signed Preview\KindergartenManager Signed Preview.lnk"
-#endif
+; No shortcut is deleted here by name: the [Code] migration below verifies the
+; .lnk target first and only removes this channel's own old shortcut.  Another
+; channel's shortcut, payload, business data and credentials are never touched.
 ; The provider descriptor exists only while the component is selected.
 ; Deselecting it on an overwrite install removes just this one file.
 Type: files; Name: "{app}\optional-components\nextcloud-component.json"; Tasks: not nextcloud
@@ -197,6 +207,231 @@ Type: files; Name: "{app}\optional-components\nextcloud-component.json"; Tasks: 
 Filename: "{app}\app\{#AppExeName}"; Parameters: "--refresh-shortcut-only"; Flags: runhidden waituntilterminated; Check: DesktopShortcutExists
 
 [Code]
+const
+  GW_HWNDNEXT = 2;
+  MAX_TOP_WINDOW_SCAN = 512;
+  MAX_WINDOW_TITLE_CHARS = 512;
+
+function GetTopWindow(hWnd: HWND): HWND;
+  external 'GetTopWindow@user32.dll stdcall';
+function GetWindow(hWnd: HWND; uCmd: UINT): HWND;
+  external 'GetWindow@user32.dll stdcall';
+function GetWindowTextW(hWnd: HWND; lpString: String;
+  nMaxCount: Integer): Integer;
+  external 'GetWindowTextW@user32.dll stdcall';
+
+{ Read-only, bounded title match for the new versioned native titles:
+  幼儿园信息管理系统 <version>
+  幼儿园信息管理系统（预览版） <version>
+  The prefix must start the title and the next character must be a digit, so
+  the installer's own "Setup - ..." title is not mistaken for the app. }
+function AppWindowTitleMatches(Title: String): Boolean;
+var
+  Prefix: String;
+  First: Char;
+begin
+  Result := False;
+  Prefix := '幼儿园信息管理系统（预览版） ';
+  if (Pos(Prefix, Title) = 1) and (Length(Title) > Length(Prefix)) then
+  begin
+    First := Title[Length(Prefix) + 1];
+    Result := (First >= '0') and (First <= '9');
+    if Result then
+      Exit;
+  end;
+  Prefix := '幼儿园信息管理系统 ';
+  if (Pos(Prefix, Title) = 1) and (Length(Title) > Length(Prefix)) then
+  begin
+    First := Title[Length(Prefix) + 1];
+    Result := (First >= '0') and (First <= '9');
+  end;
+end;
+
+{ Bounded top-level window enumeration.  It only reads titles; it never sends
+  messages to, closes, terminates or modifies another process. }
+function RunningApplicationWindowDetected(): Boolean;
+var
+  H: HWND;
+  Index, Count: Integer;
+  Title: String;
+begin
+  Result := False;
+  H := GetTopWindow(0);
+  for Index := 1 to MAX_TOP_WINDOW_SCAN do
+  begin
+    if H = 0 then
+      Break;
+    SetLength(Title, MAX_WINDOW_TITLE_CHARS);
+    Count := GetWindowTextW(H, Title, MAX_WINDOW_TITLE_CHARS);
+    if Count > 0 then
+    begin
+      if Count > MAX_WINDOW_TITLE_CHARS then
+        Count := MAX_WINDOW_TITLE_CHARS;
+      Title := Copy(Title, 1, Count);
+      if AppWindowTitleMatches(Title) then
+      begin
+        Result := True;
+        Exit;
+      end;
+    end;
+    H := GetWindow(H, GW_HWNDNEXT);
+  end;
+end;
+
+{ Read a .lnk target through the shell.  An unreadable shortcut returns ''.
+  No shortcut is ever created or modified by this helper. }
+function GetShortcutTarget(ShortcutPath: String): String;
+var
+  Shell, Link: Variant;
+  Value: String;
+begin
+  Result := '';
+  if not FileExists(ShortcutPath) then
+    Exit;
+  try
+    Shell := CreateOleObject('WScript.Shell');
+    Link := Shell.CreateShortcut(ShortcutPath);
+    Value := Link.TargetPath;
+    Result := Trim(Value);
+  except
+    Result := '';
+  end;
+end;
+
+function ShortcutTargetEquals(ShortcutPath, ExpectedTarget: String): Boolean;
+var
+  Target: String;
+begin
+  Target := GetShortcutTarget(ShortcutPath);
+  Result := (Target <> '')
+    and (Lowercase(Target) = Lowercase(ExpectedTarget));
+end;
+
+procedure DeleteShortcutIfTarget(ShortcutPath, ExpectedTarget: String);
+begin
+  if ShortcutTargetEquals(ShortcutPath, ExpectedTarget) then
+    DeleteFile(ShortcutPath);
+end;
+
+{ Only an old preview registered under the preview uninstall key may be moved
+  to the new （预览版） name.  Unknown or unreadable shortcuts never match. }
+function RegisteredPreviewExe(): String;
+var
+  Root: String;
+begin
+  Result := '';
+#ifdef Stable
+  if RegQueryStringValue(HKCU, '{#MyOtherUninstallKey}', 'InstallLocation', Root) then
+  begin
+    Root := Trim(Root);
+    if (Length(Root) >= 2) and (Copy(Root, 1, 1) = '"')
+      and (Copy(Root, Length(Root), 1) = '"') then
+      Root := Copy(Root, 2, Length(Root) - 2);
+    if (Length(Root) > 0)
+      and (Copy(Root, Length(Root), 1) = '\') then
+      Root := Copy(Root, 1, Length(Root) - 1);
+    if Root <> '' then
+      Result := Root + '\app\{#AppExeName}';
+  end;
+#endif
+end;
+
+{ Rename only a proven registered-old-preview shortcut, and only when the new
+  （预览版） destination is free.  Returns True only after a successful rename. }
+function TryMigrateOldPreviewShortcut(
+  OldPath, NewPath, OurExe: String): Boolean;
+var
+  Target, PreviewExe: String;
+begin
+  Result := False;
+  if not FileExists(OldPath) then
+    Exit;
+  Target := GetShortcutTarget(OldPath);
+  if (Target = '') or (Lowercase(Target) = Lowercase(OurExe)) then
+    Exit;
+  PreviewExe := RegisteredPreviewExe();
+  if (PreviewExe = '') or (Lowercase(Target) <> Lowercase(PreviewExe)) then
+    Exit;
+  if FileExists(NewPath) then
+    Exit;
+  if not ForceDirectories(ExtractFileDir(NewPath)) then
+    Exit;
+  Result := RenameFile(OldPath, NewPath);
+end;
+
+{ Handle the two shortcut locations independently before [Icons] runs.  A
+  conflicting start-menu file must not block the desktop file or vice versa. }
+procedure PrepareShortcutConflicts();
+var
+  OurExe: String;
+begin
+#ifdef Stable
+  OurExe := ExpandConstant('{app}\app\{#AppExeName}');
+  TryMigrateOldPreviewShortcut(
+    ExpandConstant('{userprograms}\幼儿园信息管理系统\幼儿园信息管理系统.lnk'),
+    ExpandConstant('{userprograms}\幼儿园信息管理系统（预览版）\幼儿园信息管理系统（预览版）.lnk'),
+    OurExe);
+  TryMigrateOldPreviewShortcut(
+    ExpandConstant('{userdesktop}\幼儿园信息管理系统.lnk'),
+    ExpandConstant('{userdesktop}\幼儿园信息管理系统（预览版）.lnk'),
+    OurExe);
+#endif
+end;
+
+{ A shortcut may be created only when the exact full path is absent or already
+  targets this installation's exe.  Unknown/unreadable targets are preserved. }
+function CanWriteShortcut(ShortcutPath, ExpectedTarget: String): Boolean;
+begin
+  Result := (not FileExists(ShortcutPath))
+    or ShortcutTargetEquals(ShortcutPath, ExpectedTarget);
+end;
+
+function CanWriteStartMenuShortcut(): Boolean;
+begin
+  Result := CanWriteShortcut(
+    ExpandConstant('{userprograms}\{#MyShortcutGroup}\{#MyShortcutName}.lnk'),
+    ExpandConstant('{app}\app\{#AppExeName}'));
+end;
+
+function CanWriteDesktopShortcut(): Boolean;
+begin
+  Result := CanWriteShortcut(
+    ExpandConstant('{userdesktop}\{#MyShortcutName}.lnk'),
+    ExpandConstant('{app}\app\{#AppExeName}'));
+end;
+
+{ Remove only this channel's former default shortcut names, and only after the
+  .lnk target proves it points at this installation's exe.  No InstallDelete
+  entry deletes a shortcut by name.  Another channel's shortcut is preserved. }
+procedure RemoveOwnLegacyShortcuts();
+var
+  ExePath: String;
+begin
+  ExePath := ExpandConstant('{app}\app\{#AppExeName}');
+#ifdef Stable
+  { （正式版） is never created; this only cleans the old stable name. }
+  DeleteShortcutIfTarget(
+    ExpandConstant('{userprograms}\幼儿园信息管理系统（正式版）\幼儿园信息管理系统（正式版）.lnk'),
+    ExePath);
+  DeleteShortcutIfTarget(
+    ExpandConstant('{userdesktop}\幼儿园信息管理系统（正式版）.lnk'),
+    ExePath);
+  RemoveDir(ExpandConstant('{userprograms}\幼儿园信息管理系统（正式版）'));
+#else
+  DeleteShortcutIfTarget(
+    ExpandConstant('{userprograms}\KindergartenManager Signed Preview\KindergartenManager Signed Preview.lnk'),
+    ExePath);
+  DeleteShortcutIfTarget(
+    ExpandConstant('{userprograms}\幼儿园信息管理系统\幼儿园信息管理系统.lnk'),
+    ExePath);
+  DeleteShortcutIfTarget(
+    ExpandConstant('{userdesktop}\幼儿园信息管理系统.lnk'),
+    ExePath);
+  RemoveDir(ExpandConstant('{userprograms}\KindergartenManager Signed Preview'));
+  RemoveDir(ExpandConstant('{userprograms}\幼儿园信息管理系统'));
+#endif
+end;
+
 function DesktopShortcutExists(): Boolean;
 begin
   { Only refresh a shortcut the teacher already has; never create one here. }
@@ -427,8 +662,11 @@ procedure CurStepChanged(CurStep: TSetupStep);
 var
   Selected: Boolean;
 begin
+  if CurStep = ssInstall then
+    PrepareShortcutConflicts();
   if CurStep = ssPostInstall then
   begin
+    RemoveOwnLegacyShortcuts();
     Selected := IsTaskSelected('nextcloud');
     if not WriteOptionalComponentChoice(Selected) then
       MsgBox('无法写入可选组件选择记录。程序本身已安装；如需使用或停用 Nextcloud 文件备份与待办同步，请重新运行安装器并重新选择该组件。现有凭据和数据未被更改。',
@@ -443,7 +681,8 @@ begin
     save and exit first; no business or credential data is touched here. }
   if (FindWindowByWindowName('幼儿园信息管理系统') <> 0)
     or (FindWindowByWindowName('KindergartenManager Signed Preview') <> 0)
-    or (FindWindowByWindowName('KindergartenManager') <> 0) then
+    or (FindWindowByWindowName('KindergartenManager') <> 0)
+    or RunningApplicationWindowDetected() then
   begin
     MsgBox('检测到幼儿园信息管理系统正在运行。请先保存并退出程序，再重新运行安装器；安装器不会自动关闭程序，也不会删除业务数据或凭据。', mbError, MB_OK);
     Result := False;

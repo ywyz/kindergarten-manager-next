@@ -733,7 +733,6 @@ def _check_saved_against_raw(raw: Mapping[str, Any], saved: Mapping[str, Any]) -
         ("week_number", "week_number"),
         ("term_start", "term_start"),
         ("term_end", "term_end"),
-        ("calendar_revision_id", "calendar_revision_id"),
         ("header", "header"),
     ):
         if raw[raw_key] != manifest[manifest_key]:
@@ -747,6 +746,30 @@ def _check_saved_against_raw(raw: Mapping[str, Any], saved: Mapping[str, Any]) -
         item["date"] for item in saved["deterministic"]
     ]:
         _fail("raw manifest dates 与已存周稿不一致", "raw_manifest.days")
+    # The term's current revision can advance for the whole semester (for
+    # example an official-holiday reimport) while this week's teaching/rest
+    # semantics stay identical.  That revision id alone must not reject an
+    # otherwise unchanged saved draft: the input still describes the same
+    # week.  Any actual day-state change in this Monday-Sunday week is a real
+    # basis change and must still require the explicit refresh preview.
+    saved_day_states = {
+        item["date"]: item["day_state"]
+        for item in saved["calendar_basis"]["days"]
+    }
+    changed_dates = [
+        item["date"]
+        for item in raw["days"]
+        if saved_day_states.get(item["date"]) != item["day_state"]
+    ]
+    if changed_dates:
+        _fail(
+            "本周日历与已存周稿不一致",
+            "raw_manifest.calendar_revision_id",
+            details={
+                "reason": "calendar_week_changed",
+                "dates": changed_dates,
+            },
+        )
 
 
 class _HandleAllocator:

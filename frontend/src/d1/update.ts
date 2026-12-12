@@ -194,6 +194,8 @@ export function installFailureReason(code: string): string {
       return '本次更新在独立更新器验证发行清单时停止，当前程序、档案和原有数据未被替换。无需卸载应用或删除档案；建议先做一次完整备份。若保留当前渠道档案，请退出程序后先用当前渠道的完整安装程序覆盖升级更新器（正式版 KGNext-Windows-x64-Setup.exe；预览版 KGNext-Windows-x64-Preview-Setup.exe），再重新检查预览。若要直接安装预览版，请使用预览完整安装程序，并把预览安装视为独立档案，不要与当前渠道档案混用。'
     case 'UPDATE_INSTALL_HELPER_TOO_OLD':
       return '当前安装的独立更新器不能识别本目标的版本编号，应用内安装不会开始，当前程序、档案和数据未被替换。无需卸载或删除档案；建议先备份。请保留当前渠道档案，退出程序后用当前渠道的完整安装程序覆盖升级更新器（正式版 KGNext-Windows-x64-Setup.exe；预览版 KGNext-Windows-x64-Preview-Setup.exe），再重新检查预览；直接安装预览版时使用预览完整安装程序并作为独立档案处理。'
+    case 'INSTALL_RESULT_UNKNOWN':
+      return '上次安装结果尚未确认，当前不会再次发起应用内安装。请保留现场，重新打开应用核对“已安装版本”：若已是目标版本，先做完整备份再继续使用；若仍是当前版本，先完整备份，退出应用后用同一渠道的完整安装程序覆盖安装，不要删除或改名安装目录，也不要手工修改更新记录。仍无法确认时请联系维护者并保留安装目录、更新记录和备份。'
     default:
       return '上次安装未完成；请查看错误代码并重新检查更新后再决定，不要盲目重复安装。'
   }
@@ -296,6 +298,17 @@ export function updateChannelNotice(status: UpdateStatus | null): string | null 
 }
 
 export function canInstallUpdate(status: UpdateStatus | null): boolean {
+  if (
+    status?.install_state === 'unknown'
+    || status?.install_state === 'needs_review'
+    || status?.install_reason === 'INSTALL_RESULT_UNKNOWN'
+    || status?.install_result?.status === 'unknown'
+    || status?.install_result?.code === 'INSTALL_RESULT_UNKNOWN'
+  ) {
+    // An unresolved installation must be checked by the teacher first; a
+    // stale "available" flag can never reopen an unsafe in-app install.
+    return false
+  }
   return (
     status?.state === 'ready'
     && status.install_available === true

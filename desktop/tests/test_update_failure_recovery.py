@@ -742,6 +742,189 @@ def test_unknown_result_blocks_without_failure_digest(tmp_path):
     assert state["last_install_failure"] is None
 
 
+def test_later_success_for_same_directory_releases_stale_unknown(tmp_path):
+    unknown = _make_plan(
+        tmp_path, plan_id=_pid("a"), target_version=FAILED_TARGET
+    )
+    success = _make_plan(
+        tmp_path, plan_id=_pid("b"), target_version=NEWER_TARGET
+    )
+    _write_record(
+        unknown, "unknown", "INSTALL_READY_TIMEOUT", updated_at=TIME_1000
+    )
+    _write_success(success, updated_at=TIME_1200)
+    coordinator = _coordinator(tmp_path, NEWER_TARGET)
+    state = coordinator.state()
+    assert state["install_available"] is True
+    assert state["install_state"] == "idle"
+    assert state["install_reason"] is None
+    assert state["last_install_failure"] is None
+
+
+def test_later_reinstall_of_same_target_releases_stale_unknown(tmp_path):
+    unknown = _make_plan(
+        tmp_path, plan_id=_pid("a"), target_version=FAILED_TARGET
+    )
+    success = _make_plan(
+        tmp_path, plan_id=_pid("b"), target_version=FAILED_TARGET
+    )
+    _write_record(
+        unknown, "unknown", "INSTALL_READY_TIMEOUT", updated_at=TIME_1000
+    )
+    _write_success(success, updated_at=TIME_1200)
+    coordinator = _coordinator(tmp_path, FAILED_TARGET)
+    state = coordinator.state()
+    assert state["install_available"] is True
+    assert state["install_state"] == "idle"
+
+def test_running_identity_behind_later_success_keeps_unknown_blocked(tmp_path):
+    unknown = _make_plan(
+        tmp_path, plan_id=_pid("a"), target_version=FAILED_TARGET
+    )
+    success = _make_plan(
+        tmp_path, plan_id=_pid("b"), target_version=NEWER_TARGET
+    )
+    _write_record(
+        unknown, "unknown", "INSTALL_READY_TIMEOUT", updated_at=TIME_1000
+    )
+    _write_success(success, updated_at=TIME_1200)
+    state = _coordinator(tmp_path, FAILED_TARGET).state()
+    assert state["install_available"] is False
+    assert state["install_state"] == "needs_review"
+    assert state["install_reason"] == "INSTALL_RESULT_UNKNOWN"
+
+
+def test_success_in_another_program_directory_keeps_unknown_blocked(tmp_path):
+    unknown = _make_plan(
+        tmp_path, plan_id=_pid("a"), target_version=FAILED_TARGET
+    )
+    success = _make_plan(
+        tmp_path, plan_id=_pid("b"), target_version=NEWER_TARGET
+    )
+    _write_record(
+        unknown, "unknown", "INSTALL_READY_TIMEOUT", updated_at=TIME_1000
+    )
+    other = _patch_plan(
+        success, install_app_dir=str(tmp_path / "program" / "other-app")
+    )
+    _write_success(other, updated_at=TIME_1200)
+    state = _coordinator(tmp_path, NEWER_TARGET).state()
+    assert state["install_available"] is False
+    assert state["install_reason"] == "INSTALL_RESULT_UNKNOWN"
+
+def test_unknown_in_another_program_directory_keeps_unknown_blocked(tmp_path):
+    unknown = _make_plan(
+        tmp_path, plan_id=_pid("a"), target_version=FAILED_TARGET
+    )
+    success = _make_plan(
+        tmp_path, plan_id=_pid("b"), target_version=NEWER_TARGET
+    )
+    other = _patch_plan(
+        unknown, install_app_dir=str(tmp_path / "program" / "other-app")
+    )
+    _write_record(
+        other, "unknown", "INSTALL_READY_TIMEOUT", updated_at=TIME_1000
+    )
+    _write_success(success, updated_at=TIME_1200)
+    state = _coordinator(tmp_path, NEWER_TARGET).state()
+    assert state["install_available"] is False
+    assert state["install_reason"] == "INSTALL_RESULT_UNKNOWN"
+
+
+def test_earlier_success_does_not_release_later_unknown(tmp_path):
+    unknown = _make_plan(
+        tmp_path, plan_id=_pid("a"), target_version=FAILED_TARGET
+    )
+    success = _make_plan(
+        tmp_path, plan_id=_pid("b"), target_version=FAILED_TARGET
+    )
+    _write_success(success, updated_at=TIME_0900)
+    _write_record(
+        unknown, "unknown", "INSTALL_READY_TIMEOUT", updated_at=TIME_1000
+    )
+    state = _coordinator(tmp_path, FAILED_TARGET).state()
+    assert state["install_available"] is False
+    assert state["install_reason"] == "INSTALL_RESULT_UNKNOWN"
+
+def test_lower_success_target_does_not_release_newer_unknown(tmp_path):
+    unknown = _make_plan(
+        tmp_path, plan_id=_pid("a"), target_version=NEWER_TARGET
+    )
+    success = _make_plan(
+        tmp_path, plan_id=_pid("b"), target_version=FAILED_TARGET
+    )
+    _write_record(
+        unknown, "unknown", "INSTALL_READY_TIMEOUT", updated_at=TIME_1000
+    )
+    _write_success(success, updated_at=TIME_1200)
+    state = _coordinator(tmp_path, NEWER_TARGET).state()
+    assert state["install_available"] is False
+    assert state["install_reason"] == "INSTALL_RESULT_UNKNOWN"
+
+
+def test_any_uncovered_unknown_keeps_all_unknowns_blocked(tmp_path):
+    covered = _make_plan(
+        tmp_path, plan_id=_pid("a"), target_version=FAILED_TARGET
+    )
+    later = _make_plan(
+        tmp_path, plan_id=_pid("b"), target_version=NEWER_TARGET
+    )
+    success = _make_plan(
+        tmp_path, plan_id=_pid("c"), target_version=NEWER_TARGET
+    )
+    _write_record(
+        covered, "unknown", "INSTALL_READY_TIMEOUT", updated_at=TIME_0900
+    )
+    _write_success(success, updated_at=TIME_1000)
+    _write_record(
+        later, "unknown", "INSTALL_READY_TIMEOUT", updated_at=TIME_1100
+    )
+    state = _coordinator(tmp_path, NEWER_TARGET).state()
+    assert state["install_available"] is False
+    assert state["install_reason"] == "INSTALL_RESULT_UNKNOWN"
+
+def test_unknown_without_valid_time_stays_blocked(tmp_path):
+    plan = _make_plan(
+        tmp_path, plan_id=_pid("a"), target_version=FAILED_TARGET
+    )
+    _write_record(
+        plan, "unknown", "INSTALL_READY_TIMEOUT", updated_at=None
+    )
+    state = _coordinator(tmp_path, FAILED_TARGET).state()
+    assert state["install_available"] is False
+    assert state["install_reason"] == "INSTALL_RECOVERY_RECORD_INVALID"
+
+def test_later_success_releases_unknown_without_restart(tmp_path):
+    unknown = _make_plan(
+        tmp_path, plan_id=_pid("a"), target_version=FAILED_TARGET
+    )
+    success = _make_plan(
+        tmp_path, plan_id=_pid("b"), target_version=NEWER_TARGET
+    )
+    _write_record(
+        unknown, "unknown", "INSTALL_READY_TIMEOUT", updated_at=TIME_1000
+    )
+    coordinator = _coordinator(tmp_path, NEWER_TARGET)
+    assert coordinator.install_available() is False
+    _write_success(success, updated_at=TIME_1200)
+    assert coordinator.install_available() is True
+    assert coordinator.state()["install_reason"] is None
+
+def test_corrupt_later_success_does_not_release_unknown(tmp_path):
+    unknown = _make_plan(
+        tmp_path, plan_id=_pid("a"), target_version=FAILED_TARGET
+    )
+    success = _make_plan(
+        tmp_path, plan_id=_pid("b"), target_version=NEWER_TARGET
+    )
+    _write_record(
+        unknown, "unknown", "INSTALL_READY_TIMEOUT", updated_at=TIME_1000
+    )
+    _write_success(success, updated_at=TIME_1200, receipt={})
+    state = _coordinator(tmp_path, NEWER_TARGET).state()
+    assert state["install_available"] is False
+    assert state["install_reason"] == "INSTALL_RECOVERY_RECEIPT_INVALID"
+
 def test_live_helper_blocks_and_suppresses_old_failure(tmp_path):
     plan = _make_plan(
         tmp_path, plan_id=_pid("a"), target_version=FAILED_TARGET

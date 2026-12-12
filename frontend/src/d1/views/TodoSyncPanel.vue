@@ -47,6 +47,10 @@ const canSelect = computed(() =>
 const connected = store.connected
 const credentialReady = store.credentialReady
 const enabled = store.enabled
+/** Never show a calendar that the server says cannot hold VTODO tasks. */
+const visibleLists = computed(() =>
+  state.lists.filter((list) => list.supports_vtodo !== false),
+)
 /**
  * The reconnect form shows whenever the saved password is unusable (after
  * 「停止并清除本机密码」, after a restore, or a DPAPI refusal): the account
@@ -221,14 +225,14 @@ async function disableAction(clear: boolean): Promise<void> {
         已连接：{{ state.status?.setting.server_url }}（用户 {{ state.status?.setting.username }}）
       </p>
 
-      <div v-if="state.lists.length" class="todo-sync-lists" data-d1="todo-sync-lists">
-        <p class="muted sheet-note">选择一个清单（支持任务的清单已排前）：</p>
+      <div v-if="visibleLists.length" class="todo-sync-lists" data-d1="todo-sync-lists">
+        <p class="muted sheet-note">选择一个任务清单（联系人生日等日历不会显示）：</p>
         <table class="kgm-preview-table" data-d1="todo-sync-list-table">
           <thead>
             <tr><th>清单</th><th>支持任务</th><th>选择</th></tr>
           </thead>
           <tbody>
-            <tr v-for="list in state.lists" :key="list.href">
+            <tr v-for="list in visibleLists" :key="list.href">
               <td>{{ list.display_name }}</td>
               <td>{{ list.supports_vtodo ? '是' : '未声明' }}</td>
               <td>
@@ -246,6 +250,13 @@ async function disableAction(clear: boolean): Promise<void> {
           </tbody>
         </table>
       </div>
+      <p
+        v-else-if="state.lists.length"
+        class="muted sheet-note"
+        data-d1="todo-sync-no-task-lists"
+      >
+        未发现可同步的任务清单；联系人生日、联系人等非任务日历不会显示或同步。
+      </p>
 
       <div v-if="!enabled" class="actions">
         <el-button

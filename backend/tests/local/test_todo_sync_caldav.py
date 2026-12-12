@@ -27,6 +27,7 @@ def multistatus(body: str) -> bytes:
         '<?xml version="1.0" encoding="utf-8"?>'
         '<d:multistatus xmlns:d="DAV:" '
         'xmlns:c="urn:ietf:params:xml:ns:caldav" '
+        'xmlns:card="urn:ietf:params:xml:ns:carddav" '
         'xmlns:cs="http://calendarserver.org/ns/">'
         + body
         + "</d:multistatus>"
@@ -56,16 +57,29 @@ LISTS_ANSWER = multistatus(
     "<d:response><d:href>/remote.php/dav/calendars/synthetic-teacher/personal/</d:href>"
     "<d:propstat><d:prop><d:resourcetype><d:collection/>"
     "<c:calendar/></d:resourcetype><d:displayname>个人</d:displayname>"
-    "<cs:supported-calendar-component-set>"
-    '<c:comp name="VEVENT"/><c:comp name="VTODO"/>'
-    "</cs:supported-calendar-component-set>"
+    "<c:supported-calendar-component-set>"
+    '<c:comp name="VEVENT"/>'
+    "</c:supported-calendar-component-set>"
     "</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
     "<d:response><d:href>/remote.php/dav/calendars/synthetic-teacher/tasks/</d:href>"
     "<d:propstat><d:prop><d:resourcetype><d:collection/>"
     '<c:calendar/></d:resourcetype><d:displayname>工作清单</d:displayname>'
-    "<cs:supported-calendar-component-set>"
+    "<c:supported-calendar-component-set>"
     '<c:comp name="VTODO"/>'
-    "</cs:supported-calendar-component-set>"
+    "</c:supported-calendar-component-set>"
+    "</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+    "<d:response><d:href>/remote.php/dav/calendars/synthetic-teacher/contact_birthdays/</d:href>"
+    "<d:propstat><d:prop><d:resourcetype><d:collection/>"
+    '<c:calendar/></d:resourcetype><d:displayname>联系人生日</d:displayname>'
+    "</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+    "<d:response><d:href>/remote.php/dav/calendars/synthetic-teacher/contacts/</d:href>"
+    "<d:propstat><d:prop><d:resourcetype><d:collection/>"
+    "<c:calendar/><card:addressbook/></d:resourcetype>"
+    "<d:displayname>联系人</d:displayname>"
+    "</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+    "<d:response><d:href>/remote.php/dav/calendars/synthetic-teacher/unclassified/</d:href>"
+    "<d:propstat><d:prop><d:resourcetype><d:collection/>"
+    '<c:calendar/></d:resourcetype><d:displayname>未声明清单</d:displayname>'
     "</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
 )
 
@@ -160,7 +174,7 @@ class ClientParsingTests(unittest.TestCase):
         home = client.calendar_home(client.probe_connection()["principal"])
         self.assertEqual(home, "/remote.php/dav/calendars/synthetic-teacher/")
 
-    def test_list_lists_filters_calendars_and_orders_vtodo_first(self) -> None:
+    def test_list_lists_filters_non_task_calendars_and_keeps_uncertain(self) -> None:
         transport = FakeTransport(
             {
                 (
@@ -173,13 +187,18 @@ class ClientParsingTests(unittest.TestCase):
             "/remote.php/dav/calendars/synthetic-teacher/"
         )
         self.assertEqual(len(lists), 2)
-        # Both lists advertise VTODO; the ordering is the deterministic
-        # (VTODO-capable first, then display name) rule.
         names = [item.display_name for item in lists]
         self.assertEqual(names, sorted(names))
         self.assertTrue(all(item.supports_vtodo for item in lists))
         self.assertIn("工作清单", names)
-        self.assertIn("个人", names)
+        # A calendar without a component declaration stays offered as
+        # uncertain: the teacher still makes the explicit selection.
+        self.assertIn("未声明清单", names)
+        # VEVENT-only calendars and Nextcloud's implicit birthday/contacts
+        # collections are neither shown nor selectable.
+        self.assertNotIn("个人", names)
+        self.assertNotIn("联系人生日", names)
+        self.assertNotIn("联系人", names)
 
     def test_list_tasks_reads_etag_uid_and_fields(self) -> None:
         vtodo = build_vtodo(
@@ -210,6 +229,32 @@ class ClientParsingTests(unittest.TestCase):
         self.assertEqual(tasks[0].title, "远端任务")
         self.assertEqual(tasks[0].due_date, "2026-12-02")
         self.assertFalse(tasks[0].completed)
+
+    def test_list_tasks_ignores_calendar_events_without_vtodo(self) -> None:
+        vevent = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n"
+            "UID:birthday-1@nextcloud\r\nSUMMARY:联系人生日\r\n"
+            "DTSTART;VALUE=DATE:20261212\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+        body = multistatus(
+            task_response(
+                "/remote.php/dav/calendars/synthetic-teacher/personal/birthday-1.ics",
+                "etag-event",
+                vevent.replace("&", "&amp;").replace("<", "&lt;"),
+            )
+        )
+        transport = FakeTransport(
+            {
+                (
+                    "PROPFIND",
+                    "/remote.php/dav/calendars/synthetic-teacher/personal/",
+                ): (207, {}, body)
+            }
+        )
+        tasks = self._client(transport).list_tasks(
+            "/remote.php/dav/calendars/synthetic-teacher/personal/"
+        )
+        self.assertEqual(tasks, [])
 
     def test_put_create_uses_if_none_match_and_reads_etag(self) -> None:
         transport = FakeTransport()

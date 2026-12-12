@@ -1931,8 +1931,11 @@ def test_signed_installer_supports_stable_and_preview_channels():
         r'#define MyDataDir "{localappdata}\KindergartenManagerSignedPreview\data"'
         in iss
     )
-    assert '#define MyShortcutName "幼儿园信息管理系统（正式版）"' in iss
     assert '#define MyShortcutName "幼儿园信息管理系统"' in iss
+    assert '#define MyShortcutName "幼儿园信息管理系统（预览版）"' in iss
+    assert 'AppPublisher=岳炜' in iss
+    assert '#define AppIcon "..\\..\\desktop\\assets\\app_icon.ico"' in iss
+    assert '#define AppIcon "..\\..\\desktop\\assets\\app_icon_preview.ico"' in iss
     assert '#define MyOutputBase "KGNext-Windows-x64-Setup"' in iss
     assert '#define MyOutputBase "KGNext-Windows-x64-Preview-Setup"' in iss
     assert '#define MyOutputBase "KGNext-Win11-x64-Setup"' not in iss
@@ -1948,7 +1951,10 @@ def test_signed_installer_supports_stable_and_preview_channels():
     assert (
         r'Name: "{userdesktop}\{#MyShortcutName}"' in iss
     )
-    assert "#ifndef Stable" in iss
+    assert "RemoveOwnLegacyShortcuts" in iss
+    assert "GetShortcutTarget" in iss
+    assert "CanWriteStartMenuShortcut" in iss
+    assert "TryMigrateOldPreviewShortcut" in iss
     assert "DataDir := ExpandConstant('{#MyDataDir}');" in iss
     assert "CredentialDir := ExpandConstant('{#MyCredentialDir}');" in iss
     assert "RegisteredOtherRoot" in iss

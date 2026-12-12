@@ -287,6 +287,24 @@ async function main() {
     app.unmount()
     ok('a working credential keeps the account line and lists')
   }
+  {
+    const { root, app } = await mountPanelWithStatus(
+      statusView({}),
+      {
+        lists: [
+          { href: '/remote.php/dav/calendars/u/contact_birthdays/', display_name: '联系人生日', supports_vtodo: false },
+          { href: '/remote.php/dav/calendars/u/contacts/', display_name: '联系人', supports_vtodo: false },
+        ],
+        selected: null,
+        enabled: false,
+      },
+    )
+    const tags = collectTags(root)
+    assert.ok(!tags.has('todo-sync-lists'), 'unsupported calendars are never listed')
+    assert.ok(tags.has('todo-sync-no-task-lists'), 'the empty task-list notice is explicit')
+    app.unmount()
+    ok('birthday/contact calendars are hidden without removing real task lists')
+  }
   console.log(`todo-sync-reconnect: ${passed} checks passed`)
 }
 

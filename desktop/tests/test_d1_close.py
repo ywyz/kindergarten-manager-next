@@ -1668,6 +1668,7 @@ def _run_interactive_case(
     update_ok=True,
     install_raises=False,
     handover=False,
+    window_identity=None,
 ):
     import sys
     from types import SimpleNamespace
@@ -1675,10 +1676,16 @@ def _run_interactive_case(
     import d1_main
     from maintenance_lifecycle import LifecycleBundle
 
+    if window_identity is not None:
+        monkeypatch.setattr(
+            d1_main, "_load_verified_identity", lambda runtime: window_identity
+        )
+
     tracking = {
         "initial_service_stops": 0,
         "initial_runtime_disposes": 0,
         "new_runtime_disposes": 0,
+        "window_titles": [],
     }
 
     class FakeExecutor:
@@ -1744,8 +1751,12 @@ def _run_interactive_case(
         if window_raises:
             raise RuntimeError("synthetic window failure")
 
+    def fake_create_window(*args, **kwargs):
+        tracking["window_titles"].append(args[0] if args else None)
+        return SimpleNamespace()
+
     fake_webview = SimpleNamespace(
-        create_window=lambda *args, **kwargs: SimpleNamespace(),
+        create_window=fake_create_window,
         start=fake_start,
     )
 
@@ -1807,6 +1818,32 @@ def test_run_interactive_normal_success_exits_zero(monkeypatch):
     exit_code, tracking = _run_interactive_case(monkeypatch)
     assert exit_code == 0
     assert tracking["initial_runtime_disposes"] == 1
+
+
+def test_run_interactive_passes_stable_title_to_create_window(monkeypatch):
+    from types import SimpleNamespace
+
+    identity = SimpleNamespace(channel="stable", version="1.0.3")
+    exit_code, tracking = _run_interactive_case(
+        monkeypatch, window_identity=identity
+    )
+    assert exit_code == 0
+    assert tracking["window_titles"] == ["幼儿园信息管理系统 1.0.3"]
+
+
+def test_run_interactive_passes_preview_title_to_create_window(monkeypatch):
+    from types import SimpleNamespace
+
+    identity = SimpleNamespace(
+        channel="preview", version="1.0.4-test.20261212v1"
+    )
+    exit_code, tracking = _run_interactive_case(
+        monkeypatch, window_identity=identity
+    )
+    assert exit_code == 0
+    assert tracking["window_titles"] == [
+        "幼儿园信息管理系统（预览版） 1.0.4-test.20261212v1"
+    ]
 
 
 def test_run_interactive_unconfirmed_service_exits_nonzero(monkeypatch):

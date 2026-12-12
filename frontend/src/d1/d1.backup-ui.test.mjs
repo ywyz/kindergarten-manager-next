@@ -1770,6 +1770,42 @@ async function testSetupPreviewDatesAndPortableAiWarningAreHonest() {
   ok('first-run preview formats dates and reports partial AI recovery honestly')
 }
 
+async function testSectionSwitchKeepsUnsavedPanelInput() {
+  const fake = makeHost()
+  const { state, props, unmount } = await mountPanel({
+    host: fake.host,
+    view: 'transfer',
+  })
+  fake.host.chooseRestoreSource = async () => ({
+    ok: true,
+    selection: {
+      selectionId: 'selection-keep',
+      displayName: '合成备份.kgmbackup',
+      encrypted: true,
+    },
+  })
+  await state.chooseRestoreSource()
+  assert.equal(state.phase.value, 'password')
+  state.password.value = '未提交的恢复密码'
+  props.view = 'schedule'
+  await flush()
+  assert.equal(state.phase.value, 'password', 'the active phase is not reset')
+  assert.equal(state.password.value, '未提交的恢复密码', 'typed input survives the section switch')
+  props.view = 'transfer'
+  await flush()
+  assert.equal(state.password.value, '未提交的恢复密码')
+  const source = fs.readFileSync(panelFile, 'utf8')
+  assert.match(source, /v-if="showTransferSection" class="kgm-sheet"/)
+  assert.match(source, /v-if="showScheduleSection && props\.mode === 'settings'"/)
+  const settings = fs.readFileSync(path.join(d1Dir, 'views', 'SettingsView.vue'), 'utf8')
+  assert.match(settings, /settings-backup-nav/)
+  assert.match(settings, /v-show="activeBackupSection === 'transfer' \|\| activeBackupSection === 'schedule'"/)
+  assert.match(settings, /settings-layout-backup/)
+  assert.match(settings, /BACKUP_SECTIONS/)
+  unmount()
+  ok('backup sections keep the mounted panel and unsaved input; layout uses one sidebar')
+}
+
 async function main() {
   const tests = [
     testSetupOnlyOffersRestoreAndCancelLeavesIdle,
@@ -1808,6 +1844,7 @@ async function main() {
     testPanelMountsReceiveNextcloudInstalledProp,
     testBackupVersionDatesUseChineseFormatter,
     testSetupPreviewDatesAndPortableAiWarningAreHonest,
+    testSectionSwitchKeepsUnsavedPanelInput,
   ]
   for (const test of tests) {
     await test()

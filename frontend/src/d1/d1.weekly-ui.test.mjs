@@ -213,6 +213,18 @@ function resolveTsFile(spec, fromFile) {
   for (const candidate of [base, `${base}.ts`, path.join(base, 'index.ts')]) if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate
   return null
 }
+let messageBoxCalls = []
+let messageBoxPromptImpl = async () => ({ value: '' })
+const messageBoxStub = {
+  prompt: (...args) => {
+    messageBoxCalls.push(args)
+    return messageBoxPromptImpl(...args)
+  },
+}
+function resetMessageBox() {
+  messageBoxCalls = []
+  messageBoxPromptImpl = async () => ({ value: '' })
+}
 class SfcHarness {
   constructor(overrides = {}) { this.overrides = overrides; this.cache = new Map(); this.mounted = []; this.unmounts = [] }
   _require(spec, fromFile) {
@@ -231,7 +243,7 @@ class SfcHarness {
     }
     if (Object.prototype.hasOwnProperty.call(this.overrides, spec)) return this.overrides[spec]
     if (spec === 'vue') return { ...vue, onMounted: (fn) => this.mounted.push(fn), onBeforeUnmount: (fn) => this.unmounts.push(fn) }
-    if (spec === 'element-plus') return { ElMessage: () => {} }
+    if (spec === 'element-plus') return { ElMessage: () => {}, ElMessageBox: messageBoxStub }
     if (spec.endsWith('.vue')) return {}
     const file = resolveTsFile(spec, fromFile)
     if (!file) throw new Error(`cannot resolve ${spec}`)
@@ -386,6 +398,149 @@ FakeController.prototype.resetForContext = function () {}
   await waiting
   assert.equal(settled, true)
   ok('editor actual setup persists all four-column edits, exposes unknown recovery and waits for compositionend')
+}
+
+{
+  function gateHarness() {
+    const detail = detailFixture()
+    const api = { get: async () => clone(detail) }
+    const weeklyStub = {
+      createWeeklyApi: () => api,
+      createWeeklyExportApi: () => ({}),
+      newWeeklyRequestId: () => idWeekly.newWeeklyRequestId(),
+      projectWeeklyError: () => ({ message: 'error' }),
+      weeklyErrorFieldLabel: idWeekly.weeklyErrorFieldLabel,
+    }
+    const harness = new SfcHarness({
+      '../weekly': weeklyStub,
+      '../weekly-editor': { WeeklyEditorController: FakeController },
+    })
+    const { state } = harness.setup('WeeklyPlanEditorView.vue', { planId: 'p1' })
+    harness.runMounted()
+    return { state, harness }
+  }
+  async function waitTick() {
+    await new Promise((resolve) => setTimeout(resolve, 0))
+  }
+
+  resetMessageBox()
+  messageBoxPromptImpl = async () => { throw 'cancel' }
+  const cancelHarness = gateHarness()
+  await waitTick()
+  const cancelStarted = []
+  cancelHarness.state.aiPanel.value = {
+    startGames: async (scope) => { cancelStarted.push(['games', scope]) },
+    startColumns: async (fields) => { cancelStarted.push(['columns', fields]) },
+    startMaterials: async () => { cancelStarted.push(['materials']) },
+    generateMissing: async () => ({ ok: true, message: '' }),
+    oneClickProgress: () => {},
+  }
+  await cancelHarness.state.startAi('games')
+  assert.equal(messageBoxCalls.length, 1, 'a blank theme opens exactly one prompt')
+  assert.deepEqual(cancelStarted, [], 'cancel never starts the original generation')
+  assert.equal(FakeController.last.saveCalls, 0, 'cancel does not save or write')
+  assert.match(cancelHarness.state.notice.value, /已取消/)
+  ok('weekly generation gate cancel keeps the draft untouched and generates nothing')
+
+  resetMessageBox()
+  messageBoxPromptImpl = async () => ({ value: '  秋天的树叶  ' })
+  const failureHarness = gateHarness()
+  await waitTick()
+  const failureStarted = []
+  failureHarness.state.aiPanel.value = {
+    startGames: async () => { failureStarted.push('games') },
+    startColumns: async () => { failureStarted.push('columns') },
+    startMaterials: async () => { failureStarted.push('materials') },
+    generateMissing: async () => ({ ok: true, message: '' }),
+    oneClickProgress: () => {},
+  }
+  const failureController = FakeController.last
+  failureController.saveCurrent = async () => {
+    failureController.lastFailure = { message: '存储空间不足', details: { field_path: 'theme' } }
+    return 'failed'
+  }
+  await failureHarness.state.startAi('games')
+  assert.deepEqual(failureStarted, [], 'a failed theme save never starts generation')
+  assert.equal(failureController.content.theme, '秋天的树叶', 'typed theme stays as the preserved local draft value')
+  assert.match(failureHarness.state.notice.value, /存储空间不足/)
+  assert.match(failureHarness.state.notice.value, /未发起生成/)
+  ok('weekly generation gate save failure shows the actual reason and preserves the typed theme')
+
+  resetMessageBox()
+  messageBoxPromptImpl = async () => ({ value: '秋天的树叶' })
+  const successHarness = gateHarness()
+  await waitTick()
+  const successStarted = []
+  successHarness.state.aiPanel.value = {
+    startGames: async (scope) => { successStarted.push(['games', scope]) },
+    startColumns: async (fields) => { successStarted.push(['columns', fields]) },
+    startMaterials: async () => { successStarted.push(['materials']) },
+    generateMissing: async () => ({ ok: true, message: '' }),
+    oneClickProgress: () => {},
+  }
+  await successHarness.state.startAi('games')
+  assert.deepEqual(successStarted, [['games', undefined]], 'the original generation continues only after the save succeeds')
+  assert.equal(FakeController.last.saveCalls, 1)
+  assert.equal(FakeController.last.content.theme, '秋天的树叶')
+  const promptCallsAfterSave = messageBoxCalls.length
+  await successHarness.state.startAi('materials')
+  assert.equal(messageBoxCalls.length, promptCallsAfterSave, 'an already saved theme does not prompt again')
+  assert.deepEqual(successStarted[1], ['materials'])
+  ok('weekly generation gate saves the theme then continues the original operation exactly once')
+
+  resetMessageBox()
+  let releasePrompt = null
+  messageBoxPromptImpl = () => new Promise((resolve) => { releasePrompt = resolve })
+  const reentryHarness = gateHarness()
+  await waitTick()
+  const reentryStarted = []
+  reentryHarness.state.aiPanel.value = {
+    startGames: async () => { reentryStarted.push('games') },
+    startColumns: async () => { reentryStarted.push('columns') },
+    startMaterials: async () => { reentryStarted.push('materials') },
+    generateMissing: async () => ({ ok: true, message: '' }),
+    oneClickProgress: () => {},
+  }
+  const first = reentryHarness.state.startAi('games')
+  await waitTick()
+  const second = reentryHarness.state.startAi('columns', ['key_week_focus'])
+  await waitTick()
+  assert.equal(messageBoxCalls.length, 1, 're-entry while the theme prompt is open does not stack another prompt')
+  releasePrompt({ value: '唯一主题' })
+  await first
+  await second
+  assert.deepEqual(reentryStarted, ['games'], 'only the original entry continues after the shared save')
+  assert.equal(FakeController.last.saveCalls, 1)
+  ok('weekly generation gate rejects re-entry and never starts a parallel generation')
+
+  resetMessageBox()
+  messageBoxPromptImpl = async () => { throw 'cancel' }
+  const oneClickCancelHarness = gateHarness()
+  await waitTick()
+  await oneClickCancelHarness.state.openGenerateAll()
+  assert.equal(oneClickCancelHarness.state.allAiConfirmOpen.value, false)
+  assert.match(oneClickCancelHarness.state.notice.value, /已取消/)
+  assert.equal(FakeController.last.saveCalls, 0)
+  resetMessageBox()
+  messageBoxPromptImpl = async () => ({ value: '一键主题' })
+  await oneClickCancelHarness.state.openGenerateAll()
+  assert.equal(oneClickCancelHarness.state.allAiConfirmOpen.value, true)
+  assert.equal(FakeController.last.saveCalls, 1)
+  assert.equal(FakeController.last.content.theme, '一键主题')
+  ok('one-click fill entry also gates on the theme and only opens its confirmation after a successful save')
+
+  resetMessageBox()
+  messageBoxPromptImpl = async () => { throw 'cancel' }
+  const morningHarness = gateHarness()
+  await waitTick()
+  const morningDay = morningHarness.state.content.value.deterministic.find((day) => day.day_state === 'teaching')
+  assert.ok(morningDay)
+  await morningHarness.state.startMorningTalk(morningDay)
+  assert.equal(messageBoxCalls.length, 1, 'morning-talk generation shares the same theme gate')
+  assert.match(morningHarness.state.notice.value, /已取消/)
+  assert.equal(morningHarness.state.notice.value.includes('读取晨间谈话活动依据失败'), false)
+  assert.equal(FakeController.last.saveCalls, 0)
+  ok('morning-talk generation also cancels before reading its activity basis when the theme prompt is canceled')
 }
 
 {

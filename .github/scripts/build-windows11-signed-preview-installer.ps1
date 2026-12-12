@@ -226,6 +226,15 @@ $repoPrefix = $repoRoot.TrimEnd('\') + '\'
 if (($webView2Path + '\').StartsWith($repoPrefix, [StringComparison]::OrdinalIgnoreCase)) {
     throw "WebView2RuntimeInstaller must stay outside the repository: $webView2Path"
 }
+# Channel artwork is a build input too: stable must keep app_icon.ico and the
+# preview must use the indigo app_icon_preview.ico.  The .iss selects the same
+# files; recording the path/hash here makes a channel mismatch visible.
+$channelIconName = if ($Channel -eq 'stable') { 'app_icon.ico' } else { 'app_icon_preview.ico' }
+$channelIcon = Join-Path $repoRoot ("desktop\assets\" + $channelIconName)
+if (-not (Test-Path -LiteralPath $channelIcon -PathType Leaf)) {
+    throw "Channel icon is missing: $channelIcon"
+}
+Assert-NoVisibleReparse $channelIcon 'ChannelIcon'
 if ($WebView2RuntimeInstallerSha256 -and
     $WebView2RuntimeInstallerSha256 -notmatch '^[0-9A-Fa-f]{64}$') {
     throw 'WebView2RuntimeInstallerSha256 must be 64 hexadecimal digits.'
@@ -648,6 +657,9 @@ $summary = [ordered]@{
     updater_exe_sha256 = (Get-FileHash -LiteralPath $updaterExe -Algorithm SHA256).Hash.ToLowerInvariant()
     channel = $Channel
     packaged_identity_channel = [string]$identity.channel
+    channel_icon = $channelIcon
+    channel_icon_sha256 = (Get-FileHash -LiteralPath $channelIcon -Algorithm SHA256).Hash.ToLowerInvariant()
+    shortcut_name = if ($Channel -eq 'stable') { '幼儿园信息管理系统' } else { '幼儿园信息管理系统（预览版）' }
     webview2_runtime_installer = $webView2Path
     webview2_runtime_installer_bytes = $webView2Item.Length
     webview2_runtime_installer_sha256 = $webView2Sha256

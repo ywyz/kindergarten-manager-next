@@ -996,7 +996,10 @@ async function testAppCanceledCloseRevokesInstallIntent() {
     await harness.window.__d1App.installUpdate()
     assert.equal(harness.window.__d1App.installRequested(), true)
     await harness.window.__kgmHandlers.onRequestClose('c1', 1)
-    await settle(10)
+    await waitUntil(
+      () => harness.window.__d1App.installRequested() === false,
+      'install intent cleared after the canceled close',
+    )
     assert.equal(harness.window.__d1App.installRequested(), false)
     assert.match(harness.window.__d1App.installError(), /关闭未完成/)
     ok('update U2 App: a canceled close clears the install intent before any later close')
@@ -1059,9 +1062,30 @@ async function testReadyInstallConfirmation() {
     }),
   })
   assert.ok(byD1(blocked.mountEl, 'update-install-blocked'))
-  assert.match(nodeText(blocked.mountEl), /安装状态待核对/)
+  const blockedText = nodeText(blocked.mountEl)
+  assert.match(blockedText, /安装结果尚未确认/)
+  assert.match(blockedText, /已安装版本/)
+  assert.match(blockedText, /重新打开应用/)
+  assert.match(blockedText, /完整安装程序覆盖安装/)
+  assert.match(blockedText, /不要删除或改名安装目录/)
+  assert.match(blockedText, /保留安装目录、更新记录和备份/)
   assert.equal(byButton(blocked.mountEl, 'update-install'), null)
-  ok('update U2: a blocked install handoff is explained instead of silently omitted')
+  ok('update U2: an unknown install result has a safe check/recovery path and no install action')
+
+  const staleUnknown = await mountPanel({
+    status: status({
+      state: 'ready',
+      target,
+      install_available: true,
+      install_state: 'unknown',
+      install_reason: 'INSTALL_RESULT_UNKNOWN',
+      progress: { downloaded: 2048, total: 2048, percent: 100 },
+    }),
+  })
+  assert.ok(byD1(staleUnknown.mountEl, 'update-install-blocked'))
+  assert.match(nodeText(staleUnknown.mountEl), /安装结果尚未确认/)
+  assert.equal(byButton(staleUnknown.mountEl, 'update-install'), null)
+  ok('update U2: a stale install_available flag cannot reopen an unsafe install')
 
   const ready = status({
     state: 'ready',

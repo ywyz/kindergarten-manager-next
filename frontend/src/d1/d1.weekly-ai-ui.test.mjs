@@ -90,6 +90,12 @@ const aiStub = {
   WEEKLY_AI_COLUMNS: ['key_week_focus', 'environment_setup', 'habit_culture', 'home_cooperation'],
   candidateLines: (value) => [`候选：${value.data.outdoor_game_slots.collective_1.name}`],
   weeklyEditSignature: (value) => JSON.stringify(value),
+  weeklyManualOutdoorIsEmpty: (slot) => Boolean(
+    slot
+    && slot.source_kind === 'manual'
+    && [slot.name, slot.shared_objectives, slot.guidance_points, slot.focus_guidance]
+      .every((value) => String(value ?? '').trim() === '')
+  ),
   groupStatus: () => 'outcome_unknown',
   groupStatusLabel: () => '结果待核对',
   targetLabel: (value) => value,
@@ -1149,6 +1155,33 @@ ok('panel source interpolates teacher text without v-html or JSON dump')
   assert.match(panelState.notice.value, /已补齐 1 项/)
   autoSuccessMode = false
   ok('generateMissing runs the focus-area games step and finishes through the real auto-adopt path')
+}
+{
+  const live = content()
+  live.outdoor_game_slots.collective_1 = {
+    source_kind: 'daily_plan', manual_item_id: null,
+    daily_plan_id: 'dp1', content_id: 'c1', content_version: 1, content_hash: 'h1',
+    section: 'morning_games', group_id: 'g1', game_id: 'game1',
+    name: '已有集体', shared_objectives: '目标', guidance_points: '指导', focus_guidance: '重点',
+  }
+  live.outdoor_game_slots.free_choice_1 = {
+    source_kind: 'manual', manual_item_id: 'manual-blank',
+    daily_plan_id: null, content_id: null, content_version: null, content_hash: null,
+    section: null, group_id: null, game_id: null,
+    name: '', shared_objectives: '', guidance_points: '', focus_guidance: '',
+  }
+  const controller = { ...fakeController, getContent: () => clone(live) }
+  autoSuccessMode = true
+  const panelState = mountPanel({ controller, planId: 'p1', detail: detail() })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  const beforeGames = calls.filter((item) => item.kind === 'games').length
+  const result = await panelState.generateMissing({ games: ['free_choice_1'], focusArea: false, columns: [], materials: false })
+  assert.equal(result.ok, true, result.message)
+  const submitted = calls.filter((item) => item.kind === 'games').slice(beforeGames)
+  assert.equal(submitted.length, 1)
+  assert.equal(submitted[0].body.game_scope, 'free_choice_1', 'a fully blank manual self-choice is a real one-click blank')
+  autoSuccessMode = false
+  ok('one-click includes a fully blank manual self-choice slot and preserves the existing collective')
 }
 {
   const target = focusController('p3', { focus: focusChoice })

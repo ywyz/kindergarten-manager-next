@@ -98,6 +98,14 @@ def _lists_xml() -> bytes:
             "工作清单",
             '<c:comp name="VTODO"/>',
         )
+        + (
+            f"<d:response><d:href>{HOME_HREF}contact_birthdays/</d:href>"
+            "<d:propstat><d:prop><d:resourcetype><d:collection/>"
+            "<c:calendar/></d:resourcetype>"
+            "<d:displayname>联系人生日</d:displayname>"
+            "</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>"
+            "</d:response>"
+        )
     )
 
 
@@ -402,6 +410,8 @@ class TodoSyncTests(LocalTestCase):
         self.assertEqual(status, 200, lists)
         hrefs = [item["href"] for item in lists["lists"]]
         self.assertIn(LIST_HREF, hrefs)
+        self.assertNotIn(HOME_HREF + "personal/", hrefs)
+        self.assertNotIn(HOME_HREF + "contact_birthdays/", hrefs)
         self.assertFalse(lists["enabled"])
         # A stale setting version is refused, never silently applied.
         status, payload = self.client.post(

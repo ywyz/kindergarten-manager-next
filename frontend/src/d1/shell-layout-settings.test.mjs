@@ -219,7 +219,7 @@ async function testSettingsModalTemplatesCompile() {
   ok('Settings and first-setup SFC templates parse and compile')
 }
 async function testSettingsPageButtonsAndRailStayWired() {
-  const { state } = mountSettings()
+  const { state, emitted } = mountSettings()
   assert.equal(state.activeSettingsPage.value, 'identity')
   state.setSettingsPage('terms')
   assert.equal(state.activeSettingsPage.value, 'terms')
@@ -229,6 +229,29 @@ async function testSettingsPageButtonsAndRailStayWired() {
   assert.equal(state.activeSettingsPage.value, 'games')
   state.setSettingsPage('backup')
   assert.equal(state.activeSettingsPage.value, 'backup')
+  assert.equal(
+    emitted.filter(([event]) => event === 'backup-open').length,
+    1,
+    'entering Backup & Updates asks the shell to collapse its module rail',
+  )
+  const sectionEmitsBefore = emitted.filter(
+    ([event]) => event === 'backup-section',
+  ).length
+  state.setBackupSection('schedule')
+  await settle()
+  assert.equal(
+    emitted.filter(([event]) => event === 'backup-section').length,
+    sectionEmitsBefore + 1,
+    'one section switch emits exactly once',
+  )
+  state.setBackupSection('schedule')
+  await settle()
+  assert.equal(
+    emitted.filter(([event]) => event === 'backup-section').length,
+    sectionEmitsBefore + 1,
+    're-selecting the current section emits nothing',
+  )
+  assert.equal(state.activeBackupSection.value, 'schedule')
   state.setSettingsPage('about')
   assert.equal(state.activeSettingsPage.value, 'about')
 
@@ -257,6 +280,7 @@ async function testSettingsPageButtonsAndRailStayWired() {
   assert.match(settingsSource, /emit\('replay-setup'\)/)
   const appSource = fs.readFileSync(path.join(d1Dir, 'App.vue'), 'utf8')
   assert.match(appSource, /@replay-setup="setupReplayOpen = true"/)
+  assert.match(appSource, /@backup-open="moduleNavExpanded = false"/)
   assert.match(appSource, /<SetupServicesStep[\s\S]{0,120}mode="replay"/)
   assert.match(appSource, /data-d1="setup-replay-dialog"/)
   assert.match(appSource, /destroy-on-close/)

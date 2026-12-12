@@ -461,11 +461,20 @@ def _validate_typed_handle(handle: str, value: object) -> dict:
                 "config_guidance", "game_scope"):
         if key in data:
             if key == "name":
+                # A manual outdoor item may legitimately carry only objectives
+                # or guidance.  Its name may be empty only while some real
+                # teacher text remains (checked below); all other handle kinds
+                # still require a non-empty name.
                 _text(data[key], f"handles.{handle}.{key}", maximum=MAX_NAME_CHARS,
-                      nonempty=kind in ("morning_game", "post_group_game", "manual_outdoor",
+                      nonempty=kind in ("morning_game", "post_group_game",
                                         "ai_outdoor", "ai_focus", "config_location"))
             else:
                 _text(data[key], f"handles.{handle}.{key}", allow_none=True)
+    if kind == "manual_outdoor" and not any(
+        isinstance(data.get(field), str) and data[field].strip()
+        for field in ("name", "shared_objectives", "guidance_points", "focus_guidance")
+    ):
+        _fail("手工户外项不能全为空", f"handles.{handle}.name")
     if kind == "morning_game" and data["group_kind"] not in ("collective", "free_choice"):
         _fail("group_kind 非法", f"handles.{handle}.group_kind")
     if kind == "post_group_game" and data["context_kind"] not in FOCUS_CONTEXT_KINDS:

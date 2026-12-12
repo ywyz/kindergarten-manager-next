@@ -64,8 +64,15 @@ const props = withDefaults(
      * Nextcloud host method is called, while generic WebDAV stays untouched.
      */
     nextcloudInstalled?: boolean
+    /**
+     * Settings embeds one section at a time so the page stays short.  The
+     * standalone setup dialog keeps ``all`` and therefore the original full
+     * panel.  An active operation always remains visible outside these
+     * sections, so progress is never hidden by switching.
+     */
+    view?: 'all' | 'transfer' | 'schedule'
   }>(),
-  { nextcloudInstalled: true },
+  { nextcloudInstalled: true, view: 'all' },
 )
 
 const emit = defineEmits<{
@@ -894,6 +901,9 @@ async function downloadNextcloudVersion(version: WebdavVersionView): Promise<voi
   }
 }
 
+const showTransferSection = computed(() => props.view !== 'schedule')
+const showScheduleSection = computed(() => props.view !== 'transfer')
+
 const nextcloudConfigured = computed(
   () =>
     nextcloudAvailable.value &&
@@ -1646,7 +1656,7 @@ function onDialogValue(value: boolean): void {
     data-d1="backup-restore-panel"
     @update:model-value="onDialogValue"
   >
-    <div class="backup-panel">
+    <div class="backup-panel" :class="{ 'backup-panel-embedded': props.embedded }">
       <div class="kgm-page-layout">
         <div class="kgm-page-main">
           <div class="kgm-sheet">
@@ -1676,7 +1686,8 @@ function onDialogValue(value: boolean): void {
             :description="startupDetail || '请重启应用，并按提示处理上次恢复；不会自动猜测成功。'"
           />
 
-          <div v-if="phase === 'idle'" class="kgm-sheet">
+          <template v-if="phase === 'idle'">
+            <div v-if="showTransferSection" class="kgm-sheet" data-d1="backup-transfer-config">
             <div class="kgm-sheet-header">{{ kind === 'backup' ? '备份设置' : '恢复说明' }}</div>
             <p class="muted sheet-note">
               {{
@@ -1947,7 +1958,12 @@ function onDialogValue(value: boolean): void {
               </div>
             </div>
 
-            <template v-if="props.mode === 'settings'">
+            </div>
+            <div
+              v-if="showScheduleSection && props.mode === 'settings'"
+              class="kgm-sheet"
+              data-d1="backup-schedule-config"
+            >
               <div class="kgm-sheet-header" data-d1="backup-schedule-header">自动备份计划</div>
               <p class="muted sheet-note">
                 计划默认未启用。首次自动备份创建完整点，此后默认每天增量；后续完整备份由教师手动创建。
@@ -2054,8 +2070,8 @@ function onDialogValue(value: boolean): void {
                   </el-button>
                 </div>
               </div>
-            </template>
-          </div>
+            </div>
+          </template>
 
           <div v-else-if="phase === 'selecting'" class="kgm-sheet">
             <div class="kgm-sheet-header">选择本地位置</div>
@@ -2229,6 +2245,7 @@ function onDialogValue(value: boolean): void {
           <div class="kgm-rail-panel">
             <h3 class="kgm-rail-title">操作</h3>
             <template v-if="phase === 'idle'">
+              <template v-if="showTransferSection">
               <div v-if="props.mode === 'settings'" class="rail-field">
                 <span class="muted">备份类型</span>
                 <el-radio-group v-model="backupMode" :disabled="props.frozen" data-d1="backup-mode">
@@ -2264,6 +2281,10 @@ function onDialogValue(value: boolean): void {
               >
                 备份到 WebDAV
               </el-button>
+              </template>
+              <p v-else class="muted" data-d1="backup-schedule-rail-note">
+                自动备份计划在中间分区配置；保存后按本机时间运行，手动备份与恢复仍在本分区。
+              </p>
             </template>
 
             <template v-else-if="phase === 'selecting'">
@@ -2380,9 +2401,11 @@ function onDialogValue(value: boolean): void {
               <el-button data-d1="backup-error-close" @click="close">关闭</el-button>
             </template>
 
-            <p class="muted">备份位置、密码、恢复预览和替换确认均按原流程；WebDAV 版本先下载到独立暂存再校验，本面板不会自动猜测未确认结果。</p>
-            <p v-if="nextcloudAvailable" class="muted" data-d1="backup-target-summary">可备份到本机或已配置的 WebDAV 远端；配置 Nextcloud 后还可使用独立的 Nextcloud 目标。从本机或 WebDAV 备份恢复时先校验再替换。</p>
-            <p v-else class="muted" data-d1="backup-target-summary">可备份到本机或已配置的 WebDAV 远端。从本机或 WebDAV 备份恢复时先校验再替换。</p>
+            <template v-if="showTransferSection">
+              <p class="muted">备份位置、密码、恢复预览和替换确认均按原流程；WebDAV 版本先下载到独立暂存再校验，本面板不会自动猜测未确认结果。</p>
+              <p v-if="nextcloudAvailable" class="muted" data-d1="backup-target-summary">可备份到本机或已配置的 WebDAV 远端；配置 Nextcloud 后还可使用独立的 Nextcloud 目标。从本机或 WebDAV 备份恢复时先校验再替换。</p>
+              <p v-else class="muted" data-d1="backup-target-summary">可备份到本机或已配置的 WebDAV 远端。从本机或 WebDAV 备份恢复时先校验再替换。</p>
+            </template>
           </div>
         </aside>
       </div>
@@ -2433,5 +2456,39 @@ function onDialogValue(value: boolean): void {
   border: 1px solid var(--kgm-border);
   border-radius: 6px;
   white-space: pre-wrap;
+}
+/* Embedded Settings layout: no second framed sidebar, and one column when
+   the window is narrow. The operation status stays above the sections. */
+.backup-panel-embedded .kgm-page-layout {
+  grid-template-columns: minmax(0, 1fr) 220px;
+  gap: 12px;
+}
+.backup-panel-embedded .kgm-rail-panel {
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.backup-panel-embedded .preview {
+  padding: 6px 16px 10px;
+  border: 0;
+}
+@media (max-width: 1280px) {
+  .backup-panel-embedded .kgm-page-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .backup-panel-embedded .kgm-page-rail {
+    position: static;
+    order: -1;
+  }
+  .backup-panel-embedded .kgm-rail-panel {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    align-items: start;
+    gap: 8px;
+  }
+  .backup-panel-embedded .kgm-rail-title,
+  .backup-panel-embedded .kgm-rail-panel > p {
+    grid-column: 1 / -1;
+  }
 }
 </style>

@@ -257,7 +257,7 @@ def test_inno_script_declares_approved_directives_and_bound_loader():
     # accepted this exact file. No extra file-format rule is required.
     text = ISS.read_bytes().decode("utf-8-sig")
     assert "VersionInfoCopyright=Copyright \u00a9 2026 ywyz" in text
-    assert "VersionInfoCompany=Kindergarten Manager" in text
+    assert "VersionInfoCompany=岳炜" in text
     assert text.count("VersionInfoCompany=") == 1
     # Only supported [Setup] directives are used; 6.7.3 has no
     # VersionInfoComments directive, and its absence is not a file-format

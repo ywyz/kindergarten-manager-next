@@ -37,8 +37,15 @@ from typing import Protocol
 
 DAV_NS = "DAV:"
 CALDAV_NS = "urn:ietf:params:xml:ns:caldav"
+CARDDAV_NS = "urn:ietf:params:xml:ns:carddav"
 CS_NS = "http://calendarserver.org/ns/"
 USER_AGENT = "KindergartenManager-TodoSync/1"
+
+_SYSTEM_COLLECTION_NAMES = frozenset({
+    "contact_birthdays",
+    "contact-birthdays",
+    "contacts",
+})
 
 DEFAULT_CONNECT_TIMEOUT = 10.0
 DEFAULT_IO_TIMEOUT = 20.0
@@ -511,31 +518,38 @@ class NextcloudTasksClient:
                 f"{{{CALDAV_NS}}}calendar"
             ) is None:
                 continue
+            if resource_type.find(f"{{{CARDDAV_NS}}}addressbook") is not None:
+                # A contacts collection is not a task list, even when a server
+                # also advertises the calendar resource type on it.
+                continue
             display = _text_or_none(
                 _propstat_value(response, f"{{{DAV_NS}}}displayname")
             )
+            path = urllib.parse.urlsplit(href).path or href
+            collection_name = path.rstrip("/").rsplit("/", 1)[-1].casefold()
+            if collection_name in _SYSTEM_COLLECTION_NAMES:
+                # Nextcloud's implicit birthday calendar and contacts
+                # collections never carry tasks; never offer them.
+                continue
             components, state = _propstat_success(
                 response, f"{{{CALDAV_NS}}}supported-calendar-component-set"
             )
             if state is False:
                 # The server confirmed the component set in a 200 propstat
                 # without VTODO: this list can never hold tasks.
-                supports_vtodo = False
-            elif components is not None:
-                supports_vtodo = any(
-                    (comp.get("name") or "").upper() == "VTODO"
-                    for comp in components.findall(f"{{{CALDAV_NS}}}comp")
-                )
-            else:
-                # Without any component declaration the list stays offered
-                # (uncertain); the teacher decides by selecting it.
-                supports_vtodo = True
-            path = urllib.parse.urlsplit(href).path or href
+                continue
+            if components is not None and not any(
+                (comp.get("name") or "").upper() == "VTODO"
+                for comp in components.findall(f"{{{CALDAV_NS}}}comp")
+            ):
+                # An explicitly VEVENT-only calendar (a normal calendar, not a
+                # task list) is hidden instead of being offered as uncertain.
+                continue
             lists.append(
                 TaskListInfo(
                     href=path,
                     display_name=display or path.rstrip("/").rsplit("/", 1)[-1],
-                    supports_vtodo=supports_vtodo,
+                    supports_vtodo=True,
                 )
             )
         lists.sort(key=lambda item: (not item.supports_vtodo, item.display_name))

@@ -169,6 +169,29 @@ CALENDAR_BASIS_KEYS = frozenset(
     {"week_anchor_date", "term_start", "term_end", "calendar_revision_id", "days"}
 )
 CALENDAR_DAY_KEYS = frozenset({"date", "day_state"})
+MANUAL_OUTDOOR_TEXT_FIELDS = (
+    "name",
+    "shared_objectives",
+    "guidance_points",
+    "focus_guidance",
+)
+
+
+def manual_outdoor_slot_is_empty(value: object) -> bool:
+    """True only for a fully blank manual outdoor placeholder.
+
+    A manual slot with *any* teacher text is a real partial selection and must
+    stay visible to generation, facts and dependency checks.  The fully blank
+    placeholder is treated as an empty slot for input projection without
+    deleting or rewriting the saved content.
+    """
+    if not isinstance(value, Mapping) or value.get("source_kind") != "manual":
+        return False
+    return all(
+        not str(value.get(field) or "").strip()
+        for field in MANUAL_OUTDOOR_TEXT_FIELDS
+    )
+
 
 SCHEMA1_VERSION = 1
 SCHEMA2_VERSION = 2
@@ -3512,7 +3535,7 @@ def build_facts(content: Mapping[str, Any], snapshot: Mapping[str, Any]) -> dict
             missing.append(_fact("empty_field", f"weekly_columns.{key}"))
     for key in OUTDOOR_SLOT_KEYS:
         slot = fixed["outdoor_game_slots"][key]
-        if slot is None:
+        if slot is None or manual_outdoor_slot_is_empty(slot):
             missing.append(_fact("outdoor_slot_missing", f"outdoor_game_slots.{key}"))
             continue
         for field in ("name", "shared_objectives", "guidance_points", "focus_guidance"):
@@ -3667,6 +3690,7 @@ __all__ = [
     "DETERMINISTIC_FIELDS",
     "OUTDOOR_SLOT_KEYS",
     "WEEKLY_COLUMN_KEYS",
+    "manual_outdoor_slot_is_empty",
     "DAY_STATES",
     "SOURCE_STATES",
     "MAX_CONTENT_BYTES",

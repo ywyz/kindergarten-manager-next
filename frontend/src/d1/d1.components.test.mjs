@@ -258,6 +258,7 @@ function hostApi({ completeClose, closeState, saveDocx, saveResult } = {}) {
    * ``host.closeHost.begin(id)`` before delivering its notification.
    */
   let generationSeq = 0
+  let pageBusy = false
   const closeHost = {
     currentId: null,
     state: 'idle',
@@ -279,9 +280,25 @@ function hostApi({ completeClose, closeState, saveDocx, saveResult } = {}) {
   return {
     calls,
     closeHost,
+    setPageBusy(value) {
+      pageBusy = value === true
+    },
+    pageBusy: () => pageBusy,
     api: {
-      get_bootstrap: async () => ({ bridge_protocol: 1, launch_token: 'T' }),
+      get_bootstrap: async () => ({
+        bridge_protocol: 1,
+        launch_token: 'T',
+        page_ticket: 'ticket-test',
+      }),
       page_ready: async () => ({ accepted: true }),
+      set_page_busy: async (payload) => {
+        calls.push({ name: 'set_page_busy', payload })
+        if (payload.page_ticket !== 'ticket-test') {
+          return { accepted: false, busy: pageBusy, seq: 0 }
+        }
+        pageBusy = payload.busy === true
+        return { accepted: true, busy: pageBusy, seq: payload.seq }
+      },
       complete_close: async (payload) => {
         calls.push({ name: 'complete_close', payload })
         if (completeClose) return completeClose(payload)
@@ -294,6 +311,10 @@ function hostApi({ completeClose, closeState, saveDocx, saveResult } = {}) {
         }
         if (closeHost.state !== 'pending') {
           return { accepted: false, state: closeHost.state }
+        }
+        if (payload.allow && pageBusy) {
+          closeHost.state = 'canceled'
+          return { accepted: false, state: 'canceled' }
         }
         closeHost.state = payload.allow ? 'closing' : 'canceled'
         return { accepted: true, state: closeHost.state }
@@ -434,6 +455,77 @@ async function testRestrictedReleaseHidesPausedModulesAndNavigation() {
   ok('stable release hides and blocks observation/listening/curriculum; preview keeps all five')
 }
 
+async function testSettingsCollapsesMainModuleNavigation() {
+  const app = await mountApp({})
+  app.harness.runMounted()
+  await waitUntil(() => app.state.bootState.value === 'ready', 'boot')
+  assert.equal(app.state.moduleNavExpanded.value, true)
+  await app.state.goSettings()
+  await settle()
+  assert.equal(
+    app.state.moduleNavExpanded.value,
+    false,
+    'entering Settings collapses the main module rail',
+  )
+  await app.state.goModule('workbench')
+  await settle()
+  assert.equal(
+    app.state.moduleNavExpanded.value,
+    true,
+    'returning to the workbench home restores the module rail',
+  )
+  ok('settings: entering the page collapses the main module navigation')
+}
+
+async function testCloseFailedPageBarrierDeniesImmediately() {
+  const host = hostApi()
+  const app = await mountApp({ hostCalls: host })
+  app.harness.runMounted()
+  await waitUntil(() => app.state.bootState.value === 'ready', 'boot')
+  host.api.set_page_busy = async () => ({ accepted: false, busy: true, seq: 0 })
+  app.state.installRequested.value = true
+  host.closeHost.begin('c1')
+  await app.state.onRequestClose('c1')
+  const completes = host.calls.filter((call) => call.name === 'complete_close')
+  assert.deepEqual(
+    completes.map((call) => call.payload.allow),
+    [false],
+    'the uncertain barrier is denied through the existing handshake',
+  )
+  assert.equal(app.state.closeLocked.value, false)
+  assert.equal(app.state.installRequested.value, false)
+  assert.match(app.state.installError.value, /关闭未完成/)
+  ok('close: a failed idle-barrier flush denies immediately and clears install intent')
+}
+
+async function testCloseFailedPageBarrierNeverTouchesCanceledRequest() {
+  const host = hostApi()
+  const app = await mountApp({ hostCalls: host })
+  app.harness.runMounted()
+  await waitUntil(() => app.state.bootState.value === 'ready', 'boot')
+  const barrier = deferred()
+  host.api.set_page_busy = async (payload) => {
+    host.calls.push({ name: 'set_page_busy', payload })
+    return barrier.promise
+  }
+  host.closeHost.begin('c1')
+  const closing = app.state.onRequestClose('c1')
+  await waitUntil(
+    () => host.calls.some((call) => call.name === 'set_page_busy' && call.payload.busy === false),
+    'close barrier flush',
+  )
+  app.state.onCloseAborted('c1', 'timeout')
+  barrier.resolve({ accepted: false, busy: true, seq: 0 })
+  await closing
+  assert.equal(
+    host.calls.filter((call) => call.name === 'complete_close').length,
+    0,
+    'an aborted request sends no allow or deny after its late flush result',
+  )
+  assert.equal(app.state.closeLocked.value, false)
+  ok('close: a canceled request stays untouched after a late barrier failure')
+}
+
 async function testCloseFreezesBeforeAllowAndKeepsFinalClosing() {
   const host = hostApi({
     completeClose: (payload) => ({ accepted: true, state: 'closing' }),
@@ -460,6 +552,31 @@ async function testCloseFreezesBeforeAllowAndKeepsFinalClosing() {
   await app.state.onRequestClose('c2')
   assert.equal(host.calls.length, callsBefore)
   ok('close: freeze precedes the allow; late aborted/duplicate never override closing')
+}
+
+async function testCloseFlushesStalePageBarrierBeforeAllow() {
+  const host = hostApi()
+  const app = await mountApp({ hostCalls: host })
+  app.harness.runMounted()
+  await waitUntil(() => app.state.bootState.value === 'ready', 'boot')
+  // The host still holds an older "busy" barrier from a finished write.
+  host.setPageBusy(true)
+  host.closeHost.begin('c1')
+  await app.state.onRequestClose('c1')
+  const flushIndex = host.calls.findIndex(
+    (call) => call.name === 'set_page_busy' && call.payload.busy === false,
+  )
+  const allowIndex = host.calls.findIndex(
+    (call) => call.name === 'complete_close' && call.payload.allow === true,
+  )
+  assert.ok(flushIndex >= 0, 'the idle barrier is sent before the allow')
+  assert.ok(allowIndex > flushIndex, 'the host observes idle before complete_close')
+  assert.equal(app.state.closeFinalAllowed.value, true)
+  assert.ok(
+    !app.harness.messages.some((message) => String(message).includes('关闭已取消')),
+    'a stale barrier never produces the misleading cancel notice',
+  )
+  ok('close: the idle page barrier is flushed before the final allow')
 }
 
 async function testCloseUnconfirmedKeepsFreezeAndId() {
@@ -5447,6 +5564,10 @@ async function testReplayKeepsExistingAiAndWebdavWithoutReentryOrImplicitClear()
 
 const tests = [
   testRestrictedReleaseHidesPausedModulesAndNavigation,
+  testSettingsCollapsesMainModuleNavigation,
+  testCloseFlushesStalePageBarrierBeforeAllow,
+  testCloseFailedPageBarrierDeniesImmediately,
+  testCloseFailedPageBarrierNeverTouchesCanceledRequest,
   testCloseFreezesBeforeAllowAndKeepsFinalClosing,
   testCloseUnconfirmedKeepsFreezeAndId,
   testClosePendingKeepsFreezeUntilAbort,

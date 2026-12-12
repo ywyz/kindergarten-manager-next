@@ -280,7 +280,7 @@ def build_selected_basis(*, grade: str, content: Mapping[str, Any]) -> dict:
     slots: dict[str, Any] = {}
     for key in content_mod.OUTDOOR_SLOT_KEYS:
         slot = fixed["outdoor_game_slots"].get(key)
-        if slot is None:
+        if slot is None or content_mod.manual_outdoor_slot_is_empty(slot):
             slots[key] = None
             continue
         item = {"value": copy.deepcopy(slot), "ai_basis": None}

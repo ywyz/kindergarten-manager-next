@@ -6,13 +6,27 @@
  * build time (`?raw`), so the packaged application keeps working offline and
  * cannot silently drift from LICENSE / THIRD_PARTY_NOTICES.md.
  */
+import { computed } from 'vue'
 import licenseText from '../../../../LICENSE?raw'
 import thirdPartyNotices from '../../../../THIRD_PARTY_NOTICES.md?raw'
+
+const props = defineProps<{
+  version?: string
+  channel?: string
+}>()
+
+const title = computed(() => {
+  const installed = props.channel === 'preview'
+    ? '幼儿园信息管理系统（预览版）'
+    : '幼儿园信息管理系统'
+  const version = (props.version ?? '').trim().replace(/^v/i, '')
+  return version ? `${installed} v${version}` : installed
+})
 </script>
 
 <template>
   <div class="about-legal" data-d1="settings-legal-notices">
-    <h3 class="about-title">幼儿园信息管理系统</h3>
+    <h3 class="about-title" data-d1="settings-app-title">{{ title }}</h3>
     <p class="about-copyright">Copyright © 2026 ywyz</p>
 
     <h4>版权与许可</h4>

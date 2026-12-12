@@ -927,7 +927,8 @@ class InstallCoordinator:
         if not root.is_dir():
             return None
         reason: str | None = None
-        successes: list[tuple[datetime, tuple[Any, ...]]] = []
+        successes: list[tuple[datetime, tuple[Any, ...], Path]] = []
+        unknowns: list[tuple[datetime, tuple[Any, ...], Path]] = []
         failures: list[tuple[datetime, dict[str, Any]]] = []
 
         def note(value: str) -> None:
@@ -999,7 +1000,9 @@ class InstallCoordinator:
                 if success_time is None or target_key is None:
                     note("INSTALL_RECOVERY_RECORD_INVALID")
                     continue
-                successes.append((success_time, target_key))
+                successes.append(
+                    (success_time, target_key, Path(plan.install_app_dir))
+                )
                 continue
             try:
                 phases = read_phases_at(state / "phases")
@@ -1011,7 +1014,14 @@ class InstallCoordinator:
                 continue
             status = result.get("status")
             if status == "unknown":
-                note("INSTALL_RESULT_UNKNOWN")
+                unknown_time = _bounded_record_time(result.get("updated_at"))
+                target_key = _safety_version_key(plan.target.get("version"))
+                if unknown_time is None or target_key is None:
+                    note("INSTALL_RECOVERY_RECORD_INVALID")
+                else:
+                    unknowns.append(
+                        (unknown_time, target_key, Path(plan.install_app_dir))
+                    )
                 continue
             if status not in ("failed", "revoked"):
                 note("INSTALL_RECOVERY_RECORD_INVALID")
@@ -1048,6 +1058,13 @@ class InstallCoordinator:
             failures.append(candidate)
         if reason is not None:
             return reason
+        for unknown_time, unknown_key, unknown_app in unknowns:
+            if not self._stale_unknown_covered(
+                unknown_time, unknown_key, unknown_app, successes
+            ):
+                # No later success proves this exact program directory was
+                # completely replaced. Keep the genuine uncertainty blocked.
+                return "INSTALL_RESULT_UNKNOWN"
         if failures:
             current_key = _safety_version_key(self.identity.version)
             eligible: list[
@@ -1063,7 +1080,7 @@ class InstallCoordinator:
                     continue
                 suppressed = any(
                     success_key >= target_key and success_time > failure_time
-                    for success_time, success_key in successes
+                    for success_time, success_key, _success_app in successes
                 )
                 if not suppressed:
                     eligible.append((failure_time, target_key, summary))
@@ -1072,6 +1089,41 @@ class InstallCoordinator:
                     eligible, key=lambda item: (item[0], item[1])
                 )[2]
         return None
+
+    def _stale_unknown_covered(
+        self,
+        unknown_time: datetime,
+        unknown_key: tuple[Any, ...],
+        unknown_app: Path,
+        successes: list[tuple[datetime, tuple[Any, ...], Path]],
+    ) -> bool:
+        """Whether a later successful install fully replaced this unknown plan.
+
+        The proof is deliberately narrow: the running identity must already be
+        at least the unknown target, the unknown must belong to exactly this
+        program directory, and a later valid success receipt for the same
+        directory must reach at least the same target. A success in a different
+        directory, an earlier/equal-time record, a lower target, or a running
+        identity behind the success all keep the unknown blocked.
+        """
+        current_key = _safety_version_key(self.identity.version)
+        if current_key is None or current_key < unknown_key:
+            return False
+        if not _same_path(unknown_app, self.app_dir):
+            return False
+        for success_time, success_key, success_app in successes:
+            if success_time <= unknown_time:
+                continue
+            if success_key < unknown_key:
+                continue
+            if current_key < success_key:
+                continue
+            if not _same_path(success_app, self.app_dir):
+                continue
+            if not _same_path(success_app, unknown_app):
+                continue
+            return True
+        return False
 
     # -- public state -----------------------------------------------------
     def _busy_locked(self) -> bool:

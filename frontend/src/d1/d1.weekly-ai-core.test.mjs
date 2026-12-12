@@ -9,7 +9,7 @@ const d1Dir = path.dirname(fileURLToPath(import.meta.url))
 let postCalls = []
 let getCalls = []
 const clientStub = {
-  ApiError: class ApiError extends Error { constructor(status, message, code) { super(message); this.status = status; this.code = code } },
+  ApiError: class ApiError extends Error { constructor(status, message, code, details) { super(message); this.status = status; this.code = code; this.details = details } },
   apiPost: async (url, body) => { postCalls.push({ url, body }); return { ok: true } },
   apiGet: async (url) => { getCalls.push(url); return { items: [], next_cursor: null } },
   pathSegment: (value) => encodeURIComponent(String(value)),
@@ -71,7 +71,14 @@ function detail(version = 8, value = content()) {
   const duplicate = ai.projectWeeklyAiError(new clientStub.ApiError(422, 'AI 候选与当前周计划冲突：同类别同名游戏不能占两个集体槽', 'VALIDATION_ERROR'))
   assert.equal(duplicate.message, 'AI 候选与当前周计划冲突：同类别同名游戏不能占两个集体槽')
   assert.equal(duplicate.retry, 'none')
-  assert.equal(changed.message, '生成依据已变化，请刷新来源并保存后重新生成')
+  assert.equal(changed.message, '生成依据已变化：请先打开左侧“来源核对”，点击“刷新来源预览”，核对并确认后再生成')
+  const changedCalendar = ai.projectWeeklyAiError(new clientStub.ApiError(409, 'raw body', 'WEEKLY_AI_SOURCE_CHANGED', { reason: 'calendar_week_changed', dates: ['2026-09-08'] }))
+  assert.match(changedCalendar.message, /本周日历已有变化/)
+  assert.match(changedCalendar.message, /刷新来源预览/)
+  assert.equal(changedCalendar.message.includes('raw body'), false)
+  const changedOther = ai.projectWeeklyAiError(new clientStub.ApiError(409, 'raw body', 'WEEKLY_AI_SOURCE_CHANGED', { reason: 'weekly_source_changed' }))
+  assert.match(changedOther.message, /生成依据与已保存草稿不一致/)
+  assert.equal(changedOther.message.includes('raw body'), false)
   assert.equal(changed.message.includes('raw'), false)
   const material = ai.projectWeeklyAiError(new clientStub.ApiError(422, 'raw', 'MATERIAL_CONTEXT_REQUIRED'))
   assert.equal(material.message, '请先明确重点区域，再生成材料')
@@ -215,7 +222,20 @@ function detail(version = 8, value = content()) {
   assert.equal(none.talks.length, 0)
   assert.equal(none.materials, false)
   assert.equal(none.total, 0)
-  ok('one-click missing-content planner fills only blanks and respects explicit clears')
+  assert.equal(ai.weeklyThemeNeedsInput(null), true)
+  assert.equal(ai.weeklyThemeNeedsInput({ theme: '' }), true)
+  assert.equal(ai.weeklyThemeNeedsInput({ theme: '   \t  ' }), true)
+  assert.equal(ai.weeklyThemeNeedsInput({ theme: '秋天的树叶' }), false)
+
+  const blankManual = content()
+  blankManual.outdoor_game_slots.free_choice_1 = { source_kind: 'manual', manual_item_id: 'm1', name: '', shared_objectives: '', guidance_points: '', focus_guidance: '' }
+  assert.equal(ai.weeklyManualOutdoorIsEmpty(blankManual.outdoor_game_slots.free_choice_1), true)
+  assert.ok(ai.missingWeeklyAiContent(blankManual).games.includes('free_choice_1'))
+  const partialManual = content()
+  partialManual.outdoor_game_slots.free_choice_1 = { source_kind: 'manual', manual_item_id: 'm2', name: '', shared_objectives: '合作目标', guidance_points: '', focus_guidance: '' }
+  assert.equal(ai.weeklyManualOutdoorIsEmpty(partialManual.outdoor_game_slots.free_choice_1), false)
+  assert.equal(ai.missingWeeklyAiContent(partialManual).games.includes('free_choice_1'), false)
+  ok('one-click missing-content planner fills only blanks and respects explicit clears; theme gate rejects blank/whitespace only; fully blank manual slots count as empty while partial manual text is preserved')
 }
 
 console.log(`weekly-ai-core: ${passed} checks passed`)

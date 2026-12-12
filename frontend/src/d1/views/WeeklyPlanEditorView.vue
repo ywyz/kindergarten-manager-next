@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { ElMessageBox } from 'element-plus'
 import type { BlockingDraft, LeaveEditor, SaveOutcome } from '../leave'
 import type { HostApi } from '../bridge'
 import {
@@ -35,7 +36,7 @@ import {
   weeklyTitleDomain,
   weeklyTitleWithDomain,
 } from '../weekly'
-import { WEEKLY_AI_COLUMNS, missingWeeklyAiContent, type WeeklyAiColumn } from '../weekly-ai'
+import { WEEKLY_AI_COLUMNS, missingWeeklyAiContent, weeklyThemeNeedsInput, type WeeklyAiColumn } from '../weekly-ai'
 import {
   WEEKLY_COLUMN_KEYS,
   WEEKLY_COLUMN_LABELS,
@@ -130,6 +131,8 @@ const unknown = ref(false)
 const busy = ref(false)
 const exportBusy = ref(false)
 const aiBusy = ref(false)
+const themeGateBusy = ref(false)
+let themeGatePromise: Promise<boolean> | null = null
 const aiBlocking = ref<BlockingDraft | null>(null)
 const aiStatus = ref<{ text: string; tone: 'info' | 'success' | 'warning' | 'error' } | null>(null)
 const blocking = ref<BlockingDraft | null>(null)
@@ -854,8 +857,11 @@ function syncState(): void {
   factsPending.value = controller.isFactsPending()
   factsStale.value = controller.factsAreStale()
   controllerBusy.value = controller.isBusy()
-  busy.value = controller.isBusy() || exportBusy.value || aiBusy.value || sharedBusy.value || currentDirectionalBusy.value || morningTalkBusy.value || allAiBusy.value
+  busy.value = controller.isBusy() || exportBusy.value || aiBusy.value || themeGateBusy.value || sharedBusy.value || currentDirectionalBusy.value || morningTalkBusy.value || allAiBusy.value
   blocking.value = controller.blockingDraft()
+    ?? (themeGateBusy.value
+      ? { kind: 'weekly', message: '正在填写并保存本周主题：请先完成或取消后再离开' }
+      : null)
     ?? (allAiBusy.value
       ? { kind: 'weekly', message: '一键补齐正在生成或核对结果：请等待完成后再离开' }
       : null)
@@ -1166,6 +1172,9 @@ async function load(): Promise<void> {
 
 function resetForContext(): void {
   weeklyUndoStack.length = 0
+  themeGatePromise = null
+  themeGateBusy.value = false
+  generationEntryLock = false
   clearDraftAutoSaveTimer()
   draftAutoSavePending = false
   loadEpoch += 1
@@ -1264,6 +1273,9 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   alive = false
+  themeGatePromise = null
+  themeGateBusy.value = false
+  generationEntryLock = false
   clearDraftAutoSaveTimer()
   clearAiStatusTimer()
   clearAllAiNoticeTimer()
@@ -1412,7 +1424,109 @@ function requestFocusArea(): void {
     element.focus?.()
   })
 }
-async function startAi(
+/**
+ * Synchronous entry lock shared by every weekly generation button.  It closes
+ * the async gap before the theme gate/panel starts so double clicks and two
+ * different entry points cannot launch parallel generation chains.
+ */
+let generationEntryLock = false
+async function withGenerationEntry(task: () => Promise<void>): Promise<void> {
+  if (generationEntryLock) {
+    notice.value = '已有生成操作正在发起：请等待当前操作完成或取消后再试'
+    return
+  }
+  generationEntryLock = true
+  try {
+    await task()
+  } finally {
+    generationEntryLock = false
+  }
+}
+
+/**
+ * Prompt once for the weekly theme that every generation entry shares.
+ *
+ * The dialog is intentionally explicit: cancel never generates, confirm saves
+ * the theme through the normal draft save path, and only a confirmed save
+ * returns true so the caller continues its original operation.  A pending gate
+ * rejects re-entry instead of stacking prompts or starting a second request.
+ */
+async function promptWeeklyTheme(): Promise<string | null> {
+  try {
+    const result = await ElMessageBox.prompt(
+      '本周主题是周计划 AI 生成的基础依据。填写并保存后将继续刚才的生成操作；取消则不会发起生成。',
+      '请先填写本周主题',
+      {
+        confirmButtonText: '保存并继续',
+        cancelButtonText: '取消',
+        inputValue: content.value?.theme ?? '',
+        inputPlaceholder: '例如：秋天的树叶',
+        inputValidator: (value: string) =>
+          value.trim() ? true : '请填写本周主题',
+        closeOnClickModal: false,
+      },
+    )
+    return String((result as { value?: unknown }).value ?? '')
+  } catch {
+    return null
+  }
+}
+
+async function ensureWeeklyThemeForGeneration(): Promise<boolean> {
+  if (!weeklyThemeNeedsInput(content.value)) return true
+  if (themeGatePromise) return false
+  const current = controller
+  if (!current || props.disabled) {
+    notice.value = '当前周计划不可用，未发起生成'
+    return false
+  }
+  themeGateBusy.value = true
+  syncState()
+  const task = (async () => {
+    const value = await promptWeeklyTheme()
+    if (value === null) {
+      notice.value = '已取消：未填写并保存本周主题，未发起生成'
+      return false
+    }
+    const theme = value.trim()
+    if (!theme) {
+      notice.value = '本周主题不能为空，未发起生成'
+      return false
+    }
+    if (!alive || controller !== current || props.disabled) {
+      notice.value = '页面或档案已变化，本次未发起生成'
+      return false
+    }
+    const identity = current.identity()
+    current.updateContent((draft) => { draft.theme = theme })
+    syncState()
+    const outcome = await current.saveCurrent()
+    if (!alive || controller !== current || current.identity() !== identity) {
+      notice.value = '保存期间周计划页面或草稿已变化：本次未发起生成，请重新进入后重试'
+      return false
+    }
+    syncState()
+    const failure = current.getLastFailure()
+    if (outcome !== 'saved' && outcome !== 'unchanged') {
+      setFailureLocation(failure)
+      notice.value = `本周主题保存未完成：${failure?.message ?? weeklySaveNotice(outcome, failure)}；未发起生成，请先保存主题后重试`
+      return false
+    }
+    setFailureLocation(null)
+    notice.value = '本周主题已保存，正在继续原生成操作…'
+    return true
+  })()
+  themeGatePromise = task
+  try {
+    return await task
+  } finally {
+    if (themeGatePromise === task) themeGatePromise = null
+    themeGateBusy.value = false
+    syncState()
+  }
+}
+
+async function startAiLocked(
   kind: 'games' | 'columns' | 'materials',
   columns?: WeeklyAiColumn[],
 ): Promise<void> {
@@ -1432,6 +1546,11 @@ async function startAi(
     notice.value = '一键补齐正在进行：请等待完成或查看右下角 AI 状态'
     return
   }
+  if (aiBusy.value) {
+    notice.value = '已有 AI 任务正在处理：请等待完成或核对原任务后再发起新的生成'
+    return
+  }
+  if (!(await ensureWeeklyThemeForGeneration())) return
   clearAllAiNotice()
   clearAiStatusTimer()
   aiStatus.value = null
@@ -1447,13 +1566,34 @@ async function startAi(
   }
 }
 
+async function startAi(
+  kind: 'games' | 'columns' | 'materials',
+  columns?: WeeklyAiColumn[],
+): Promise<void> {
+  await withGenerationEntry(() => startAiLocked(kind, columns))
+}
+
 /** Scoped game generation: only the current slot or focus area. */
-async function startScopedGame(scope: string): Promise<void> {
-  if (props.disabled || !aiPanel.value || sectionDialogOpen.value) return
+async function startScopedGameLocked(scope: string): Promise<void> {
+  if (props.disabled || !aiPanel.value || sectionDialogOpen.value || allAiBusy.value) return
+  if (aiBusy.value) {
+    notice.value = '已有 AI 任务正在处理：请等待完成或核对原任务后再发起新的生成'
+    return
+  }
+  if (!(await ensureWeeklyThemeForGeneration())) return
+  if (!alive || !aiPanel.value || props.disabled) return
   clearAllAiNotice()
   clearAiStatusTimer()
   aiStatus.value = null
-  await aiPanel.value.startGames(scope)
+  try {
+    await aiPanel.value.startGames(scope)
+  } catch (error) {
+    notice.value = `AI 生成未发起：${projectWeeklyError(error).message}`
+  }
+}
+
+async function startScopedGame(scope: string): Promise<void> {
+  await withGenerationEntry(() => startScopedGameLocked(scope))
 }
 
 function showWeeklyAiCandidates(): void {
@@ -1582,7 +1722,7 @@ function morningTalkBasisLines(context: {
  * activity.  This reuses the existing directional-revision task/lifecycle and
  * explicit preview; only the target day's morning-talk override is written.
  */
-async function startMorningTalk(day: WeeklyDay): Promise<void> {
+async function startMorningTalkLocked(day: WeeklyDay): Promise<void> {
   if (
     props.disabled
     || !controller
@@ -1602,6 +1742,11 @@ async function startMorningTalk(day: WeeklyDay): Promise<void> {
   }
   if (day.override.morning_talk_topic !== null) {
     notice.value = '当日晨间谈话已明确保留或清空，未自动覆盖'
+    return
+  }
+  if (!(await ensureWeeklyThemeForGeneration())) return
+  if (!alive || !controller || !content.value || props.disabled) {
+    notice.value = '页面或档案已变化，未发起晨间谈话生成'
     return
   }
   const release = controller.beginExternalBusy('weekly-morning-talk')
@@ -1648,6 +1793,10 @@ async function startMorningTalk(day: WeeklyDay): Promise<void> {
     morningTalkBusy.value = false
     release()
   }
+}
+
+async function startMorningTalk(day: WeeklyDay): Promise<void> {
+  await withGenerationEntry(() => startMorningTalkLocked(day))
 }
 
 async function applyMorningTalkAdoption(
@@ -1756,14 +1905,20 @@ const missingAiSummary = computed(() => {
   return { ...missing, lines }
 })
 
-function openGenerateAll(): void {
+async function openGenerateAllLocked(): Promise<void> {
   if (props.disabled || busy.value || !controller || !content.value) return
   if (!missingAiSummary.value.total) {
     showAllAiNotice('当前周计划没有可补齐的空白游戏、晨谈、本周栏目或材料', 'info', 10_000)
     return
   }
+  if (!(await ensureWeeklyThemeForGeneration())) return
+  if (!alive || props.disabled || !controller || !content.value) return
   clearAllAiNotice()
   allAiConfirmOpen.value = true
+}
+
+async function openGenerateAll(): Promise<void> {
+  await withGenerationEntry(openGenerateAllLocked)
 }
 
 function delay(ms: number): Promise<void> {
@@ -1969,10 +2124,10 @@ async function generateMissingMorningTalks(
   }
 }
 
-async function confirmGenerateAll(): Promise<void> {
+async function confirmGenerateAllLocked(): Promise<void> {
   const current = controller
   const panel = aiPanel.value
-  if (props.disabled || !current || !panel || allAiBusy.value) return
+  if (props.disabled || !current || !panel || allAiBusy.value || aiBusy.value) return
   const missing = missingAiSummary.value
   if (!missing.total) {
     allAiConfirmOpen.value = false
@@ -1980,6 +2135,11 @@ async function confirmGenerateAll(): Promise<void> {
     return
   }
   allAiConfirmOpen.value = false
+  if (!(await ensureWeeklyThemeForGeneration())) return
+  if (!alive || controller !== current || aiPanel.value !== panel || props.disabled) {
+    notice.value = '页面或档案已变化，本次未发起一键补齐'
+    return
+  }
   showAllAiNotice('正在核对空白并保存当前草稿…', 'info')
   panel.oneClickProgress('begin', allAiNotice.value)
   aiStatus.value = null
@@ -2056,6 +2216,11 @@ async function confirmGenerateAll(): Promise<void> {
     syncState()
   }
 }
+
+async function confirmGenerateAll(): Promise<void> {
+  await withGenerationEntry(confirmGenerateAllLocked)
+}
+
 function candidateGame(candidate: WeeklySourceCandidate): WeeklyDailyGame | null {
   if (candidate.section !== 'morning_games' || (candidate.category !== 'collective' && candidate.category !== 'free_choice')) return null
   return {
@@ -3389,7 +3554,7 @@ defineExpose({ resetForContext })
           <div class="rail-card">
             <h3>一键补齐</h3>
             <p class="muted">
-              只补齐空白的户外游戏、晨谈、本周栏目和材料；已有内容、明确清空与手工编辑不覆盖，不会自动确认版本。
+              只补齐空白的户外游戏、晨谈、本周栏目和材料；已有内容与手工文字不覆盖，不会自动确认版本。
             </p>
             <el-button
               type="primary"
