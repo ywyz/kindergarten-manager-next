@@ -6,7 +6,7 @@ For structural codebase exploration, use the installed `codebase-memory` skill.
 
 ## 当前阶段与入口
 
-当前开发集成使用 `dev/0.1`，`main` 为稳定线，`docs` 用于文档维护。教师反馈在 `fix/<问题>` 上修复，每轮验收通过后合入开发分支。Windows 10 / 11 x64 正式版 1.0.2 已发布，开放日计划、周计划、游戏观察、一对一倾听和课程审议。正式发行从已验收的 `dev/0.1` 合入 `main` 后构建。执行入口为[当前任务](docs/tasks/current.md)，证据见[1.0.2 正式版复验](docs/bootstrap/desktop-release-1.0.2.md)、[1.0.1 双渠道复验](docs/bootstrap/desktop-copyright-release-1.0.1.md)、[正式版 1.0.0 发行记录](docs/bootstrap/desktop-feedback-20261202-review.md)和[此前教师初测复验](docs/bootstrap/desktop-feedback-20261201-review.md)。
+当前开发集成使用 `dev/0.1`，`main` 为稳定线，`docs` 用于文档维护。教师反馈在 `fix/<问题>` 上修复，每轮验收通过后合入开发分支。Windows 10 / 11 x64 正式版 1.0.3 已发布，开放日计划、周计划、游戏观察、一对一倾听和课程审议。正式发行从已验收的 `dev/0.1` 合入 `main` 后构建。执行入口为[当前任务](docs/tasks/current.md)，证据见[12 月 13 日预览复验](docs/bootstrap/desktop-feedback-20261213-review.md)、[1.0.3 正式版复验](docs/bootstrap/desktop-feedback-20261212-review.md)、[1.0.2 正式版复验](docs/bootstrap/desktop-release-1.0.2.md)、[1.0.1 双渠道复验](docs/bootstrap/desktop-copyright-release-1.0.1.md)、[正式版 1.0.0 发行记录](docs/bootstrap/desktop-feedback-20261202-review.md)和[此前教师初测复验](docs/bootstrap/desktop-feedback-20261201-review.md)。
 
 此前教师反馈见[11 月 26 日](docs/bootstrap/desktop-feedback-20261126-review.md)、[11 月 28 日](docs/bootstrap/desktop-feedback-20261128-review.md)、[11 月 29 日](docs/bootstrap/desktop-feedback-20261129-review.md)和[11 月 30 日](docs/bootstrap/desktop-feedback-20261130-review.md)的复验记录。在线协作见[模块合同](docs/modules/online-collaboration.md)和[部署联调](docs/bootstrap/online-collaboration-integration-review.md#2026-11-12-管理端学期更名部署与联调)。其它 Windows 体验及旧测试机证据见[多设备预览](docs/bootstrap/desktop-multi-device-preview-review.md)、[倾听核查](docs/bootstrap/desktop-one-to-one-listening-review.md)和[原测试机记录](docs/bootstrap/desktop-windows11-white-concurrency-review.md)。
 
@@ -16,7 +16,7 @@ Codex 维护正式规格和审核记录。已结束轮次的写入白名单与�
 
 这是clean-slate实现，旧kindergartenManager只作业务、模板、规则和历史经验参考，不因旧代码存在就复制迁移；复用须审查。产品行为由用户决定，不擅加需求、改教师流程、为技术方便扩大范围或重构无关功能。
 
-当前架构以 [ARCHITECTURE.md](ARCHITECTURE.md)、[ADR](docs/adr/)及[模块Contract](docs/modules/)为准：Vue3／TypeScript／Vite／Element Plus；Python／FastAPI；SQLAlchemy2／Alembic＋SQLite；pywebview／WebView2与PyInstaller当前桌面路径。桌面支持将完整及增量备份写入本地文件夹、WebDAV 或独立配置的 Nextcloud 文件目录。数据库业务版本及确认快照为历史权威，Git 不作业务存储。
+当前架构以 [ARCHITECTURE.md](ARCHITECTURE.md)、[ADR](docs/adr/)及[模块Contract](docs/modules/)为准：Vue3／TypeScript／Vite／Element Plus；Python／FastAPI；SQLAlchemy2／Alembic＋SQLite；pywebview／WebView2与PyInstaller当前桌面路径。桌面手动及定时备份均生成完整包。新目标可选本地文件夹或 WebDAV。仍支持恢复旧增量链，保留既有计划及独立的 Nextcloud 待办同步。数据库业务版本及确认快照为历史权威，Git 不作业务存储。
 
 本地模式面向教师个人，支持 Windows 10 / 11 x64。使用一个本地档案及全新数据。班级维护／同班升班、多学期及旧计划编辑已确认，多班新增／切换后置。可选在线协作按 [ADR 0005](docs/adr/0005-optional-online-class-collaboration.md) 独立管理。教师自主选班，同园同班自动配对，班级游戏配置经预览和确认后带入。在线数据库按当前任务的隔离合成门槛验证。
 

@@ -1,5 +1,9 @@
 # 当前任务
 
+## 2026-12-13 周计划与备份复验
+
+在开发线验收周计划逐日晨谈、自选目标、材料和四栏字数，以及周计划 Word 表头。手动与定时备份均改用完整包，旧增量仍可按原链恢复。设置中单列应用更新。本轮目标为 Windows x64 签名预览 1.0.4-test.20261213v1，仅构建 Inno Setup 和应用内更新文件，正式线保持 1.0.3。[验收与发行记录](../bootstrap/desktop-feedback-20261213-review.md)
+
 ## 2026-12-13 第 16 周生成与双安装包预览
 
 [签名预览 1.0.4-test.20261212v2](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.4-test.20261212v2) 已发布。第 16 周合成档案经真实 AI 请求验证，补填主题后可一键补齐自选游戏、四栏和材料。同步调整窗口关闭、升级状态、渠道标识、备份导航和 Nextcloud 待办范围。正式版保持 1.0.3。常规预览使用 Inno Setup，NSIS 包仅供 360 沙箱云新装测试。[复验与发行记录](../bootstrap/desktop-feedback-20261212-v2-review.md)

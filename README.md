@@ -1,21 +1,21 @@
 # kindergarten-manager-next
 
-面向幼儿园教师的本地教育工作支持应用。Windows 10 / 11 x64 正式版 1.0.2 支持日计划、周计划、游戏观察、一对一倾听和课程审议。项目由个人维护，原创内容采用 MIT 许可，暂无商业发行计划。
+面向幼儿园教师的本地教育工作支持应用。Windows 10 / 11 x64 正式版 1.0.3 支持日计划、周计划、游戏观察、一对一倾听和课程审议。项目由个人维护，原创内容采用 MIT 许可，暂无商业发行计划。
 
 默认分支 `main` 保存稳定源码，`dev/0.1` 用于开发集成，`docs` 用于文档维护。
 
-首次安装或调整 Nextcloud 组件，请下载完整安装程序。缺少 WebView2 时，向导会询问是否联网补装。**更新前请先备份档案。** 使用 `1.0.2-test.20261207v1` 的教师可在工作台选择「检查更新 → 预览」。更早的预览版无法发现新编号，请下载下表的预览版完整安装程序。
+**更新前请先备份档案。** 首次安装、调整 Nextcloud 待办组件或旧版本无法发现预览更新时，请下载完整安装程序。缺少 WebView2 时，向导会询问是否联网补装。已安装 12 月 12 日第二版预览的教师可以从工作台检查预览更新。
 
 | 渠道 | 完整安装程序 | 发行说明 |
 | --- | --- | --- |
-| 正式版 1.0.2 | [下载正式版](https://github.com/ywyz/kindergarten-manager-next/releases/download/v1.0.2/KGNext-Windows-x64-Setup.exe) | [查看正式版说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.2) |
-| 签名预览版 1.0.3-test.20261209v1 | [下载预览版](https://github.com/ywyz/kindergarten-manager-next/releases/download/v1.0.3-test.20261209v1/KGNext-Windows-x64-Preview-Setup.exe) | [查看预览版说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.3-test.20261209v1) |
+| 正式版 1.0.3 | [下载正式版](https://github.com/ywyz/kindergarten-manager-next/releases/download/v1.0.3/KGNext-Windows-x64-Setup.exe) | [查看正式版说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.3) |
+| 签名预览版 1.0.4-test.20261213v1 | [下载预览版](https://github.com/ywyz/kindergarten-manager-next/releases/download/v1.0.4-test.20261213v1/KGNext-Windows-x64-Preview-Setup.exe) | [查看预览版说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.4-test.20261213v1) |
 
-本次预览修复了教材教案拆分，增加了旧更新器兼容检查和协作服务地址提示。从正式版切换或曾遇到 `UPDATE_METADATA_INVALID` 时，请先备份，正常退出后使用上表的预览版完整安装程序。[本轮复验](docs/bootstrap/desktop-feedback-20261209-review.md) · [此前 360 告警核查](docs/bootstrap/desktop-feedback-20261208-review.md)。尚未在报告告警的 360 环境中复测本预览版。如遇拦截，请暂停安装或更新，保留防护。
+本次预览按日补齐晨谈，给已有名称的自选游戏补目标，精简区域材料与四栏正文，并从周计划 Word 第二行移除学期。设置中单列「应用更新」，可检查版本并选择正式版或预览版。本次安装程序使用 Inno Setup。[本轮复验](docs/bootstrap/desktop-feedback-20261213-review.md) · [此前 360 告警核查](docs/bootstrap/desktop-feedback-20261208-review.md)。如遇拦截，请暂停安装或更新，保留防护。
 
-在「设置 → 关于本软件」可查看版权署名、免责声明及两份离线许可材料。[1.0.2 正式版复验](docs/bootstrap/desktop-release-1.0.2.md) · [版权与许可复验](docs/bootstrap/desktop-copyright-release-1.0.1.md) · [任务进度、过程标红与预览版复验](docs/bootstrap/desktop-preview-20261207-review.md) · [当前任务](docs/tasks/current.md)
+在「设置 → 关于本软件」可查看版权署名、免责声明及两份离线许可材料。[1.0.3 正式版复验](docs/bootstrap/desktop-feedback-20261212-review.md) · [版权与许可复验](docs/bootstrap/desktop-copyright-release-1.0.1.md) · [任务进度、过程标红与预览版复验](docs/bootstrap/desktop-preview-20261207-review.md) · [当前任务](docs/tasks/current.md)
 
-两个渠道均支持通过 WebDAV 自动备份迁移 AI 密钥。在「设置 → 备份与更新 → 自动备份计划」选择密码加密，勾选「同时备份 AI 配置和密钥」后保存。换机时，使用该备份密码恢复新生成的完整或增量版本。旧备份缺少可迁移密钥时，需要在新电脑填写一次。[备份与恢复说明](docs/specs/desktop-backup-restore.md)
+**预览版的自动备份会占用更多空间。** 从本版起，原定时计划沿用频率，每次生成完整包。请先检查目标空间或远端配额。进入「设置 → 备份与恢复」选择本地或 WebDAV 备份和恢复。Nextcloud 文件目录可通过 WebDAV 连接，待办同步保持独立。要换机携带 AI 密钥，请在加密备份中勾选携带 AI 配置和密钥，保管好备份密码。恢复旧增量版本仍需原始完整包和中间所有前序文件。[备份与恢复说明](docs/specs/desktop-backup-restore.md)
 
 The Windows 10 and 11 x64 stable edition includes daily and weekly planning, game observation, one-to-one listening and curriculum discussion. Personal records stay on the teacher’s computer. Original code and documentation are MIT licensed. [Maintainer](https://github.com/ywyz)
 
