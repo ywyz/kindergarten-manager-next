@@ -2,7 +2,7 @@
 
 ## 2026-12-13 周计划与备份复验
 
-在开发线验收周计划逐日晨谈、自选目标、材料和四栏字数，以及周计划 Word 表头。手动与定时备份均改用完整包，旧增量仍可按原链恢复。设置中单列应用更新。本轮目标为 Windows x64 签名预览 1.0.4-test.20261213v1，仅构建 Inno Setup 和应用内更新文件，正式线保持 1.0.3。[验收与发行记录](../bootstrap/desktop-feedback-20261213-review.md)
+在开发线验收周计划逐日晨谈、自选目标、材料和四栏字数，以及周计划 Word 表头。手动与定时备份均改用完整包，旧增量仍可按原链恢复。设置中单列应用更新。[Windows x64 签名预览 1.0.4-test.20261213v1](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.4-test.20261213v1) 已发布，提供 Inno Setup 安装程序与应用内更新文件。上一预览版升级及公开下载校验通过。正式版保持 1.0.3。[验收与发行记录](../bootstrap/desktop-feedback-20261213-review.md)
 
 ## 2026-12-13 第 16 周生成与双安装包预览
 
