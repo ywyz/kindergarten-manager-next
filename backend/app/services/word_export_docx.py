@@ -820,8 +820,13 @@ def _fill_weekly_outdoor(cell, slots):
         objectives = slot.get("shared_objectives") or ""
         # Weekly Word keeps the game name and its objective only.  Guidance
         # and focus text stay in the stored weekly content for review/AI
-        # provenance, but are not part of this fixed table row.
-        writer.line(f"{prefix}《{name}》（目标：{objectives}）")
+        # provenance, but are not part of this fixed table row.  A historical
+        # empty objective is not rendered as a bare ``（目标：）`` and is never
+        # invented for the teacher.
+        if str(objectives).strip():
+            writer.line(f"{prefix}《{name}》（目标：{objectives}）")
+        else:
+            writer.line(f"{prefix}《{name}》")
 
     slot_line("集体游戏：1.", collective_1)
     slot_line("2.", collective_2)
@@ -831,34 +836,62 @@ def _fill_weekly_outdoor(cell, slots):
 # Rough number of full-width characters that still fit on one comfortable line
 # of the weekly focus cell at the template's font size.  Used only to decide how
 # many material items share a line, never to truncate text.
-_MATERIAL_LINE_BUDGET = 26
+_MATERIAL_LINE_BUDGET = 35
 
 
 def _compact_material_lines(text) -> list[str]:
     """Lay a materials list out compactly without losing any item.
 
     The confirmed-week materials section is plain text with one item per line.
-    When there are many real items, one line per item pushes the table onto a
-    second page for just a few short words.  This joins consecutive items onto
-    one line up to a comfortable width, keeping every item and its wording, so
-    the first page is used fully before a genuine continuation.  Nothing is
+    Short single-material items are joined onto one line up to a comfortable
+    width and at most five kinds, so the first page is used fully.  A line that
+    already groups an area's materials (for example ``美工区：彩纸、剪刀、胶棒``)
+    is a structural line and is never joined with another area.  Nothing is
     dropped, shortened or rewritten.
     """
     if not isinstance(text, str) or not text.strip():
         return []
     items = [line.strip() for line in text.replace("\r\n", "\n").split("\n") if line.strip()]
-    lines: list[str] = []
-    current = ""
+
+    def grouped(item: str) -> bool:
+        return "：" in item or ":" in item
+
+    groups: list[tuple[list[str], bool]] = []
+    current: list[str] = []
     for item in items:
-        candidate = f"{current}、{item}" if current else item
-        if current and len(candidate) > _MATERIAL_LINE_BUDGET:
-            lines.append(current)
-            current = item
+        if grouped(item):
+            if current:
+                groups.append((current, False))
+                current = []
+            groups.append(([item], True))
+            continue
+        candidate = "、".join([*current, item])
+        if current and (len(current) >= 5 or len(candidate) > _MATERIAL_LINE_BUDGET):
+            groups.append((current, False))
+            current = [item]
         else:
-            current = candidate
+            current.append(item)
     if current:
-        lines.append(current)
-    return lines
+        groups.append((current, False))
+
+    # Keep the last short remainder within 3–5 kinds when possible, preserving
+    # the original order.  This is display-only: stored items are unchanged.
+    if len(groups) >= 2:
+        previous_items, previous_structural = groups[-2]
+        last_items, last_structural = groups[-1]
+        if not previous_structural and not last_structural:
+            while len(last_items) < 3 and len(previous_items) > 3:
+                last_items.insert(0, previous_items.pop())
+            if (
+                len(last_items) < 3
+                and len(previous_items) + len(last_items) <= 5
+                and len("、".join([*previous_items, *last_items])) <= _MATERIAL_LINE_BUDGET
+            ):
+                previous_items.extend(last_items)
+                groups.pop()
+
+    return ["、".join(group) for group, _structural in groups]
+
 
 
 def _fill_weekly_focus(cell, focus, materials):
@@ -1132,16 +1165,12 @@ def generate_weekly_export_docx(views, *, template_path=None) -> bytes:
         class_text = " ".join(
             part for part in class_parts if isinstance(part, str) and part
         )
-        term_name = header.get("term_name")
-        term_text = (
-            f"学期：{term_name} "
-            if isinstance(term_name, str) and term_name
-            else ""
-        )
+        # The second header line intentionally omits the term name/label; the
+        # confirmed snapshot still keeps term_name for history and re-export,
+        # and the remaining fields stay unchanged.
         _set_paragraph_text(
             theme_line,
             (
-                f"{term_text}"
                 f"主题名称：《{header.get('theme') or ''}》 "
                 f"班级：{class_text} "
                 f"第（{_cn_number(view['week_number'])}）周"

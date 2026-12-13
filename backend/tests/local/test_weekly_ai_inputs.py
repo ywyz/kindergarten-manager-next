@@ -1814,3 +1814,57 @@ def test_sparse_source_tolerates_only_null_and_empty_text():
                 "weekly_habit_culture", tampered, projected.dependencies,
                 content, plan_identity=plan,
             )
+
+
+def test_free_choice_objective_fill_payload_keeps_existing_text_and_reads_legacy_shape():
+    snapshot, content = _selected_with_blank_manual({
+        "name": "自选骑行闯关（骑行区）",
+        "guidance_points": "教师写的指导",
+        "focus_guidance": "教师写的重点",
+    })
+    raw = make_raw(snapshot, content)
+    projected = inputs.project_weekly_input(
+        "weekly_games_select", raw, content, game_scope="free_choice_1"
+    )
+    assert projected.payload["existing_free_choice"] == {
+        "name": "自选骑行闯关（骑行区）",
+        "guidance_points": "教师写的指导",
+        "focus_guidance": "教师写的重点",
+    }
+    legacy = copy.deepcopy(projected.payload)
+    legacy.pop("existing_free_choice")
+    dependencies = copy.deepcopy(projected.dependencies)
+    dependencies["_game_scope"] = "free_choice_1"
+    validated = inputs.validate_stored_weekly_input(
+        "weekly_games_select",
+        legacy,
+        dependencies,
+        content,
+        plan_identity=projected.server_manifest["plan"],
+    )
+    assert "existing_free_choice" not in validated.payload
+
+
+def test_free_choice_objective_fill_includes_daily_source_name():
+    snapshot = make_snapshot()
+    candidate = source_candidate(snapshot, "free_choice")
+    content = w.new_content(snapshot)
+    content = w.apply_patch(
+        content,
+        {"outdoor_game_slots": {"free_choice_1": selector(candidate)}},
+        snapshot,
+    )
+    content["outdoor_game_slots"]["free_choice_1"] = {
+        **content["outdoor_game_slots"]["free_choice_1"],
+        "shared_objectives": "",
+    }
+    content = w.validate_content(content)
+    projected = inputs.project_weekly_input(
+        "weekly_games_select", make_raw(snapshot, content), content,
+        game_scope="free_choice_1",
+    )
+    assert projected.payload["existing_free_choice"]["name"] == candidate["name"]
+    assert (
+        projected.payload["existing_free_choice"]["name"]
+        == content["outdoor_game_slots"]["free_choice_1"]["name"]
+    )

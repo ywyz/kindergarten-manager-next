@@ -83,7 +83,7 @@ const stepsByPage: Record<string, GuidanceStep[]> = {
     { id: 'settings-profile', target: '[data-d1="edit-profile"]', title: '教师档案', body: '修改后先预览再确认；取消保持原档案。' },
     { id: 'settings-class', target: '[data-d1="edit-class"]', title: '班级', body: '班级年级和教师信息影响计划与导出，先核对再保存。' },
     { id: 'settings-collab', target: '[data-d1="settings-page-collaboration"]', title: '在线协作', body: '未连接时显示一次性码入口；连接后选择同园同班。' },
-    { id: 'settings-backup', target: '[data-d1="settings-backup-embedded"]', title: '备份', body: '完整/增量备份与恢复都在这里；外部文件不会被清理。' },
+    { id: 'settings-backup', target: '[data-d1="settings-backup-embedded"]', title: '备份', body: '完整备份与恢复都在这里；旧备份和外部文件不会被清理。' },
   ],
   'settings-collaboration': [
     { id: 'collab-page', target: '[data-d1="collaboration"]', title: '在线协作', body: '输入管理员发的一次性码连接；未连接也可继续使用本地功能。' },

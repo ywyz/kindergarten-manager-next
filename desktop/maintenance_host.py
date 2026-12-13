@@ -230,13 +230,14 @@ def _public(value: Any) -> Any:
     return value
 
 
-_BACKUP_MODES = {"full", "incremental"}
-
-
 def _backup_mode(value: object) -> str:
-    """Only the two documented backup modes; an unknown value stays "full"."""
-    text = str(value or "full").strip().lower()
-    return text if text in _BACKUP_MODES else "full"
+    """New points are always full; incremental creation is retired.
+
+    Teacher decision 2026-12-13: manual, scheduled and direct host calls all
+    create full packages.  Older incremental packages remain restorable and
+    are never deleted or rewritten.
+    """
+    return "full"
 
 
 def _backup_created(
@@ -768,9 +769,13 @@ class MaintenanceHost:
             raise MaintenanceHostError(
                 "BACKUP_SCHEDULE_UNAVAILABLE", "本机未启用 WebDAV 备份"
             )
-        if destination == "nextcloud" and self.nextcloud_store is None:
+        if destination == "nextcloud" and current.destination != "nextcloud":
+            # A legacy plan keeps its Nextcloud destination and credentials;
+            # creating a new Nextcloud backup plan is retired with the manual
+            # Nextcloud target.  The stored plan can still be paused or edited.
             raise MaintenanceHostError(
-                "BACKUP_SCHEDULE_UNAVAILABLE", "本机未启用 Nextcloud 备份"
+                "BACKUP_SCHEDULE_TARGET_RETIRED",
+                "Nextcloud 备份目标已停用；仅保留原有计划，可暂停或改用本地/WebDAV",
             )
         folder_display = current.folder_display
         folder_key = current.folder_key
@@ -1056,16 +1061,10 @@ class MaintenanceHost:
         """Start one due scheduled backup through the normal operation path."""
         import backup_chain
 
-        mode = "full" if plan.get("mode") == "full" else "incremental"
-        # Defence in depth: even if a stale plan says incremental, a changed
-        # encryption policy means the recorded predecessor cannot be opened.
-        # Rebase to a full point here rather than failing on the old package.
-        try:
-            if mode == "incremental" and not schedule.incremental_compatible():
-                mode = "full"
-                plan = {**plan, "mode": "full", "reason": "policy_rebase"}
-        except Exception:  # noqa: BLE001 - compatibility check is advisory
-            pass
+        # 2026-12-13: every scheduled point is a full backup.  The stored
+        # predecessor and encryption policy are irrelevant to a full point.
+        mode = "full"
+        plan = {**plan, "mode": "full"}
         request_id = f"scheduled-{secrets.token_hex(12)}"
         password: str | None = None
         explicit_plaintext = False
@@ -2571,7 +2570,7 @@ class MaintenanceHost:
                 except MaintenanceHostError as exc:
                     raise MaintenanceHostError(
                         exc.code,
-                        f"备份文件 {target.name} 已生成，但无法作为下次增量基线："
+                        f"备份文件 {target.name} 已生成，但无法记录为备份版本："
                         "请使用 .kgmbackup 结尾的单个文件名",
                     ) from exc
             # Report the mode that actually ran, so the teacher is never told
@@ -2649,11 +2648,10 @@ class MaintenanceHost:
         acknowledged plaintext package; the transport itself keeps TLS,
         redirect, path and integrity protections in both modes.
 
-        ``backup_mode="incremental"`` downloads this series' last verified
-        point from the same collection, builds a delta against the fresh
-        snapshot and publishes it; without a recorded point the request is
-        refused with an actionable code instead of silently writing a full
-        package the teacher did not ask for.
+        ``backup_mode`` is still accepted from a stale caller but is ignored:
+        every new point is a full package (2026-12-13 decision).  Older
+        incremental packages in the collection remain downloadable and
+        restorable.
         """
         return self._start_remote_backup(
             store=self.webdav_store,
@@ -2702,9 +2700,8 @@ class MaintenanceHost:
     ) -> dict[str, Any]:
         """Shared remote backup start for both WebDAV and Nextcloud targets.
 
-        The two targets differ only in which endpoint store is read; the
-        snapshot, incremental chain, upload, TLS/path protections and receipts
-        are identical.
+        The two targets differ only in which endpoint store is read; the full
+        snapshot, upload, TLS/path protections and receipts are identical.
         """
         mode = _backup_mode(backup_mode)
         if include_ai_config and (not isinstance(password, str) or not password):
@@ -2873,9 +2870,7 @@ class MaintenanceHost:
                 if ai_portable is not None:
                     snapshot_kwargs["ai_portable"] = ai_portable
                 snapshot = self.backup_service.create(package_path, **snapshot_kwargs)
-            # Always publish the package this operation wrote: for an
-            # incremental run that is the delta, never the intermediate full
-            # snapshot used only to compute it.
+            # Publish the full package this operation wrote.
             upload = client.upload(
                 package_path,
                 snapshot.snapshot_id,

@@ -101,7 +101,7 @@ class ScheduleHoursTimingTests(unittest.TestCase):
         schedule = self._schedule(6, success)
         now = success + timedelta(hours=6)
         plan = schedule.plan_next(now=now)
-        self.assertEqual(plan["mode"], "incremental")
+        self.assertEqual(plan["mode"], "full")
         self.assertEqual(plan["reason"], "due")
 
     def test_missed_slots_merge_into_one_catch_up(self):
@@ -110,7 +110,7 @@ class ScheduleHoursTimingTests(unittest.TestCase):
         # 25 hours later = 4+ missed 6-hour slots.
         now = success + timedelta(hours=25)
         plan = schedule.plan_next(now=now)
-        self.assertEqual(plan["mode"], "incremental")
+        self.assertEqual(plan["mode"], "full")
         self.assertEqual(plan["reason"], "catch_up")
 
     def test_first_run_is_full_with_no_success(self):
@@ -136,7 +136,7 @@ class ScheduleHoursTimingTests(unittest.TestCase):
             schedule.retry_after_at.replace("Z", "+00:00")
         ) + timedelta(minutes=1)
         plan = schedule.plan_next(now=later)
-        self.assertEqual(plan["mode"], "incremental")
+        self.assertEqual(plan["mode"], "full")
 
     def test_interval_change_takes_effect_at_next_check(self):
         success = datetime(2026, 11, 29, 0, 0, tzinfo=timezone.utc)
@@ -145,7 +145,7 @@ class ScheduleHoursTimingTests(unittest.TestCase):
         # The teacher shortens the interval; the same success is now overdue.
         schedule.interval_hours = 6
         plan = schedule.plan_next(now=success + timedelta(hours=6))
-        self.assertEqual(plan["mode"], "incremental")
+        self.assertEqual(plan["mode"], "full")
 
     def test_disabled_schedule_never_runs(self):
         success = datetime(2026, 11, 29, 0, 0, tzinfo=timezone.utc)
@@ -178,8 +178,8 @@ class ScheduleStoreRoundTripTests(unittest.TestCase):
             self.assertEqual(reloaded.interval_days, 1)
 
 
-class SchedulePolicyRebaseTests(unittest.TestCase):
-    """An encryption-policy change must rebase, never open an old package."""
+class ScheduleAlwaysFullTests(unittest.TestCase):
+    """Every due automatic run plans a full backup, regardless of policy."""
 
     def _record(self, **overrides) -> dict:
         record = {
@@ -201,23 +201,23 @@ class SchedulePolicyRebaseTests(unittest.TestCase):
         success = datetime(2026, 11, 29, 8, 0, tzinfo=timezone.utc)
         return schedule.plan_next(now=success + timedelta(hours=hours_after_success))
 
-    def test_same_policy_stays_incremental(self):
+    def test_same_policy_is_still_full(self):
         schedule = bc.BackupSchedule.from_record(self._record())
         plan = self._due(schedule)
-        self.assertEqual(plan["mode"], "incremental")
+        self.assertEqual(plan["mode"], "full")
 
-    def test_encrypted_to_plaintext_rebases_to_full(self):
+    def test_encrypted_to_plaintext_stays_full(self):
         schedule = bc.BackupSchedule.from_record(
             self._record(policy_generation="policy-b")
         )
         self.assertFalse(schedule.incremental_compatible())
         plan = self._due(schedule)
         self.assertEqual(plan["mode"], "full")
-        self.assertEqual(plan["reason"], "policy_rebase")
+        self.assertEqual(plan["reason"], "due")
         # The previous success is untouched: earlier points are preserved.
         self.assertEqual(schedule.last_success_name[:9], "kgm-auto-")
 
-    def test_changed_password_rebases_to_full(self):
+    def test_changed_password_stays_full(self):
         # A newly saved password bumps the generation; the old point was sealed
         # with the previous key and cannot be opened.
         schedule = bc.BackupSchedule.from_record(
@@ -229,7 +229,7 @@ class SchedulePolicyRebaseTests(unittest.TestCase):
         plan = self._due(schedule)
         self.assertEqual(plan["mode"], "full")
 
-    def test_plaintext_back_to_encrypted_rebases_to_full(self):
+    def test_plaintext_back_to_encrypted_stays_full(self):
         schedule = bc.BackupSchedule.from_record(
             self._record(
                 policy_generation="policy-enc",
@@ -239,7 +239,7 @@ class SchedulePolicyRebaseTests(unittest.TestCase):
         plan = self._due(schedule)
         self.assertEqual(plan["mode"], "full")
 
-    def test_rebase_applies_to_webdav_destination_too(self):
+    def test_full_applies_to_webdav_destination_too(self):
         schedule = bc.BackupSchedule.from_record(
             self._record(
                 destination="webdav",
@@ -248,10 +248,10 @@ class SchedulePolicyRebaseTests(unittest.TestCase):
         )
         plan = self._due(schedule)
         self.assertEqual(plan["mode"], "full")
-        # The destination is preserved; the rebase is destination-agnostic.
+        # The destination is preserved; the mode is destination-agnostic.
         self.assertEqual(schedule.destination, "webdav")
 
-    def test_legacy_point_without_a_policy_rebases(self):
+    def test_legacy_point_without_a_policy_is_full(self):
         # A schedule written before this change has no recorded policy; the
         # safe default is to write one fresh full point.
         record = self._record()
@@ -328,14 +328,13 @@ class ScheduleOldJsonMigrationTests(unittest.TestCase):
         }
         schedule = bc.BackupSchedule.from_record(legacy)
         self.assertEqual(schedule.interval_hours, 24)
-        # A legacy record carries no policy on either side, which compares
-        # equal, so an untouched day-based record keeps its incremental
-        # behaviour.  The first accepted save assigns a real generation.
+        # A legacy record carries no policy; the new contract creates a full
+        # point regardless.  The first accepted save assigns a real generation.
         self.assertTrue(schedule.incremental_compatible())
         plan = schedule.plan_next(
             now=datetime(2026, 11, 30, 3, 0, tzinfo=timezone.utc)
         )
-        self.assertEqual(plan["mode"], "incremental")
+        self.assertEqual(plan["mode"], "full")
 
 
 if __name__ == "__main__":

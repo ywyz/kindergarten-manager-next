@@ -373,8 +373,16 @@ async function testGameModalFocusFrozenAndContextBinding() {
   compileOnly('views/GameConfigPanel.vue')
   const backup = compileOnly('views/BackupRestorePanel.vue')
   assert.match(backup.source, /data-d1="backup-status-table"/)
-  assert.match(backup.source, /data-d1="backup-operations-table"/)
+  assert.match(backup.source, /data-d1="backup-local-backup"/)
+  assert.match(backup.source, /data-d1="backup-local-backup-table"/)
+  assert.match(backup.source, /data-d1="backup-local-restore"/)
+  assert.match(backup.source, /data-d1="backup-local-restore-table"/)
   assert.match(backup.source, /data-d1="backup-operation-status"/)
+  assert.doesNotMatch(
+    backup.source,
+    /data-d1="backup-operations-table"/,
+    'the merged backup/restore table is split into explicit tabs',
+  )
   assert.match(backup.code, /kgm-page-layout/)
   assert.match(backup.code, /kgm-page-main/)
   assert.match(backup.code, /kgm-page-rail/)
@@ -395,7 +403,7 @@ async function testGameModalFocusFrozenAndContextBinding() {
   assert.match(collaboration.code, /kgm-page-rail/)
   assert.match(collaboration.code, /collaboration-page-nav/)
   assert.doesNotMatch(collaboration.source, /class="collaboration-directory"/)
-  ok('backup/update expose readable operation tables and collaboration compiles with page buttons')
+  ok('backup tabs expose separate readable tables, update keeps its table, collaboration compiles')
 }
 
 const tests = [

@@ -168,7 +168,9 @@ const maintenanceMode = computed<'setup' | 'settings'>(() =>
   bootState.value === 'uninitialized' ? 'setup' : 'settings',
 )
 /** Settings mirrors the visible backup section so the panel stays short. */
-const backupPanelView = ref<'transfer' | 'schedule'>('transfer')
+const backupPanelView = ref<
+  'webdav-backup' | 'local-backup' | 'local-restore' | 'webdav-restore' | 'schedule'
+>('webdav-backup')
 /** Page-level auto-save and optional Nextcloud todo sync runners. */
 const todoSyncRunnerStore = createTodoSyncStore()
 let autoSaveRunner: ReturnType<typeof createEditorAutoSave> | null = null
@@ -2302,7 +2304,11 @@ function maybePromptInstallFailure(status: UpdateStatus | null): void {
   updateOpen.value = true
 }
 
-function applyUpdateStatus(next: unknown, seq: number): void {
+function applyUpdateStatus(
+  next: unknown,
+  seq: number,
+  promptInstallFailure = true,
+): void {
   if (seq !== updateSeq) return
   if (!next || typeof next !== 'object') return
   const merged = preserveInstallFailure(
@@ -2310,7 +2316,7 @@ function applyUpdateStatus(next: unknown, seq: number): void {
     updateStatus.value,
   )
   updateStatus.value = merged
-  maybePromptInstallFailure(merged)
+  if (promptInstallFailure) maybePromptInstallFailure(merged)
 }
 
 function scheduleUpdatePoll(): void {
@@ -2345,8 +2351,8 @@ async function refreshUpdateStatus(): Promise<number | null> {
   return seq === updateSeq ? seq : null
 }
 
-async function checkForUpdate(manual: boolean): Promise<void> {
-  if (manual) updateOpen.value = true
+async function checkForUpdate(manual: boolean, showPanel = manual): Promise<void> {
+  if (manual && showPanel) updateOpen.value = true
   if (updateOperationBusy.value || isUpdateBusy(updateStatus.value)) return
   if (!manual) updateStartupPending = true
   updateChecking.value = true
@@ -2354,8 +2360,11 @@ async function checkForUpdate(manual: boolean): Promise<void> {
   try {
     const next = await hostGlobal()?.api?.check_for_update?.()
     if (seq !== updateSeq) return
-    applyUpdateStatus(next, seq)
-    if (manual || updateStatus.value?.state === 'available') {
+    // A Settings-tab check stays in that tab: it never opens the shared
+    // dialog.  An explicit top/Workbench entry and startup discovery keep the
+    // original prompt behavior.
+    applyUpdateStatus(next, seq, showPanel || !manual)
+    if (manual ? showPanel : updateStatus.value?.state === 'available') {
       updateOpen.value = true
       updateStartupPending = false
     } else if (updateStatus.value?.state !== 'checking') {
@@ -2387,8 +2396,10 @@ async function checkForUpdate(manual: boolean): Promise<void> {
       error_message: '检查更新失败',
       install_available: false,
     } as UpdateStatus
-    maybePromptInstallFailure(updateStatus.value)
-    updateOpen.value = true
+    if (showPanel || !manual) {
+      maybePromptInstallFailure(updateStatus.value)
+      updateOpen.value = true
+    }
   } finally {
     updateChecking.value = false
   }
@@ -2403,6 +2414,15 @@ function openUpdateManual(): void {
   } else {
     void refreshUpdateStatus()
   }
+}
+
+/**
+ * The dedicated Settings tab always performs a real remote check, even when
+ * the last local snapshot said up-to-date/failed, and renders the result in
+ * that tab instead of opening the shared dialog.
+ */
+function checkForUpdateFromSettings(): void {
+  void checkForUpdate(true, false)
 }
 
 /**
@@ -2733,6 +2753,7 @@ onMounted(() => {
     refreshUpdate: () => refreshUpdateStatus(),
     openUpdate: () => openUpdateManual(),
     checkUpdate: () => checkForUpdate(true),
+    checkUpdateInline: () => checkForUpdate(true, false),
     downloadUpdate: () => downloadUpdate(),
     cancelUpdate: () => cancelUpdate(),
     installUpdate: () => installUpdate(),
@@ -3103,6 +3124,8 @@ onMounted(() => {
         :focus-prompt="view.focusPrompt ?? ''"
         :reload-context="reloadContext"
         :update-status="updateStatus"
+        :update-operation-busy="updateOperationBusy"
+        :update-switching="updateSwitching"
         :navigation-target="PAGE_NAVIGATION_TARGET"
         :nextcloud-installed="nextcloudInstalled"
         :maintenance-busy="maintenanceBusy || maintenanceBlocking"
@@ -3113,7 +3136,13 @@ onMounted(() => {
         @section="onSettingsSection"
         @leave="onSettingsLeave"
         @replay-setup="setupReplayOpen = true"
-        @check-update="openUpdateManual"
+        @check-update="checkForUpdateFromSettings"
+        @update-download="() => void downloadUpdate()"
+        @update-cancel="() => void cancelUpdate()"
+        @update-retry="retryUpdate"
+        @update-install="() => void installUpdate()"
+        @update-switch-channel="(channel) => void switchUpdateChannel(channel)"
+        @update-refresh="() => void refreshUpdateStatus()"
       >
         <template #backup-panel>
           <BackupRestorePanel
@@ -3122,7 +3151,6 @@ onMounted(() => {
             :open="true"
             :mode="maintenanceMode"
             :host="maintenanceHost"
-            :nextcloud-installed="nextcloudInstalled"
             :frozen="closeLocked"
             @update:open="maintenanceOpen = $event"
             @busy="maintenanceBusy = $event"
@@ -3165,7 +3193,6 @@ onMounted(() => {
       :open="maintenanceOpen"
       :mode="maintenanceMode"
       :host="maintenanceHost"
-      :nextcloud-installed="nextcloudInstalled"
       :frozen="closeLocked"
       @update:open="maintenanceOpen = $event"
       @busy="maintenanceBusy = $event"

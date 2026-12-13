@@ -365,10 +365,20 @@ assert.match(
   /从本机或 WebDAV 备份恢复/,
   'restore entry copy covers WebDAV',
 )
-assert.match(
+assert.doesNotMatch(
   panelBundle,
   /data-d1="backup-nextcloud-summary"/,
-  'the embedded panel exposes the independent Nextcloud target',
+  'the embedded panel no longer exposes an independent Nextcloud backup target',
+)
+assert.match(
+  panelBundle,
+  /data-d1="backup-local-backup"/,
+  'the embedded panel exposes the local backup tab',
+)
+assert.match(
+  panelBundle,
+  /data-d1="backup-local-restore"/,
+  'the embedded panel exposes the local restore tab',
 )
 assert.match(
   panelBundle,

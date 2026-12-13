@@ -62,19 +62,19 @@ assert.match(setupStep, /data-d1="setup-backup-encryption"/)
 assert.match(setupStep, /data-d1="setup-backup-password"/)
 assert.match(setupStep, /data-d1="setup-backup-plaintext-ack"/)
 assert.match(setupStep, /LOCAL_BACKUP_DEFAULT_INTERVAL_HOURS/)
-assert.match(setupStep, /第一次创建完整基线，以后按计划增量/)
+assert.match(setupStep, /每次按计划创建完整备份/)
 assert.match(setupStep, /未配置 WebDAV 或 Nextcloud 时/)
 assert.match(setupStep, /createNextcloudHost/)
 assert.match(setupStep, /getNextcloudConfig/)
 assert.match(setupStep, /data-d1="setup-local-no-cloud-recommendation"/)
-assert.match(setupStep, /尚未配置 WebDAV 或 Nextcloud，建议开启本地自动保存和每小时增量备份/)
+assert.match(setupStep, /尚未配置 WebDAV 或 Nextcloud，建议开启本地自动保存和每小时完整备份/)
 assert.match(setupStep, /data-d1="setup-cloud-targets"/)
 assert.match(setupStep, /data-d1="setup-nextcloud-config-error"/)
 assert.match(setupStep, /localBackupManagedElsewhere/)
 assert.match(setupStep, /localBackupTouched\.value/)
 assert.match(setupStep, /localBackupWasEnabled\.value/)
 assert.match(backup, /encrypted: input\.explicit_plaintext !== true/)
-ok('first-run wizard collects autosave and local full-then-incremental backup choices')
+ok('first-run wizard collects autosave and local full-backup choices')
 
 assert.match(settings, /data-d1="settings-page-feedback"/)
 assert.match(settings, /data-d1="settings-page-feedback-content"[\s\S]{0,900}<FeedbackPanel/)
@@ -109,11 +109,16 @@ ok('identity edit buttons live in the content column; the rail keeps confirm/can
 // fresh Nextcloud-OFF install never advertises a component it lacks.
 const backupBlock = settings.slice(
   settings.indexOf('data-d1="settings-backup-embedded"'),
-  settings.indexOf('data-d1="settings-update"'),
+  settings.indexOf('data-d1="settings-page-update-content"'),
 )
 assert.ok(backupBlock.length > 0)
-assert.match(backupBlock, /在这里创建备份或选择要恢复的版本/)
-assert.doesNotMatch(backupBlock, /Nextcloud/)
+assert.match(backupBlock, /data-d1="settings-backup-intro"/)
+assert.match(settings, /case 'webdav-backup'/)
+assert.match(settings, /case 'local-backup'/)
+assert.match(settings, /case 'local-restore'/)
+assert.match(settings, /case 'webdav-restore'/)
+
+assert.doesNotMatch(backupBlock, /backup-nextcloud-summary|备份到 Nextcloud/)
 ok('embedded backup explanation stays provider-neutral without Nextcloud')
 
 console.log(`desktop-feedback-20261202: ${passed} checks passed`)

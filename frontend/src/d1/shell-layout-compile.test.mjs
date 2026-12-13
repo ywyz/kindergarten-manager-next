@@ -65,9 +65,10 @@ const required = {
   'views/SettingsView.vue': [
     'settings-page-nav', 'settings-page-identity', 'settings-page-terms',
     'settings-page-ai', 'settings-page-games', 'settings-page-backup',
-    'settings-override-summary', 'edit-override', 'preview-override',
-    'settings-editor-profile', 'settings-editor-apply', 'settings-editor-cancel',
-    'settings-backup-embedded', 'settings-open-update', 'settings-update-table',
+    'settings-page-update', 'settings-override-summary', 'edit-override',
+    'preview-override', 'settings-editor-profile', 'settings-editor-apply',
+    'settings-editor-cancel', 'settings-backup-embedded',
+    'settings-page-update-content',
   ],
   'views/SetupView.vue': ['setup-summary', 'setup-edit-identity', 'setup-edit-term', 'setup-editor-apply'],
   'views/SetupServicesStep.vue': [
@@ -83,7 +84,7 @@ const required = {
   ],
   'views/AiSettingsPanel.vue': ['ai-config-editor', 'ai-config-editor-apply', 'ai-prompt-editor', 'ai-prompt-editor-apply'],
   'views/GameConfigPanel.vue': ['game-config-summary', 'game-config-editor', 'game-config-editor-apply', 'game-import-editor'],
-  'views/BackupRestorePanel.vue': ['backup-status-table', 'backup-operations-table'],
+  'views/BackupRestorePanel.vue': ['backup-status-table', 'backup-local-backup-table', 'backup-local-restore-table'],
   'views/UpdatePanel.vue': ['update-status-table', 'update-status-operations'],
 }
 for (const [file, markers] of Object.entries(required)) {
@@ -108,12 +109,16 @@ assert.ok(
   'SettingsView keeps the embedded backup sheet',
 )
 assert.ok(
-  settingsSource.includes('备份与更新'),
-  'SettingsView keeps the Backup & Updates navigation label',
+  settingsSource.includes('备份与恢复'),
+  'SettingsView keeps the Backup & Restore navigation label',
 )
 assert.ok(
-  settingsSource.includes('settings-open-update'),
-  'SettingsView keeps the update action',
+  settingsSource.includes('settings-page-update'),
+  'SettingsView exposes update as a first-level page',
+)
+assert.ok(
+  settingsSource.includes('settings-page-update-content'),
+  'SettingsView renders the embedded update controller on its own page',
 )
 assert.equal(
   settingsSource.includes('settings-backup-table'),

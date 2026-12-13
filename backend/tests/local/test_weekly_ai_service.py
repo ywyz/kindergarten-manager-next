@@ -1023,7 +1023,7 @@ class WeeklyAIServiceTests(WeeklyAIServiceFixture):
                 self.session, claim, ai_task_service._now()
             )
         )
-        text = '{"items":[{"text":"彩纸","origin":"suggested","evidence_refs":[]}]}'
+        text = '{"items":[{"text":"彩纸、剪刀、胶棒","origin":"suggested","evidence_refs":[]}]}'
         self.assertTrue(
             ai_task_service.finalize_success(
                 self.session,
@@ -1060,7 +1060,7 @@ class WeeklyAIServiceTests(WeeklyAIServiceFixture):
             self.session, profile_id=self.profile.id, plan_id=self.plan_id
         )
         self.assertEqual(
-            reopened["draft"]["content"]["materials"], "彩纸"
+            reopened["draft"]["content"]["materials"], "彩纸、剪刀、胶棒"
         )
         self.assertEqual(
             reopened["draft"]["content"]["materials_provenance"]["items"][0]["origin"],

@@ -235,7 +235,17 @@ function detail(version = 8, value = content()) {
   partialManual.outdoor_game_slots.free_choice_1 = { source_kind: 'manual', manual_item_id: 'm2', name: '', shared_objectives: '合作目标', guidance_points: '', focus_guidance: '' }
   assert.equal(ai.weeklyManualOutdoorIsEmpty(partialManual.outdoor_game_slots.free_choice_1), false)
   assert.equal(ai.missingWeeklyAiContent(partialManual).games.includes('free_choice_1'), false)
-  ok('one-click missing-content planner fills only blanks and respects explicit clears; theme gate rejects blank/whitespace only; fully blank manual slots count as empty while partial manual text is preserved')
+  const nameOnlyManual = content()
+  nameOnlyManual.outdoor_game_slots.free_choice_1 = { source_kind: 'manual', manual_item_id: 'm3', name: '自选骑行闯关（骑行区）', shared_objectives: '', guidance_points: '教师指导', focus_guidance: '教师重点' }
+  assert.equal(ai.weeklyFreeChoiceNeedsObjective(nameOnlyManual), true)
+  assert.equal(ai.missingWeeklyAiContent(nameOnlyManual).games.includes('free_choice_1'), true)
+  const nameOnlySource = content()
+  nameOnlySource.outdoor_game_slots.free_choice_1 = { source_kind: 'daily_plan', daily_plan_id: 'dp', content_id: 'c', content_version: 1, content_hash: 'h', section: 'morning_games', group_id: 'g', game_id: 'game', name: '自选骑行闯关（骑行区）', shared_objectives: '', guidance_points: '', focus_guidance: '' }
+  assert.equal(ai.weeklyFreeChoiceNeedsObjective(nameOnlySource), true)
+  nameOnlySource.outdoor_game_slots.free_choice_1.shared_objectives = '能自主选择路线并绕过障碍'
+  assert.equal(ai.weeklyFreeChoiceNeedsObjective(nameOnlySource), false)
+  assert.equal(ai.missingWeeklyAiContent(nameOnlySource).games.includes('free_choice_1'), false)
+  ok('one-click missing-content planner fills only blanks and respects explicit clears; a name-only self-choice game with an empty objective is still a missing objective while existing teacher text is preserved')
 }
 
 console.log(`weekly-ai-core: ${passed} checks passed`)

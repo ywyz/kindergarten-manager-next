@@ -210,30 +210,42 @@ class HostSchedulePolicyTests(unittest.TestCase):
         )
         self.assertEqual(schedule.schedule.interval_hours, 72)
 
-    def test_nextcloud_destination_is_accepted_without_a_folder(self):
+    def test_legacy_nextcloud_destination_can_be_paused_or_adjusted(self):
+        for store_available in (True, False):
+            schedule = _MemoryScheduleStore()
+            secret = _MemorySecretStore("synthetic-password")
+            schedule.schedule = bc.BackupSchedule.from_record(
+                {
+                    "version": bc.SCHEDULE_VERSION,
+                    "enabled": True,
+                    "destination": "nextcloud",
+                    "local_time": "02:00",
+                    "interval_hours": 2,
+                    "encrypted": True,
+                }
+            )
+            host = _host(schedule, secret)
+            host.nextcloud_store = object() if store_available else None
+            result = host.set_backup_schedule(
+                {
+                    "enabled": False,
+                    "destination": "nextcloud",
+                    "local_time": "03:30",
+                    "interval_hours": 4,
+                }
+            )
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(schedule.schedule.destination, "nextcloud")
+            self.assertFalse(schedule.schedule.enabled)
+            self.assertEqual(schedule.schedule.local_time, "03:30")
+            self.assertEqual(schedule.schedule.interval_hours, 4)
+            self.assertEqual(secret.password, "synthetic-password")
+
+    def test_new_nextcloud_destination_is_retired(self):
         schedule = _MemoryScheduleStore()
         secret = _MemorySecretStore("synthetic-password")
         host = _host(schedule, secret)
         host.nextcloud_store = object()
-        result = host.set_backup_schedule(
-            {
-                "enabled": True,
-                "destination": "nextcloud",
-                "local_time": "02:00",
-                "interval_hours": 2,
-                "password": "synthetic-password",
-            }
-        )
-        self.assertTrue(result["ok"], result)
-        self.assertEqual(schedule.schedule.destination, "nextcloud")
-        self.assertEqual(schedule.schedule.interval_hours, 2)
-        self.assertTrue(host._schedule_destination_ready(schedule.schedule))
-
-    def test_nextcloud_destination_needs_the_nextcloud_store(self):
-        schedule = _MemoryScheduleStore()
-        secret = _MemorySecretStore("synthetic-password")
-        host = _host(schedule, secret)
-        host.nextcloud_store = None
         with self.assertRaises(mh.MaintenanceHostError) as caught:
             host.set_backup_schedule(
                 {
@@ -244,9 +256,11 @@ class HostSchedulePolicyTests(unittest.TestCase):
                     "password": "synthetic-password",
                 }
             )
-        self.assertEqual(caught.exception.code, "BACKUP_SCHEDULE_UNAVAILABLE")
+        self.assertEqual(caught.exception.code, "BACKUP_SCHEDULE_TARGET_RETIRED")
+        self.assertEqual(schedule.schedule.destination, "local")
 
     def test_nextcloud_is_rejected_as_a_destination_name_when_invalid(self):
+
         schedule = _MemoryScheduleStore()
         secret = _MemorySecretStore("synthetic-password")
         host = _host(schedule, secret)

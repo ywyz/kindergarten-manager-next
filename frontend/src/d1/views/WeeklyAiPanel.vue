@@ -8,7 +8,7 @@ import { getSessionEpoch } from '../client'
 import { isIndeterminate } from '../operations'
 import { acceptedProgress, progressElapsedSeconds, progressMatchesTask, progressPhaseLabel, type AiProgressView } from '../ai-progress'
 import AiInlineProgress, { type AiInlineItem } from '../ai-inline-progress.vue'
-import { WEEKLY_AI_COLUMNS, candidateLines, createWeeklyAiApi, gameScopeLabel, groupStatus, groupStatusLabel, eligibilityLabel, taskStatusLabel, taskReasonLabel, certaintyLabel, targetLabel, projectWeeklyAiError, weeklyEditSignature, weeklyManualOutdoorIsEmpty, type WeeklyAiCandidate, type WeeklyAiColumn, type WeeklyAiCreateOut, type WeeklyAiSelection, type WeeklyAiTask, type WeeklyAiAdoptionPreview, type WeeklyAiAdoptionResult } from '../weekly-ai'
+import { WEEKLY_AI_COLUMNS, candidateLines, createWeeklyAiApi, gameScopeLabel, groupStatus, groupStatusLabel, eligibilityLabel, taskStatusLabel, taskReasonLabel, certaintyLabel, targetLabel, projectWeeklyAiError, weeklyEditSignature, weeklyFreeChoiceNeedsObjective, weeklyManualOutdoorIsEmpty, type WeeklyAiCandidate, type WeeklyAiColumn, type WeeklyAiCreateOut, type WeeklyAiSelection, type WeeklyAiTask, type WeeklyAiAdoptionPreview, type WeeklyAiAdoptionResult } from '../weekly-ai'
 import DirectionalRevisionDialog from '../components/DirectionalRevisionDialog.vue'
 import DirectionalRevisionTrigger from '../components/DirectionalRevisionTrigger.vue'
 import {
@@ -908,7 +908,12 @@ async function generateMissing(
         : liveContent.outdoor_game_slots[scope as keyof typeof liveContent.outdoor_game_slots]
       const filled = scope === 'focus_area'
         ? liveContent.focus_area !== null
-        : currentSlot !== null && !weeklyManualOutdoorIsEmpty(currentSlot)
+        : currentSlot !== null
+          && !weeklyManualOutdoorIsEmpty(currentSlot)
+          && !(
+            scope === 'free_choice_1'
+            && weeklyFreeChoiceNeedsObjective(liveContent)
+          )
       if (filled) {
         skipped.push(step.label)
         report?.(`${step.label}已有内容，保留不覆盖`)

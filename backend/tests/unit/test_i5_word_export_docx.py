@@ -1350,3 +1350,51 @@ def _reflection_row(table):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WeeklyFeedback20261213Tests(unittest.TestCase):
+    def test_weekly_header_omits_term_name_and_label(self):
+        view = _weekly_view()
+        view["header"]["term_name"] = "2026 年秋季学期"
+        data = docx.generate_weekly_export_docx([view])
+        _, root = _open(data)
+        text = _text(root)
+        self.assertNotIn("学期：", text)
+        self.assertNotIn("2026 年秋季学期", text)
+        self.assertIn("主题名称：《我是中班小朋友》", text)
+        self.assertIn("班级：中班 中一", text)
+        self.assertIn("第（一）周", text)
+
+    def test_material_area_lines_stay_on_their_own_line(self):
+        materials = (
+            "美工区：彩纸、剪刀、胶棒\n"
+            "建构区：积木、纸盒、胶带"
+        )
+        data = docx.generate_weekly_export_docx([
+            _weekly_view(content=_weekly_content(materials=materials))
+        ])
+        _, root = _open(data)
+        text = _text(root)
+        self.assertIn("材料：美工区：彩纸、剪刀、胶棒", text)
+        self.assertIn("建构区：积木、纸盒、胶带", text)
+        self.assertNotIn("胶棒、建构区", text)
+
+    def test_empty_historical_objective_is_not_rendered_as_empty_parentheses(self):
+        content = _weekly_content()
+        content["outdoor_game_slots"]["free_choice_1"] = {
+            **content["outdoor_game_slots"]["free_choice_1"],
+            "shared_objectives": "",
+        }
+        data = docx.generate_weekly_export_docx([_weekly_view(content=content)])
+        _, root = _open(data)
+        text = _text(root)
+        self.assertIn("自主游戏：《圈圈乐》", text)
+        self.assertNotIn("（目标：）", text)
+
+
+def test_material_display_keeps_three_to_five_items_per_line():
+    lines = docx._compact_material_lines(
+        "黏土\n彩纸\n剪刀\n胶棒\n纸盘\n冬至食物图片\n小标签"
+    )
+    assert [len(line.split("、")) for line in lines] == [4, 3]
+    assert "、".join(lines)

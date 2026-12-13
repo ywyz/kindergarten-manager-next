@@ -851,7 +851,7 @@ onBeforeUnmount(() => {
           <template v-else>
             未配置 WebDAV 时，
           </template>
-          也可把完整和增量备份保存到本地文件夹；开启后第一次创建完整基线，以后按计划增量，
+          也可把完整备份保存到本地文件夹；每次按计划创建完整备份，
           错过的时段下次只补一次。
         </p>
         <el-form label-width="112px" class="setup-services-form" @submit.prevent>
@@ -936,8 +936,8 @@ onBeforeUnmount(() => {
             :closable="false"
             data-d1="setup-local-no-cloud-recommendation"
             :title="nextcloudAvailable
-              ? '尚未配置 WebDAV 或 Nextcloud，建议开启本地自动保存和每小时增量备份'
-              : '尚未配置 WebDAV，建议开启本地自动保存和每小时增量备份'"
+              ? '尚未配置 WebDAV 或 Nextcloud，建议开启本地自动保存和每小时完整备份'
+              : '尚未配置 WebDAV，建议开启本地自动保存和每小时完整备份'"
           />
           <el-alert
             v-else-if="cloudTargetLabels.length && !localBackupManagedElsewhere"
@@ -1023,7 +1023,7 @@ onBeforeUnmount(() => {
                     :value="hours"
                   />
                 </el-select>
-                <p class="muted field-hint">默认每 1 小时检查；首次完整，之后增量。</p>
+                <p class="muted field-hint">默认每 1 小时检查；每次创建完整备份。</p>
               </el-form-item>
               <el-form-item label="加密方式" required>
                 <el-radio-group

@@ -124,10 +124,27 @@ assert.ok(
     < settings.indexOf('data-d1="settings-page-software"'),
   'the historical personal-data destination stays before the new legal destination',
 )
-assert.match(
-  settings,
-  /type SettingsPage = 'identity' \| 'terms' \| 'ai' \| 'games' \| 'backup' \| 'feedback' \| 'about' \| 'software'/,
+const settingsPageType = settings.slice(
+  settings.indexOf('type SettingsPage ='),
+  settings.indexOf('type BackupSection ='),
 )
+for (const page of [
+  'identity',
+  'terms',
+  'ai',
+  'games',
+  'backup',
+  'update',
+  'feedback',
+  'about',
+  'software',
+]) {
+  assert.match(
+    settingsPageType,
+    new RegExp(`'${page}'`),
+    `SettingsPage keeps ${page}`,
+  )
+}
 
 const personalStart = settings.indexOf(
   '<section v-show="activeSettingsPage === \'about\'"',

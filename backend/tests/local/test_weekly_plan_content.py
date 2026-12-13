@@ -1541,3 +1541,107 @@ def test_weekly_activity_title_domain_is_never_guessed():
     assert sources.activity_title_domain("美好的礼貌用语") is None
     assert sources.activity_title_domain("牵牛花") is None
     assert sources.activity_title_domain("语言：") is None
+
+
+def _free_choice_candidate_value(objective: str) -> dict:
+    return {
+        "outdoor_game_slots": {
+            "collective_1": None,
+            "collective_2": None,
+            "free_choice_1": {
+                "source_kind": "ai_supplement",
+                "manual_item_id": None,
+                "daily_plan_id": None,
+                "content_id": None,
+                "content_version": None,
+                "content_hash": None,
+                "section": None,
+                "group_id": None,
+                "game_id": None,
+                "name": "AI 自选游戏",
+                "shared_objectives": objective,
+                "guidance_points": "AI 指导",
+                "focus_guidance": "AI 重点",
+                "basis_keys": [],
+            },
+        },
+        "focus_area": None,
+    }
+
+
+def test_scoped_free_choice_adoption_fills_only_missing_objective_for_daily_source():
+    snap = _snapshot()
+    content = _with_slot(snap, key="free_choice_1", category="free_choice")
+    original = copy.deepcopy(content["outdoor_game_slots"]["free_choice_1"])
+    assert original["shared_objectives"] == "共同目标"
+    content["outdoor_game_slots"]["free_choice_1"] = {
+        **original,
+        "shared_objectives": "",
+    }
+    content = w.validate_content(content)
+    objective = "能按自己的路线骑行并尝试绕过障碍"
+    adopted = w.apply_weekly_ai_adoption(
+        content,
+        target="games",
+        candidate_value=_free_choice_candidate_value(objective),
+        adoption=_adoption_meta(),
+        basis=_games_basis(),
+        ai_item_ids={"free_choice_1": "ai-free"},
+        game_scope="free_choice_1",
+    )
+    slot = adopted["outdoor_game_slots"]["free_choice_1"]
+    assert slot["source_kind"] == "daily_plan"
+    assert slot["daily_plan_id"] == original["daily_plan_id"]
+    assert slot["group_id"] == original["group_id"]
+    assert slot["name"] == original["name"]
+    assert slot["guidance_points"] == original["guidance_points"]
+    assert slot["shared_objectives"] == objective
+    provenance = adopted["ai_provenance"]["game_scopes"]["free_choice_1"]
+    assert (
+        provenance["adopted_value"]["outdoor_game_slots"]["free_choice_1"][
+            "shared_objectives"
+        ]
+        == objective
+    )
+    refreshed = w.refresh_content(adopted, snap)["content"]
+    assert refreshed["outdoor_game_slots"]["free_choice_1"] == slot
+
+
+def test_scoped_free_choice_adoption_preserves_manual_teacher_text():
+    snap = _snapshot()
+    content = w.apply_patch(
+        w.new_content(snap),
+        {
+            "outdoor_game_slots": {
+                "free_choice_1": {
+                    "source_kind": "manual",
+                    "manual_item_id": None,
+                    "client_key": "manual-free",
+                    "name": "自选骑行闯关（骑行区）",
+                    "shared_objectives": "",
+                    "guidance_points": "教师写的指导",
+                    "focus_guidance": "教师写的重点",
+                }
+            }
+        },
+        snap,
+        manual_ids={"manual-free": "manual-1"},
+    )
+    objective = "能自主选择骑行路线并尝试连续绕过障碍"
+    adopted = w.apply_weekly_ai_adoption(
+        content,
+        target="games",
+        candidate_value=_free_choice_candidate_value(objective),
+        adoption=_adoption_meta(),
+        basis=_games_basis(),
+        ai_item_ids={"free_choice_1": "ai-free"},
+        game_scope="free_choice_1",
+    )
+    slot = adopted["outdoor_game_slots"]["free_choice_1"]
+    assert slot["source_kind"] == "manual"
+    assert slot["manual_item_id"] == "manual-1"
+    assert slot["name"] == "自选骑行闯关（骑行区）"
+    assert slot["guidance_points"] == "教师写的指导"
+    assert slot["focus_guidance"] == "教师写的重点"
+    assert slot["shared_objectives"] == objective
+    assert w.validate_content(adopted)["outdoor_game_slots"]["free_choice_1"] == slot

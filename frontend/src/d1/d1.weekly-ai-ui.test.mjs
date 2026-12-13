@@ -105,6 +105,12 @@ const aiStub = {
     && [slot.name, slot.shared_objectives, slot.guidance_points, slot.focus_guidance]
       .every((value) => String(value ?? '').trim() === '')
   ),
+  weeklyFreeChoiceNeedsObjective: (value) => Boolean(
+    value
+    && value.outdoor_game_slots?.free_choice_1
+    && String(value.outdoor_game_slots.free_choice_1.name ?? '').trim()
+    && !String(value.outdoor_game_slots.free_choice_1.shared_objectives ?? '').trim()
+  ),
   groupStatus: () => 'outcome_unknown',
   groupStatusLabel: () => '结果待核对',
   targetLabel: (value) => value,
@@ -1280,6 +1286,28 @@ ok('panel source interpolates teacher text without v-html or JSON dump')
   assert.equal(submitted[0].body.game_scope, 'free_choice_1', 'a fully blank manual self-choice is a real one-click blank')
   autoSuccessMode = false
   ok('one-click includes a fully blank manual self-choice slot and preserves the existing collective')
+}
+{
+  const live = content()
+  live.outdoor_game_slots.free_choice_1 = {
+    source_kind: 'daily_plan',
+    daily_plan_id: 'dp1', content_id: 'c1', content_version: 1, content_hash: 'h1',
+    section: 'morning_games', group_id: 'g1', game_id: 'game1',
+    name: '自选骑行闯关（骑行区）', shared_objectives: '',
+    guidance_points: '教师指导', focus_guidance: '教师重点',
+  }
+  const controller = { ...fakeController, getContent: () => clone(live) }
+  autoSuccessMode = true
+  const panelState = mountPanel({ controller, planId: 'p1', detail: detail() })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  const beforeGames = calls.filter((item) => item.kind === 'games').length
+  const result = await panelState.generateMissing({ games: ['free_choice_1'], focusArea: false, columns: [], materials: false })
+  assert.equal(result.ok, true, result.message)
+  const submitted = calls.filter((item) => item.kind === 'games').slice(beforeGames)
+  assert.equal(submitted.length, 1, 'a name-only self-choice slot is still a missing objective')
+  assert.equal(submitted[0].body.game_scope, 'free_choice_1')
+  autoSuccessMode = false
+  ok('one-click fills a missing self-choice objective instead of treating the name as complete')
 }
 {
   const target = focusController('p3', { focus: focusChoice })

@@ -586,6 +586,50 @@ def _splice_utf16(
     return before + replacement + after
 
 
+_MORNING_TALK_HEADING = re.compile(
+    r"^\s*(?:(?:[0-9]{1,2}\s*[.．、)）]|[-*•])\s*)?"
+    r"(?:晨间谈话|晨谈|谈话主题|主题|话题)\s*[:：]\s*"
+)
+_MORNING_TALK_LABEL = re.compile(
+    r"^\s*(?:[0-9]{1,2}\s*[.．、)）]\s*|[-*•]\s*)?"
+    r"(?:晨间谈话|晨谈|谈话主题|主题|话题)\s*[:：]?\s*$"
+)
+_MORNING_TALK_QA = re.compile(r"(?:师|教师|幼|幼儿|问|答)\s*[:：]")
+MAX_MORNING_TALK_TOPIC = 40
+
+
+def _normalize_morning_talk_topic(value: str) -> str:
+    """Keep one short topic line; never accept Q&A or a long guidance block.
+
+    The weekly Word cell is a single short topic.  A model may still return a
+    heading, numbering, several lines or a teacher/child dialogue.  The first
+    usable topic line is kept; if none is a short single-line topic the
+    candidate is rejected so the ordinary bounded retry can answer again.
+    """
+    text = value.replace("\r\n", "\n").replace("\r", "\n")
+    for raw_line in text.split("\n"):
+        line = raw_line.strip()
+        if not line:
+            continue
+        line = re.sub(r"^\s*#+\s*", "", line)
+        line = line.replace("**", "").strip()
+        if _MORNING_TALK_LABEL.match(line):
+            continue
+        line = re.sub(r"^\s*(?:[0-9]{1,2}\s*[.．、)）]|[-*•])\s*", "", line)
+        line = _MORNING_TALK_HEADING.sub("", line, count=1).strip()
+        line = re.sub(r"^[“\"'](.+)[”\"']$", r"\1", line).strip()
+        if not line or _MORNING_TALK_LABEL.match(line):
+            continue
+        if _MORNING_TALK_QA.search(line):
+            continue
+        if len(line) > MAX_MORNING_TALK_TOPIC:
+            continue
+        return line
+    raise CandidateInvalid(
+        "晨间谈话只输出一条简短主题：不要编号、问答、师幼引导、标题前缀或多行内容"
+    )
+
+
 def _validate_full_field(target: str, field: str, value: str) -> None:
     """Apply the existing saved-field limits before the teacher sees a patch."""
     if target == "listening_text":
@@ -1321,9 +1365,11 @@ def validate_candidate(candidate: Any, input_row: LocalAIInput) -> dict[str, Any
         replacement = _restore(replacement, mapping)
         if _CONTROL.search(replacement):
             raise CandidateInvalid("replacement 包含非法控制字符")
+        target = str(deps.get("target") or "")
+        if target == "weekly_morning_talk":
+            replacement = _normalize_morning_talk_topic(replacement)
         if replacement == str((deps.get("selection") or {}).get("text") or ""):
             raise CandidateInvalid("候选没有产生修改")
-        target = str(deps.get("target") or "")
         if target in ("weekly_game", "weekly_material") and _SOURCE_CLAIMS.search(
             replacement
         ):

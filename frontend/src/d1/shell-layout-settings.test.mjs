@@ -252,6 +252,13 @@ async function testSettingsPageButtonsAndRailStayWired() {
     're-selecting the current section emits nothing',
   )
   assert.equal(state.activeBackupSection.value, 'schedule')
+  for (const section of ['webdav-backup', 'local-backup', 'local-restore', 'webdav-restore']) {
+    state.setBackupSection(section)
+    await settle()
+    assert.equal(state.activeBackupSection.value, section)
+  }
+  state.setSettingsPage('update')
+  assert.equal(state.activeSettingsPage.value, 'update')
   state.setSettingsPage('about')
   assert.equal(state.activeSettingsPage.value, 'about')
 
@@ -267,20 +274,30 @@ async function testSettingsPageButtonsAndRailStayWired() {
   for (const marker of [
     'settings-page-nav', 'settings-page-identity', 'settings-page-terms',
     'settings-page-ai', 'settings-page-games', 'settings-page-backup',
-    'settings-page-about', 'settings-page-rail', 'kgm-page-layout',
-    'kgm-page-main', 'kgm-primary-action', 'settings-backup-embedded',
-    'settings-update-table',
+    'settings-page-update', 'settings-page-about', 'settings-page-rail',
+    'kgm-page-layout', 'kgm-page-main', 'kgm-primary-action',
+    'settings-backup-embedded', 'settings-page-update-content',
   ]) {
     assert.ok(settingsCode.includes(marker), `Settings template keeps ${marker}`)
   }
   assert.equal(settingsCode.includes('fake-save-all'), false)
   const settingsSource = fs.readFileSync(path.join(d1Dir, 'views/SettingsView.vue'), 'utf8')
   assert.match(settingsSource, /<slot name="backup-panel"/)
+  assert.match(settingsSource, /<UpdatePanel[\s\S]{0,400}embedded/)
+  assert.match(settingsSource, /@switch-channel=/)
   assert.match(settingsSource, /data-d1="settings-replay-setup"/)
   assert.match(settingsSource, /emit\('replay-setup'\)/)
   const appSource = fs.readFileSync(path.join(d1Dir, 'App.vue'), 'utf8')
   assert.match(appSource, /@replay-setup="setupReplayOpen = true"/)
   assert.match(appSource, /@backup-open="moduleNavExpanded = false"/)
+  assert.match(appSource, /@update-download="\(\) => void downloadUpdate\(\)"/)
+  assert.match(appSource, /@update-install="\(\) => void installUpdate\(\)"/)
+  assert.match(
+    appSource,
+    /@replay-setup="setupReplayOpen = true"\s+@check-update="checkForUpdateFromSettings"/,
+    'the Settings page check runs a real host check inline',
+  )
+  assert.match(appSource, /@check-update="openUpdateManual"/, 'the top entry keeps its dialog')
   assert.match(appSource, /<SetupServicesStep[\s\S]{0,120}mode="replay"/)
   assert.match(appSource, /data-d1="setup-replay-dialog"/)
   assert.match(appSource, /destroy-on-close/)

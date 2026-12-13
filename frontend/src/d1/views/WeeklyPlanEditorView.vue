@@ -70,19 +70,19 @@ import WeeklyCollaborationPanel from './WeeklyCollaborationPanel.vue'
 import WeeklyHistoryPanel from './WeeklyHistoryPanel.vue'
 import DirectionalRevisionDialog from '../components/DirectionalRevisionDialog.vue'
 import {
-  buildDirectionalRevisionBody,
   createDirectionalRevision,
-  directionalReasonLabel,
-  directionalTaskIsLive,
   getDirectionalRevision,
-  newDirectionalRequestId,
   wholeDirectionalSelection,
   type DirectionalAdoptPayload,
   type DirectionalApplyResult,
   type DirectionalOpenRequest,
   type DirectionalScope,
-  type DirectionalTask,
 } from '../directional-revision'
+import {
+  MORNING_TALK_INSTRUCTION,
+  morningTalkBasisLines,
+  runMorningTalkQueue,
+} from '../weekly-morning-talk'
 
 const props = withDefaults(defineProps<{
   planId: string
@@ -210,8 +210,6 @@ const morningTalkRequest = ref<DirectionalOpenRequest | null>(null)
 const morningTalkDate = ref('')
 const morningTalkVersion = ref(0)
 const morningTalkTheme = ref('')
-const MORNING_TALK_INSTRUCTION =
-  '根据上面的集体活动生成一条适龄、可用于晨间谈话的简短话题或引导；只输出可填正文。'
 const focusCard = ref<HTMLElement | null>(null)
 const weeklyHost = computed<HostApi | null>(() => props.host)
 const sourceCandidates = computed(() => detail.value?.source_candidates ?? [])
@@ -1702,21 +1700,6 @@ function applyCurrentDirectional(
   return { ok: true }
 }
 
-function morningTalkBasisLines(context: {
-  group_activity_theme: string | null
-  group_activity_objectives: string | null
-  group_activity_process: string | null
-}): string[] {
-  const lines = [`活动主题：${context.group_activity_theme?.trim() || '（空）'}`]
-  if (context.group_activity_objectives?.trim()) {
-    lines.push(`活动目标：${context.group_activity_objectives.trim()}`)
-  }
-  if (context.group_activity_process?.trim()) {
-    lines.push(`活动过程：${context.group_activity_process.trim()}`)
-  }
-  return lines
-}
-
 /**
  * Generate one morning-talk topic from the same day's saved collective
  * activity.  This reuses the existing directional-revision task/lifecycle and
@@ -1921,207 +1904,43 @@ async function openGenerateAll(): Promise<void> {
   await withGenerationEntry(openGenerateAllLocked)
 }
 
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
-}
-
-interface PendingMorningTalk {
-  day: WeeklyDay
-  task: DirectionalTask
-  fieldText: string
-  theme: string
-}
-
 /**
- * Fill only blank teaching-day morning talks from each day's saved collective
- * activity.  The same directional task and explicit result checks as the
- * individual "AI 生成晨谈" action are used; all tasks are created first, then
- * results are polled with a bound, and only still-blank days with the same
- * source basis are written.  Nothing is confirmed and an unknown/failed
- * request is never resent.
+ * Fill only blank teaching-day morning talks one day at a time.  The server
+ * allows one live directional task per weekly plan, so each request is
+ * submitted only after the previous day is terminal.  Unknown/failed requests
+ * are never resent; every result is re-checked against the same saved version
+ * and activity basis before writing, and each written day is saved before the
+ * next task uses the new version.
  */
 async function generateMissingMorningTalks(
   days: WeeklyDay[],
   report?: (text: string) => void,
-): Promise<{ ok: boolean; message: string }> {
-  if (!days.length) return { ok: true, message: '' }
+): Promise<{ ok: boolean; message: string; written: number }> {
   const current = controller
-  if (!current) return { ok: false, message: '周计划尚未就绪，未生成晨谈' }
-  const savedVersion = current.savedDraftRef().version
-  const pending: PendingMorningTalk[] = []
-  for (const [index, day] of days.entries()) {
-    if (!alive) return { ok: false, message: '页面已关闭，未继续生成晨谈' }
-    const liveDay = content.value?.deterministic.find((row) => row.date === day.date)
-    if (
-      !liveDay
-      || liveDay.day_state !== 'teaching'
-      || liveDay.effective.morning_talk_topic.trim()
-      || liveDay.override.morning_talk_topic !== null
-    ) {
-      report?.(`晨谈 ${day.date} 已有内容或已明确清空，保留不覆盖`)
-      continue
-    }
-    report?.(`正在生成晨谈（${index + 1}/${days.length}）：${day.date}…`)
-    let context
-    try {
-      context = await api.activityContext(props.planId, day.date)
-    } catch (error) {
-      return { ok: false, message: `${day.date} 晨谈依据读取失败：${projectWeeklyError(error).message}；未写入任何晨谈` }
-    }
-    if (!context.can_generate) {
-      return {
-        ok: false,
-        message: `${day.date} 晨谈未生成：${context.reason || '当日活动依据不完整'}；未写入任何晨谈`,
-      }
-    }
-    const lines = morningTalkBasisLines(context)
-    const fieldText = lines.join('\n')
-    const scope: DirectionalScope = {
-      kind: 'weekly_record',
-      record_id: props.planId,
-      version: savedVersion,
-      field: `morning_talk.${day.date}`,
-    }
-    try {
-      const task = await createDirectionalRevision(buildDirectionalRevisionBody({
-        requestId: newDirectionalRequestId(),
-        scope,
-        fieldText,
-        selection: wholeDirectionalSelection(fieldText),
-        instruction: MORNING_TALK_INSTRUCTION,
-      }))
-      pending.push({
-        day,
-        task,
-        fieldText,
-        theme: context.group_activity_theme?.trim() || '',
+  if (!current) return { ok: false, message: '周计划尚未就绪，未生成晨谈', written: 0 }
+  if (!content.value) return { ok: false, message: '周计划内容已变化，未生成晨谈', written: 0 }
+  const result = await runMorningTalkQueue(days, {
+    planId: props.planId,
+    isAlive: () => alive,
+    savedVersion: () => current.savedDraftRef().version,
+    liveDay: (date) => content.value?.deterministic.find((row) => row.date === date),
+    readContext: (date) => api.activityContext(props.planId, date),
+    createTask: createDirectionalRevision,
+    readTask: getDirectionalRevision,
+    writeReplacement: (date, replacement) => {
+      edit((draft) => {
+        const row = draft.deterministic.find((item) => item.date === date)
+        if (row) row.override.morning_talk_topic = replacement
       })
-    } catch (error) {
-      return {
-        ok: false,
-        message: `${day.date} 晨谈提交结果未确认：${projectWeeklyError(error).message}；不会自动重发，请先核对原请求`,
-      }
-    }
-  }
-  if (!pending.length) return { ok: true, message: '' }
-
-  report?.(`正在等待晨谈结果：${pending.length} 天…`)
-  const latest = new Map<string, DirectionalTask>()
-  for (const item of pending) latest.set(item.task.id, item.task)
-  const deadline = Date.now() + 8 * 60 * 1000
-  while (Date.now() < deadline) {
-    if (!alive) return { ok: false, message: '页面已关闭；晨谈原任务保留，未写入草稿' }
-    let live = false
-    for (const item of pending) {
-      const task = latest.get(item.task.id) ?? item.task
-      if (!directionalTaskIsLive(task.status)) continue
-      live = true
-      try {
-        latest.set(item.task.id, await getDirectionalRevision(item.task.id))
-      } catch {
-        // Keep the last known live state and retry only this read next tick.
-      }
-    }
-    if (!live) break
-    await delay(1500)
-  }
-
-  const failures: string[] = []
-  const ready: Array<PendingMorningTalk & { replacement: string }> = []
-  for (const item of pending) {
-    const task = latest.get(item.task.id) ?? item.task
-    if (task.status !== 'succeeded') {
-      const why = task.status === 'outcome_unknown'
-        ? '结果不明（可能已发送，不会自动重发）'
-        : directionalReasonLabel(task.reason) || task.status
-      failures.push(`${item.day.date}：${why}`)
-      continue
-    }
-    if (task.candidate?.status !== 'proposed' || !task.candidate.replacement?.trim()) {
-      const why = task.candidate?.question?.trim()
-        || task.candidate?.notice?.trim()
-        || (task.candidate?.status === 'no_change' ? 'AI 判断无需修改' : 'AI 未返回可用晨谈正文')
-      failures.push(`${item.day.date}：${why}`)
-      continue
-    }
-    ready.push({ ...item, replacement: task.candidate.replacement.trim() })
-  }
-  if (!ready.length) {
-    return { ok: false, message: `晨谈未生成：${failures.join('；')}。不会自动重发` }
-  }
-
-  report?.(`正在核对晨谈来源：${ready.length} 天…`)
-  const verified: typeof ready = []
-  for (const item of ready) {
-    if (!alive) return { ok: false, message: '页面已关闭；晨谈结果未写入' }
-    let currentContext
-    try {
-      currentContext = await api.activityContext(props.planId, item.day.date)
-    } catch (error) {
-      failures.push(`${item.day.date}：晨谈依据读取失败（${projectWeeklyError(error).message}）`)
-      continue
-    }
-    const currentBasis = currentContext.can_generate
-      ? morningTalkBasisLines(currentContext).join('\n')
-      : ''
-    if (
-      !currentContext.can_generate
-      || currentBasis !== item.fieldText
-      || (currentContext.group_activity_theme?.trim() || '') !== item.theme
-    ) {
-      failures.push(`${item.day.date}：当日晨谈依据已变化，未写入`)
-      continue
-    }
-    verified.push(item)
-  }
-  if (!verified.length) {
-    return { ok: false, message: `晨谈结果未写入：${failures.join('；')}` }
-  }
-
-  if (current.savedDraftRef().version !== savedVersion) {
-    return { ok: false, message: '晨谈生成期间草稿已保存或变化，结果未写入；请核对后重新生成' }
-  }
-  const liveContent = content.value
-  if (!liveContent) return { ok: false, message: '周计划内容已变化，晨谈结果未写入' }
-  const writable: typeof verified = []
-  for (const item of verified) {
-    const liveDay = liveContent.deterministic.find((row) => row.date === item.day.date)
-    if (
-      !liveDay
-      || liveDay.day_state !== 'teaching'
-      || liveDay.effective.morning_talk_topic.trim()
-      || liveDay.override.morning_talk_topic !== null
-      || liveDay.effective.group_activity_theme.trim() !== item.theme
-    ) {
-      failures.push(`${item.day.date}：当日晨谈或集体活动依据已变化，未覆盖`)
-      continue
-    }
-    writable.push(item)
-  }
-  if (!writable.length) {
-    return { ok: false, message: `晨谈结果未写入：${failures.join('；')}` }
-  }
-  report?.(`正在写入晨谈：${writable.length} 天…`)
-  edit((draft) => {
-    for (const item of writable) {
-      const row = draft.deterministic.find((value) => value.date === item.day.date)
-      if (row) row.override.morning_talk_topic = item.replacement
-    }
+    },
+    save: () => current.saveCurrent(),
+    saveFailureMessage: () => {
+      const failure = current.getLastFailure()
+      return failure?.message ?? '保存结果未确认，请先核对原请求'
+    },
+    report,
   })
-  const outcome = await current.saveCurrent()
-  if (outcome !== 'saved' && outcome !== 'unchanged') {
-    return {
-      ok: false,
-      message: `晨谈已生成但保存未完成：${current.getLastFailure()?.message ?? weeklySaveNotice(outcome, current.getLastFailure())}`,
-    }
-  }
-  report?.(`已写入晨谈：${writable.length} 天`)
-  return {
-    ok: failures.length === 0,
-    message: failures.length
-      ? `已写入 ${writable.length} 条晨谈；未生成：${failures.join('；')}`
-      : `已写入 ${writable.length} 条晨谈。`,
-  }
+  return { ok: result.ok, message: result.message, written: result.written }
 }
 
 async function confirmGenerateAllLocked(): Promise<void> {
@@ -2201,7 +2020,9 @@ async function confirmGenerateAllLocked(): Promise<void> {
       hasWeeklyAi
         ? '游戏、本周栏目或材料已按空白补齐'
         : '',
-      missing.talks.length ? `晨谈已补齐 ${missing.talks.length} 天` : '',
+      talkResult.written
+        ? `晨谈已补齐 ${talkResult.written} 天`
+        : (missing.talks.length ? '晨谈已有内容或已明确保留，未覆盖' : ''),
     ].filter(Boolean).join('；')
     const message = `${summary || '没有需要补齐的内容'}。尚未确认版本，请核对后保存或确认。`
     showAllAiNotice(message, 'success', 10_000)

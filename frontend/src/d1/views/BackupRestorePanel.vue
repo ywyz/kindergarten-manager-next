@@ -23,10 +23,8 @@ import {
   progressPercent,
   REOPEN_FAILED_MESSAGE,
   resolveBackupScheduleHost,
-  resolveNextcloudHost,
   resolveWebdavHost,
   statusMatchesRef,
-  type BackupMode,
   type BackupRestoreHost,
   type BackupScheduleHost,
   type BackupScheduleView,
@@ -58,21 +56,21 @@ const props = withDefaults(
      */
     embedded?: boolean
     /**
-     * Whether the optional Nextcloud component is installed.  Omitted keeps the
-     * historical behaviour (true) so old callers are unchanged.  When false,
-     * no Nextcloud config/list/backup/restore/schedule UI is shown and no
-     * Nextcloud host method is called, while generic WebDAV stays untouched.
+     * Settings embeds one operation area at a time so backup and restore are
+     * separate, explicit tabs.  The standalone setup dialog keeps ``all`` and
+     * therefore both restore sources.  An active operation always remains
+     * visible outside these sections, so progress is never hidden by
+     * switching.
      */
-    nextcloudInstalled?: boolean
-    /**
-     * Settings embeds one section at a time so the page stays short.  The
-     * standalone setup dialog keeps ``all`` and therefore the original full
-     * panel.  An active operation always remains visible outside these
-     * sections, so progress is never hidden by switching.
-     */
-    view?: 'all' | 'transfer' | 'schedule'
+    view?:
+      | 'all'
+      | 'webdav-backup'
+      | 'local-backup'
+      | 'local-restore'
+      | 'webdav-restore'
+      | 'schedule'
   }>(),
-  { nextcloudInstalled: true, view: 'all' },
+  { view: 'all' },
 )
 
 const emit = defineEmits<{
@@ -87,9 +85,6 @@ const POLL_MS = 350
 
 const webdav = resolveWebdavHost(props.host)
 const scheduleHost: BackupScheduleHost | null = resolveBackupScheduleHost(props.host)
-// The Nextcloud target is optional: absent keeps its section hidden and never
-// changes the generic WebDAV flow.
-const nextcloud = resolveNextcloudHost(props.host)
 
 let disposed = false
 let epoch = 0
@@ -133,9 +128,8 @@ const webdavSelected = ref<WebdavVersionView | null>(null)
 const webdavSelectionId = ref('')
 /** Clear hint shown when the downloaded remote package is not encrypted. */
 const webdavPlaintextNotice = ref('')
-const backupTargetKind = ref<'local' | 'webdav' | 'nextcloud'>('local')
+const backupTargetKind = ref<'local' | 'webdav'>('local')
 const webdavBackupChoiceOpen = ref(false)
-const backupMode = ref<BackupMode>('full')
 /**
  * Opt-in: carry the AI configuration and provider key inside this encrypted
  * backup so another machine can use them.  Defaults off; only meaningful for a
@@ -148,14 +142,12 @@ const includeAiConfig = ref(false)
 const schedule = ref<BackupScheduleView | null>(null)
 const scheduleAvailable = computed(() => scheduleHost !== null)
 /**
- * A schedule that still targets the optional Nextcloud component cannot keep
- * that target while the component is absent.  The persisted host record is
- * left untouched; the teacher may explicitly switch to local/WebDAV and save.
+ * An older plan may still target Nextcloud.  Its destination, frequency and
+ * credentials are preserved; the page only offers an explicit switch to local
+ * or WebDAV and never silently rewrites the record.
  */
-const scheduleTargetUnavailable = computed(
-  () =>
-    schedule.value?.destination === 'nextcloud' &&
-    !nextcloudAvailable.value,
+const scheduleLegacyNextcloud = computed(
+  () => schedule.value?.destination === 'nextcloud',
 )
 const scheduleLoading = ref(false)
 const scheduleSaving = ref(false)
@@ -177,24 +169,7 @@ const scheduleTouched = ref(false)
 /** Honest completion notice (e.g. a legacy package without the AI key). */
 const completionWarning = ref('')
 
-// Nextcloud target (independent endpoint + credentials).  Passwords stay in
-// these local refs until the host stores them under machine protection; they
-// never enter a DTO, log or URL.  The whole target is gated by the optional
-// component flag: false means no probe/load/list/save call is ever made, even
-// when the host object still exposes the methods.
-const nextcloudAvailable = computed(
-  () => props.nextcloudInstalled !== false && nextcloud !== null,
-)
-const nextcloudConfig = ref<WebdavConfigView | null>(null)
-const nextcloudUrl = ref('')
-const nextcloudUsername = ref('')
-const nextcloudPassword = ref('')
-const nextcloudLoading = ref(false)
-const nextcloudError = ref('')
-const nextcloudNotice = ref('')
-const nextcloudVersions = ref<WebdavVersionView[]>([])
-const nextcloudFingerprint = ref('')
-const nextcloudSelected = ref<WebdavVersionView | null>(null)
+
 
 const webdavConfigured = computed(
   () =>
@@ -206,6 +181,30 @@ const webdavPasswordUnavailable = computed(
   () =>
     webdavConfig.value?.configured === true &&
     webdavConfig.value?.passwordAvailable === false,
+)
+
+// Settings shows one explicit operation tab at a time: backup to WebDAV,
+// backup to local, restore from local, restore from WebDAV and the retained
+// automatic schedule.  ``all`` keeps the standalone setup/recovery dialog.
+const currentView = computed(() => props.view ?? 'all')
+const showLocalBackupSection = computed(
+  () => currentView.value === 'all' || currentView.value === 'local-backup',
+)
+const showLocalRestoreSection = computed(
+  () => currentView.value === 'all' || currentView.value === 'local-restore',
+)
+const showWebdavBackupSection = computed(
+  () => currentView.value === 'all' || currentView.value === 'webdav-backup',
+)
+const showWebdavRestoreSection = computed(
+  () => currentView.value === 'all' || currentView.value === 'webdav-restore',
+)
+const showWebdavSection = computed(
+  () => showWebdavBackupSection.value || showWebdavRestoreSection.value,
+)
+const showTransferSection = computed(() => currentView.value !== 'schedule')
+const showScheduleSection = computed(
+  () => currentView.value === 'all' || currentView.value === 'schedule',
 )
 
 const busy = computed(
@@ -225,10 +224,17 @@ const blocking = computed(() => {
   return !isTerminalPhase(phase.value)
 })
 const canStartBackup = computed(
-  () => props.mode === 'settings' && phase.value === 'idle' && !props.frozen,
+  () =>
+    props.mode === 'settings' &&
+    showLocalBackupSection.value &&
+    phase.value === 'idle' &&
+    !props.frozen,
 )
 const canStartRestore = computed(
-  () => phase.value === 'idle' && !props.frozen,
+  () =>
+    showLocalRestoreSection.value &&
+    phase.value === 'idle' &&
+    !props.frozen,
 )
 const canCancel = computed(
   () => props.open && !props.frozen && canCancelPhase(phase.value),
@@ -268,6 +274,7 @@ const passwordRequired = computed(() =>
 const canStartWebdavBackup = computed(
   () =>
     props.mode === 'settings' &&
+    showWebdavBackupSection.value &&
     phase.value === 'idle' &&
     webdavConfigured.value &&
     !props.frozen &&
@@ -275,6 +282,7 @@ const canStartWebdavBackup = computed(
 )
 const canOpenWebdavVersions = computed(
   () =>
+    showWebdavRestoreSection.value &&
     phase.value === 'idle' &&
     webdavConfigured.value &&
     !props.frozen,
@@ -319,10 +327,19 @@ const errorDescriptionValue = computed(() => {
 const title = computed(() => {
   // The shared panel is also the first-setup entry; there it must not claim
   // that only a local file can be used.
-  if (phase.value === 'idle' && props.mode === 'setup' && kind.value === 'restore') {
+  if (phase.value === 'idle') {
+    if (kind.value !== 'restore') return '备份与恢复'
+    if (currentView.value === 'webdav-restore') return '从 WebDAV 恢复'
+    if (currentView.value === 'local-restore') return '从本地备份恢复'
     return '从备份恢复'
   }
   return phaseText(phase.value, kind.value)
+})
+const operationLabel = computed(() => {
+  if (kind.value === 'backup') return '完整备份'
+  return webdavSelectionId.value || currentView.value === 'webdav-restore'
+    ? '从 WebDAV 恢复'
+    : '从本地备份恢复'
 })
 const credentialLabel = computed(() => {
   // An opted-in portable package is re-sealed onto this machine after the
@@ -358,33 +375,13 @@ watch(
   { immediate: true },
 )
 
-// The installer component can disappear while the page is already mounted
-// (for example after replaying setup).  Drop only transient Nextcloud input
-// and list state; configured values stay in memory for a later re-enable, and
-// no host method is called while the component is absent.
+// Switching an idle Settings tab starts that operation area cleanly.  An
+// active operation is not hidden: the page disables tab changes while busy.
 watch(
-  () => props.nextcloudInstalled,
-  (installed) => {
-    if (installed !== false) return
-    nextcloudPassword.value = ''
-    nextcloudLoading.value = false
-    nextcloudVersions.value = []
-    nextcloudSelected.value = null
-    nextcloudFingerprint.value = ''
-    if (scheduleDestination.value === 'nextcloud') {
-      scheduleDestination.value = ''
-    }
-    if (
-      phase.value === 'password' &&
-      kind.value === 'backup' &&
-      backupTargetKind.value === 'nextcloud'
-    ) {
-      phase.value = 'idle'
-      backupTargetKind.value = 'local'
-      passwordChoice.value = null
-      password.value = ''
-      plaintextAcknowledged.value = false
-      webdavBackupChoiceOpen.value = false
+  () => props.view,
+  () => {
+    if (phase.value === 'idle') {
+      resetWebdavView()
     }
   },
 )
@@ -481,20 +478,15 @@ async function initialize(): Promise<void> {
     return
   }
   void loadWebdavConfig(myEpoch)
-  if (nextcloudAvailable.value) void loadNextcloudConfig(myEpoch)
   if (props.mode === 'settings') void loadSchedule(myEpoch)
 }
 
 function applySchedule(value: BackupScheduleView): void {
   schedule.value = value
   scheduleEnabled.value = value.enabled
-  // A persisted Nextcloud target is not selectable while that optional
-  // component is absent.  Leave the host record untouched and require an
-  // explicit local/WebDAV choice before the next save.
-  scheduleDestination.value =
-    value.destination === 'nextcloud' && !nextcloudAvailable.value
-      ? ''
-      : value.destination
+  // A legacy Nextcloud target is preserved; the page only offers an explicit
+  // local/WebDAV switch and never rewrites the stored destination by itself.
+  scheduleDestination.value = value.destination
   scheduleTime.value = value.local_time
   scheduleIntervalHours.value = value.interval_hours
   scheduleFolderDisplay.value = value.folder_display ?? ''
@@ -552,15 +544,10 @@ function onScheduleMode(value: 'password' | 'plaintext'): void {
 
 async function saveSchedule(): Promise<void> {
   if (!scheduleHost || scheduleSaving.value || props.frozen) return
-  // Never write a hidden/uninstalled target.  An editable plan must first be
-  // explicitly switched to an available local folder or WebDAV destination.
-  if (
-    scheduleDestination.value === '' ||
-    (scheduleDestination.value === 'nextcloud' && !nextcloudAvailable.value)
-  ) {
-    if (scheduleDestination.value === '') {
-      scheduleError.value = '请选择本地文件夹或 WebDAV'
-    }
+  // A legacy Nextcloud destination is preserved; only a missing target blocks
+  // a save.  The teacher can explicitly switch to a local folder or WebDAV.
+  if (scheduleDestination.value === '') {
+    scheduleError.value = '请选择本地文件夹或 WebDAV'
     return
   }
   scheduleError.value = ''
@@ -755,7 +742,6 @@ async function startWebdavBackup(): Promise<void> {
       requestId,
       password: secret,
       explicitPlaintext: choice === 'plaintext',
-      backupMode: backupMode.value,
       includeAiConfig: aiIncluded(),
     }),
   )
@@ -775,144 +761,8 @@ function webdavErrorMessage(err: unknown): string {
   return 'WebDAV 操作失败，请稍后重试'
 }
 
-// -- Nextcloud target handlers ------------------------------------------
-async function loadNextcloudConfig(myEpoch: number): Promise<void> {
-  if (!nextcloudAvailable.value || !nextcloud) return
-  try {
-    const result = await nextcloud.getNextcloudConfig()
-    if (!active(myEpoch)) return
-    nextcloudConfig.value = result.config
-    if (result.config.url) nextcloudUrl.value = result.config.url
-    if (result.config.username) nextcloudUsername.value = result.config.username
-  } catch {
-    if (!active(myEpoch)) return
-    nextcloudConfig.value = null
-  }
-}
-
-async function saveNextcloudConfigAction(): Promise<void> {
-  if (!nextcloudAvailable.value || !nextcloud || nextcloudLoading.value || props.frozen) return
-  if (
-    !nextcloudUrl.value.trim() ||
-    !nextcloudUsername.value.trim() ||
-    !nextcloudPassword.value
-  ) {
-    nextcloudError.value = '请填写 Nextcloud 的 HTTPS 地址、用户名和应用密码'
-    return
-  }
-  nextcloudError.value = ''
-  nextcloudNotice.value = ''
-  nextcloudLoading.value = true
-  const myEpoch = epoch
-  try {
-    const result = await nextcloud.saveNextcloudConfig({
-      url: nextcloudUrl.value.trim(),
-      username: nextcloudUsername.value.trim(),
-      password: nextcloudPassword.value,
-    })
-    if (!active(myEpoch)) return
-    nextcloudConfig.value = result.config
-    nextcloudPassword.value = ''
-    nextcloudNotice.value = 'Nextcloud 已连接并保存到本机（独立凭据）'
-  } catch (err) {
-    if (!active(myEpoch)) return
-    nextcloudError.value = webdavErrorMessage(err)
-  } finally {
-    if (active(myEpoch)) nextcloudLoading.value = false
-  }
-}
-
-async function startNextcloudBackup(): Promise<void> {
-  if (!nextcloudAvailable.value || !nextcloud) return
-  const choice = passwordChoice.value
-  if (choice !== 'password' && choice !== 'plaintext') return
-  if (choice === 'password' && !password.value) return
-  if (choice === 'plaintext' && !plaintextAcknowledged.value) return
-  const secret = choice === 'password' ? password.value : null
-  password.value = ''
-  backupTargetKind.value = 'nextcloud'
-  await beginStart('creating', (requestId) =>
-    nextcloud!.startNextcloudBackup({
-      requestId,
-      password: secret,
-      explicitPlaintext: choice === 'plaintext',
-      backupMode: backupMode.value,
-      includeAiConfig: aiIncluded(),
-    }),
-  )
-}
-
-async function openNextcloudBackupChoice(): Promise<void> {
-  if (
-    !nextcloudAvailable.value ||
-    !nextcloud ||
-    !nextcloudConfigured.value ||
-    nextcloudLoading.value
-  ) return
-  nextcloudError.value = ''
-  nextcloudNotice.value = ''
-  kind.value = 'backup'
-  backupTargetKind.value = 'nextcloud'
-  webdavBackupChoiceOpen.value = true
-  passwordChoice.value = null
-  password.value = ''
-  plaintextAcknowledged.value = false
-  phase.value = 'password'
-}
-
-async function openNextcloudVersions(): Promise<void> {
-  if (!nextcloudAvailable.value || !nextcloud || !nextcloudConfigured.value) return
-  nextcloudError.value = ''
-  nextcloudNotice.value = ''
-  nextcloudLoading.value = true
-  const myEpoch = epoch
-  try {
-    const result = await nextcloud.listNextcloudVersions()
-    if (!active(myEpoch)) return
-    nextcloudVersions.value = result.versions
-    nextcloudFingerprint.value = result.endpointFingerprint
-  } catch (err) {
-    if (!active(myEpoch)) return
-    nextcloudError.value = webdavErrorMessage(err)
-  } finally {
-    if (active(myEpoch)) nextcloudLoading.value = false
-  }
-}
-
-async function downloadNextcloudVersion(version: WebdavVersionView): Promise<void> {
-  if (!nextcloudAvailable.value || !nextcloud || nextcloudLoading.value || props.frozen) return
-  nextcloudSelected.value = version
-  nextcloudError.value = ''
-  nextcloudLoading.value = true
-  const myEpoch = epoch
-  try {
-    await nextcloud.startNextcloudDownload({
-      requestId: newRequestId(),
-      versionName: version.name,
-      endpointFingerprint: nextcloudFingerprint.value,
-    })
-    if (!active(myEpoch)) return
-    nextcloudNotice.value = '已开始下载所选 Nextcloud 版本，完成后可继续核对'
-  } catch (err) {
-    if (!active(myEpoch)) return
-    nextcloudError.value = webdavErrorMessage(err)
-  } finally {
-    if (active(myEpoch)) nextcloudLoading.value = false
-  }
-}
-
-const showTransferSection = computed(() => props.view !== 'schedule')
-const showScheduleSection = computed(() => props.view !== 'transfer')
-
-const nextcloudConfigured = computed(
-  () =>
-    nextcloudAvailable.value &&
-    (nextcloudConfig.value?.configured === true
-      ? nextcloudConfig.value?.passwordAvailable === true
-      : false),
-)
-
 function formatSize(bytes: number): string {
+
   if (!Number.isFinite(bytes) || bytes <= 0) return '—'
   if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GiB`
   if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MiB`
@@ -1071,10 +921,7 @@ async function submitCredentials(): Promise<void> {
       await startWebdavBackup()
       return
     }
-    if (backupTargetKind.value === 'nextcloud') {
-      await startNextcloudBackup()
-      return
-    }
+
     await startBackup()
     return
   }
@@ -1106,7 +953,6 @@ async function startBackup(): Promise<void> {
       targetId: target.targetId,
       password: secret,
       explicitPlaintext: choice === 'plaintext',
-      backupMode: backupMode.value,
       includeAiConfig: aiIncluded(),
     }),
   )
@@ -1660,7 +1506,7 @@ function onDialogValue(value: boolean): void {
       <div class="kgm-page-layout">
         <div class="kgm-page-main">
           <div class="kgm-sheet">
-            <div class="kgm-sheet-header">{{ kind === 'backup' ? (backupMode === 'incremental' ? '创建增量备份' : '创建完整备份') : (props.mode === 'setup' ? '从备份恢复' : '从本地备份恢复') }}</div>
+            <div class="kgm-sheet-header">{{ kind === 'backup' ? '创建完整备份' : title }}</div>
             <div class="kgm-preview-wrap">
               <table class="kgm-preview-table" data-d1="backup-status-table">
                 <thead>
@@ -1668,7 +1514,7 @@ function onDialogValue(value: boolean): void {
                 </thead>
                 <tbody>
                   <tr data-d1="backup-operation-status">
-                    <td>{{ kind === 'backup' ? (backupMode === 'incremental' ? '增量备份' : '完整备份') : '从本地备份恢复' }}</td>
+                    <td>{{ operationLabel }}</td>
                     <td>{{ title }}</td>
                     <td>{{ progressText || '—' }}</td>
                   </tr>
@@ -1687,300 +1533,249 @@ function onDialogValue(value: boolean): void {
           />
 
           <template v-if="phase === 'idle'">
-            <div v-if="showTransferSection" class="kgm-sheet" data-d1="backup-transfer-config">
-            <div class="kgm-sheet-header">{{ kind === 'backup' ? '备份设置' : '恢复说明' }}</div>
-            <p class="muted sheet-note">
-              {{
-                props.mode === 'setup'
-                  ? '当前还没有教师档案。可从本地备份文件或 WebDAV 备份恢复；恢复前会先校验、预览并保留当前空档案的保护副本。'
-                  : '备份包含全部受管业务、设置、历史与照片；恢复会替换当前档案并保留恢复前完整保护副本。'
-              }}
-            </p>
-            <div class="kgm-preview-wrap">
-              <table class="kgm-preview-table" data-d1="backup-operations-table">
-                <thead>
-                  <tr><th>操作</th><th>说明</th><th>当前阶段</th></tr>
-                </thead>
-                <tbody>
-                  <tr v-if="props.mode === 'settings'" data-d1="backup-operation-backup">
-                    <td>{{ backupMode === 'incremental' ? '增量备份' : '完整备份' }}</td>
-                    <td>首次创建完整点；增量只保存相对上一成功快照的变化。选择本地保存位置后，再明确选择密码加密或明文。</td>
-                    <td>可在右侧创建</td>
-                  </tr>
-                  <tr data-d1="backup-operation-restore">
-                    <td>从本地备份恢复</td>
-                    <td>校验后先显示预览，再确认替换并保留保护副本。</td>
-                    <td>可在右侧校验</td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-
-            <div class="kgm-sheet-header" data-d1="backup-webdav-header">WebDAV 远端备份</div>
-            <p class="muted sheet-note">
-              远端备份可选择密码加密或不加密；不加密的远端文件包含可读业务和照片。
-              WebDAV 密码只保存在本机受保护存储，不会写入备份包或日志。
-              两台电脑连接同一 WebDAV 地址即可跨机恢复。
-            </p>
-
-            <el-alert
-              v-if="webdavError"
-              type="error"
-              :closable="false"
-              role="alert"
-              data-d1="backup-webdav-error"
-              :title="webdavError"
-            />
-            <el-alert
-              v-if="webdavNotice"
-              type="success"
-              :closable="false"
-              data-d1="backup-webdav-notice"
-              :title="webdavNotice"
-            />
-
-            <div v-if="webdavView === 'config'" class="preview" data-d1="backup-webdav-config">
-              <p class="muted">请输入 WebDAV 的 HTTPS 地址、用户名和密码。保存前会先连接并校验目录。</p>
-              <div class="webdav-field">
-                <span class="muted">https 地址（集合目录）</span>
-                <el-input
-                  v-model="webdavUrl"
-                  :disabled="props.frozen || webdavLoading"
-                  data-d1="backup-webdav-url"
-                  placeholder="https://example.com/dav/kgm-backups/"
-                />
-              </div>
-              <div class="webdav-field">
-                <span class="muted">用户名</span>
-                <el-input
-                  v-model="webdavUsername"
-                  :disabled="props.frozen || webdavLoading"
-                  data-d1="backup-webdav-username"
-                  autocomplete="username"
-                />
-              </div>
-              <div class="webdav-field">
-                <span class="muted">密码</span>
-                <el-input
-                  v-model="webdavPassword"
-                  type="password"
-                  autocomplete="new-password"
-                  :disabled="props.frozen || webdavLoading"
-                  data-d1="backup-webdav-password"
-                />
-              </div>
-              <div class="actions">
-                <el-button
-                  type="primary"
-                  :loading="webdavLoading"
-                  :disabled="props.frozen"
-                  data-d1="backup-webdav-save"
-                  @click="saveWebdavConfigAction"
-                >
-                  连接并保存到本机
-                </el-button>
-                <el-button :disabled="webdavLoading" data-d1="backup-webdav-cancel" @click="closeWebdavView">
-                  取消
-                </el-button>
-              </div>
-            </div>
-
-            <div v-else-if="webdavView === 'versions'" class="preview" data-d1="backup-webdav-versions">
-              <p class="muted">选择一个远端版本，下载到独立暂存后再走本地校验、预览和确认替换。</p>
-              <el-alert
-                v-if="webdavLoading"
-                type="info"
-                :closable="false"
-                title="正在读取远端版本列表…"
-              />
-              <div v-if="webdavVersions.length" class="kgm-preview-wrap">
-                <table class="kgm-preview-table" data-d1="backup-webdav-version-table">
-                  <thead>
-                    <tr><th>版本文件</th><th>大小</th><th>选择</th></tr>
-                  </thead>
-                  <tbody>
-                    <tr v-for="version in webdavVersions" :key="version.name">
-                      <td>
-                        {{ version.name }}
-                        <span v-if="version.modifiedAt" class="muted"> · {{ formatBackupDisplayDate(version.modifiedAt) }}</span>
-                      </td>
-                      <td>{{ formatSize(version.size) }}</td>
-                      <td>
-                        <el-radio
-                          :model-value="webdavSelected?.name ?? ''"
-                          :value="version.name"
-                          :disabled="props.frozen || webdavLoading"
-                          :data-d1="`backup-webdav-version-${version.name}`"
-                          @update:model-value="selectWebdavVersion(version)"
-                        >
-                          选择
-                        </el-radio>
-                      </td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-              <div class="actions">
-                <el-button
-                  type="primary"
-                  :disabled="!webdavSelected || props.frozen || webdavLoading"
-                  data-d1="backup-webdav-download"
-                  @click="downloadWebdavVersion"
-                >
-                  下载并校验
-                </el-button>
-                <el-button :disabled="webdavLoading" data-d1="backup-webdav-versions-close" @click="closeWebdavView">
-                  关闭
-                </el-button>
-              </div>
-            </div>
-
-            <div v-else class="preview" data-d1="backup-webdav-summary">
-              <p v-if="webdavConfigured">
-                已配置：{{ webdavConfig?.url }}（用户 {{ webdavConfig?.username }}）
-              </p>
-              <p v-else-if="webdavPasswordUnavailable" class="muted">
-                本机保存的 WebDAV 密码不可用（可能来自其他 Windows 用户或电脑），请重新填写。
-              </p>
-              <p v-else-if="!webdavAvailable" class="muted">
-                本机维护服务未提供 WebDAV；仍可使用上面的本地备份与恢复。
-              </p>
-              <p v-else class="muted">尚未配置 WebDAV。配置后可备份到远端或从远端恢复。</p>
-              <div class="actions">
-                <el-button
-                  :disabled="props.frozen || webdavLoading"
-                  data-d1="backup-webdav-configure"
-                  @click="openWebdavConfig"
-                >
-                  {{ webdavConfigured ? '修改 WebDAV 配置' : '配置 WebDAV' }}
-                </el-button>
-                <el-button
-                  :disabled="!canOpenWebdavVersions || webdavLoading"
-                  data-d1="backup-webdav-list"
-                  @click="openWebdavVersions"
-                >
-                  从 WebDAV 恢复
-                </el-button>
-              </div>
-            </div>
-
-            <div
-              v-if="nextcloudAvailable"
-              class="preview"
-              data-d1="backup-nextcloud-summary"
-            >
-              <p class="kgm-sheet-header" style="margin-top: 0">Nextcloud 备份</p>
-              <p class="muted">
-                使用独立的 Nextcloud 账号与地址，和上面的 WebDAV 目标互不影响。
-                服务器地址填 Nextcloud 的 WebDAV 目录，例如
-                https://你的域名/remote.php/dav/files/用户名/。
-              </p>
-              <div class="webdav-field">
-                <span class="muted">HTTPS 地址</span>
-                <el-input
-                  v-model="nextcloudUrl"
-                  :disabled="props.frozen || nextcloudLoading"
-                  data-d1="backup-nextcloud-url"
-                />
-              </div>
-              <div class="webdav-field">
-                <span class="muted">用户名</span>
-                <el-input
-                  v-model="nextcloudUsername"
-                  :disabled="props.frozen || nextcloudLoading"
-                  data-d1="backup-nextcloud-username"
-                />
-              </div>
-              <div class="webdav-field">
-                <span class="muted">应用密码</span>
-                <el-input
-                  v-model="nextcloudPassword"
-                  type="password"
-                  show-password
-                  :disabled="props.frozen || nextcloudLoading"
-                  data-d1="backup-nextcloud-password"
-                />
-              </div>
-              <p v-if="nextcloudConfigured" class="muted" data-d1="backup-nextcloud-configured">
-                已连接 Nextcloud：{{ nextcloudConfig?.url }}（用户 {{ nextcloudConfig?.username }}）
-              </p>
-              <p v-if="nextcloudError" class="error" data-d1="backup-nextcloud-error">
-                {{ nextcloudError }}
-              </p>
-              <p v-if="nextcloudNotice" class="muted" data-d1="backup-nextcloud-notice">
-                {{ nextcloudNotice }}
-              </p>
-              <div class="actions">
-                <el-button
-                  :disabled="props.frozen || nextcloudLoading"
-                  data-d1="backup-nextcloud-save"
-                  @click="saveNextcloudConfigAction"
-                >
-                  保存 Nextcloud 连接
-                </el-button>
-                <el-button
-                  :disabled="!nextcloudConfigured || nextcloudLoading || props.frozen"
-                  data-d1="backup-nextcloud-backup"
-                  @click="openNextcloudBackupChoice"
-                >
-                  备份到 Nextcloud
-                </el-button>
-                <el-button
-                  :disabled="!nextcloudConfigured || nextcloudLoading || props.frozen"
-                  data-d1="backup-nextcloud-list"
-                  @click="openNextcloudVersions"
-                >
-                  从 Nextcloud 恢复
-                </el-button>
-              </div>
-              <div v-if="nextcloudVersions.length" class="preview" data-d1="backup-nextcloud-versions">
-                <p class="muted">远端版本（先下载到独立暂存再校验）：</p>
-                <div
-                  v-for="version in nextcloudVersions"
-                  :key="version.name"
-                  class="actions"
-                >
-                  <span class="muted">
-                    {{ version.name }} · {{ formatSize(version.size) }}
-                    <template v-if="version.modifiedAt">
-                      · {{ formatBackupDisplayDate(version.modifiedAt) }}
-                    </template>
-                  </span>
-                  <el-button
-                    size="small"
-                    :disabled="nextcloudLoading || props.frozen"
-                    data-d1="backup-nextcloud-download"
-                    @click="downloadNextcloudVersion(version)"
-                  >
-                    下载并校验
-                  </el-button>
+            <template v-if="showTransferSection">
+              <div
+                v-if="showLocalBackupSection && props.mode === 'settings'"
+                class="kgm-sheet"
+                data-d1="backup-local-backup"
+              >
+                <div class="kgm-sheet-header">备份到本地</div>
+                <p class="muted sheet-note">
+                  创建完整备份并保存到本机文件夹。备份包含全部受管业务、设置、历史与照片；
+                  每次创建独立完整备份，不会删除或改写已有版本。
+                </p>
+                <div class="kgm-preview-wrap">
+                  <table class="kgm-preview-table" data-d1="backup-local-backup-table">
+                    <thead>
+                      <tr><th>操作</th><th>说明</th><th>当前阶段</th></tr>
+                    </thead>
+                    <tbody>
+                      <tr data-d1="backup-operation-backup">
+                        <td>完整备份</td>
+                        <td>选择本地保存位置后，再明确选择密码加密或明文。</td>
+                        <td>可在右侧创建</td>
+                      </tr>
+                    </tbody>
+                  </table>
                 </div>
               </div>
-            </div>
 
-            </div>
+              <div
+                v-if="showLocalRestoreSection"
+                class="kgm-sheet"
+                data-d1="backup-local-restore"
+              >
+                <div class="kgm-sheet-header">从本地备份恢复</div>
+                <p class="muted sheet-note">
+                  选择一个本地备份文件；校验后先显示预览，再确认替换并保留恢复前的完整保护副本。
+                  旧版完整备份和旧增量备份都可选择恢复，原文件不会被修改或删除。
+                </p>
+                <div class="kgm-preview-wrap">
+                  <table class="kgm-preview-table" data-d1="backup-local-restore-table">
+                    <thead>
+                      <tr><th>操作</th><th>说明</th><th>当前阶段</th></tr>
+                    </thead>
+                    <tbody>
+                      <tr data-d1="backup-operation-restore">
+                        <td>从本地备份恢复</td>
+                        <td>校验后先显示预览，再确认替换并保留保护副本。</td>
+                        <td>可在右侧校验</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div
+                v-if="showWebdavSection"
+                class="kgm-sheet"
+                data-d1="backup-webdav-section"
+              >
+                <div class="kgm-sheet-header" data-d1="backup-webdav-header">
+                  {{
+                    showWebdavBackupSection && !showWebdavRestoreSection
+                      ? '备份到 WebDAV'
+                      : showWebdavRestoreSection && !showWebdavBackupSection
+                        ? '从 WebDAV 恢复'
+                        : 'WebDAV 远端备份与恢复'
+                  }}
+                </div>
+                <p class="muted sheet-note">
+                  远端备份可选择密码加密或不加密；不加密的远端文件包含可读业务和照片。
+                  WebDAV 密码只保存在本机受保护存储，不会写入备份包或日志。
+                  旧版完整备份和旧增量备份都可下载并校验恢复；缺少前序版本时会明确提示备份链已断。
+                </p>
+                <el-alert
+                  v-if="webdavError"
+                  type="error"
+                  :closable="false"
+                  role="alert"
+                  data-d1="backup-webdav-error"
+                  :title="webdavError"
+                />
+                <el-alert
+                  v-if="webdavNotice"
+                  type="success"
+                  :closable="false"
+                  data-d1="backup-webdav-notice"
+                  :title="webdavNotice"
+                />
+
+                <div v-if="webdavView === 'config'" class="preview" data-d1="backup-webdav-config">
+                  <p class="muted">请输入 WebDAV 的 HTTPS 地址、用户名和密码。保存前会先连接并校验目录。</p>
+                  <div class="webdav-field">
+                    <span class="muted">https 地址（集合目录）</span>
+                    <el-input
+                      v-model="webdavUrl"
+                      :disabled="props.frozen || webdavLoading"
+                      data-d1="backup-webdav-url"
+                      placeholder="https://example.com/dav/kgm-backups/"
+                    />
+                  </div>
+                  <div class="webdav-field">
+                    <span class="muted">用户名</span>
+                    <el-input
+                      v-model="webdavUsername"
+                      :disabled="props.frozen || webdavLoading"
+                      data-d1="backup-webdav-username"
+                      autocomplete="username"
+                    />
+                  </div>
+                  <div class="webdav-field">
+                    <span class="muted">密码</span>
+                    <el-input
+                      v-model="webdavPassword"
+                      type="password"
+                      autocomplete="new-password"
+                      :disabled="props.frozen || webdavLoading"
+                      data-d1="backup-webdav-password"
+                    />
+                  </div>
+                  <div class="actions">
+                    <el-button
+                      type="primary"
+                      :loading="webdavLoading"
+                      :disabled="props.frozen"
+                      data-d1="backup-webdav-save"
+                      @click="saveWebdavConfigAction"
+                    >
+                      连接并保存到本机
+                    </el-button>
+                    <el-button :disabled="webdavLoading" data-d1="backup-webdav-cancel" @click="closeWebdavView">
+                      取消
+                    </el-button>
+                  </div>
+                </div>
+
+                <div
+                  v-else-if="webdavView === 'versions' && showWebdavRestoreSection"
+                  class="preview"
+                  data-d1="backup-webdav-versions"
+                >
+                  <p class="muted">选择一个远端版本，下载到独立暂存后再走本地校验、预览和确认替换。</p>
+                  <el-alert
+                    v-if="webdavLoading"
+                    type="info"
+                    :closable="false"
+                    title="正在读取远端版本列表…"
+                  />
+                  <div v-if="webdavVersions.length" class="kgm-preview-wrap">
+                    <table class="kgm-preview-table" data-d1="backup-webdav-version-table">
+                      <thead>
+                        <tr><th>版本文件</th><th>大小</th><th>选择</th></tr>
+                      </thead>
+                      <tbody>
+                        <tr v-for="version in webdavVersions" :key="version.name">
+                          <td>
+                            {{ version.name }}
+                            <span v-if="version.modifiedAt" class="muted"> · {{ formatBackupDisplayDate(version.modifiedAt) }}</span>
+                          </td>
+                          <td>{{ formatSize(version.size) }}</td>
+                          <td>
+                            <el-radio
+                              :model-value="webdavSelected?.name ?? ''"
+                              :value="version.name"
+                              :disabled="props.frozen || webdavLoading"
+                              :data-d1="`backup-webdav-version-${version.name}`"
+                              @update:model-value="selectWebdavVersion(version)"
+                            >
+                              选择
+                            </el-radio>
+                          </td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+                  <div class="actions">
+                    <el-button
+                      type="primary"
+                      :disabled="!webdavSelected || props.frozen || webdavLoading"
+                      data-d1="backup-webdav-download"
+                      @click="downloadWebdavVersion"
+                    >
+                      下载并校验
+                    </el-button>
+                    <el-button :disabled="webdavLoading" data-d1="backup-webdav-versions-close" @click="closeWebdavView">
+                      关闭
+                    </el-button>
+                  </div>
+                </div>
+
+                <div v-else class="preview" data-d1="backup-webdav-summary">
+                  <p v-if="webdavConfigured">
+                    已配置：{{ webdavConfig?.url }}（用户 {{ webdavConfig?.username }}）
+                  </p>
+                  <p v-else-if="webdavPasswordUnavailable" class="muted">
+                    本机保存的 WebDAV 密码不可用（可能来自其他 Windows 用户或电脑），请重新填写。
+                  </p>
+                  <p v-else-if="!webdavAvailable" class="muted">
+                    本机维护服务未提供 WebDAV；仍可使用本地备份与恢复。
+                  </p>
+                  <p v-else class="muted">尚未配置 WebDAV。配置后可备份到远端或从远端恢复。</p>
+                  <div class="actions">
+                    <el-button
+                      :disabled="props.frozen || webdavLoading"
+                      data-d1="backup-webdav-configure"
+                      @click="openWebdavConfig"
+                    >
+                      {{ webdavConfigured ? '修改 WebDAV 配置' : '配置 WebDAV' }}
+                    </el-button>
+                    <el-button
+                      v-if="showWebdavRestoreSection"
+                      :disabled="!canOpenWebdavVersions || webdavLoading"
+                      data-d1="backup-webdav-list"
+                      @click="openWebdavVersions"
+                    >
+                      从 WebDAV 恢复
+                    </el-button>
+                  </div>
+                </div>
+              </div>
+            </template>
             <div
               v-if="showScheduleSection && props.mode === 'settings'"
+
               class="kgm-sheet"
               data-d1="backup-schedule-config"
             >
               <div class="kgm-sheet-header" data-d1="backup-schedule-header">自动备份计划</div>
               <p class="muted sheet-note">
-                计划默认未启用。首次自动备份创建完整点，此后默认每天增量；后续完整备份由教师手动创建。
-                应用打开时按本地时间检查，错过多个时段下次只补一次。同一目的地手动完整成功后可作为下一次增量的基线；
-                若提示增量父链缺失或损坏，请先手动创建完整备份再继续。口令沿用本机受保护存储。
+                计划默认未启用。每次自动备份都创建完整备份，不再新增增量备份。
+                应用打开时按本地时间检查，错过多个时段下次只补一次。原有完整和增量备份不会被删除，
+                仍可在“从本地恢复”或“从 WebDAV 恢复”中识别并恢复；旧备份链缺少前序版本时会明确提示。
+                口令沿用本机受保护存储。
               </p>
               <p v-if="!scheduleAvailable" class="muted" data-d1="backup-schedule-unavailable">
-                本机维护服务尚未提供自动备份计划；手动完整/增量备份仍可使用。
+                本机维护服务尚未提供自动备份计划；手动完整备份与恢复仍可使用。
               </p>
               <div v-else class="preview" data-d1="backup-schedule">
                 <el-alert
-                  v-if="scheduleTargetUnavailable"
+                  v-if="scheduleLegacyNextcloud"
                   type="warning"
                   :closable="false"
-                  data-d1="backup-schedule-unavailable-target"
-                  title="当前自动备份计划使用未安装的组件"
-                  description="原计划保持不变。请选择本地文件夹或 WebDAV 后保存，才会切换备份目标。"
+                  data-d1="backup-schedule-legacy-nextcloud"
+                  title="原自动备份计划的目标是 Nextcloud"
+                  description="原计划的启用状态、频率、加密方式、目的地与凭据保持不变，后续运行会创建完整备份。如需切换，请选择本地文件夹或 WebDAV 后保存。"
                 />
                 <el-alert v-if="scheduleError" type="error" :closable="false" :title="scheduleError" data-d1="backup-schedule-error" />
                 <el-alert v-if="scheduleNotice" type="success" :closable="false" :title="scheduleNotice" data-d1="backup-schedule-notice" />
@@ -1993,7 +1788,6 @@ function onDialogValue(value: boolean): void {
                   <el-radio-group v-model="scheduleDestination" :disabled="props.frozen || scheduleLoading" data-d1="backup-schedule-destination">
                     <el-radio value="local">本地文件夹</el-radio>
                     <el-radio value="webdav">WebDAV</el-radio>
-                    <el-radio v-if="nextcloudAvailable" value="nextcloud">Nextcloud</el-radio>
                   </el-radio-group>
                 </div>
                 <div v-if="scheduleDestination === 'local'" class="webdav-field">
@@ -2052,10 +1846,10 @@ function onDialogValue(value: boolean): void {
                 >
                   我了解明文备份包含可读业务和照片
                 </el-checkbox>
-                <p v-if="schedule?.last_success && !scheduleTargetUnavailable" class="muted" data-d1="backup-schedule-last-success">
+                <p v-if="schedule?.last_success" class="muted" data-d1="backup-schedule-last-success">
                   最近成功：{{ formatBackupDisplayDate(schedule.last_success) }}
                 </p>
-                <p v-if="schedule?.last_error && !scheduleTargetUnavailable" class="muted" data-d1="backup-schedule-last-error">
+                <p v-if="schedule?.last_error" class="muted" data-d1="backup-schedule-last-error">
                   最近失败：{{ schedule.last_error }}
                 </p>
                 <div class="actions">
@@ -2246,26 +2040,20 @@ function onDialogValue(value: boolean): void {
             <h3 class="kgm-rail-title">操作</h3>
             <template v-if="phase === 'idle'">
               <template v-if="showTransferSection">
-              <div v-if="props.mode === 'settings'" class="rail-field">
-                <span class="muted">备份类型</span>
-                <el-radio-group v-model="backupMode" :disabled="props.frozen" data-d1="backup-mode">
-                  <el-radio value="full">完整备份</el-radio>
-                  <el-radio value="incremental">增量备份</el-radio>
-                </el-radio-group>
-              </div>
               <el-button
-                v-if="props.mode === 'settings'"
+                v-if="props.mode === 'settings' && showLocalBackupSection"
                 type="primary"
                 class="kgm-primary-action"
                 :disabled="!canStartBackup"
                 data-d1="backup-create"
                 @click="chooseBackupTarget"
               >
-                创建{{ backupMode === 'incremental' ? '增量' : '完整' }}备份
+                创建完整备份
               </el-button>
               <el-button
-                :type="props.mode === 'setup' ? 'primary' : 'default'"
-                :class="{ 'kgm-primary-action': props.mode === 'setup' }"
+                v-if="showLocalRestoreSection"
+                :type="props.mode === 'setup' || !showLocalBackupSection ? 'primary' : 'default'"
+                :class="{ 'kgm-primary-action': props.mode === 'setup' || !showLocalBackupSection }"
                 :disabled="!canStartRestore"
                 data-d1="backup-restore"
                 @click="chooseRestoreSource"
@@ -2273,7 +2061,7 @@ function onDialogValue(value: boolean): void {
                 从本地备份恢复
               </el-button>
               <el-button
-                v-if="props.mode === 'settings'"
+                v-if="props.mode === 'settings' && showWebdavBackupSection"
                 type="success"
                 :disabled="!canStartWebdavBackup"
                 data-d1="backup-webdav-create"
@@ -2281,9 +2069,18 @@ function onDialogValue(value: boolean): void {
               >
                 备份到 WebDAV
               </el-button>
+              <el-button
+                v-if="showWebdavRestoreSection"
+                :type="!showLocalRestoreSection && !showLocalBackupSection ? 'primary' : 'default'"
+                :disabled="!canOpenWebdavVersions"
+                data-d1="backup-webdav-restore-entry"
+                @click="openWebdavVersions"
+              >
+                从 WebDAV 恢复
+              </el-button>
               </template>
               <p v-else class="muted" data-d1="backup-schedule-rail-note">
-                自动备份计划在中间分区配置；保存后按本机时间运行，手动备份与恢复仍在本分区。
+                自动备份计划在“自动备份”选项卡配置；每次运行创建完整备份，旧版本不会被删除。
               </p>
             </template>
 
@@ -2309,9 +2106,7 @@ function onDialogValue(value: boolean): void {
               <p v-if="kind === 'backup' && backupTargetKind === 'webdav'" class="muted" data-d1="backup-webdav-target">
                 将上传到 WebDAV；远端已有的版本不会被覆盖。
               </p>
-              <p v-if="kind === 'backup' && backupTargetKind === 'nextcloud' && nextcloudAvailable" class="muted" data-d1="backup-nextcloud-target">
-                将上传到独立的 Nextcloud 目标；远端已有的版本不会被覆盖。
-              </p>
+
               <el-input
                 v-if="passwordRequired"
                 v-model="password"
@@ -2403,8 +2198,7 @@ function onDialogValue(value: boolean): void {
 
             <template v-if="showTransferSection">
               <p class="muted">备份位置、密码、恢复预览和替换确认均按原流程；WebDAV 版本先下载到独立暂存再校验，本面板不会自动猜测未确认结果。</p>
-              <p v-if="nextcloudAvailable" class="muted" data-d1="backup-target-summary">可备份到本机或已配置的 WebDAV 远端；配置 Nextcloud 后还可使用独立的 Nextcloud 目标。从本机或 WebDAV 备份恢复时先校验再替换。</p>
-              <p v-else class="muted" data-d1="backup-target-summary">可备份到本机或已配置的 WebDAV 远端。从本机或 WebDAV 备份恢复时先校验再替换。</p>
+              <p class="muted" data-d1="backup-target-summary">可备份到本机或已配置的 WebDAV 远端。从本机或 WebDAV 备份恢复时先校验再替换；旧版完整和增量备份仍可恢复。</p>
             </template>
           </div>
         </aside>

@@ -479,6 +479,48 @@ async function testAppStartupCheckPromptsAvailable() {
   }
 }
 
+async function testSettingsCheckAlwaysChecksRemoteInline() {
+  let checkCalls = 0
+  const api = {
+    get_bootstrap: async () => ({ bridge_protocol: 1, launch_token: 'T' }),
+    page_ready: async () => ({ accepted: true }),
+    get_app_identity: async () => status().current,
+    get_update_state: async () => status({ state: 'up_to_date' }),
+    check_for_update: async () => {
+      checkCalls += 1
+      return checkCalls === 1
+        ? status({ state: 'up_to_date' })
+        : status({ state: 'available', target })
+    },
+  }
+  const { harness } = await mountApp({ api })
+  const app = harness.window.__d1App
+  try {
+    await waitUntil(
+      () => app.updateState()?.state === 'up_to_date',
+      'startup up-to-date state',
+    )
+    assert.equal(checkCalls, 1, 'startup runs one discovery')
+    assert.equal(app.updateOpen(), false)
+
+    await app.checkUpdateInline()
+    assert.equal(
+      checkCalls,
+      2,
+      'a settings-tab check calls check_for_update even when the last state is up-to-date',
+    )
+    assert.equal(app.updateState().state, 'available')
+    assert.equal(
+      app.updateOpen(),
+      false,
+      'a settings-tab check renders inline and does not open the shared dialog',
+    )
+    ok('update settings: check always hits the host and stays in the tab')
+  } finally {
+    harness.unmount()
+  }
+}
+
 async function testAppPromptsInstallFailureOncePerPlan() {
   let planId = 'plan-failed-1'
   let installCalls = 0
@@ -1880,6 +1922,7 @@ const tests = [
   testFailedAndUnconfiguredStates,
   testNoReleaseAndUnavailableDownload,
   testAppStartupCheckPromptsAvailable,
+  testSettingsCheckAlwaysChecksRemoteInline,
   testAppPromptsInstallFailureOncePerPlan,
   testAppNetworkFailureKeepsLocalInstallFailure,
   testAppOrdinaryFailedCheckKeepsLocalDigest,

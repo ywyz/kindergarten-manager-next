@@ -36,6 +36,8 @@ const props = defineProps<{
   frozen?: boolean
   operationBusy?: boolean
   switching?: boolean
+  /** Render the same content inside a settings page instead of a dialog. */
+  embedded?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -241,9 +243,22 @@ function confirmInstall(): void {
 }
 
 function onDialogValue(value: boolean): void {
+  if (props.embedded) return
   if (!value) close()
   else emit('update:open', true)
 }
+
+const shellProps = computed(() => {
+  if (props.embedded) return {}
+  return {
+    'model-value': props.open,
+    title: '应用更新',
+    width: '900px',
+    'close-on-click-modal': false,
+    'close-on-press-escape': !downloadPhaseLocked.value,
+    'show-close': !downloadPhaseLocked.value,
+  }
+})
 
 function requestChannel(value: string | number | boolean | undefined): void {
   const channel = value === 'preview' ? 'preview' : 'stable'
@@ -253,13 +268,9 @@ function requestChannel(value: string | number | boolean | undefined): void {
 </script>
 
 <template>
-  <el-dialog
-    :model-value="open"
-    title="应用更新"
-    width="900px"
-    :close-on-click-modal="false"
-    :close-on-press-escape="!downloadPhaseLocked"
-    :show-close="!downloadPhaseLocked"
+  <component
+    :is="props.embedded ? 'div' : 'el-dialog'"
+    v-bind="shellProps"
     data-d1="update-panel"
     @update:model-value="onDialogValue"
   >
@@ -639,12 +650,12 @@ function requestChannel(value: string | number | boolean | undefined): void {
             </el-button>
           </template>
 
-          <el-button data-d1="update-close" @click="close">关闭</el-button>
+          <el-button v-if="!props.embedded" data-d1="update-close" @click="close">关闭</el-button>
           <p class="muted">下载、安装和重启均按原有明确确认流程；打开本面板不会自动安装。</p>
         </div>
       </aside>
     </div>
-  </el-dialog>
+  </component>
 
   <el-dialog
     v-model="confirmInstallOpen"

@@ -17,7 +17,7 @@ import type {
   ConfigPreview,
   LocalContext,
 } from '../types'
-import type { UpdateStatus } from '../update'
+import type { UpdateChannel, UpdateStatus } from '../update'
 import type { SettingsDraftTarget, SettingsDraftTargetKind } from '../leave'
 import AiSettingsPanel from './AiSettingsPanel.vue'
 import TodoSyncPanel from './TodoSyncPanel.vue'
@@ -25,6 +25,7 @@ import GameConfigPanel from './GameConfigPanel.vue'
 import CollaborationPanel from './CollaborationPanel.vue'
 import FeedbackPanel from './FeedbackPanel.vue'
 import AboutLegalNotices from './AboutLegalNotices.vue'
+import UpdatePanel from './UpdatePanel.vue'
 import { createCollaborationApi } from '../collaboration'
 import {
   AUTO_SAVE_OPTIONS,
@@ -42,8 +43,10 @@ const props = defineProps<{
   focusPrompt?: string
   reloadContext?: () => Promise<LocalContext>
   updateStatus?: UpdateStatus | null
+  updateOperationBusy?: boolean
+  updateSwitching?: boolean
   navigationTarget?: string
-  /** Optional Nextcloud component; hides its config block when not installed. */
+  /** Optional Nextcloud component; hides its todo-sync block when absent. */
   nextcloudInstalled?: boolean
   /** True while an embedded backup/restore operation is active. */
   maintenanceBusy?: boolean
@@ -54,20 +57,43 @@ const emit = defineEmits<{
   (e: 'leave', run: () => Promise<'left' | 'stayed'> | 'left' | 'stayed'): void
   (e: 'section', section: 'collaboration' | 'feedback' | null): void
   (e: 'check-update'): void
+  (e: 'update-download'): void
+  (e: 'update-cancel'): void
+  (e: 'update-retry'): void
+  (e: 'update-install'): void
+  (e: 'update-switch-channel', channel: UpdateChannel): void
+  (e: 'update-refresh'): void
   (e: 'replay-setup'): void
-  (e: 'backup-section', section: 'transfer' | 'schedule'): void
+  (e: 'backup-section', section: 'webdav-backup' | 'local-backup' | 'local-restore' | 'webdav-restore' | 'schedule'): void
   (e: 'backup-open'): void
 }>()
 
 type SettingsSection = 'main' | 'collaboration'
 type SettingsGroup = 'backup' | 'terms' | 'calendar' | 'games'
-type SettingsPage = 'identity' | 'terms' | 'ai' | 'games' | 'backup' | 'feedback' | 'about' | 'software'
-type BackupSection = 'transfer' | 'schedule' | 'todo' | 'update'
+type SettingsPage =
+  | 'identity'
+  | 'terms'
+  | 'ai'
+  | 'games'
+  | 'backup'
+  | 'update'
+  | 'feedback'
+  | 'about'
+  | 'software'
+type BackupSection =
+  | 'webdav-backup'
+  | 'local-backup'
+  | 'local-restore'
+  | 'webdav-restore'
+  | 'schedule'
+  | 'todo'
 const BACKUP_SECTIONS: Array<{ key: BackupSection; label: string }> = [
-  { key: 'transfer', label: '备份与恢复' },
+  { key: 'webdav-backup', label: '备份到 WebDAV' },
+  { key: 'local-backup', label: '备份到本地' },
+  { key: 'local-restore', label: '从本地恢复' },
+  { key: 'webdav-restore', label: '从 WebDAV 恢复' },
   { key: 'schedule', label: '自动备份' },
   { key: 'todo', label: 'Nextcloud 待办' },
-  { key: 'update', label: '应用更新' },
 ]
 const visibleBackupSections = computed(() =>
   BACKUP_SECTIONS.filter(
@@ -99,7 +125,7 @@ const DAILY_SHARE_OPTIONS: Array<{ label: string; value: DailyShareChoice }> = [
 const activeSettingsPage = ref<SettingsPage>(
   props.section === 'feedback' ? 'feedback' : 'identity',
 )
-const activeBackupSection = ref<BackupSection>('transfer')
+const activeBackupSection = ref<BackupSection>('webdav-backup')
 function setBackupSection(section: BackupSection): void {
   if (props.frozen || props.maintenanceBusy) return
   activeBackupSection.value = section
@@ -107,9 +133,7 @@ function setBackupSection(section: BackupSection): void {
 watch(
   activeBackupSection,
   (section) => {
-    if (section === 'transfer' || section === 'schedule') {
-      emit('backup-section', section)
-    }
+    if (section !== 'todo') emit('backup-section', section)
   },
   { immediate: true, flush: 'sync' },
 )
@@ -117,11 +141,27 @@ watch(
   () => props.nextcloudInstalled,
   (installed) => {
     if (installed !== true && activeBackupSection.value === 'todo') {
-      activeBackupSection.value = 'transfer'
-      emit('backup-section', 'transfer')
+      activeBackupSection.value = 'webdav-backup'
+      emit('backup-section', 'webdav-backup')
     }
   },
 )
+const backupSectionIntro = computed(() => {
+  switch (activeBackupSection.value) {
+    case 'webdav-backup':
+      return '创建完整备份并上传到已配置的 WebDAV；远端已有版本不会被覆盖。'
+    case 'local-backup':
+      return '创建完整备份并保存到本机文件夹；每次创建独立完整备份。'
+    case 'local-restore':
+      return '选择本地备份文件，校验后预览并确认替换；恢复前会保留当前档案的完整保护副本。'
+    case 'webdav-restore':
+      return '选择 WebDAV 远端版本，下载到独立暂存后校验、预览并确认替换；旧版完整和增量备份都可识别。'
+    case 'schedule':
+      return '自动备份按原有频率、加密方式、目的地与凭据运行；每次创建完整备份，旧版本不会被删除。'
+    case 'todo':
+      return ''
+  }
+})
 
 /**
  * "删除本人所有数据，重新开始".
@@ -194,10 +234,10 @@ function newRequestId(): string {
 
 function setSettingsPage(page: SettingsPage): void {
   activeSettingsPage.value = page
-  // Entering Backup & Updates collapses the main module rail even when the
-  // page was already open and no route change occurs; the selected section
-  // and the mounted panel state are preserved.
-  if (page === 'backup') emit('backup-open')
+  // Entering a full-width maintenance page collapses the main module rail even
+  // when the page was already open and no route change occurs; the selected
+  // section and the mounted panel state are preserved.
+  if (page === 'backup' || page === 'update') emit('backup-open')
   // The shell only needs the section for collaboration/feedback routing;
   // moving to another settings page releases the feedback route.
   if (page !== 'feedback' && props.section === 'feedback') {
@@ -617,45 +657,8 @@ const installedChannel = computed(
     ?? '',
 )
 
-const updateStatusText = computed(() => {
-  const status = props.updateStatus
-  if (!status) return '尚未检查'
-  switch (status.state) {
-    case 'idle':
-      return '未检查'
-    case 'checking':
-      return '正在检查'
-    case 'available':
-      return '发现新版，等待下载'
-    case 'downloading':
-      return '正在下载'
-    case 'verifying':
-      return '正在校验下载包'
-    case 'ready':
-      return '已下载并通过校验，安装需明确确认'
-    case 'up_to_date':
-      return '已是最新版本'
-    case 'no_release':
-      return '该渠道暂无发布'
-    case 'failed':
-      return '检查或下载失败'
-    case 'cancelled':
-      return '下载已取消'
-    case 'incomplete':
-      return '检查不完整'
-    case 'switch_unknown':
-      return '渠道切换结果待核对'
-    case 'closed':
-      return '更新面板已关闭'
-    case 'unconfigured':
-    case 'disabled':
-      return '更新渠道未配置'
-    default:
-      return '未知状态'
-  }
-})
-
 function currentTerm(termId: string) {
+
   return props.context.terms.find((term) => term.id === termId) ?? null
 }
 
@@ -2294,14 +2297,24 @@ defineExpose({
             :aria-current="activeSettingsPage === 'backup' ? 'page' : undefined"
             @click="setSettingsPage('backup')"
           >
-            备份与更新
+            备份与恢复
+          </el-button>
+          <el-button
+            size="small"
+            data-d1="settings-page-update"
+            :type="activeSettingsPage === 'update' ? 'primary' : ''"
+            :class="{ 'kgm-page-nav-active': activeSettingsPage === 'update' }"
+            :aria-current="activeSettingsPage === 'update' ? 'page' : undefined"
+            @click="setSettingsPage('update')"
+          >
+            应用更新
           </el-button>
           <div
             v-if="activeSettingsPage === 'backup'"
             class="settings-subnav"
             data-d1="settings-backup-nav"
             role="group"
-            aria-label="备份与更新分区"
+            aria-label="备份与恢复分区"
           >
             <span class="settings-subnav-label">分区</span>
             <el-button
@@ -2361,7 +2374,7 @@ defineExpose({
 
         <div
           class="kgm-page-layout"
-          :class="{ 'settings-layout-backup': activeSettingsPage === 'backup' }"
+          :class="{ 'settings-layout-backup': activeSettingsPage === 'backup' || activeSettingsPage === 'update' }"
           data-d1="settings-layout"
         >
           <div class="kgm-page-main" data-d1="settings-page-main">
@@ -2491,38 +2504,14 @@ defineExpose({
 
             <section v-show="activeSettingsPage === 'backup'" data-d1="settings-page-backup-content">
               <div
-                v-show="activeBackupSection === 'transfer' || activeBackupSection === 'schedule'"
+                v-show="activeBackupSection !== 'todo'"
                 class="settings-backup-embedded"
                 data-d1="settings-backup-embedded"
               >
-                <p class="muted settings-backup-intro">
-                  在这里创建备份或选择要恢复的版本。确认恢复前可预览，当前档案会保留保护副本。
+                <p class="muted settings-backup-intro" data-d1="settings-backup-intro">
+                  {{ backupSectionIntro }}
                 </p>
                 <slot name="backup-panel" />
-              </div>
-
-              <div v-show="activeBackupSection === 'update'" class="kgm-sheet" data-d1="settings-update">
-                <div class="kgm-sheet-header">应用更新</div>
-                <div class="row-inline">
-                  <el-button data-d1="settings-open-update" :disabled="frozen" @click="emit('check-update')">
-                    检查更新
-                  </el-button>
-                </div>
-                <div class="kgm-preview-wrap">
-                  <table class="kgm-preview-table" data-d1="settings-update-table">
-                    <thead>
-                      <tr><th>项目</th><th>状态</th><th>入口</th></tr>
-                    </thead>
-                    <tbody>
-                      <tr data-d1="settings-update-status-row">
-                        <td>已安装版本</td>
-                        <td>v{{ props.updateStatus?.current?.version ?? '—' }} · {{ updateStatusText }}</td>
-                        <td>右侧检查更新</td>
-                      </tr>
-                    </tbody>
-                  </table>
-                </div>
-                <p class="muted sheet-note">下载、安装和重启仍在原更新面板中明确确认；只打开本页不会改变程序。</p>
               </div>
 
               <div
@@ -2556,7 +2545,26 @@ defineExpose({
               </div>
             </section>
 
+            <section v-show="activeSettingsPage === 'update'" data-d1="settings-page-update-content">
+              <UpdatePanel
+                embedded
+                :open="activeSettingsPage === 'update'"
+                :status="props.updateStatus ?? null"
+                :frozen="frozen"
+                :operation-busy="props.updateOperationBusy === true"
+                :switching="props.updateSwitching === true"
+                @check="emit('check-update')"
+                @download="emit('update-download')"
+                @cancel="emit('update-cancel')"
+                @retry="emit('update-retry')"
+                @install="emit('update-install')"
+                @switch-channel="(channel: UpdateChannel) => emit('update-switch-channel', channel)"
+                @refresh="emit('update-refresh')"
+              />
+            </section>
+
             <section v-show="activeSettingsPage === 'feedback'" data-d1="settings-page-feedback-content">
+
               <div class="kgm-sheet" data-d1="settings-feedback">
                 <div class="kgm-sheet-header">问题反馈</div>
                 <p class="muted">

@@ -1330,6 +1330,22 @@ def _games_payload(
                     "basis_handles 六个字段，basis_handles 只能引用输入中的 c 类配置上下文，"
                     "不得引用 m/p 来源 handle，不得输出计划ID、内容ID或内部引用。"
                 )
+    if game_scope == "free_choice_1":
+        existing = (content.get("outdoor_game_slots") or {}).get("free_choice_1")
+        if isinstance(existing, Mapping):
+            name = existing.get("name")
+            objective = existing.get("shared_objectives")
+            if (
+                isinstance(name, str)
+                and name.strip()
+                and not (isinstance(objective, str) and objective.strip())
+            ):
+                existing_public = {
+                    "name": name,
+                    "guidance_points": existing.get("guidance_points"),
+                    "focus_guidance": existing.get("focus_guidance"),
+                }
+                payload["existing_free_choice"] = existing_public
     return payload
 
 
@@ -2896,6 +2912,16 @@ def _stored_payload_compare(
         without_context.pop("weekly_context", None)
         if not legacy_materials:
             shapes = [current, without_context]
+            if (
+                task_type == "weekly_games_select"
+                and "existing_free_choice" in current
+            ):
+                # A free-choice objective-fill payload gained the public
+                # existing name/guidance context on 2026-12-13.  A task created
+                # before that change must stay readable without a paid resend.
+                legacy_payload = copy.deepcopy(current)
+                legacy_payload.pop("existing_free_choice", None)
+                shapes.append(legacy_payload)
             # A focus-only game task created before 2026-12-10 used an
             # instruction that also told the model to emit a null focus area.
             # Those inputs were already paid for and may still be read,

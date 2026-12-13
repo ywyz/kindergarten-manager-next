@@ -70,12 +70,25 @@ export function weeklyManualOutdoorIsEmpty(
 }
 
 /**
+ * A real self-choice game with a name but no objective still needs an AI
+ * objective.  The one-click action must not treat it as a finished slot, and
+ * the scoped generation/adoption path preserves the existing teacher text.
+ */
+export function weeklyFreeChoiceNeedsObjective(
+  content: Pick<WeeklyDraftContent, 'outdoor_game_slots'> | null | undefined,
+): boolean {
+  const slot = content?.outdoor_game_slots.free_choice_1
+  if (!slot || weeklyManualOutdoorIsEmpty(slot)) return false
+  return (slot.name ?? '').trim() !== '' && (slot.shared_objectives ?? '').trim() === ''
+}
+
+/**
  * Pure "fill only blanks" plan for the one-click weekly AI action.
  *
- * Games: only empty outdoor slots (null), an unselected focus area, and a
- * fully blank manual placeholder are filled; an existing source/manual choice
- * with any text is left untouched.  A manual placeholder with partial text is
- * a real selection and is preserved. Columns: only empty text.
+ * Games: only empty outdoor slots (null), an unselected focus area, a fully
+ * blank manual placeholder, and an existing self-choice game with a name but
+ * no objective are filled; an existing source/manual choice with an objective
+ * and any text is left untouched.  Columns: only empty text.
  * Materials: only the never-adopted null state; an explicit empty string is
  * the teacher's clear and is not regenerated. Morning talk: only a teaching
  * day whose effective text is empty and whose override is still null (an
@@ -87,10 +100,12 @@ export function missingWeeklyAiContent(
   if (!content) {
     return { games: [], focusArea: false, columns: [], talks: [], materials: false, total: 0 }
   }
+  const needsObjective = weeklyFreeChoiceNeedsObjective(content)
   const games = (['collective_1', 'collective_2', 'free_choice_1'] as const)
     .filter((slot) => (
       content.outdoor_game_slots[slot] === null
       || weeklyManualOutdoorIsEmpty(content.outdoor_game_slots[slot])
+      || (slot === 'free_choice_1' && needsObjective)
     ))
   const focusArea = content.focus_area === null
   const columns = WEEKLY_AI_COLUMNS.filter(

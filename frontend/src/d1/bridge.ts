@@ -665,7 +665,6 @@ export function createBackupRestoreHost(): BackupRestoreHost {
         target_id: input.targetId,
         password: input.password,
         explicit_plaintext: input.explicitPlaintext,
-        ...(input.backupMode ? { backup_mode: input.backupMode } : {}),
         // Opt-in only: the key is never attached unless explicitly chosen, so
         // an omitted/default request keeps the historical payload exactly.
         ...(input.includeAiConfig === true ? { include_ai_config: true } : {}),

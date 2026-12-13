@@ -4820,8 +4820,8 @@ async function testCloudTargetStatusDrivesLocalBackupRecommendation() {
   const setupSfc = fs.readFileSync(
     path.join(d1Dir, 'views/SetupServicesStep.vue'), 'utf8')
   assert.match(setupSfc, /未配置 WebDAV 时/)
-  assert.match(setupSfc, /尚未配置 WebDAV，建议开启本地自动保存和每小时增量备份/)
-  assert.doesNotMatch(setupSfc, /尚未配置 WebDAV 或 Nextcloud，建议开启本地自动保存和每小时增量备份'\s*"\s*\/>/)
+  assert.match(setupSfc, /尚未配置 WebDAV，建议开启本地自动保存和每小时完整备份/)
+  assert.doesNotMatch(setupSfc, /尚未配置 WebDAV 或 Nextcloud，建议开启本地自动保存和每小时完整备份'\s*"\s*\/>/)
   ok('cloud target detection separates none, WebDAV, Nextcloud, drafts, read failure, invalid credentials and OFF component')
 }
 

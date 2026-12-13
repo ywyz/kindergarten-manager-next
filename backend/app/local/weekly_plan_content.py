@@ -2828,6 +2828,45 @@ ADOPTION_METADATA_KEYS = frozenset(
 )
 
 
+def _merge_free_choice_objective(existing: Any, candidate: Any) -> Any:
+    """Fill only a missing self-choice objective without overwriting teacher text.
+
+    A scoped ``free_choice_1`` generation is also the repair path for an older
+    or manually created self-choice game that has a real name but an empty
+    objective.  The model's objective is used; the existing name/guidance and
+    source identity stay untouched.  When the existing item is an AI supplement
+    the new candidate keeps the trusted AI identity while retaining the
+    teacher-visible name/guidance.  Historical items with an existing objective
+    are returned unchanged by the caller and are never overwritten.
+    """
+    if not isinstance(candidate, Mapping):
+        return candidate
+    objective = candidate.get("shared_objectives")
+    if not isinstance(objective, str) or not objective.strip():
+        return candidate
+    if not isinstance(existing, Mapping):
+        return candidate
+    name = existing.get("name")
+    current = existing.get("shared_objectives")
+    if not isinstance(name, str) or not name.strip():
+        return candidate
+    if isinstance(current, str) and current.strip():
+        return candidate
+    kind = existing.get("source_kind")
+    if kind in ("daily_plan", "manual"):
+        merged = copy.deepcopy(dict(existing))
+        merged["shared_objectives"] = objective
+        return merged
+    if kind == "ai_supplement":
+        merged = copy.deepcopy(dict(candidate))
+        for field in ("name", "guidance_points", "focus_guidance"):
+            value = existing.get(field)
+            if isinstance(value, str) and value.strip():
+                merged[field] = value
+        return merged
+    return candidate
+
+
 def apply_weekly_ai_adoption(
     previous: Mapping[str, Any],
     *,
@@ -2878,15 +2917,26 @@ def apply_weekly_ai_adoption(
             # Scoped adoption replaces only this slot; every other slot and
             # the focus area keep the teacher's existing content.  The old
             # full games receipt stays intact for items it still covers.
-            base["outdoor_game_slots"][game_scope] = copy.deepcopy(
+            replacement = copy.deepcopy(
                 edited_finalized["outdoor_game_slots"][game_scope]
             )
+            objective_filled = False
+            if game_scope == "free_choice_1":
+                merged = _merge_free_choice_objective(
+                    base["outdoor_game_slots"].get(game_scope), replacement
+                )
+                objective_filled = merged != replacement
+                replacement = merged
+            base["outdoor_game_slots"][game_scope] = replacement
+            adopted_slot = (
+                copy.deepcopy(replacement)
+                if objective_filled
+                else copy.deepcopy(
+                    original_finalized["outdoor_game_slots"][game_scope]
+                )
+            )
             adopted_value = {
-                "outdoor_game_slots": {
-                    game_scope: copy.deepcopy(
-                        original_finalized["outdoor_game_slots"][game_scope]
-                    )
-                },
+                "outdoor_game_slots": {game_scope: adopted_slot},
                 "focus_area": None,
             }
         elif game_scope == "focus_area":

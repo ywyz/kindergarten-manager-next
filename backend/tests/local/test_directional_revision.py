@@ -1429,3 +1429,50 @@ class WeeklyRecordFieldGuardTests(LocalTestCase):
         )
         self.assertEqual(target, "weekly_material")
         self.assertEqual(text, "已采用材料")
+
+
+def test_morning_talk_topic_keeps_one_short_line_and_rejects_long_or_qa_only():
+    topic = directional_revision._normalize_morning_talk_topic(
+        "1. 晨间谈话：纸桥怎样才能更稳？\n师：你用了什么办法？\n幼：加宽桥面。"
+    )
+    assert topic == "纸桥怎样才能更稳？"
+    assert directional_revision._normalize_morning_talk_topic(
+        "**话题：** 今天你想搭什么？"
+    ) == "今天你想搭什么？"
+    long_line = "这是一段很长的教师引导过程，" * 3
+    try:
+        directional_revision._normalize_morning_talk_topic(
+            f"晨间谈话：{long_line}"
+        )
+    except CandidateInvalid:
+        pass
+    else:
+        raise AssertionError("long morning-talk guidance must be rejected")
+
+
+def test_morning_talk_candidate_validation_keeps_one_topic_line():
+    from types import SimpleNamespace
+
+    basis = "活动主题：科学：纸桥承重\n活动目标：观察"
+    input_row = SimpleNamespace(
+        dependencies_json={
+            "target": "weekly_morning_talk",
+            "field_text": basis,
+            "selection": {
+                "start": 0,
+                "end": directional_revision.utf16_length(basis),
+                "text": basis,
+            },
+            "redactions": [],
+            "source_identity": {},
+        }
+    )
+    validated = directional_revision.validate_candidate(
+        {
+            "status": "proposed",
+            "replacement": "1. 晨间谈话：纸桥怎样才能更稳？\n师：你用了什么办法？\n幼：加宽桥面。",
+            "question": "",
+        },
+        input_row,
+    )
+    assert validated["replacement"] == "纸桥怎样才能更稳？"

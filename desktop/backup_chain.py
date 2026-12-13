@@ -607,12 +607,11 @@ class BackupSchedule:
     ) -> dict[str, Any] | None:
         """Decide whether a scheduled run is due and which kind it is.
 
-        Rules (teacher decision 2026-11-28 22:00):
+        Rules:
         - only while the application is open, checked by the host's timer;
-        - the very first automatic point is a full backup;
-        - every later automatic point is incremental — a full point is only
-          ever created by the teacher, so an old ``full_interval_days`` value
-          must never trigger one;
+        - every automatic point is a full backup (teacher decision
+          2026-12-13: new incremental points are retired; existing full and
+          incremental packages stay restorable and are never deleted);
         - every missed slot merges into exactly one catch-up run;
         - a failed attempt backs off instead of being retried on every wake.
         """
@@ -627,12 +626,6 @@ class BackupSchedule:
         due = self.next_due_at(now=moment)
         if due is None or moment < due:
             return None
-        # An encryption-policy change (encrypted <-> plaintext, or a new
-        # scheduled password) makes the last point unusable as an incremental
-        # parent.  Rebase with a fresh FULL point instead of failing to open
-        # the old predecessor; every earlier point is preserved.
-        if not self.incremental_compatible():
-            return {"mode": "full", "reason": "policy_rebase"}
         overdue = moment - due
         # "Catch-up" means at least one whole interval was missed: more than
         # one pending slot merged into this single run.
@@ -641,7 +634,9 @@ class BackupSchedule:
             if overdue >= timedelta(hours=max(1, int(self.interval_hours)))
             else "due"
         )
-        return {"mode": "incremental", "reason": reason}
+        # The stored predecessor is irrelevant for a full point, so an
+        # encryption-policy change no longer needs a separate rebase reason.
+        return {"mode": "full", "reason": reason}
 
     def record_success(
         self,

@@ -280,7 +280,7 @@ class WeeklyExportTests(LocalTestCase):
         }
         self.assertEqual(before, after)
         self.assertFalse(self.work_root.exists())
-    def test_reissued_confirmation_adds_term_name_without_changing_old_snapshot(self) -> None:
+    def test_reissued_confirmation_keeps_term_name_in_snapshot_but_not_word_header(self) -> None:
         plan_id, source_id, draft_version = self._make_confirmation(
             theme="旧确认主题"
         )
@@ -339,7 +339,10 @@ class WeeklyExportTests(LocalTestCase):
         new_bytes = self._export_weekly_docx(plan_id, new_id)
         new_root, _ = _weekly_table(new_bytes)
         new_text = _xml_text(new_root)
-        self.assertIn("学期：新学期", new_text)
+        # The confirmation/snapshot still keeps term_name, but the requested
+        # weekly Word header no longer prints the semester label or name.
+        self.assertNotIn("学期：", new_text)
+        self.assertNotIn("新学期", new_text)
         self.assertIn("旧确认主题", new_text)
         self.assertEqual(
             self.session.get(

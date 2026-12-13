@@ -9,7 +9,6 @@
  */
 
 export type MaintenanceKind = 'backup' | 'restore'
-export type BackupMode = 'full' | 'incremental'
 
 /**
  * Display-only Chinese local time for a backup timestamp.  The host keeps the
@@ -142,7 +141,6 @@ export interface BackupStartInput extends MaintenanceRequestRef {
   targetId: string
   password: string | null
   explicitPlaintext: boolean
-  backupMode?: BackupMode
   /**
    * Opt-in: carry the AI configuration **and** the provider key into this
    * (password-encrypted) backup.  Defaults off; the host refuses it for a
@@ -464,7 +462,6 @@ export interface WebdavBackupStartInput extends MaintenanceRequestRef {
    */
   password: string | null
   explicitPlaintext: boolean
-  backupMode?: BackupMode
   /** Opt-in AI config + provider key inside the encrypted package. */
   includeAiConfig?: boolean
 }
@@ -618,7 +615,6 @@ export function createWebdavHost(): WebdavHostMethods {
           request_id: input.requestId,
           password: input.password,
           explicit_plaintext: input.explicitPlaintext === true,
-          ...(input.backupMode ? { backup_mode: input.backupMode } : {}),
           ...(input.includeAiConfig === true ? { include_ai_config: true } : {}),
         }),
       )
@@ -784,7 +780,6 @@ export function createNextcloudHost(): NextcloudHostMethods {
           request_id: input.requestId,
           password: input.password,
           explicit_plaintext: input.explicitPlaintext === true,
-          ...(input.backupMode ? { backup_mode: input.backupMode } : {}),
           ...(input.includeAiConfig === true ? { include_ai_config: true } : {}),
         }),
       )

@@ -280,9 +280,9 @@ def test_configured_interval_is_counted_in_local_calendar_days():
     assert schedule.plan_next(now=_slot(1)) is None
     # Just before the due moment: still nothing.
     assert schedule.plan_next(now=_slot(3, 13)) is None
-    # At the due moment the run is due and it is an incremental point.
+    # At the due moment the run is due and it is a full point.
     assert schedule.plan_next(now=_slot(3)) == {
-        "mode": "incremental",
+        "mode": "full",
         "reason": "due",
     }
 
@@ -303,7 +303,7 @@ def test_a_one_day_interval_is_due_at_the_configured_local_time():
 
 
 def test_a_later_full_point_never_triggers_an_automatic_full():
-    """Even a very old baseline keeps producing incremental points."""
+    """Even a very old baseline keeps producing full points."""
     schedule = bc.BackupSchedule(
         enabled=True, local_time="14:00", interval_days=1
     )
@@ -316,7 +316,7 @@ def test_a_later_full_point_never_triggers_an_automatic_full():
     for offset in (-25, -20, -10, 0):
         plan = schedule.plan_next(now=_slot(offset))
         assert plan is not None
-        assert plan["mode"] == "incremental", (offset, plan)
+        assert plan["mode"] == "full", (offset, plan)
 
 
 def test_missed_slots_merge_into_one_catch_up_run():
@@ -331,7 +331,7 @@ def test_missed_slots_merge_into_one_catch_up_run():
     )
     # Five missed days still yield exactly one run, marked as a catch-up.
     plan = schedule.plan_next(now=_slot(5))
-    assert plan == {"mode": "incremental", "reason": "catch_up"}
+    assert plan == {"mode": "full", "reason": "catch_up"}
     schedule.record_success(
         name=bc.stamp_name(bc.SCHEDULE_PREFIX, snapshot_id(24), now=STAMP),
         destination="local",
@@ -737,54 +737,13 @@ def build_webdav_host(tmp_path, *, service, incremental, uploads):
     return host, client
 
 
-def test_webdav_incremental_uploads_the_delta_not_the_full_snapshot(tmp_path):
-    """Regression: the uploaded artifact of an incremental request is the
-    incremental container, never the intermediate full package."""
-    service = IdentityService()
-    incremental = FakeIncrementalContainer()
-    uploads: dict[str, bytes] = {}
-    host, client = build_webdav_host(
-        tmp_path, service=service, incremental=incremental, uploads=uploads
-    )
-    # First point on an empty WebDAV series: full, and it is uploaded.
-    host.start_webdav_backup(request_id="dav-full", password=None, explicit_plaintext=True)
-    assert wait_phase(host, "dav-full", {"completed", "error"})["phase"] == "completed"
-    assert len(client.uploaded) == 1
-    first_name, first_bytes = client.uploaded[0]
-    assert not first_bytes.startswith(b"DELTA")
-    uploads[first_name] = first_bytes
+def test_webdav_incremental_requests_now_publish_full_points(tmp_path):
+    """2026-12-13: incremental creation is retired for every caller.
 
-    # Second request: an incremental point over the recorded head.
-    host.start_webdav_backup(
-        request_id="dav-inc",
-        password=None,
-        explicit_plaintext=True,
-        backup_mode="incremental",
-    )
-    status = wait_phase(host, "dav-inc", {"completed", "error"})
-    assert status["phase"] == "completed", status
-    assert incremental.calls, "no incremental container was created"
-    assert len(client.uploaded) == 2
-    inc_name, inc_bytes = client.uploaded[1]
-    # The published bytes must be the incremental container.
-    assert inc_bytes.startswith(b"DELTA"), inc_bytes[:32]
-
-    # A third request must resolve the head by materialising it again.
-    host.start_webdav_backup(
-        request_id="dav-inc-2",
-        password=None,
-        explicit_plaintext=True,
-        backup_mode="incremental",
-    )
-    third = wait_phase(host, "dav-inc-2", {"completed", "error"})
-    assert third["phase"] == "completed", third
-    assert len(client.uploaded) == 3
-    assert client.uploaded[2][1].startswith(b"DELTA")
-    assert len(incremental.calls) == 2
-
-
-def test_webdav_second_layer_resolves_each_parent_back_to_full(tmp_path):
-    """A head that is itself a delta is rebuilt through every layer first."""
+    A stale page or direct host call may still send ``backup_mode``
+    ``incremental``; the host must publish a full package, never download an
+    old chain and never call the incremental container writer.
+    """
     service = IdentityService()
     incremental = FakeIncrementalContainer()
     uploads: dict[str, bytes] = {}
@@ -793,56 +752,21 @@ def test_webdav_second_layer_resolves_each_parent_back_to_full(tmp_path):
     )
     for index in range(3):
         host.start_webdav_backup(
-            request_id=f"dav-layer-{index}",
+            request_id=f"dav-full-{index}",
             password=None,
             explicit_plaintext=True,
             backup_mode="full" if index == 0 else "incremental",
         )
-        status = wait_phase(host, f"dav-layer-{index}", {"completed", "error"})
+        status = wait_phase(host, f"dav-full-{index}", {"completed", "error"})
         assert status["phase"] == "completed", status
-    # Two incremental layers were published over one full baseline.
-    assert [data[:5] == b"DELTA" for _name, data in client.uploaded] == [
-        False,
-        True,
-        True,
-    ]
-    # Building the third layer walked back through both earlier layers: the
-    # two deltas plus the full baseline are downloaded again for the rebuild.
-    assert len(client.downloaded) == 3
-
-
-def test_webdav_recorded_head_missing_remotely_is_a_broken_chain(tmp_path):
-    service = IdentityService()
-    uploads: dict[str, bytes] = {}
-    host, client = build_webdav_host(
-        tmp_path,
-        service=service,
-        incremental=FakeIncrementalContainer(),
-        uploads=uploads,
-    )
-    head = bc.stamp_name(bc.NAME_PREFIX, snapshot_id(30), now=STAMP)
-    bc.SeriesStore(tmp_path / "cred").record(
-        f"webdav:{mh.MaintenanceHost._endpoint_fingerprint(host.webdav_store.load())}",
-        name=head,
-        kind="full",
-        destination="webdav",
-        at="2026-11-28T10:30:00Z",
-    )
-    # The recorded head no longer exists on the server: the worker must refuse
-    # and publish nothing, instead of quietly starting another series.
-    host.start_webdav_backup(
-        request_id="dav-broken",
-        password=None,
-        explicit_plaintext=True,
-        backup_mode="incremental",
-    )
-    status = wait_phase(host, "dav-broken", {"completed", "error"})
-    assert status["phase"] == "error"
-    assert status["error"]["code"] == "BACKUP_CHAIN_BROKEN"
-    assert client.uploaded == []
+    assert len(client.uploaded) == 3
+    assert all(not data.startswith(b"DELTA") for _name, data in client.uploaded)
+    assert incremental.calls == []
+    assert client.downloaded == []
 
 
 def test_scheduled_success_persists_the_head_for_the_next_run(tmp_path):
+
     """Regression: a scheduled success must be recorded, or every wake starts
     another backup (15 full points were observed under a 75s poll)."""
     folder = tmp_path / "target"
@@ -875,9 +799,9 @@ def test_scheduled_success_persists_the_head_for_the_next_run(tmp_path):
     assert recorded.last_success_name is not None
     # Immediately after the success the same slot is no longer due.
     assert host._run_schedule_tick(now=_slot(0, 23)) is None
-    # The next day at the configured time is one incremental run.
+    # The next day at the configured time is one full run.
     assert host._run_schedule_tick(now=_slot(1)) == {
-        "mode": "incremental",
+        "mode": "full",
         "reason": "due",
     }
 
@@ -908,7 +832,7 @@ def test_restart_after_missed_slots_catches_up_exactly_once(tmp_path):
     # Simulate the application being closed for several days: only one
     # catch-up run may happen, and the next wake must be quiet.
     catch_up = host._run_schedule_tick(now=_slot(6))
-    assert catch_up == {"mode": "incremental", "reason": "catch_up"}
+    assert catch_up == {"mode": "full", "reason": "catch_up"}
     deadline = clock.monotonic() + 5.0
     recorded = None
     while clock.monotonic() < deadline:
@@ -920,7 +844,7 @@ def test_restart_after_missed_slots_catches_up_exactly_once(tmp_path):
     assert host._run_schedule_tick(now=_slot(6)) is None
 
 
-def test_a_scheduled_failure_is_not_retried_on_every_wake(tmp_path):
+def test_a_scheduled_full_run_does_not_need_the_incremental_module(tmp_path):
     folder = tmp_path / "target"
     folder.mkdir()
     host = build_host(tmp_path, service=IdentityService(), incremental=None)
@@ -936,30 +860,37 @@ def test_a_scheduled_failure_is_not_retried_on_every_wake(tmp_path):
             "explicit_plaintext": True,
         }
     )
-    # The first automatic point is full and succeeds.
-    host._run_schedule_tick(now=_slot(0))
+    assert host._run_schedule_tick(now=_slot(0)) == {
+        "mode": "full",
+        "reason": "first",
+    }
     deadline = clock.monotonic() + 5.0
+    first_name = None
     while clock.monotonic() < deadline:
-        if bc.ScheduleStore(tmp_path / "cred").load().last_success_at:
+        first_name = bc.ScheduleStore(tmp_path / "cred").load().last_success_name
+        if first_name:
             break
         clock.sleep(0.02)
-    # Simulate the overdue incremental run refusing (container unavailable).
-    # A refused start records the failure and returns no started plan.
-    host.incremental_module = None
-    assert host._run_schedule_tick(now=_slot(2)) is None
-    recorded = bc.ScheduleStore(tmp_path / "cred").load()
-    assert recorded.last_error == "BACKUP_INCREMENTAL_UNAVAILABLE"
-    assert recorded.retry_after_at is not None
-    # Every immediately following wake stays quiet (no retry storm).
-    assert host._run_schedule_tick(now=_slot(2)) is None
-    assert host._run_schedule_tick(now=_slot(2, 15)) is None
+    assert first_name
+    # The retired incremental module is not required for later automatic
+    # points: every run is a full package.
+    assert host._run_schedule_tick(now=_slot(2)) == {
+        "mode": "full",
+        "reason": "catch_up",
+    }
+    deadline = clock.monotonic() + 5.0
+    while clock.monotonic() < deadline:
+        if bc.ScheduleStore(tmp_path / "cred").load().last_success_name != first_name:
+            break
+        clock.sleep(0.02)
+    assert bc.ScheduleStore(tmp_path / "cred").load().last_success_name != first_name
 
 
-def test_a_manual_full_point_becomes_the_next_incremental_baseline(tmp_path):
+def test_manual_full_and_scheduled_points_are_all_full(tmp_path):
     folder = tmp_path / "target"
     folder.mkdir()
     service = IdentityService()
-    incremental = FakeIncrementalContainer()
+    incremental = FakeIncremental()
     host = build_host(tmp_path, service=service, incremental=incremental)
     manual_name = bc.stamp_name(bc.NAME_PREFIX, snapshot_id(31), now=STAMP)
     target_id = host.register_target(folder / manual_name, manual_name)["target_id"]
@@ -971,7 +902,6 @@ def test_a_manual_full_point_becomes_the_next_incremental_baseline(tmp_path):
         backup_mode="full",
     )
     assert wait_phase(host, "manual-full", {"completed"})["phase"] == "completed"
-    # An automatic (incremental) run later uses that manual full point.
     folder_id = host.register_schedule_folder(folder, folder.name)["folder_id"]
     host.set_backup_schedule(
         {
@@ -984,46 +914,37 @@ def test_a_manual_full_point_becomes_the_next_incremental_baseline(tmp_path):
             "explicit_plaintext": True,
         }
     )
-    # The first automatic point is full by contract; then the next day's run
-    # must be an incremental over the recorded head.
-    host._run_schedule_tick(now=_slot(0))
+    assert host._run_schedule_tick(now=_slot(0)) == {
+        "mode": "full",
+        "reason": "first",
+    }
+    deadline = clock.monotonic() + 5.0
+    first_name = None
+    while clock.monotonic() < deadline:
+        first_name = bc.ScheduleStore(tmp_path / "cred").load().last_success_name
+        if first_name:
+            break
+        clock.sleep(0.02)
+    assert first_name
+    assert host._run_schedule_tick(now=_slot(3)) == {
+        "mode": "full",
+        "reason": "catch_up",
+    }
     deadline = clock.monotonic() + 5.0
     while clock.monotonic() < deadline:
-        if bc.ScheduleStore(tmp_path / "cred").load().last_success_at:
+        current = bc.ScheduleStore(tmp_path / "cred").load().last_success_name
+        if current and current != first_name:
             break
         clock.sleep(0.02)
-    plan = host._run_schedule_tick(now=_slot(3))
-    assert plan is not None and plan["mode"] == "incremental"
-    while clock.monotonic() < deadline + 5.0:
-        if incremental.calls:
-            break
-        clock.sleep(0.02)
-    assert incremental.calls
-    # The first automatic point is its own full baseline (contract).  The
-    # incremental worker records its own head after publishing, so wait for
-    # that record before comparing (the phase goes terminal first).
-    deadline2 = clock.monotonic() + 5.0
-    head = None
-    while clock.monotonic() < deadline2:
-        head = bc.SeriesStore(tmp_path / "cred").load().get(host._series_key(folder))
-        if head is not None and head["kind"] == "incremental":
-            break
-        clock.sleep(0.02)
-    assert head is not None and head["kind"] == "incremental"
-    assert incremental.calls[0]["parent_name"] != head["name"]
-    # A manual point and an automatic point share one series key per folder,
-    # which is what lets a later manual full point become the next baseline.
-    assert bc.folder_digest(folder) in host._series_key(folder)
+    assert bc.ScheduleStore(tmp_path / "cred").load().last_success_name != first_name
+    assert incremental.calls == []
+    head = bc.SeriesStore(tmp_path / "cred").load()[host._series_key(folder)]
+    assert head["kind"] == "full"
+    assert (folder / head["name"]).read_text(encoding="utf-8") != ""
 
 
-def test_a_chinese_named_manual_full_point_becomes_the_next_baseline(tmp_path):
-    """Regression: a teacher's renamed full point must not be ignored.
-
-    The manual save dialog offers ``kindergarten-backup.kgmbackup``; a teacher
-    may rename that point to something like 「手动完整快照.kgmbackup」.  That
-    file is a legal local baseline, so the next automatic incremental must use
-    it as the parent rather than falling back to an older generated file.
-    """
+def test_a_chinese_named_manual_full_point_is_kept_and_remains_full(tmp_path):
+    """A teacher-renamed full point stays valid; new requests are full too."""
     folder = tmp_path / "target"
     folder.mkdir()
     service = IdentityService()
@@ -1047,61 +968,57 @@ def test_a_chinese_named_manual_full_point_becomes_the_next_baseline(tmp_path):
     assert recorded["name"] == manual_name
     assert recorded["kind"] == "full"
 
-    # An incremental point over that head uses the Chinese name as parent.
-    inc_name = bc.stamp_name(bc.NAME_PREFIX, snapshot_id(40), now=STAMP)
-    inc_id = host.register_target(folder / inc_name, inc_name)["target_id"]
+    # A stale incremental request creates another full package; the earlier
+    # teacher-renamed point is never rewritten or removed.
+    next_name = bc.stamp_name(bc.NAME_PREFIX, snapshot_id(40), now=STAMP)
+    next_id = host.register_target(folder / next_name, next_name)["target_id"]
     host.start_backup(
         request_id="manual-cn-inc",
-        target_id=inc_id,
+        target_id=next_id,
         password=None,
         explicit_plaintext=True,
         backup_mode="incremental",
     )
     status = wait_phase(host, "manual-cn-inc", {"completed", "error"})
     assert status["phase"] == "completed", status
-    assert incremental.calls and incremental.calls[0]["parent_name"] == manual_name
+    assert not (folder / next_name).read_bytes().startswith(b"DELTA")
+    assert incremental.calls == []
+    assert (folder / manual_name).is_file()
+    assert bc.SeriesStore(tmp_path / "cred").load()[host._series_key(folder)]["kind"] == "full"
 
 
-def test_second_local_incremental_materialises_the_whole_chain(tmp_path):
-    """Regression: writing a second local layer must not pass a delta as the
-    full parent (that produced BACKUP_MAGIC_INVALID in production)."""
+def test_repeated_incremental_requests_write_independent_full_packages(tmp_path):
     folder = tmp_path / "target"
     folder.mkdir()
     service = IdentityService()
     incremental = FakeIncremental()
     host = build_host(tmp_path, service=service, incremental=incremental)
-    first_name = bc.stamp_name(bc.NAME_PREFIX, snapshot_id(41), now=STAMP)
-    first_id = host.register_target(folder / first_name, first_name)["target_id"]
-    host.start_backup(
-        request_id="chain-full",
-        target_id=first_id,
-        password=None,
-        explicit_plaintext=True,
-        backup_mode="full",
-    )
-    assert wait_phase(host, "chain-full", {"completed"})["phase"] == "completed"
-    for index, seed in enumerate((42, 43), start=1):
-        name = bc.stamp_name(bc.NAME_PREFIX, snapshot_id(seed), now=STAMP)
+    names = [
+        bc.stamp_name(bc.NAME_PREFIX, snapshot_id(seed), now=STAMP)
+        for seed in (41, 42, 43)
+    ]
+    for index, name in enumerate(names):
         target_id = host.register_target(folder / name, name)["target_id"]
         host.start_backup(
-            request_id=f"chain-inc-{index}",
+            request_id=f"full-{index}",
             target_id=target_id,
             password=None,
             explicit_plaintext=True,
-            backup_mode="incremental",
+            backup_mode="full" if index == 0 else "incremental",
         )
-        status = wait_phase(host, f"chain-inc-{index}", {"completed", "error"})
+        status = wait_phase(host, f"full-{index}", {"completed", "error"})
         assert status["phase"] == "completed", (index, status)
-    # Both layers were written, and the second one read the *rebuilt* full
-    # package (not the raw delta) while recording the delta's name as parent.
-    assert len(incremental.calls) == 2
-    assert incremental.calls[1]["parent_name"] == bc.stamp_name(
-        bc.NAME_PREFIX, snapshot_id(42), now=STAMP
-    )
-    assert incremental.calls[1]["parent"] == "rebuilt-1.kgmbackup"
+    assert incremental.calls == []
+    for name in names:
+        assert (folder / name).is_file()
+        assert not (folder / name).read_bytes().startswith(b"DELTA")
+    head = bc.SeriesStore(tmp_path / "cred").load()[host._series_key(folder)]
+    assert head["kind"] == "full"
+    assert head["name"] == names[-1]
 
 
 def _write_delta(path: Path, parent_name: str) -> None:
+
     """Write a minimal container whose parent link (and identity) is explicit."""
     payload = json.dumps(
         {
@@ -1113,82 +1030,9 @@ def _write_delta(path: Path, parent_name: str) -> None:
     path.write_bytes(b"DELTA" + payload)
 
 
-def test_last_recoverable_layer_publishes_then_the_next_is_refused(tmp_path):
-    """Creating allows one fewer position than restoring.
 
-    With a small injected budget, a chain at ``limit - 1`` layers may publish
-    one more (restorable), and the following attempt is refused before
-    anything is written, leaving the head and folder untouched.
-    """
-    folder = tmp_path / "target"
-    folder.mkdir()
-    service = IdentityService()
-    host = build_host(tmp_path, service=service, incremental=None)
-    host.incremental_module = SyntheticChain()
-    limit = 4
-    monkeypatched = pytest.MonkeyPatch()
-    monkeypatched.setattr(mh, "MAX_CHAIN_LAYERS", limit)
-    try:
-        root_name = "kgm-backup-20261001T000000Z-" + "a" * 32 + ".kgmbackup"
-        (folder / root_name).write_text("identity-root", encoding="utf-8")
-        previous = root_name
-        for index in range(limit - 1):
-            name = "kgm-backup-202610%02dT000000Z-%032x.kgmbackup" % (
-                index + 2,
-                300 + index,
-            )
-            _write_delta(folder / name, previous)
-            previous = name
-        bc.SeriesStore(tmp_path / "cred").record(
-            host._series_key(folder),
-            name=previous,
-            kind="incremental",
-            destination="local",
-            at="2026-11-28T10:30:00Z",
-        )
-        # The last recoverable layer publishes successfully.
-        last_name = bc.stamp_name(bc.NAME_PREFIX, snapshot_id(91), now=STAMP)
-        last_id = host.register_target(folder / last_name, last_name)["target_id"]
-        host.start_backup(
-            request_id="last-ok",
-            target_id=last_id,
-            password=None,
-            explicit_plaintext=True,
-            backup_mode="incremental",
-        )
-        status = wait_phase(host, "last-ok", {"completed", "error"})
-        assert status["phase"] == "completed", status
-        published_head = bc.SeriesStore(tmp_path / "cred").load()[
-            host._series_key(folder)
-        ]
-        assert published_head["name"] == last_name
-
-        # One more is refused, and neither the folder nor the head changes.
-        before = sorted(p.name for p in folder.iterdir())
-        next_name = bc.stamp_name(bc.NAME_PREFIX, snapshot_id(92), now=STAMP)
-        next_id = host.register_target(folder / next_name, next_name)["target_id"]
-        with pytest.raises(mh.MaintenanceHostError) as caught:
-            host.start_backup(
-                request_id="one-too-many",
-                target_id=next_id,
-                password=None,
-                explicit_plaintext=True,
-                backup_mode="incremental",
-            )
-        assert caught.value.code == "BACKUP_CHAIN_TOO_LONG"
-        assert "完整备份" in caught.value.message
-        assert sorted(p.name for p in folder.iterdir()) == before
-        assert not (folder / next_name).exists()
-        assert (
-            bc.SeriesStore(tmp_path / "cred").load()[host._series_key(folder)]
-            == published_head
-        )
-    finally:
-        monkeypatched.undo()
-
-
-def test_more_than_thirty_layers_may_keep_growing(tmp_path):
-    """The everyday "daily incremental" use never hits a 30-day wall."""
+def test_chain_depth_reports_legacy_layers_beyond_thirty(tmp_path):
+    """Old incremental chains stay measurable for restore bookkeeping."""
     folder = tmp_path / "target"
     folder.mkdir()
     host = build_host(tmp_path, service=IdentityService(), incremental=None)
@@ -1214,7 +1058,7 @@ def test_more_than_thirty_layers_may_keep_growing(tmp_path):
         destination="local",
         at="2026-11-28T10:30:00Z",
     )
-    assert host._incremental_parent("incremental", folder, None) is not None
+    assert host._chain_depth(folder, previous) == 40
 
 
 def test_rebuilding_a_long_chain_keeps_only_bounded_full_packages(tmp_path):
@@ -1353,7 +1197,121 @@ def test_wrong_password_on_an_encrypted_layer_keeps_the_selection(tmp_path):
     assert host.has_active_operation() is False
 
 
+class _LegacyChain:
+    """Minimal legacy incremental reader that rebuilds to a full identity."""
+
+    def inspect_incremental(self, path):
+        raw = Path(path).read_bytes()
+        if not raw.startswith(b"DELTA"):
+            return None
+        meta = json.loads(raw[5:].decode("utf-8"))
+        return {
+            "kind": "incremental",
+            "encrypted": False,
+            "parent_name": meta["parent_name"],
+            "parent_identity": meta.get("parent_identity", ""),
+            "current_identity": meta.get("current_identity", ""),
+            "mode": 1,
+        }
+
+    def materialize_incremental(
+        self, service, parent_full, delta, output, *, password=None, cancel=None
+    ):
+        meta = json.loads(Path(delta).read_bytes()[5:].decode("utf-8"))
+        Path(output).write_bytes(meta["current_identity"].encode("utf-8"))
+        return {"path": str(output)}
+
+
+class _PreviewCore:
+    def __init__(self):
+        self.previewed: list[bytes] = []
+
+    def preview(self, path, password, *, operation_id, cancel, progress):
+        self.previewed.append(Path(path).read_bytes())
+        return {"operation_id": operation_id, "preview_id": "preview-1"}
+
+    def cancel(self, operation_id):
+        return {"state": "canceled", "accepted": True}
+
+
+def _legacy_webdav_chain(tmp_path, *, include_parent: bool):
+    host, client = build_webdav_host(
+        tmp_path,
+        service=IdentityService(),
+        incremental=_LegacyChain(),
+        uploads={},
+    )
+    parent_name = bc.stamp_name(bc.NAME_PREFIX, snapshot_id(80), now=STAMP)
+    head_name = bc.stamp_name(bc.NAME_PREFIX, snapshot_id(81), now=STAMP)
+    if include_parent:
+        client.uploads[parent_name] = b"identity-root"
+    _write_delta_bytes(client.uploads, head_name, parent_name)
+    core = _PreviewCore()
+    host.restore_core = core
+    return host, client, core, parent_name, head_name
+
+
+def _write_delta_bytes(uploads: dict[str, bytes], name: str, parent_name: str):
+    payload = json.dumps(
+        {
+            "parent_name": parent_name,
+            "parent_identity": f"ident-{parent_name}",
+            "current_identity": f"ident-{name}",
+        }
+    ).encode("utf-8")
+    uploads[name] = b"DELTA" + payload
+
+
+def test_webdav_legacy_incremental_chain_is_restored(tmp_path):
+    host, client, core, _parent_name, head_name = _legacy_webdav_chain(
+        tmp_path, include_parent=True
+    )
+    fingerprint = mh.MaintenanceHost._endpoint_fingerprint(host.webdav_store.load())
+    host.start_webdav_download(
+        request_id="legacy-dav-download",
+        version_name=head_name,
+        endpoint_fingerprint=fingerprint,
+    )
+    downloaded = wait_phase(host, "legacy-dav-download", {"downloaded"})
+    selection = downloaded["selection"]
+    assert selection["display_name"] == head_name
+    host.start_restore_verify(
+        request_id="legacy-dav-verify",
+        selection_id=selection["selection_id"],
+        password=None,
+    )
+    status = wait_phase(host, "legacy-dav-verify", {"preview", "error"})
+    assert status["phase"] == "preview", status
+    # The core saw the fully rebuilt full package, not the raw delta.
+    assert core.previewed == [f"ident-{head_name}".encode("utf-8")]
+
+
+def test_webdav_legacy_incremental_missing_parent_is_a_broken_chain(tmp_path):
+    host, _client, core, _parent_name, head_name = _legacy_webdav_chain(
+        tmp_path, include_parent=False
+    )
+    fingerprint = mh.MaintenanceHost._endpoint_fingerprint(host.webdav_store.load())
+    host.start_webdav_download(
+        request_id="legacy-dav-missing-download",
+        version_name=head_name,
+        endpoint_fingerprint=fingerprint,
+    )
+    downloaded = wait_phase(host, "legacy-dav-missing-download", {"downloaded"})
+    selection = downloaded["selection"]
+    host.start_restore_verify(
+        request_id="legacy-dav-missing-verify",
+        selection_id=selection["selection_id"],
+        password=None,
+    )
+    status = wait_phase(host, "legacy-dav-missing-verify", {"preview", "error"})
+    assert status["phase"] == "error", status
+    assert status["error"]["code"] == "BACKUP_CHAIN_BROKEN"
+    assert "前序备份" in status["error"]["message"]
+    assert core.previewed == []
+
+
 def test_schedule_store_refuses_an_impossible_local_time(tmp_path):
+
     """A stored schedule with an unparseable run time is rejected on load."""
     store = bc.ScheduleStore(tmp_path / "cred")
     store.store_dir.mkdir(parents=True)
@@ -1435,9 +1393,8 @@ def _stop_host_workers():
             clock.sleep(0.01)
 
 
-def test_incremental_on_an_empty_series_creates_the_first_full_point(tmp_path):
-    """Regression: an *empty* series satisfies an incremental request with the
-    contract's first full point, and the result reports the actual mode."""
+def test_incremental_request_on_an_empty_series_creates_a_full_point(tmp_path):
+    """A stale incremental request writes the first full point."""
     folder = tmp_path / "target"
     folder.mkdir()
     service = FakeService()
@@ -1454,7 +1411,6 @@ def test_incremental_on_an_empty_series_creates_the_first_full_point(tmp_path):
     )
     status = wait_phase(host, "inc-empty", {"completed", "error"})
     assert status["phase"] == "completed", status
-    # A full baseline was actually written and no incremental call was made.
     assert service.calls and len(service.calls) == 1
     assert incremental.calls == []
     assert target.read_bytes() == b"full-package"
@@ -1464,7 +1420,7 @@ def test_incremental_on_an_empty_series_creates_the_first_full_point(tmp_path):
     assert head["kind"] == "full"
 
 
-def test_full_backup_then_incremental_uses_the_recorded_head(tmp_path):
+def test_incremental_request_with_a_recorded_head_still_creates_a_full_point(tmp_path):
     folder = tmp_path / "target"
     folder.mkdir()
     service = FakeService()
@@ -1494,64 +1450,33 @@ def test_full_backup_then_incremental_uses_the_recorded_head(tmp_path):
     )
     status = wait_phase(host, "inc-2", {"completed", "error"})
     assert status["phase"] == "completed", status
-    # The parent full package is staged (copied) before being read, so the
-    # recorded parent *name* is what matters; the staged copy keeps the bytes.
-    assert incremental.calls == [
-        {"parent_name": full_name, "parent": "layer-0.kgmbackup", "password": "pw"}
-    ]
-    assert inc_target.read_bytes().startswith(b"DELTA")
-    # The recorded head is the incremental package.
-    head = bc.SeriesStore(tmp_path / "cred").load()[
-        host._series_key(folder)
-    ]
+    assert incremental.calls == []
+    assert inc_target.read_bytes() == b"full-package"
+    head = bc.SeriesStore(tmp_path / "cred").load()[host._series_key(folder)]
     assert head["name"] == inc_name
-    assert head["kind"] == "incremental"
+    assert head["kind"] == "full"
 
 
-def test_a_removed_head_file_is_a_broken_chain(tmp_path):
-    folder = tmp_path / "target"
-    folder.mkdir()
-    host = build_host(tmp_path, incremental=FakeIncremental())
-    full_name = bc.stamp_name(bc.NAME_PREFIX, snapshot_id(13), now=STAMP)
-    # Record a head whose file does not exist on disk.
-    bc.SeriesStore(tmp_path / "cred").record(
-        host._series_key(folder),
-        name=full_name,
-        kind="full",
-        destination="local",
-        at="2026-11-28T10:30:00Z",
-    )
-    target = folder / bc.stamp_name(bc.NAME_PREFIX, snapshot_id(14), now=STAMP)
-    target_id = host.register_target(target, target.name)["target_id"]
-    with pytest.raises(mh.MaintenanceHostError) as caught:
-        host.start_backup(
-            request_id="inc-broken",
-            target_id=target_id,
-            password="pw",
-            explicit_plaintext=False,
-            backup_mode="incremental",
-        )
-    assert caught.value.code == "BACKUP_CHAIN_BROKEN"
-
-
-def test_incremental_without_the_module_is_unavailable(tmp_path):
+def test_full_backup_does_not_require_the_incremental_module(tmp_path):
     folder = tmp_path / "target"
     folder.mkdir()
     host = build_host(tmp_path, incremental=None)
     target = folder / bc.stamp_name(bc.NAME_PREFIX, snapshot_id(15), now=STAMP)
     target_id = host.register_target(target, target.name)["target_id"]
-    with pytest.raises(mh.MaintenanceHostError) as caught:
-        host.start_backup(
-            request_id="inc-module",
-            target_id=target_id,
-            password="pw",
-            explicit_plaintext=False,
-            backup_mode="incremental",
-        )
-    assert caught.value.code == "BACKUP_INCREMENTAL_UNAVAILABLE"
+    host.start_backup(
+        request_id="full-no-inc",
+        target_id=target_id,
+        password="pw",
+        explicit_plaintext=False,
+        backup_mode="incremental",
+    )
+    status = wait_phase(host, "full-no-inc", {"completed", "error"})
+    assert status["phase"] == "completed", status
+    assert target.read_bytes() == b"full-package"
 
 
 def test_schedule_dto_is_display_safe_and_refuses_plaintext_without_ack(tmp_path):
+
     folder = tmp_path / "target"
     folder.mkdir()
     host = build_host(tmp_path)
@@ -1741,9 +1666,9 @@ def test_scheduled_webdav_opt_in_survives_edits_and_rebuilds_after_rotate(tmp_pa
     )
     store.save(schedule)
     later = STAMP + timedelta(hours=7)
-    assert host._run_schedule_tick(now=later)["mode"] == "incremental"
+    assert host._run_schedule_tick(now=later)["mode"] == "full"
     assert calls[-1]["include_ai_config"] is True
-    assert calls[-1]["backup_mode"] == "incremental"
+    assert calls[-1]["backup_mode"] == "full"
 
     # Editing the interval (omitting the opt-in field) must preserve consent,
     # because the page only sends what the teacher currently sees.
@@ -1758,8 +1683,8 @@ def test_scheduled_webdav_opt_in_survives_edits_and_rebuilds_after_rotate(tmp_pa
     )
     assert host.get_backup_schedule()["schedule"]["include_ai_config"] is True
 
-    # Rotating the backup password keeps the opt-in but starts a fresh full
-    # point, so no incremental can pair a new key with an old-password parent.
+    # Rotating the backup password keeps the opt-in; every run is full, so a
+    # new key can never be paired with an old-password predecessor.
     host.set_backup_schedule(
         {
             "enabled": True,
@@ -1773,7 +1698,7 @@ def test_scheduled_webdav_opt_in_survives_edits_and_rebuilds_after_rotate(tmp_pa
     rotated = store.load()
     assert rotated.include_ai_config is True
     plan = host._run_schedule_tick(now=later + timedelta(hours=13))
-    assert plan == {"mode": "full", "reason": "policy_rebase"}
+    assert plan == {"mode": "full", "reason": "due"}
     assert calls[-1]["include_ai_config"] is True
     assert calls[-1]["password"] == "schedule-pw-2"
 
