@@ -4,14 +4,14 @@
 
 默认分支 `main` 保存稳定源码，`dev/0.1` 用于开发集成，`docs` 用于文档维护。
 
-**更新前请先备份档案。** 首次安装、调整 Nextcloud 待办组件或旧版本无法发现预览更新时，请下载完整安装程序。缺少 WebView2 时，向导会询问是否联网补装。已安装 12 月 12 日第二版预览的教师可以从工作台检查预览更新。
+**更新前请先备份档案。** 首次安装、调整 Nextcloud 待办组件或旧版本无法发现预览更新时，请下载完整安装程序。缺少 WebView2 时，向导会询问是否联网补装。已安装 12 月 13 日预览的教师可在「设置 → 应用更新」检查预览更新。若旧版因自选游戏目标校验无法备份，请保留原档与已有备份，升级后先新建本地完整备份，核对成功后再备份到 WebDAV。
 
 | 渠道 | 完整安装程序 | 发行说明 |
 | --- | --- | --- |
 | 正式版 1.0.3 | [下载正式版](https://github.com/ywyz/kindergarten-manager-next/releases/download/v1.0.3/KGNext-Windows-x64-Setup.exe) | [查看正式版说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.3) |
-| 签名预览版 1.0.4-test.20261213v1 | [下载预览版](https://github.com/ywyz/kindergarten-manager-next/releases/download/v1.0.4-test.20261213v1/KGNext-Windows-x64-Preview-Setup.exe) | [查看预览版说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.4-test.20261213v1) |
+| 签名预览版 1.0.4-test.20261215v1 | [下载预览版](https://github.com/ywyz/kindergarten-manager-next/releases/download/v1.0.4-test.20261215v1/KGNext-Windows-x64-Preview-Setup.exe) | [查看预览版说明](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.4-test.20261215v1) |
 
-本次预览按日补齐晨谈，给已有名称的自选游戏补目标，精简区域材料与四栏正文，并从周计划 Word 第二行移除学期。设置中单列「应用更新」，可检查版本并选择正式版或预览版。本次安装程序使用 Inno Setup。[本轮复验](docs/bootstrap/desktop-feedback-20261213-review.md) · [此前 360 告警核查](docs/bootstrap/desktop-feedback-20261208-review.md)。如遇拦截，请暂停安装或更新，保留防护。
+本次预览修复自选游戏补目标后无法备份的问题。周计划支持保留原目标并补足 3 项，单周导出用周次命名，等待 AI 时可以离开。长日计划的右栏随工具栏高度调整。设置中单列「应用更新」，可检查版本并选择正式版或预览版。本次安装程序使用 Inno Setup。[本轮复验](docs/bootstrap/desktop-feedback-20261215-review.md) · [此前 360 告警核查](docs/bootstrap/desktop-feedback-20261208-review.md)。如遇拦截，请暂停安装或更新，保留防护。
 
 在「设置 → 关于本软件」可查看版权署名、免责声明及两份离线许可材料。[1.0.3 正式版复验](docs/bootstrap/desktop-feedback-20261212-review.md) · [版权与许可复验](docs/bootstrap/desktop-copyright-release-1.0.1.md) · [任务进度、过程标红与预览版复验](docs/bootstrap/desktop-preview-20261207-review.md) · [当前任务](docs/tasks/current.md)
 

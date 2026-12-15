@@ -2,7 +2,7 @@
 
 ## 2026-12-15 周计划、日计划与备份
 
-`fix/desktop-feedback-20261215` 已合入开发线。日计划调整长页面侧栏，周计划修复目标补齐、材料进度、离开页面和单周导出。已复现并修复自选游戏补目标导致的备份校验失败。正式版保持 1.0.3。[复现、回归及验证范围](../bootstrap/desktop-feedback-20261215-review.md)
+`fix/desktop-feedback-20261215` 已合入开发线。日计划调整长页面侧栏，周计划修复目标补齐、材料进度、离开页面和单周导出。已复现并修复自选游戏补目标导致的备份校验失败。[Windows x64 签名预览 1.0.4-test.20261215v1](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.4-test.20261215v1) 已发布，上一预览版隔离升级和公开下载校验通过。正式版保持 1.0.3。[复现、回归及验证范围](../bootstrap/desktop-feedback-20261215-review.md)
 
 ## 2026-12-13 周计划与备份复验
 
