@@ -322,9 +322,9 @@ def _weekly_column_rule(task_type: str) -> str:
     count = WEEKLY_COLUMN_ITEM_COUNTS[task_type]
     if count == 1:
         return (
-            "本栏目固定只写 1 条：用 1 段完整、可直接使用的话表达，不加任何编号；"
-            "实际写入每行含标点合计不超过 40 字，用自然、简洁的完整句子表达，不要为凑字数删掉关键语意；"
-            "不要拆成多条，也不要添加与家园共育无关的补充条目。"
+            "本栏目固定只写 1 句：用 1 句完整、可直接使用的话表达，不加任何编号、"
+            "标题、称呼或前缀；含标点合计不超过 28 字，用自然、简洁的完整句子表达，"
+            "不要为凑字数删掉关键语意；不要拆成多条，也不要添加与家园共育无关的补充条目。"
         )
     return (
         f"本栏目固定写且只写 {count} 条：恰好 {count} 条独立、不重复、可分别执行的内容，"
@@ -382,7 +382,8 @@ _MATERIAL_GROUP_PREFIX = re.compile(r"^[^：:\n]{1,10}[：:](.+)$")
 _MATERIAL_KIND_SPLIT = re.compile(r"[、,，;；/]")
 _HOME_HEADING = re.compile(
     r"^\s*(?:(?:[0-9]{1,2}\s*[.．、)）]|[-*•])\s*)?"
-    r"(?:家园共育|家园合作|家庭小任务|家长配合|建议)\s*[:：]\s*"
+    r"(?:(?:本周)?(?:家园共育(?:小任务)?|家园合作|家庭小任务|家长配合)|温馨提示|建议)"
+    r"(?:\s*[:：]\s*|\s+)"
 )
 _HOME_GREETING = re.compile(
     r"^\s*(?:各位家长|家长朋友们|亲爱的家长|家长们)\s*(?:[:：,，]\s*|\s+)"
@@ -390,7 +391,8 @@ _HOME_GREETING = re.compile(
 _HOME_SENTENCE_SPLIT = re.compile(r"(?<=[。！？!?；;])\s*")
 _HOME_CONNECTOR = re.compile(r"^(?:并|同时|另外|此外|还要|再)")
 HOME_COOPERATION_TARGET_MIN = 20
-HOME_COOPERATION_TARGET_MAX = 30
+HOME_COOPERATION_TARGET_MAX = 28
+HOME_COOPERATION_MAX_CHARS = 28
 
 
 def _compact_weekly_text(value: str) -> str:
@@ -415,7 +417,8 @@ def _finish_weekly_home_output(text: str) -> str:
 
     Old personal guidance may ask for several paragraphs or aspects.  The
     current teacher decision is one most-relevant family task in one short
-    sentence (about 20–30 characters, hard-capped at 40).  If the model returns
+    sentence (about 20–28 characters, hard-capped at 28 including punctuation),
+    with no heading, greeting, numbering or prefix.  If the model returns
     several complete short sentences, select one whole sentence; never cut a
     sentence in half or combine fragments into a new claim.
     """
@@ -431,20 +434,21 @@ def _finish_weekly_home_output(text: str) -> str:
         line = _HOME_HEADING.sub("", line, count=1).strip()
         line = _HOME_GREETING.sub("", line, count=1).strip()
         if not line or re.fullmatch(
-            r"(?:家园共育|家园合作|家庭小任务|家长配合|建议)", line
+            r"(?:本周)?(?:家园共育(?:小任务)?|家园合作|家庭小任务|家长配合|温馨提示|建议)",
+            line,
         ):
             continue
         for sentence in _HOME_SENTENCE_SPLIT.split(line):
             sentence = _compact_weekly_text(sentence)
             if not sentence or _HOME_CONNECTOR.match(sentence):
                 continue
-            if len(sentence) > WEEKLY_COLUMN_MAX_ITEM_CHARS:
+            if len(sentence) > HOME_COOPERATION_MAX_CHARS:
                 continue
             candidates.append(sentence)
     if not candidates:
         raise CandidateInvalid(
-            "家园共育只写一个约20–30字的家庭小任务短句；"
-            "不要标题、称呼、分点或多段，请重新生成"
+            "家园共育只写 1 句约20–28字的家庭小任务短句（含标点不超过 28 字）；"
+            "不要标题、称呼、分点、多段或前缀，请重新生成"
         )
     preferred = [
         sentence
@@ -453,8 +457,8 @@ def _finish_weekly_home_output(text: str) -> str:
     ]
     if preferred:
         return preferred[0]
-    # A single complete sentence just outside the preferred band is still more
-    # useful than failing; the hard 40-character limit above is unchanged.
+    # A single complete sentence shorter than the preferred band is still more
+    # useful than failing; the hard 28-character limit above is unchanged.
     return candidates[0]
 
 
@@ -593,6 +597,7 @@ def _finish_weekly_materials_output(validated: dict) -> dict:
 
     normalized: list[dict] = []
     areas: dict[str, int] = {}
+    area_meta: dict[str, dict] = {}
     loose: list[str] = []
     saw_area = False
 
@@ -609,10 +614,11 @@ def _finish_weekly_materials_output(validated: dict) -> dict:
                 f"材料区域“{area}”被拆成了多行；每个区域只能有一行 3–5 种材料，"
                 "请按区域合并后重新生成"
             )
-        checked, _kinds = validate_area_line(
+        checked, kinds = validate_area_line(
             text, len(normalized) + 1, allow_dedupe=allow_dedupe
         )
         areas[area] = len(normalized) + 1
+        area_meta[area] = {"index": len(normalized), "kinds": kinds}
         saw_area = True
         normalized.append({**item, "text": checked})
 
@@ -675,76 +681,86 @@ def _finish_weekly_materials_output(validated: dict) -> dict:
 
     if loose:
         if saw_area:
-            raise CandidateInvalid(
-                "材料同时出现带区域名称的行和未标明区域的零散材料；"
-                "请统一按区域标明或只输出一组无分区材料后重新生成"
+            if len(areas) == 1:
+                area = next(iter(areas))
+                meta = area_meta[area]
+                existing_item = normalized[meta["index"]]
+                if existing_item.get("origin") != "extracted":
+                    distinct = unique_kinds([*meta["kinds"], *loose])
+                    if not 3 <= len(distinct) <= 5:
+                        raise CandidateInvalid(
+                            f"材料区域“{area}”合并未标区材料后应按区域列出 "
+                            f"3–5 种不同材料，当前 {len(distinct)} 种；"
+                            "请按区域归并后重新生成"
+                        )
+                    merged_text = f"{area}：{'、'.join(distinct)}"
+                    if len(merged_text) > MATERIAL_ITEM_MAX_CHARS:
+                        raise CandidateInvalid(
+                            f"材料区域“{area}”合并后含标点共 {len(merged_text)} 字，"
+                            f"超过 {MATERIAL_ITEM_MAX_CHARS} 字；请自然精简后重新生成"
+                        )
+                    normalized[meta["index"]] = {
+                        **existing_item,
+                        "text": merged_text,
+                    }
+                    loose = []
+                else:
+                    raise CandidateInvalid(
+                        "抽取材料不能与未标明区域的零散材料混用或改写；"
+                        "请按原区域整理后重新生成"
+                    )
+            if loose:
+                raise CandidateInvalid(
+                    "材料同时出现带区域名称的行和未标明区域的零散材料；"
+                    "请统一按区域标明或只输出一组无分区材料后重新生成"
+                )
+        else:
+            distinct = unique_kinds(loose)
+            if not 3 <= len(distinct) <= 5:
+                raise CandidateInvalid(
+                    f"无分区材料应合并为一组 3–5 种不同材料，当前 {len(distinct)} 种；"
+                    "请重新生成"
+                )
+            text = "、".join(distinct)
+            if len(text) > MATERIAL_ITEM_MAX_CHARS:
+                raise CandidateInvalid(
+                    f"无分区材料合计 {len(text)} 字，超过 {MATERIAL_ITEM_MAX_CHARS} 字；"
+                    "请自然精简后重新生成"
+                )
+            normalized.append(
+                {"text": text, "origin": "suggested", "evidence_refs": []}
             )
-        distinct = unique_kinds(loose)
-        if not 3 <= len(distinct) <= 5:
-            raise CandidateInvalid(
-                f"无分区材料应合并为一组 3–5 种不同材料，当前 {len(distinct)} 种；"
-                "请重新生成"
-            )
-        text = "、".join(distinct)
-        if len(text) > MATERIAL_ITEM_MAX_CHARS:
-            raise CandidateInvalid(
-                f"无分区材料合计 {len(text)} 字，超过 {MATERIAL_ITEM_MAX_CHARS} 字；"
-                "请自然精简后重新生成"
-            )
-        normalized.append(
-            {"text": text, "origin": "suggested", "evidence_refs": []}
-        )
 
     validated["items"] = normalized
     return validated
 
 
-def _normalize_free_choice_objective(value: object) -> str:
-    """Keep one complete objective from an existing self-choice game.
+def _free_choice_point_keys(points: list[str]) -> list[str]:
+    from app.local import weekly_plan_content
 
-    The teacher prompt still asks for one short natural sentence.  A real model
-    may return two numbered objective lines or wrap one sentence over several
-    lines.  Two independent numbered items use the first complete original line
-    (number removed) without truncating it; ordinary wrapped lines are joined
-    back into one complete sentence.  There is no extra character cap here.
-    """
+    return [weekly_plan_content._objective_point_key(point) for point in points]
+
+
+def _format_free_choice_points(points: list[str]) -> str:
+    return "\n".join(
+        f"{index}. {point}" for index, point in enumerate(points, start=1)
+    )
+
+
+def _normalize_free_choice_objective(value: object) -> str:
+    """Validate and format one fresh three-point self-choice objective."""
     if not isinstance(value, str):
         raise CandidateInvalid("自选游戏目标必须是字符串")
-    text = value.replace("\r\n", "\n").replace("\r", "\n").strip()
-    lines = [line.strip() for line in text.split("\n") if line.strip()]
-    if not lines:
-        raise CandidateInvalid("已有自选游戏目标为空；请重新生成")
-    item_prefix = re.compile(
-        r"^\s*(?:[0-9]{1,2}\s*[.．、)）]|[-*•])\s*"
-    )
-    numbered = [bool(item_prefix.match(line)) for line in lines]
-    if sum(numbered) >= 2:
-        for line, marked in zip(lines, numbered):
-            if not marked:
-                continue
-            candidate = item_prefix.sub("", line, count=1).strip()
-            candidate = re.sub(
-                r"^\s*(?:活动目标|游戏目标|目标)\s*[:：]\s*", "", candidate
-            )
-            candidate = _compact_weekly_text(candidate)
-            if candidate:
-                return candidate
-    if numbered[0]:
-        lines[0] = item_prefix.sub("", lines[0], count=1).strip()
-    result = lines[0]
-    for line in lines[1:]:
-        if (
-            re.search(r"[A-Za-z0-9]$", result)
-            and re.match(r"[A-Za-z0-9]", line)
-        ):
-            result += f" {line}"
-        else:
-            result += line
-    result = re.sub(r"^\s*(?:活动目标|游戏目标|目标)\s*[:：]\s*", "", result)
-    result = _compact_weekly_text(result)
-    if not result:
-        raise CandidateInvalid("已有自选游戏目标为空；请重新生成")
-    return result
+    from app.local import weekly_plan_content
+
+    points = weekly_plan_content.parse_free_choice_objective_points(value)
+    keys = _free_choice_point_keys(points)
+    if len(points) != 3 or len(set(keys)) != 3:
+        raise CandidateInvalid(
+            "自选游戏目标需写明 3 点简短、互异且与游戏名称相关的目标；"
+            "每点单独一行并用“1. ”“2. ”“3. ”编号，请重新生成"
+        )
+    return _format_free_choice_points(points)
 
 
 def _assert_weekly_game_objectives(validated: dict) -> None:
@@ -752,7 +768,8 @@ def _assert_weekly_game_objectives(validated: dict) -> None:
 
     Daily source groups may legitimately have an empty shared objective in old
     archives.  The model must then choose another source or an AI supplement
-    with a generated objective; copying the empty value is never accepted.
+    with a generated objective; copying the empty value is never accepted.  A
+    freshly generated AI supplement must have three short distinct points.
     Stored historical candidates remain readable because this check runs only
     on fresh model output.
     """
@@ -765,31 +782,123 @@ def _assert_weekly_game_objectives(validated: dict) -> None:
     objectives = slot.get("shared_objectives") if isinstance(slot, dict) else None
     if not isinstance(objectives, str) or not objectives.strip():
         raise CandidateInvalid("自选游戏缺少非空目标，请重新生成")
+    if isinstance(slot, dict) and slot.get("source_kind") != "daily_plan":
+        from app.local import weekly_plan_content
+
+        points = weekly_plan_content.parse_free_choice_objective_points(objectives)
+        keys = _free_choice_point_keys(points)
+        if len(points) != 3 or len(set(keys)) != 3:
+            raise CandidateInvalid(
+                "自选游戏目标需写明 3 点简短、互异且与游戏名称相关的目标；"
+                "每点单独一行并用“1. ”“2. ”“3. ”编号，请重新生成"
+            )
 
 
 def _assert_weekly_scoped_free_choice(
-    validated: dict, game_scope: object, existing_name: str | None = None
+    validated: dict,
+    game_scope: object,
+    existing_name: str | None = None,
+    existing_objective: str | None = None,
 ) -> None:
+    from app.local import weekly_plan_content
+
     if game_scope != "free_choice_1":
         _assert_weekly_game_objectives(validated)
+        if game_scope is None:
+            slots = (
+                validated.get("outdoor_game_slots")
+                if isinstance(validated, dict)
+                else None
+            )
+            slot = slots.get("free_choice_1") if isinstance(slots, dict) else None
+            if isinstance(slot, dict) and slot.get("source_kind") != "daily_plan":
+                slot["shared_objectives"] = _normalize_free_choice_objective(
+                    slot.get("shared_objectives")
+                )
         return
     slots = validated.get("outdoor_game_slots") if isinstance(validated, dict) else None
     slot = slots.get("free_choice_1") if isinstance(slots, dict) else None
     if slot is None:
         raise CandidateInvalid("本次未生成自选游戏，请重新生成")
-    _assert_weekly_game_objectives(validated)
+    if not isinstance(slot, dict):
+        raise CandidateInvalid("自选游戏缺少非空目标，请重新生成")
     if existing_name:
-        name = slot.get("name") if isinstance(slot, dict) else None
+        name = slot.get("name")
         if not isinstance(name, str) or name.strip() != existing_name.strip():
             raise CandidateInvalid(
                 "本次只为已有自选游戏补目标，生成的游戏名称与现有名称不一致；"
                 "请保留原名称后重新生成"
             )
-        objective = _normalize_free_choice_objective(
-            slot.get("shared_objectives") if isinstance(slot, dict) else None
+    objective = slot.get("shared_objectives")
+    if not isinstance(objective, str) or not objective.strip():
+        raise CandidateInvalid("自选游戏缺少非空目标，请重新生成")
+    existing_points = (
+        weekly_plan_content.parse_free_choice_objective_points(existing_objective)
+        if isinstance(existing_objective, str)
+        else []
+    )
+    if existing_points and len(existing_points) >= 3:
+        # Three existing points are never overwritten by a targeted request.
+        # A daily source candidate must stay byte-identical to its manifest
+        # handle; the adoption merge itself also preserves the existing slot.
+        if slot.get("source_kind") != "daily_plan":
+            slot["shared_objectives"] = existing_objective.strip()
+        return
+    candidate_points = weekly_plan_content.parse_free_choice_objective_points(objective)
+    candidate_keys = _free_choice_point_keys(candidate_points)
+    if existing_points:
+        merged_text = weekly_plan_content.merge_free_choice_objective_text(
+            existing_objective, objective
         )
-        if isinstance(slot, dict):
-            slot["shared_objectives"] = objective
+        merged_points = weekly_plan_content.parse_free_choice_objective_points(
+            merged_text
+        )
+        merged_keys = _free_choice_point_keys(merged_points)
+        preserved_prefix = merged_text.startswith(existing_objective.strip())
+        if (
+            len(merged_points) != 3
+            or len(set(merged_keys)) != 3
+            or not preserved_prefix
+        ):
+            raise CandidateInvalid(
+                "定向补足自选游戏目标需逐字保留已有目标原文并补足为 3 点简短互异目标；"
+                "请重新生成"
+            )
+        if slot.get("source_kind") != "daily_plan":
+            slot["shared_objectives"] = merged_text
+        else:
+            # A daily-plan source text is bound to the manifest handle and
+            # cannot be rewritten in the candidate; the adoption merge still
+            # produces the supplemented three-point objective.
+            if objective.strip() != merged_text.strip():
+                source_merged = weekly_plan_content.parse_free_choice_objective_points(
+                    objective
+                )
+                source_keys = _free_choice_point_keys(source_merged)
+                if (
+                    len(source_merged) != 3
+                    or len(set(source_keys)) != 3
+                    or not all(
+                        key in source_keys
+                        for key in _free_choice_point_keys(existing_points)
+                    )
+                ):
+                    raise CandidateInvalid(
+                        "日来源自选游戏需保留已有目标并输出 3 点简短互异目标；"
+                        "请改用 ai_supplement 补足后重新生成"
+                    )
+        return
+    if slot.get("source_kind") != "daily_plan":
+        slot["shared_objectives"] = _normalize_free_choice_objective(objective)
+        return
+    # A daily source slot cannot be rewritten; accept it only when it already
+    # carries three distinct points for a targeted free-choice repair.
+    if existing_name:
+        if len(candidate_points) != 3 or len(set(candidate_keys)) != 3:
+            raise CandidateInvalid(
+                "自选游戏目标需写明 3 点简短、互异且与游戏名称相关的目标；"
+                "请改用 ai_supplement 补足后重新生成"
+            )
 
 
 def require_task(
@@ -3035,6 +3144,14 @@ def _render_system_text(
             "本栏目的内容有多条时，每条使用真实换行；JSON 字符串中的换行必须使用转义换行，"
             "解码后是真实换行，不能向教师显示字面 \\n。"
         )
+    if task_type == "weekly_games_select":
+        # Self-choice objectives require exactly three distinct points; the
+        # generic "do not force three" wording must not reach that task.
+        common = [rule for rule in common if not rule.startswith("多项内容、活动步骤")]
+        common.append(
+            "自选游戏目标固定 3 点：每点真实换行并用“1. ”“2. ”“3. ”编号；"
+            "JSON 字符串中的换行必须使用转义换行，解码后是真实换行。"
+        )
     legacy_daily = contract_version == 1 and task_type in (
         "daily_lesson_split",
         "daily_process_adapt",
@@ -3125,18 +3242,19 @@ def _render_system_text(
             "不输出 Markdown、解释或额外字段；只返回一个符合 output_contract 的 JSON 对象。",
         ],
         "weekly_games_select": [
-            "户外游戏非 null 的槽位都必须带有与该游戏对应、非空的共同目标（shared_objectives）；自选游戏还要有单独一条切合本周主题和日活动的自选目标。",
-            "不得把空目标当作可用目标：日来源的共同目标为空时，不要原样选择该来源；改选其他有非空目标的来源，或输出 ai_supplement 并实际写出一条具体、适龄的自选游戏目标。",
-            "自选目标不能照抄集体目标，也不能只写“自主游戏”“快乐游戏”等空泛词；要说明幼儿在自选游戏中可达到的具体表现。",
-            "本次只生成某一个槽位时，仍必须给该槽位写出完整非空目标；不得因为只生成一个槽位就省略目标。",
-            "若输入含 existing_free_choice，保留其中已有的名称、指导要点和重点指导原文，只为该名称补一条简短自然的一句话目标；不编号、不换行、不列多条，不得覆盖教师已写文字或另换游戏。",
+            "户外游戏非 null 的槽位都必须带有与该游戏对应、非空的共同目标（shared_objectives）。自选游戏（free_choice_1）新生成的目标必须是 3 点简短、互异、适龄且与该游戏名称相关的具体目标，每点单独一行并用“1. ”“2. ”“3. ”编号；不得只写一句、少于3点、重复、空泛或照抄集体目标。",
+            "不得把空目标当作可用目标：日来源的共同目标为空时，不要原样选择该来源；改选其他有非空目标的来源，或输出 ai_supplement 并实际写出 3 点具体、适龄、与自选游戏名称相关的自选目标。",
+            "自选目标不能只写“自主游戏”“快乐游戏”等空泛词；要说明幼儿在自选游戏中可达到的具体表现。",
+            "两项集体游戏不变：collective_1/collective_2 仍按各自游戏保持原有目标、指导和重点指导，不得把自选目标并入集体目标、修改集体游戏或复制集体游戏充当自选；本次只生成某一个槽位时，仍必须给该槽位写出完整目标，其它槽位按要求输出 null。",
+            "若输入含 existing_free_choice：保留其中已有的名称、指导要点和重点指导原文，不得覆盖教师已写文字或另换游戏；若其中 shared_objectives 已有 1 或 2 点，必须逐字保留这些已有点并补足为 3 点简短互异目标（可返回完整 3 点或只返回新增点，均不得改写或删除原文）；若已有 3 点则不要覆盖、替换或改写该目标。",
         ],
         "weekly_materials_generate": [
             "材料按区域归并：每个区域只写一行，行内用顿号列出本周真正需要的 3–5 种具体材料，含标点合计不超过 35 字。",
             "同一区域的不同材料写在同一行，不得在 item.text 中人工换行，也不得把多个区域合并成一行；不同区域各占一个 item。",
-            "suggested 项可以按区域归并；extracted 项必须逐字保留原文和证据，不得改写、拆开或把多条证据拼成一条。",
+            "整份输出要么每一项都带区域名称（格式“区域名：材料1、材料2、材料3”），要么全部材料合并为一组不带区域名称；不得在同一输出中混用带区域名称的行和不带区域名称的零散材料。",
+            "suggested 项可以按区域归并；extracted 项必须逐字保留原文和证据，不得改写、拆开或把多条证据拼成一条，也不得与未标区材料混用。",
             "当 selection.focus_area 为 null 时，所有 items 都必须是 origin=suggested 且 evidence_refs=[]；只能依据 grade、weekly_context、theme、suggestion_context 和已保存的可靠已选上下文设计材料，不得输出 source_handle 或声称来自原文。",
-            "无重点区域时优先按输入中可辨认的区域各输出一条 suggested item（区域名：3–5种材料），没有区域依据时只输出一组无分区的 3–5 种材料；不要把每种材料单独列成一项，也不要编造多个区域。",
+            "无重点区域时优先按输入中可辨认的区域各输出一条 suggested item（区域名：3–5种材料），没有区域依据时只输出一组无分区的 3–5 种材料；不要把每种材料单独列成一项，也不要编造多个区域，更不要把带区名和不带区名的行混在一起。",
             "材料只列本周实际必需：从输入中本周已选用的日活动、重点游戏和主题出发，列出这些活动真正要用的具体材料；同一区域同类材料合并成一行，不为每项活动重复罗列相同用品。",
             "不得出现没有根据的通用储备或常备用品（如通用防晒、通用急救包、成箱备用纸杯等）；输入没有支持其必要性的物品不要写。宁可少列也不凑数，不发明教师没给的固定条数。",
             "extracted 项必须逐字来自输入原文；suggested 项不得声称来自原文或配置。区域名称和材料名称使用输入中真实出现的地点与活动依据。",
@@ -3159,10 +3277,10 @@ def _render_system_text(
             "旧个人指导中与上述固定条数冲突的写法不适用于本栏目，以本固定条数为准。",
         ],
         "weekly_home_cooperation": [
-            "只依据输入中的 theme 和 daily_sources，选择本周最相关的一个家庭小任务，面向家长直接写一个可执行的短句。",
-            "只写 1 条，约 20–30 字（硬上限 40 字），不出现标题、称呼、编号、分点、多段或多个方面；不要写“家长您好”“家园共育：”等前缀。",
-            "如果想到多条建议，只保留最相关、能独立使用且符合长度的一条；不要拼合多条、不要截断半句、不要引入未提供的家庭信息或名单。",
-            "旧个人指导中要求多条列出、分点、长段落、称呼或多方面展开的写法不适用于本栏目，以本固定规则为准。",
+            "只依据输入中的 theme 和 daily_sources，选择本周最相关的一个家庭小任务，面向家长直接写 1 句可执行的短句。",
+            "只写 1 句，含标点合计不超过 28 字（建议约 20–28 字），不出现标题、称呼、编号、分点、多段、多个方面或“家长您好”“家园共育：”“家长朋友们，”等任何前缀。",
+            "如果想到多条建议，只保留最相关、能独立使用且不超过 28 字的一条；不要拼合多条、不要截断半句、不要引入未提供的家庭信息或名单。",
+            "旧个人指导中要求多条列出、分点、长段落、称呼、超过 28 字或多方面展开的写法不适用于本栏目，以本固定规则为准。",
         ],
         "game_observation_generate": [
             "根据记录类型、基本资料、已有四栏正文、全部有序照片及简短说明，一次生成四个栏目；四个栏目都必须返回，暂无可写内容时使用空字符串，评价分析必须是五个领域齐全的对象。",
@@ -4346,8 +4464,17 @@ def finalize_success(session: Session, claim: Claim, result: dict[str, Any], now
                     and isinstance(existing.get("name"), str)
                     else None
                 )
+                existing_objective = (
+                    existing.get("shared_objectives")
+                    if isinstance(existing, dict)
+                    and isinstance(existing.get("shared_objectives"), str)
+                    else None
+                )
                 _assert_weekly_scoped_free_choice(
-                    validated, game_scope, existing_name
+                    validated,
+                    game_scope,
+                    existing_name,
+                    existing_objective,
                 )
             elif claim.task_type == "weekly_materials_generate":
                 validated = weekly_ai_contracts.parse_materials_candidate(

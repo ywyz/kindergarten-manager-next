@@ -243,9 +243,28 @@ function detail(version = 8, value = content()) {
   nameOnlySource.outdoor_game_slots.free_choice_1 = { source_kind: 'daily_plan', daily_plan_id: 'dp', content_id: 'c', content_version: 1, content_hash: 'h', section: 'morning_games', group_id: 'g', game_id: 'game', name: '自选骑行闯关（骑行区）', shared_objectives: '', guidance_points: '', focus_guidance: '' }
   assert.equal(ai.weeklyFreeChoiceNeedsObjective(nameOnlySource), true)
   nameOnlySource.outdoor_game_slots.free_choice_1.shared_objectives = '能自主选择路线并绕过障碍'
+  assert.equal(weekly.weeklyObjectivePointCount('能自主选择路线并绕过障碍'), 1, 'an unsegmented whole sentence counts as one point')
+  assert.equal(ai.weeklyFreeChoiceNeedsObjective(nameOnlySource), true, 'a one-sentence objective still needs two more points')
+  assert.equal(ai.missingWeeklyAiContent(nameOnlySource).games.includes('free_choice_1'), true)
+  nameOnlySource.outdoor_game_slots.free_choice_1.shared_objectives = '1. 能自主选择路线\n2. 能绕过障碍'
+  assert.equal(weekly.weeklyObjectivePointCount(nameOnlySource.outdoor_game_slots.free_choice_1.shared_objectives), 2)
+  assert.equal(ai.weeklyFreeChoiceNeedsObjective(nameOnlySource), true)
+  nameOnlySource.outdoor_game_slots.free_choice_1.shared_objectives = '能自主选择路线；能绕过障碍；能与同伴合作'
+  assert.equal(weekly.weeklyObjectivePointCount(nameOnlySource.outdoor_game_slots.free_choice_1.shared_objectives), 3)
   assert.equal(ai.weeklyFreeChoiceNeedsObjective(nameOnlySource), false)
-  assert.equal(ai.missingWeeklyAiContent(nameOnlySource).games.includes('free_choice_1'), false)
-  ok('one-click missing-content planner fills only blanks and respects explicit clears; a name-only self-choice game with an empty objective is still a missing objective while existing teacher text is preserved')
+  assert.equal(ai.missingWeeklyAiContent(nameOnlySource).games.includes('free_choice_1'), false, 'a complete three-point objective is never overwritten')
+  assert.equal(weekly.weeklyObjectivePointCount('1. 目标一 2. 目标二 3. 目标三'), 3, 'explicit inline numbering is recognized')
+  assert.equal(weekly.weeklyObjectivePointCount('① 目标一② 目标二③ 目标三'), 3, 'circled numbering is recognized')
+  assert.equal(weekly.weeklyObjectivePointCount('（1）目标一；（2）目标二；（3）目标三'), 3, 'parenthesized numbering is recognized')
+  assert.equal(weekly.weeklyObjectivePointCount('1)目标一 2)目标二 3)目标三'), 3, 'space-separated parenthesized numbering is recognized')
+  assert.equal(weekly.weeklyObjectivePointCount('1、目标一，2、目标二，3、目标三'), 3, 'comma-separated numbering is recognized')
+  assert.equal(weekly.weeklyObjectivePointCount('1．观察。2．尝试。3．轮流。'), 3, 'full-width dot numbering is recognized')
+  assert.equal(weekly.weeklyObjectivePointCount('目标：1.观察。2.尝试。3.轮流。'), 3, 'a leading title label is not an extra point')
+  assert.equal(weekly.weeklyObjectivePointCount('目标：\n1.观察\n2.尝试'), 2, 'a standalone title line is not a point')
+  assert.equal(weekly.weeklyObjectivePointCount('目标：3.5岁能保持平衡'), 1, 'a decimal is not numbering')
+  assert.equal(weekly.weeklyObjectivePointCount('①观察②尝试③轮流'), 3, 'continuous circled numbering is recognized')
+  assert.equal(weekly.weeklyObjectivePointCount('   '), 0)
+  ok('one-click missing-content planner fills only blanks and respects explicit clears; a named self-choice game with fewer than three objective points is still missing while three points are never overwritten')
 }
 
 console.log(`weekly-ai-core: ${passed} checks passed`)

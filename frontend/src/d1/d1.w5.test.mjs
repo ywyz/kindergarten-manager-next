@@ -1985,7 +1985,7 @@ async function testTaskRetryClearsStaleDiagnosticText() {
   const inlineReasoning = byD1(root, 'ai-inline-reasoning-text-task1')
   assert.ok(inlineReasoning, 'the retried inline card keeps its diagnostic area')
   assert.doesNotMatch(nodeText(inlineReasoning), /重试前的旧思考/, 'the inline card never keeps the old attempt text')
-  assert.match(nodeText(inlineReasoning), /等待本次尝试返回思考过程/, 'pending shows a neutral wait state instead of old text')
+  assert.match(nodeText(inlineReasoning), /供应商尚未返回内容/, 'pending shows a neutral wait state instead of old text')
   ok('daily tasks: an explicit retry clears the previous attempt diagnostic immediately')
 }
 

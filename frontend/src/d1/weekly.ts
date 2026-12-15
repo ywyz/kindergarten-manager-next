@@ -633,6 +633,121 @@ export function weeklyTitleWithDomain(title: string | null | undefined, domain: 
   return `${domain}：${text}`
 }
 
+// Mirrors backend/app/local/weekly_plan_content.py
+// _OBJECTIVE_ITEM_MARKER / _OBJECTIVE_ITEM_PREFIX / _OBJECTIVE_LABEL_PREFIX.
+const OBJECTIVE_ITEM_MARKER =
+  /(?:(?:^|(?<=[\s，,。；;:：、]))(?:[（(]\s*[0-9]{1,2}\s*[)）]|[0-9]{1,2}\s*(?:[.．](?![0-9])|[、)）])|[一二三四五六七八九十]{1,3}\s*[、.．]|[-*•]\s+)|[①-⑳])\s*/g
+const OBJECTIVE_ITEM_PREFIX =
+  /^\s*(?:[（(]\s*[0-9]{1,2}\s*[)）]|[0-9]{1,2}\s*(?:[.．](?![0-9])|[、)）])|[一二三四五六七八九十]{1,3}\s*[、.．]|[①-⑳]|[-*•]\s+)\s*/
+const OBJECTIVE_LABEL_PREFIX = /^\s*(?:活动目标|游戏目标|目标)\s*[:：]\s*/
+
+function compactObjectivePoint(value: string): string {
+  return value.replace(/[ \t\u3000]+/g, ' ').trim()
+}
+
+/**
+ * Count the teacher-visible self-choice objective points. This is the exact
+ * frontend counterpart of backend parse_free_choice_objective_points so the
+ * missing-content trigger and export warning agree with the server merge rule.
+ */
+export function weeklyObjectivePointCount(
+  value: string | null | undefined,
+): number {
+  if (typeof value !== 'string') return 0
+  const raw = value.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim()
+  if (!raw) return 0
+  const segments: string[] = []
+  for (const line of raw.split('\n')) {
+    for (let part of line.split(/[；;]/)) {
+      part = part.trim()
+      if (!part) continue
+      OBJECTIVE_ITEM_MARKER.lastIndex = 0
+      const markers = [...part.matchAll(OBJECTIVE_ITEM_MARKER)].map((match) => {
+        const start = match.index ?? 0
+        return { start, end: start + match[0].length }
+      })
+      if (!markers.length) {
+        segments.push(part)
+        continue
+      }
+      let prefix = part.slice(0, markers[0].start).trim()
+      if (prefix) {
+        prefix = prefix.replace(OBJECTIVE_LABEL_PREFIX, '').trim()
+        if (prefix) segments.push(prefix)
+      }
+      for (let index = 0; index < markers.length; index += 1) {
+        const end = index + 1 < markers.length
+          ? markers[index + 1].start
+          : part.length
+        const segment = part.slice(markers[index].end, end).trim()
+        if (segment) segments.push(segment)
+      }
+    }
+  }
+  let count = 0
+  for (let segment of segments) {
+    segment = segment.replace(OBJECTIVE_ITEM_PREFIX, '').trim()
+    segment = segment.replace(OBJECTIVE_LABEL_PREFIX, '').trim()
+    segment = compactObjectivePoint(segment)
+    if (segment) count += 1
+  }
+  return count
+}
+
+/** Brief export-only warning; it never starts AI or blocks the export. */
+export function weeklyFreeChoiceObjectiveNotice(
+  content: Pick<WeeklyDraftContent, 'outdoor_game_slots'> | null | undefined,
+): string {
+  const slot = content?.outdoor_game_slots.free_choice_1
+  if (!slot || (slot.name ?? '').trim() === '') return ''
+  const points = weeklyObjectivePointCount(slot.shared_objectives)
+  if (points >= 3) return ''
+  return `自选游戏目标不足 3 点（当前 ${points} 点），将按当前内容导出。`
+}
+
+export function weeklyUniqueFacts(
+  facts: readonly WeeklyFact[] | null | undefined,
+): WeeklyFact[] {
+  const seen = new Set<string>()
+  const result: WeeklyFact[] = []
+  for (const fact of facts ?? []) {
+    const key = `${fact.code}\u0000${fact.field_path}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    result.push(fact)
+  }
+  return result
+}
+
+export function weeklyMissingFieldName(
+  fact: Pick<WeeklyFact, 'code' | 'field_path'>,
+): string {
+  switch (fact.code) {
+    case 'empty_theme': return '主题'
+    case 'empty_header_teacher_names': return '班级教师姓名'
+    case 'empty_caregiver_name': return '保育员'
+    case 'empty_field': return weeklyFieldPathLabel(fact.field_path)
+    case 'outdoor_slot_missing': return weeklyFieldPathLabel(fact.field_path)
+    case 'focus_area_missing': return '重点区域'
+    case 'materials_empty': return '材料'
+    default: return weeklyFieldPathLabel(fact.field_path)
+  }
+}
+
+export function weeklyMissingSummary(
+  facts: readonly WeeklyFact[] | null | undefined,
+): string {
+  const names: string[] = []
+  const seen = new Set<string>()
+  for (const fact of weeklyUniqueFacts(facts)) {
+    const name = weeklyMissingFieldName(fact)
+    if (!name || seen.has(name)) continue
+    seen.add(name)
+    names.push(name)
+  }
+  return names.length ? `未填写：${names.join('、')}` : ''
+}
+
 export function weeklyFrozenSourceDates(content: WeeklyDraftContent): WeeklySourceDateMap {
   const dates: WeeklySourceDateMap = {}
   for (const day of content.deterministic) {

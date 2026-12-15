@@ -253,6 +253,51 @@ async function mountDialog({
   ok('directional dialog prefills a dedicated morning-talk instruction and day label')
 }
 
+// Only weekly_record ordinary waiting releases the page busy guard; other
+// scopes keep the original busy-while-polling behavior.
+{
+  const { client } = makeClient()
+  const curriculum = loadDirectional(client)
+  client.postHandler = async () => ({ id: 'task-live', status: 'pending', reason: null, candidate: null })
+  client.getHandler = async () => ({ id: 'task-live', status: 'pending', reason: null, candidate: null })
+  const weekly = await mountDialog({
+    curriculum,
+    client,
+    props: {
+      scope: {
+        kind: 'weekly_record',
+        record_id: 'p1',
+        version: 2,
+        field: 'morning_talk.2026-09-07',
+      },
+      fieldText: '活动主题：科学：纸桥承重',
+      selection: { start: 0, end: 12, text: '活动主题：科学：纸桥承重' },
+    },
+  })
+  weekly.state.instruction.value = '生成晨谈'
+  await weekly.state.submit()
+  await tick()
+  assert.equal(weekly.state.polling.value, true)
+  assert.equal(
+    weekly.emitted.filter(([name]) => name === 'busy').at(-1)?.[1],
+    false,
+    'weekly_record generation wait does not block leave',
+  )
+  weekly.unmounts[0]?.()
+  const listening = await mountDialog({ curriculum, client })
+  listening.state.instruction.value = '生成建议'
+  await listening.state.submit()
+  await tick()
+  assert.equal(listening.state.polling.value, true)
+  assert.equal(
+    listening.emitted.filter(([name]) => name === 'busy').at(-1)?.[1],
+    true,
+    'other scopes retain the original busy protection while polling',
+  )
+  listening.unmounts[0]?.()
+  ok('directional dialog only relaxes page busy for weekly_record waiting')
+}
+
 // UTF-16 selection, whole-field/empty handling and replacement.
 {
   const { client } = makeClient()

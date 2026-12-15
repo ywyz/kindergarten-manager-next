@@ -2230,6 +2230,19 @@ async function testNarrowActionsBeforeDocument() {
   ok('narrow geometry: the action group precedes the document and stays the reveal target above it')
 }
 
+function testStickyRailClearsWrappedToolbar() {
+  const source = fs.readFileSync(path.join(d1Dir, 'views', 'EditorView.vue'), 'utf8')
+  assert.match(source, /ref="toolbarEl"/, 'the toolbar is measured from the real rendered element')
+  assert.match(source, /ResizeObserver/, 'toolbar wrapping and viewport changes update the sticky offset')
+  assert.match(source, /--editor-toolbar-height/, 'the measured height feeds a CSS custom property')
+  assert.match(source, /\.editor-actions-rail \{[\s\S]*?top: var\(--editor-sticky-top\)/, 'the sticky rail starts below the sticky toolbar')
+  assert.match(source, /max-height: calc\(100vh - var\(--editor-sticky-top\) - 12px\)/, 'short windows constrain the rail')
+  assert.match(source, /\.editor-actions-rail \{[\s\S]*?overflow-y: auto/, 'all rail actions remain reachable by scrolling')
+  assert.match(source, /@media \(max-width: 1100px\)[\s\S]*?\.editor-actions-rail \{[\s\S]*?position: static;[\s\S]*?max-height: none;/, 'the narrow single-column layout keeps a static full rail')
+  ok('sticky action rail adapts to wrapped toolbar height and short narrow viewports')
+}
+
+await testStickyRailClearsWrappedToolbar()
 await testMountedContinuousDocument()
 await testDaySteppingRoutesRealDates()
 await testDaySteppingCrossesYearBoundaryAndToolbarStaysVisible()

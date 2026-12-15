@@ -2828,34 +2828,182 @@ ADOPTION_METADATA_KEYS = frozenset(
 )
 
 
-def _merge_free_choice_objective(existing: Any, candidate: Any) -> Any:
-    """Fill only a missing self-choice objective without overwriting teacher text.
+_OBJECTIVE_ITEM_MARKER = re.compile(
+    r"(?:"
+    r"(?:^|(?<=[\s，,。；;:：、]))"
+    r"(?:[（(]\s*[0-9]{1,2}\s*[)）]"
+    r"|[0-9]{1,2}\s*(?:[.．](?![0-9])|[、)）])"
+    r"|[一二三四五六七八九十]{1,3}\s*[、.．]"
+    r"|[-*•]\s+)"
+    r"|[①-⑳]"
+    r")\s*"
+)
+_OBJECTIVE_ITEM_PREFIX = re.compile(
+    r"^\s*(?:[（(]\s*[0-9]{1,2}\s*[)）]"
+    r"|[0-9]{1,2}\s*(?:[.．](?![0-9])|[、)）])"
+    r"|[一二三四五六七八九十]{1,3}\s*[、.．]"
+    r"|[①-⑳]|[-*•]\s+)\s*"
+)
+_OBJECTIVE_LABEL_PREFIX = re.compile(
+    r"^\s*(?:活动目标|游戏目标|目标)\s*[:：]\s*"
+)
 
-    A scoped ``free_choice_1`` generation is also the repair path for an older
-    or manually created self-choice game that has a real name but an empty
-    objective.  The model's objective is used; the existing name/guidance and
-    source identity stay untouched.  When the existing item is an AI supplement
-    the new candidate keeps the trusted AI identity while retaining the
-    teacher-visible name/guidance.  Historical items with an existing objective
-    are returned unchanged by the caller and are never overwritten.
+
+def _compact_objective_point(value: str) -> str:
+    return re.sub(r"[ \t\u3000]+", " ", value).strip()
+
+
+def parse_free_choice_objective_points(value: Any) -> list[str]:
+    """Split a stored/generated self-choice objective into its point texts.
+
+    Points are recognised by real line breaks, explicit numbering (for example
+    ``1.``/``2.``/``（1）``/``①``/``- ``), or Chinese/ASCII semicolons.  A whole
+    sentence without any such separator is one point.  Numbering prefixes and
+    a leading ``目标：`` label are presentation only and are not part of the
+    point text.
+    """
+    if not isinstance(value, str):
+        return []
+    raw = value.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not raw:
+        return []
+    segments: list[str] = []
+    for line in raw.split("\n"):
+        for part in re.split(r"[；;]", line):
+            part = part.strip()
+            if not part:
+                continue
+            markers = list(_OBJECTIVE_ITEM_MARKER.finditer(part))
+            if not markers:
+                segments.append(part)
+                continue
+            prefix = part[: markers[0].start()].strip()
+            if prefix:
+                prefix = _OBJECTIVE_LABEL_PREFIX.sub("", prefix, count=1).strip()
+                if prefix:
+                    segments.append(prefix)
+            for index, marker in enumerate(markers):
+                end = (
+                    markers[index + 1].start()
+                    if index + 1 < len(markers)
+                    else len(part)
+                )
+                segment = part[marker.end() : end].strip()
+                if segment:
+                    segments.append(segment)
+    points: list[str] = []
+    for segment in segments:
+        segment = _OBJECTIVE_ITEM_PREFIX.sub("", segment, count=1).strip()
+        segment = _OBJECTIVE_LABEL_PREFIX.sub("", segment, count=1).strip()
+        segment = _compact_objective_point(segment)
+        if segment:
+            points.append(segment)
+    return points
+
+
+def _objective_point_key(value: str) -> str:
+    return re.sub(r"[\s。；;，,.]+$", "", _compact_objective_point(value))
+
+
+def _objective_has_explicit_numbering(value: str) -> bool:
+    return any(
+        _OBJECTIVE_ITEM_PREFIX.match(line)
+        for line in value.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        if line.strip()
+    )
+
+
+def merge_free_choice_objective_text(existing: Any, candidate: Any) -> str:
+    """Keep an existing 1/2-point objective verbatim and supplement to 3.
+
+    A missing objective takes the generated candidate text.  An existing
+    objective with one or two recognised points keeps its original text as the
+    prefix and appends only distinct points from the candidate until three
+    points are present.  An objective that already has three or more points
+    is returned unchanged.  The caller decides whether the slot keeps its
+    daily/manual/AI identity; this helper only merges the stored objective
+    text and never drops existing points.
+    """
+    existing_text = existing.strip() if isinstance(existing, str) else ""
+    candidate_text = candidate.strip() if isinstance(candidate, str) else ""
+    existing_points = parse_free_choice_objective_points(existing_text)
+    if len(existing_points) >= 3:
+        return existing_text
+    if not existing_points:
+        return candidate_text
+    candidate_points = parse_free_choice_objective_points(candidate_text)
+    if not candidate_points:
+        return existing_text
+    needed = 3 - len(existing_points)
+    seen = {_objective_point_key(point) for point in existing_points}
+    added: list[str] = []
+    for point in candidate_points:
+        key = _objective_point_key(point)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        added.append(point)
+        if len(added) >= needed:
+            break
+    if not added:
+        return existing_text
+    numbered = _objective_has_explicit_numbering(existing_text)
+    suffix: list[str] = []
+    next_number = len(existing_points) + 1
+    for point in added:
+        if numbered:
+            suffix.append(f"{next_number}. {point}")
+            next_number += 1
+        else:
+            suffix.append(point)
+    return existing_text + "\n" + "\n".join(suffix)
+
+
+def _merge_free_choice_objective(existing: Any, candidate: Any) -> Any:
+    """Repair or supplement a self-choice objective without losing teacher text.
+
+    A scoped ``free_choice_1`` generation fills a missing objective, preserves
+    an existing 1/2-point objective verbatim and supplements it to three points,
+    and never overwrites an existing objective that already has three or more
+    points.  The existing name/guidance and, for daily-plan/manual items, the
+    exact source identity stay untouched.  When the existing item is an AI
+    supplement the new candidate keeps the trusted AI identity while retaining
+    the teacher-visible name/guidance.  Historical one-point candidates remain
+    adoptable because this merge does not reject fewer than three points.
     """
     if not isinstance(candidate, Mapping):
-        return candidate
-    objective = candidate.get("shared_objectives")
-    if not isinstance(objective, str) or not objective.strip():
         return candidate
     if not isinstance(existing, Mapping):
         return candidate
     name = existing.get("name")
-    current = existing.get("shared_objectives")
     if not isinstance(name, str) or not name.strip():
         return candidate
-    if isinstance(current, str) and current.strip():
-        return candidate
+    objective = candidate.get("shared_objectives")
+    current = existing.get("shared_objectives")
+    current_points = parse_free_choice_objective_points(current)
     kind = existing.get("source_kind")
+    if len(current_points) >= 3:
+        if kind == "ai_supplement":
+            merged = copy.deepcopy(dict(candidate))
+            for field in (
+                "name",
+                "shared_objectives",
+                "guidance_points",
+                "focus_guidance",
+            ):
+                value = existing.get(field)
+                if isinstance(value, str) and value.strip():
+                    merged[field] = value
+            return merged
+        if kind in ("daily_plan", "manual"):
+            return copy.deepcopy(dict(existing))
+        return candidate
+    if not isinstance(objective, str) or not objective.strip():
+        return candidate
+    merged_objective = merge_free_choice_objective_text(current, objective)
     if kind in ("daily_plan", "manual"):
         merged = copy.deepcopy(dict(existing))
-        merged["shared_objectives"] = objective
+        merged["shared_objectives"] = merged_objective
         return merged
     if kind == "ai_supplement":
         merged = copy.deepcopy(dict(candidate))
@@ -2863,6 +3011,7 @@ def _merge_free_choice_objective(existing: Any, candidate: Any) -> Any:
             value = existing.get(field)
             if isinstance(value, str) and value.strip():
                 merged[field] = value
+        merged["shared_objectives"] = merged_objective
         return merged
     return candidate
 

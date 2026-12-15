@@ -181,7 +181,7 @@ def test_self_choice_objective_is_required_on_fresh_games_output():
             {"outdoor_game_slots": {"free_choice_1": None}},
             "free_choice_1",
         )
-    filled = {
+    one_point = {
         "outdoor_game_slots": {
             "free_choice_1": {
                 "name": "自选骑行闯关（骑行区）",
@@ -189,7 +189,8 @@ def test_self_choice_objective_is_required_on_fresh_games_output():
             }
         }
     }
-    ai_task_service._assert_weekly_scoped_free_choice(filled, "free_choice_1")
+    with pytest.raises(CandidateInvalid):
+        ai_task_service._assert_weekly_game_objectives(one_point)
 
 
 def test_scoped_existing_free_choice_requires_the_same_name():
@@ -197,7 +198,7 @@ def test_scoped_existing_free_choice_requires_the_same_name():
         "outdoor_game_slots": {
             "free_choice_1": {
                 "name": "另一款游戏",
-                "shared_objectives": "能自选路线并绕过障碍",
+                "shared_objectives": "1. 能自选路线\n2. 能绕过障碍\n3. 能注意安全",
             }
         }
     }
@@ -208,6 +209,30 @@ def test_scoped_existing_free_choice_requires_the_same_name():
     value["outdoor_game_slots"]["free_choice_1"]["name"] = "自选骑行闯关（骑行区）"
     ai_task_service._assert_weekly_scoped_free_choice(
         value, "free_choice_1", "自选骑行闯关（骑行区）"
+    )
+
+
+def test_objective_point_counting_matches_frontend_examples():
+    from app.local import weekly_plan_content
+
+    examples = (
+        "一、观察。二、尝试。三、轮流。",
+        "①观察②尝试③轮流",
+        "1. 观察\n2. 尝试\n3. 轮流",
+        "观察；尝试；轮流",
+    )
+    for text in examples:
+        assert (
+            len(weekly_plan_content.parse_free_choice_objective_points(text))
+            == 3
+        ), text
+    assert (
+        len(
+            weekly_plan_content.parse_free_choice_objective_points(
+                "能自己选择路线并绕过障碍"
+            )
+        )
+        == 1
     )
 
 
@@ -248,12 +273,12 @@ def test_home_cooperation_rejects_a_single_overlong_sentence_without_cutting():
         )
 
 
-def test_existing_free_choice_objective_takes_first_numbered_line_and_keeps_wrapped_text():
+def test_existing_free_choice_one_or_two_points_preserved_and_three_not_overwritten():
     value = {
         "outdoor_game_slots": {
             "free_choice_1": {
                 "name": "自选骑行闯关（骑行区）",
-                "shared_objectives": "1. 能沿路线骑行\n2. 能绕过障碍",
+                "shared_objectives": "1. 能沿路线骑行\n2. 能绕过障碍\n3. 能轮流游戏",
             }
         }
     }
@@ -262,54 +287,122 @@ def test_existing_free_choice_objective_takes_first_numbered_line_and_keeps_wrap
     )
     assert (
         value["outdoor_game_slots"]["free_choice_1"]["shared_objectives"]
-        == "能沿路线骑行"
+        == "1. 能沿路线骑行\n2. 能绕过障碍\n3. 能轮流游戏"
     )
 
-    # A numbered objective naturally wrapped onto a second unnumbered line is
-    # one sentence; keep the whole meaning rather than dropping the wrap.
-    value["outdoor_game_slots"]["free_choice_1"]["shared_objectives"] = (
-        "1. 能沿自己的路线骑行\n并尝试绕过不同距离的障碍"
-    )
+    # Existing 1/2 points stay verbatim and are supplemented to exactly three.
+    candidate = {
+        "outdoor_game_slots": {
+            "free_choice_1": {
+                "name": "自选骑行闯关（骑行区）",
+                "shared_objectives": "①观察②尝试③轮流",
+            }
+        }
+    }
     ai_task_service._assert_weekly_scoped_free_choice(
-        value, "free_choice_1", "自选骑行闯关（骑行区）"
+        candidate,
+        "free_choice_1",
+        "自选骑行闯关（骑行区）",
+        "一、观察。二、尝试。",
     )
     assert (
-        value["outdoor_game_slots"]["free_choice_1"]["shared_objectives"]
-        == "能沿自己的路线骑行并尝试绕过不同距离的障碍"
+        candidate["outdoor_game_slots"]["free_choice_1"]["shared_objectives"]
+        == "一、观察。二、尝试。\n3. 轮流"
     )
 
-    # No new 60-character rejection: a long but valid single sentence stays.
-    long_objective = (
-        "能根据自己的兴趣选择骑行路线并在连续绕过不同距离和不同高度的障碍物时"
-        "保持身体平衡、控制速度并注意与同伴保持安全距离，遇到拥挤时能主动等待和避让"
-    )
-    assert len(long_objective) > 60
-    value["outdoor_game_slots"]["free_choice_1"]["shared_objectives"] = long_objective
+    # A complete three-point objective is not overwritten by a later candidate.
+    three = {
+        "outdoor_game_slots": {
+            "free_choice_1": {
+                "name": "自选骑行闯关（骑行区）",
+                "shared_objectives": "1. 新一\n2. 新二\n3. 新三",
+            }
+        }
+    }
     ai_task_service._assert_weekly_scoped_free_choice(
-        value, "free_choice_1", "自选骑行闯关（骑行区）"
+        three,
+        "free_choice_1",
+        "自选骑行闯关（骑行区）",
+        "①观察②尝试③轮流",
     )
     assert (
-        value["outdoor_game_slots"]["free_choice_1"]["shared_objectives"]
-        == long_objective
+        three["outdoor_game_slots"]["free_choice_1"]["shared_objectives"]
+        == "①观察②尝试③轮流"
     )
 
-    # Two numbered lines where the first line is long: keep that first complete
-    # original line without cutting it.
-    value["outdoor_game_slots"]["free_choice_1"]["shared_objectives"] = (
-        f"1. {long_objective}\n2. 能绕过障碍"
-    )
+    # A fresh scoped candidate without an existing objective must provide three
+    # distinct short points and is formatted as numbered real lines.
+    fresh = {
+        "outdoor_game_slots": {
+            "free_choice_1": {
+                "name": "自选骑行闯关（骑行区）",
+                "shared_objectives": "能沿路线骑行；能绕过障碍；能轮流游戏",
+            }
+        }
+    }
     ai_task_service._assert_weekly_scoped_free_choice(
-        value, "free_choice_1", "自选骑行闯关（骑行区）"
+        fresh, "free_choice_1", "自选骑行闯关（骑行区）"
     )
     assert (
-        value["outdoor_game_slots"]["free_choice_1"]["shared_objectives"]
-        == long_objective
+        fresh["outdoor_game_slots"]["free_choice_1"]["shared_objectives"]
+        == "1. 能沿路线骑行\n2. 能绕过障碍\n3. 能轮流游戏"
     )
+    with pytest.raises(CandidateInvalid):
+        ai_task_service._assert_weekly_scoped_free_choice(
+            {
+                "outdoor_game_slots": {
+                    "free_choice_1": {
+                        "name": "自选骑行闯关（骑行区）",
+                        "shared_objectives": "1. 能沿路线骑行\n2. 能绕过障碍",
+                    }
+                }
+            },
+            "free_choice_1",
+            "自选骑行闯关（骑行区）",
+        )
 
 
 def test_home_cooperation_accepts_one_complete_short_sentence():
-    text = "请家长和孩子一起用废旧纸盒制作一个小汽车，并带到幼儿园分享。"
-    assert 20 <= len(text) <= 40
+    text = "请家长和孩子一起收集树叶并带到幼儿园分享。"
+    assert len(text) <= ai_task_service.HOME_COOPERATION_MAX_CHARS == 28
     assert ai_task_service._finish_weekly_column_output(
         "weekly_home_cooperation", text
     ) == text
+    with pytest.raises(CandidateInvalid):
+        ai_task_service._finish_weekly_column_output(
+            "weekly_home_cooperation",
+            "请家长和孩子一起用废旧纸盒制作一个小汽车，并带到幼儿园分享。",
+        )
+
+
+def test_home_cooperation_strips_prefix_and_keeps_one_sentence_under_twenty_eight():
+    text = "家园共育：请家长和孩子一起收集树叶并带到幼儿园分享。家长朋友们，请每天陪孩子洗手。"
+    result = ai_task_service._finish_weekly_column_output(
+        "weekly_home_cooperation", text
+    )
+    assert result == "请家长和孩子一起收集树叶并带到幼儿园分享。"
+    assert "家园共育" not in result
+    assert len(result) <= 28
+
+
+def test_materials_mixed_single_area_and_unlabeled_line_normalizes_or_rejects():
+    accepted = ai_task_service._finish_weekly_materials_output(
+        {
+            "items": [
+                _material_item("美工区：彩纸、剪刀、胶棒"),
+                _material_item("胶棒、毛线、纽扣"),
+            ]
+        }
+    )
+    assert [item["text"] for item in accepted["items"]] == [
+        "美工区：彩纸、剪刀、胶棒、毛线、纽扣"
+    ]
+    with pytest.raises(CandidateInvalid):
+        ai_task_service._finish_weekly_materials_output(
+            {
+                "items": [
+                    _material_item("美工区：彩纸、剪刀、胶棒"),
+                    _material_item("胶棒、毛线、纽扣、亮片、橡皮泥、树枝"),
+                ]
+            }
+        )

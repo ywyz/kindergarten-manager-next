@@ -1,5 +1,5 @@
 import { ApiError, apiGet, apiPost, pathSegment } from './client'
-import { newWeeklyRequestId, type WeeklyDay, type WeeklyDetail, type WeeklyDraftContent, type WeeklyGameChoice, type WeeklySlot } from './weekly'
+import { newWeeklyRequestId, weeklyObjectivePointCount, type WeeklyDay, type WeeklyDetail, type WeeklyDraftContent, type WeeklyGameChoice, type WeeklySlot } from './weekly'
 import type { AiTaskProgress } from './types'
 
 export type WeeklyAITarget = 'games' | 'key_week_focus' | 'environment_setup' | 'habit_culture' | 'home_cooperation' | 'materials'
@@ -70,16 +70,17 @@ export function weeklyManualOutdoorIsEmpty(
 }
 
 /**
- * A real self-choice game with a name but no objective still needs an AI
- * objective.  The one-click action must not treat it as a finished slot, and
- * the scoped generation/adoption path preserves the existing teacher text.
+ * A real self-choice game with a name but fewer than three objective points
+ * still needs AI supplementation. The one-click action must not treat it as a
+ * finished slot, while a complete 3-point objective is never overwritten.
  */
 export function weeklyFreeChoiceNeedsObjective(
   content: Pick<WeeklyDraftContent, 'outdoor_game_slots'> | null | undefined,
 ): boolean {
   const slot = content?.outdoor_game_slots.free_choice_1
   if (!slot || weeklyManualOutdoorIsEmpty(slot)) return false
-  return (slot.name ?? '').trim() !== '' && (slot.shared_objectives ?? '').trim() === ''
+  return (slot.name ?? '').trim() !== ''
+    && weeklyObjectivePointCount(slot.shared_objectives) < 3
 }
 
 /**

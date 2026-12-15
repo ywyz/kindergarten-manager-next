@@ -493,6 +493,21 @@ const sectionEls = ref<Partial<Record<DailyLayoutSectionKey, HTMLElement | null>
 const docHeadEl = ref<HTMLElement | null>(null)
 /** The action rail: the reveal target in the narrow layout where it sits on top. */
 const actionsRailEl = ref<HTMLElement | null>(null)
+/** The sticky toolbar can wrap; the sticky rail must start below its real height. */
+const toolbarEl = ref<HTMLElement | null>(null)
+const toolbarHeight = ref(0)
+const editorToolbarStyle = computed(() => (
+  toolbarHeight.value > 0
+    ? { '--editor-toolbar-height': `${toolbarHeight.value}px` }
+    : undefined
+))
+let toolbarResizeObserver: ResizeObserver | null = null
+function measureEditorToolbar(): void {
+  const height = toolbarEl.value?.getBoundingClientRect?.().height
+  if (typeof height === 'number' && Number.isFinite(height)) {
+    toolbarHeight.value = Math.max(0, Math.ceil(height))
+  }
+}
 let revealedDocTop = false
 
 /**
@@ -5514,6 +5529,14 @@ onMounted(() => {
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.addEventListener('kgm-request-undo', onDailyUndoShortcut)
   }
+  if (typeof ResizeObserver !== 'undefined' && toolbarEl.value) {
+    toolbarResizeObserver = new ResizeObserver(() => measureEditorToolbar())
+    toolbarResizeObserver.observe(toolbarEl.value)
+  }
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('resize', measureEditorToolbar)
+  }
+  void nextTick().then(measureEditorToolbar)
   // Verification hook for the packaged selftest driver: real page state and
   // real operations only (setText feeds the form model, save runs the real
   // manual save path).
@@ -5726,6 +5749,11 @@ onBeforeUnmount(() => {
     clearTimeout(dailyUndoTimer)
     dailyUndoTimer = null
   }
+  toolbarResizeObserver?.disconnect()
+  toolbarResizeObserver = null
+  if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+    window.removeEventListener('resize', measureEditorToolbar)
+  }
   if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
     window.removeEventListener('kgm-request-undo', onDailyUndoShortcut)
   }
@@ -5739,12 +5767,13 @@ onBeforeUnmount(() => {
   <div
     class="editor"
     data-d1="editor"
+    :style="editorToolbarStyle"
     @input="touchEpoch"
     @change="touchEpoch"
     @compositionstart="composing = true"
     @compositionend="composing = false"
   >
-    <div class="toolbar" data-d1="editor-toolbar">
+    <div ref="toolbarEl" class="toolbar" data-d1="editor-toolbar">
       <h2>日计划 · {{ props.planDate }}</h2>
       <div class="toolbar-meta">
         <el-button size="small" :disabled="props.frozen" data-d1="editor-prev-day" @click="shiftDay(-1)">
@@ -7448,9 +7477,15 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.editor {
+  --editor-toolbar-offset: 12px;
+  --editor-sticky-top: calc(
+    var(--editor-toolbar-offset) + var(--editor-toolbar-height, 56px) + 8px
+  );
+}
 .toolbar {
   position: sticky;
-  top: 12px;
+  top: var(--editor-toolbar-offset);
   z-index: 6;
   display: flex;
   justify-content: space-between;
@@ -7478,8 +7513,11 @@ onBeforeUnmount(() => {
 }
 .editor-actions-rail {
   position: sticky;
-  top: 12px;
-  scroll-margin-top: 64px;
+  top: var(--editor-sticky-top);
+  max-height: calc(100vh - var(--editor-sticky-top) - 12px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-margin-top: calc(var(--editor-sticky-top) + 4px);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -7669,7 +7707,7 @@ onBeforeUnmount(() => {
 }
 .daily-doc-head {
   padding: 18px 20px 0;
-  scroll-margin-top: 64px;
+  scroll-margin-top: calc(var(--editor-sticky-top) + 4px);
 }
 .daily-doc-head h3 {
   margin: 0;
@@ -7711,7 +7749,7 @@ onBeforeUnmount(() => {
 .daily-pane {
   padding: 18px 20px;
   min-width: 0;
-  scroll-margin-top: 64px;
+  scroll-margin-top: calc(var(--editor-sticky-top) + 4px);
 }
 .read-title {
   display: flex;
@@ -7803,6 +7841,9 @@ onBeforeUnmount(() => {
        only grid visual order changes; the wide rail is untouched. */
     order: -1;
     position: static;
+    top: auto;
+    max-height: none;
+    overflow: visible;
     flex-direction: row;
     flex-wrap: wrap;
     align-items: center;

@@ -239,6 +239,12 @@ class SfcHarness {
         ...stub,
         weeklyWeekDates: stub.weeklyWeekDates ?? idWeekly.weeklyWeekDates,
         weeklyAdjacentAnchor: stub.weeklyAdjacentAnchor ?? idWeekly.weeklyAdjacentAnchor,
+        formatWeeklyFact: stub.formatWeeklyFact ?? idWeekly.formatWeeklyFact,
+        weeklyObjectivePointCount: stub.weeklyObjectivePointCount ?? idWeekly.weeklyObjectivePointCount,
+        weeklyFreeChoiceObjectiveNotice: stub.weeklyFreeChoiceObjectiveNotice ?? idWeekly.weeklyFreeChoiceObjectiveNotice,
+        weeklyUniqueFacts: stub.weeklyUniqueFacts ?? idWeekly.weeklyUniqueFacts,
+        weeklyMissingSummary: stub.weeklyMissingSummary ?? idWeekly.weeklyMissingSummary,
+        weeklyMissingFieldName: stub.weeklyMissingFieldName ?? idWeekly.weeklyMissingFieldName,
       }
     }
     if (Object.prototype.hasOwnProperty.call(this.overrides, spec)) return this.overrides[spec]
@@ -1098,7 +1104,7 @@ function exportGenerated(requestId, exportId = 'e') {
   }
   const stub = { createWeeklyExportApi: () => api, newWeeklyRequestId: () => idWeekly.newWeeklyRequestId(), projectWeeklyError: () => ({ retry: 'query', message: 'unknown' }), weeklyFrozenSourceDates: () => ({}), fetchWeeklySourceDate: async () => '', formatFrozenWeeklyTarget: () => [], formatWeeklyFact: (fact) => String(fact.field_path) }
   const harness = new SfcHarness({ '../weekly': stub })
-  const { state, template } = harness.setup('WeeklyExportDialog.vue', { planId: 'p1', open: true, mode: 'single', confirmation: { id: 'c7', version: 7, draft_version: 1, snapshot_hash: 'h7' }, host, disabled: false })
+  const { state, template, emitted } = harness.setup('WeeklyExportDialog.vue', { planId: 'p1', open: true, mode: 'single', confirmation: { id: 'c7', version: 7, draft_version: 1, snapshot_hash: 'h7' }, host, disabled: false })
   state.openPanel()
   await new Promise((resolve) => setTimeout(resolve, 0))
   assert.equal(calls.preview, 1)
@@ -1116,6 +1122,11 @@ function exportGenerated(requestId, exportId = 'e') {
   assert.equal(state.operation.value.export_id, 'e')
   assert.equal(state.hostResult.value.status, 'saved')
   assert.equal(calls.queries.length, 0)
+  assert.equal(
+    emitted.some(([event, value]) => event === 'update:open' && value === false),
+    true,
+    'a successful single/week export closes its dialog automatically',
+  )
   ok('single click generate carries ack_missing true for the one displayed missing list, creates once and saves once')
 
   const clean = exportPreviewFixture()
@@ -2459,7 +2470,7 @@ for (const [code, message, noticePattern] of [
     formatWeeklyFact: () => '',
   }
   const harness = new SfcHarness({ '../weekly': stub })
-  const { state } = harness.setup('WeeklyCurrentExportDialog.vue', {
+  const { state, emitted } = harness.setup('WeeklyCurrentExportDialog.vue', {
     open: true, planId: 'p1', controller, detail: detailFixture(), host, disabled: false,
   })
   await new Promise((resolve) => setTimeout(resolve, 0))
@@ -2483,6 +2494,11 @@ for (const [code, message, noticePattern] of [
   assert.equal(createCalls.length, 2)
   assert.equal(hostCalls.length, 1)
   assert.equal(state.done.value, true)
+  assert.equal(
+    emitted.some(([event, value]) => event === 'update:open' && value === false),
+    true,
+    'a successful current export closes its dialog automatically',
+  )
   await state.generate()
   assert.equal(confirmCalls.length, 1)
   assert.equal(createCalls.length, 2)
@@ -2495,6 +2511,217 @@ for (const [code, message, noticePattern] of [
   assert.equal(saveCalls, 1, 'a clean open reads the confirmation preview without saving')
   assert.equal(cleanState.preview.value.target_hash, 'target-hash')
   ok('current export opens read-only, the explicit click saves+prepares+confirms, and success never duplicates')
+}
+
+{
+  const preview = exportPreviewFixture()
+  preview.selection = [{ ...exportWindow('2027-04-12', '2027-04-12', '2027-04-18', 16, 1), week_number: 16 }]
+  const item = exportItem('c16', 16, 1, 'h16')
+  item.content.outdoor_game_slots = {
+    collective_1: null,
+    collective_2: null,
+    free_choice_1: {
+      source_kind: 'manual', manual_item_id: 'm16', name: '骑行挑战',
+      shared_objectives: '能绕过障碍', guidance_points: '', focus_guidance: '',
+    },
+  }
+  preview.items = [item]
+  preview.missing = [
+    { code: 'empty_theme', field_path: 'theme' },
+    { code: 'empty_theme', field_path: 'theme' },
+  ]
+  preview.suggested_filename = '第16周工作计划.docx'
+  const hostCalls = []
+  const api = {
+    preview: async () => preview,
+    create: async (input) => exportGenerated(input.request_id, 'e16'),
+    getOperation: async () => ({}),
+    retry: async () => ({}),
+  }
+  const host = {
+    save_weekly_export: async (input) => { hostCalls.push(clone(input)); return { status: 'saved', filename: input.filename } },
+    get_weekly_export_result: async () => ({ status: 'saved' }),
+  }
+  const stub = {
+    createWeeklyExportApi: () => api,
+    newWeeklyRequestId: () => idWeekly.newWeeklyRequestId(),
+    projectWeeklyError: (error) => ({ message: String(error), retry: 'none' }),
+    formatWeeklyFact: idWeekly.formatWeeklyFact,
+    weeklyFreeChoiceObjectiveNotice: idWeekly.weeklyFreeChoiceObjectiveNotice,
+    weeklyUniqueFacts: idWeekly.weeklyUniqueFacts,
+    weeklyFrozenSourceDates: () => ({}),
+    fetchWeeklySourceDate: async () => '',
+    formatFrozenWeeklyTarget: () => [],
+  }
+  const harness = new SfcHarness({ '../weekly': stub })
+  const { state, emitted } = harness.setup('WeeklyExportDialog.vue', {
+    planId: 'p1', open: true, mode: 'single',
+    confirmation: { id: 'c16', version: 16, draft_version: 1, snapshot_hash: 'h16' },
+    host, disabled: false,
+  })
+  state.preview.value = preview
+  assert.equal(state.singleMode.value, true)
+  assert.equal(state.missingText.value, '未填写：主题', 'duplicate missing facts are shown once')
+  assert.match(state.objectiveNotice.value, /不足 3 点/)
+  assert.equal(exportDialog.source.includes('周计划.docx'), false, 'the frontend never hardcodes the old single-week filename')
+  await state.createExport()
+  assert.equal(hostCalls.length, 1)
+  assert.equal(hostCalls[0].filename, '第16周工作计划.docx', 'the backend suggested filename is passed through unchanged')
+  assert.equal(
+    emitted.some(([event, value]) => event === 'update:open' && value === false),
+    true,
+  )
+  assert.equal(exportDialog.template.includes('完整目标'), false)
+  ok('single-week export shows only deduplicated missing items, carries the backend week filename, warns briefly on incomplete self-choice objectives and auto-closes on success')
+}
+{
+  const content = contentFixture()
+  content.outdoor_game_slots.free_choice_1 = {
+    source_kind: 'manual', manual_item_id: 'm1', name: '自选骑行',
+    shared_objectives: '1. 能绕过障碍\n2. 能保持平衡', guidance_points: '', focus_guidance: '',
+  }
+  const target = {
+    schema_version: 1,
+    weekly_plan_id: 'p1', profile_id: 'me', class_id: 'class1', term_id: 't1',
+    draft_id: 'd1', draft_version: 1, content_hash: 'h',
+    header: { school_name: '园', class_name: '一班', grade: 'middle', header_teacher_names: ['甲'], caregiver_name: '乙' },
+    creation_context: { week_anchor_date: '2027-04-12', week_number_snapshot: 16, term_start: '2027-02-01', term_end: '2027-07-31', calendar_revision_id: 'c' },
+    content,
+    date_range: { start: '2027-04-12', end: '2027-04-18' },
+    columns: [],
+    facts: {
+      missing: [{ code: 'empty_theme', field_path: 'theme' }, { code: 'empty_theme', field_path: 'theme' }],
+      stale_sources: [{ code: 'stale_source', field_path: 'focus_area' }],
+      warnings: [],
+    },
+  }
+  const controller = {
+    identity: () => 'p1:1',
+    settle: async () => {},
+    isDirty: () => false,
+    saveCurrent: async () => 'unchanged',
+    hasUnknown: () => false,
+    confirmationPreview: async () => ({ target, target_hash: 'h', preview_token: 't', expires_at: 'later' }),
+    confirm: async () => ({ result: 'saved' }),
+    snapshot: () => ({ identity: 'p1:1', loaded_draft_version: 1, dirty: false, input_revision: 1, sequence: 1, busy: false, blocking: false, status: 'idle' }),
+    savedDraftRef: () => ({ id: 'd1', version: 1, content_hash: 'h' }),
+    getLastFailure: () => null,
+    queryOperation: async () => null,
+  }
+  const stub = {
+    createWeeklyExportApi: () => ({}),
+    newWeeklyRequestId: () => idWeekly.newWeeklyRequestId(),
+    projectWeeklyError: (error) => ({ message: String(error), retry: 'none' }),
+    formatWeeklyFact: idWeekly.formatWeeklyFact,
+    weeklyFreeChoiceObjectiveNotice: idWeekly.weeklyFreeChoiceObjectiveNotice,
+    weeklyUniqueFacts: idWeekly.weeklyUniqueFacts,
+    weeklyFrozenSourceDates: () => ({}),
+    fetchWeeklySourceDate: async () => '',
+    formatFrozenWeeklyTarget: () => [],
+    weeklyErrorFieldLabel: idWeekly.weeklyErrorFieldLabel,
+  }
+  const harness = new SfcHarness({ '../weekly': stub })
+  const { state } = harness.setup('WeeklyCurrentExportDialog.vue', {
+    open: true, planId: 'p1', controller, detail: detailFixture(), host: null, disabled: false,
+  })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.match(state.weekSummary.value, /第 16 周/)
+  assert.equal(state.missingFacts.value.length, 1, 'current export missing list is deduplicated')
+  assert.equal(state.missingText.value, '未填写：主题')
+  assert.match(state.objectiveNotice.value, /不足 3 点/)
+  assert.equal(currentExport.template.includes('完整目标'), false)
+  ok('current single-week export lists only deduplicated missing items with a brief incomplete-objective warning and no full technical target dump')
+}
+{
+  const facts = [
+    { code: 'empty_theme', field_path: 'theme' },
+    { code: 'empty_theme', field_path: 'theme' },
+    { code: 'empty_field', field_path: 'deterministic[2026-11-02].effective.morning_talk_topic' },
+    { code: 'empty_field', field_path: 'deterministic[2026-11-02].effective.group_activity_theme' },
+    { code: 'empty_field', field_path: 'deterministic[2026-11-03].effective.morning_talk_topic' },
+    { code: 'empty_field', field_path: 'weekly_columns.key_week_focus' },
+    { code: 'empty_field', field_path: 'weekly_columns.environment_setup' },
+    { code: 'outdoor_slot_missing', field_path: 'outdoor_game_slots.collective_1' },
+    { code: 'empty_field', field_path: 'outdoor_game_slots.collective_2.name' },
+    { code: 'outdoor_slot_missing', field_path: 'outdoor_game_slots.free_choice_1' },
+    { code: 'focus_area_missing', field_path: 'focus_area' },
+    { code: 'materials_empty', field_path: 'materials' },
+  ]
+  const summary = idWeekly.weeklyMissingSummary(facts)
+  assert.equal(
+    summary,
+    '未填写：主题、2026-11-02 晨谈、2026-11-02 集体活动、2026-11-03 晨谈、本周重点、环境创设、集体游戏一、集体游戏二·名称、自选游戏、重点区域、材料',
+  )
+  assert.equal((summary.match(/未填写/g) || []).length, 1, 'the missing summary repeats 未填写 only once')
+  assert.doesNotMatch(summary, /周计划此项待核对|field_path|empty_field/)
+  assert.equal(currentExport.source.includes('已生成只读确认预览'), false)
+  assert.equal(currentExport.source.includes('当前有未保存修改：本次只打开预览'), false)
+  assert.match(currentExport.template, /点击“保存并生成”将保存并确认当前草稿。/)
+  ok('export missing items collapse into one concise field-name list without repeated labels, long explanations or normal-open notices')
+}
+{
+  const detail = detailFixture()
+  const api = { get: async () => clone(detail) }
+  const weeklyStub = {
+    createWeeklyApi: () => api,
+    createWeeklyExportApi: () => ({}),
+    newWeeklyRequestId: () => idWeekly.newWeeklyRequestId(),
+    projectWeeklyError: () => ({ message: 'error' }),
+    weeklyErrorFieldLabel: idWeekly.weeklyErrorFieldLabel,
+  }
+  const harness = new SfcHarness({ '../weekly': weeklyStub, '../weekly-editor': { WeeklyEditorController: FakeController } })
+  const { state, emitted } = harness.setup('WeeklyPlanEditorView.vue', { planId: 'p1' })
+  harness.runMounted()
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  state.allAiBusy.value = true
+  state.aiBusy.value = false
+  state.currentDirectionalBusy.value = false
+  state.morningTalkBusy.value = false
+  state.exportBusy.value = false
+  state.syncState()
+  assert.equal(state.blocking.value, null, 'AI queue/generation waiting does not block leaving the weekly plan')
+  assert.equal(state.busy.value, false)
+  assert.equal(
+    emitted.filter(([name]) => name === 'busy').at(-1)?.[1]?.busy,
+    false,
+    'the shell write barrier is not held by ordinary AI waiting',
+  )
+  state.currentDirectionalBusy.value = true
+  state.syncState()
+  assert.ok(state.blocking.value, 'directional request/adoption protection remains')
+  assert.equal(state.busy.value, true)
+  state.currentDirectionalBusy.value = false
+  state.exportBusy.value = true
+  state.syncState()
+  assert.ok(state.blocking.value, 'actual export protection remains')
+  ok('weekly leave stays open while AI waits, but request/adoption and real export guards still block')
+}
+{
+  const detail = detailFixture()
+  const api = { get: async () => clone(detail) }
+  const weeklyStub = {
+    createWeeklyApi: () => api,
+    createWeeklyExportApi: () => ({}),
+    newWeeklyRequestId: () => idWeekly.newWeeklyRequestId(),
+    projectWeeklyError: () => ({ message: 'error' }),
+    weeklyErrorFieldLabel: idWeekly.weeklyErrorFieldLabel,
+  }
+  const harness = new SfcHarness({ '../weekly': weeklyStub, '../weekly-editor': { WeeklyEditorController: FakeController } })
+  const { state } = harness.setup('WeeklyPlanEditorView.vue', { planId: 'p1' })
+  harness.runMounted()
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  const controller = FakeController.last
+  const savesBefore = controller.saveCalls
+  state.allAiBusy.value = true
+  state.updateColumn('key_week_focus', '离开前手工输入')
+  harness.unmount()
+  await new Promise((resolve) => setTimeout(resolve, 2700))
+  assert.equal(
+    controller.saveCalls,
+    savesBefore,
+    'leaving with only a scheduled AI wait/manual autosave timer does not trigger a later save after unmount',
+  )
+  ok('unmounted weekly editor clears its pending autosave timer while AI is waiting')
 }
 
 console.log(`weekly-ui: ${passed} checks passed`)

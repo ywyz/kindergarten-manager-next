@@ -130,6 +130,9 @@ export async function runMorningTalkQueue(
       )
       continue
     }
+    if (!hooks.isAlive()) {
+      return result(false, '页面已关闭，未继续生成晨谈；已写入的内容与后续原任务保留')
+    }
     if (!context.can_generate) {
       failures.push(
         `${day.date} 晨谈未生成：${context.reason || '当日活动依据不完整'}`,
@@ -142,6 +145,9 @@ export async function runMorningTalkQueue(
 
     let task: DirectionalTask
     try {
+      if (!hooks.isAlive()) {
+        return result(false, '页面已关闭，未继续生成晨谈；已写入的内容与后续原任务保留')
+      }
       task = await hooks.createTask(buildDirectionalRevisionBody({
         requestId: newDirectionalRequestId(),
         scope: {
@@ -162,6 +168,9 @@ export async function runMorningTalkQueue(
         false,
         `晨谈提交结果未确认：${failures.join('；')}；不会自动重发，请先核对原请求`,
       )
+    }
+    if (!hooks.isAlive()) {
+      return result(false, '页面已关闭，晨谈原任务保留，未继续生成')
     }
 
     // Wait for this one task to become terminal before the next day is even
@@ -186,6 +195,9 @@ export async function runMorningTalkQueue(
       }
     }
 
+    if (!hooks.isAlive()) {
+      return result(false, '页面已关闭；晨谈原任务保留，未继续采用结果')
+    }
     if (currentTask.status !== 'succeeded') {
       const why = currentTask.status === 'outcome_unknown'
         ? '结果不明（可能已发送，不会自动重发）'
@@ -226,6 +238,9 @@ export async function runMorningTalkQueue(
       )
       continue
     }
+    if (!hooks.isAlive()) {
+      return result(false, '页面已关闭；晨谈原任务保留，未继续采用结果')
+    }
     const currentBasis = currentContext.can_generate
       ? morningTalkBasisLines(currentContext).join('\n')
       : ''
@@ -245,8 +260,14 @@ export async function runMorningTalkQueue(
       failures.push(`${day.date}：当日晨谈或集体活动依据已变化，未覆盖`)
       continue
     }
+    if (!hooks.isAlive()) {
+      return result(false, '页面已关闭；晨谈原任务保留，未继续采用结果')
+    }
 
     hooks.writeReplacement(day.date, replacement)
+    if (!hooks.isAlive()) {
+      return result(false, '页面已关闭；晨谈已写入内容未保存，原任务保留')
+    }
     let outcome: string
     try {
       outcome = await hooks.save()

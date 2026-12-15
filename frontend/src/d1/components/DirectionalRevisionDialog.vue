@@ -93,7 +93,18 @@ const busy = computed(
     pendingSubmit.value !== null ||
     task.value?.status === 'outcome_unknown',
 )
-watch(busy, (value) => emit('busy', value), { immediate: true })
+// Only weekly_record ordinary waiting is non-blocking for page leave; other
+// scopes/modules keep the original busy (including polling) contract. Request
+// submission, an unresolved receipt or an adoption write still guard leave.
+const pageBusy = computed(() =>
+  props.scope?.kind === 'weekly_record'
+    ? submitting.value ||
+      adopting.value ||
+      pendingSubmit.value !== null ||
+      task.value?.status === 'outcome_unknown'
+    : busy.value,
+)
+watch(pageBusy, (value) => emit('busy', value), { immediate: true })
 
 const fieldLabel = computed(() =>
   props.scope ? directionalFieldLabel(props.scope.field) : '',

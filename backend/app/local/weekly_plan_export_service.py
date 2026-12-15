@@ -1324,6 +1324,12 @@ def preview_export(
             session_scope=manager.session_scope,
         ):
             manager.put_preview(token_hash, context)
+    suggested_filename = "周工作计划.docx"
+    if mode == "single" and len(manifest["items"]) == 1:
+        week_number = manifest["items"][0]["creation_context"][
+            "week_number_snapshot"
+        ]
+        suggested_filename = f"第{week_number}周工作计划.docx"
     return {
         "context_token": context_token,
         "manifest_hash": manifest_hash,
@@ -1333,7 +1339,7 @@ def preview_export(
         "missing": copy.deepcopy(manifest["missing"]),
         "warnings": copy.deepcopy(manifest["warnings"]),
         "warnings_as_of": manifest["warnings_as_of"],
-        "suggested_filename": "周工作计划.docx",
+        "suggested_filename": suggested_filename,
     }
 def _slot_view(slot: Any) -> dict | None:
     if not isinstance(slot, dict):

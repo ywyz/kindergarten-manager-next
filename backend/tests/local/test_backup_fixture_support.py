@@ -27,6 +27,7 @@ from app.local.models import (
     LocalObservationAsset,
     LocalObservationAssetDerivative,
     LocalPersonalPromptVersion,
+    LocalPromptBundle,
 )
 from sqlalchemy import select
 
@@ -131,11 +132,36 @@ class BackupFixtureSupportTests(LocalTestCase):
             self.assertEqual(
                 sorted(item.revision for item in split_versions), [1, 2]
             )
+            split_by_revision = {
+                item.revision: item for item in split_versions
+            }
+            for revision in (1, 2):
+                pinned = split_by_revision[revision]
+                self.assertGreaterEqual(pinned.contract_version, 1)
+                bundle = session.get(
+                    LocalPromptBundle,
+                    (
+                        "daily_lesson_split",
+                        pinned.contract_version,
+                        pinned.based_default_revision,
+                    ),
+                )
+                self.assertIsNotNone(
+                    bundle,
+                    f"missing registered bundle for revision {revision}",
+                )
             output = prompt_service.get_prompt(
                 session, task_type="daily_lesson_split"
             )
             self.assertEqual(output["personal_revision"], 2)
-            self.assertEqual(output["contract_version"], 1)
+            self.assertEqual(
+                output["contract_version"],
+                split_by_revision[2].contract_version,
+            )
+            self.assertEqual(
+                split_by_revision[1].contract_version,
+                split_by_revision[2].contract_version,
+            )
         finally:
             session.close()
 
@@ -144,7 +170,14 @@ class BackupFixtureSupportTests(LocalTestCase):
         current = evidence.ai_executions["primary_generate"]
         self.assertEqual(old["config_version"], 1)
         self.assertEqual(old["personal_revision"], 1)
-        self.assertEqual(old["contract_version"], 1)
+        self.assertEqual(
+            old["contract_version"],
+            split_by_revision[1].contract_version,
+        )
+        self.assertEqual(
+            old["default_revision"],
+            split_by_revision[1].based_default_revision,
+        )
         self.assertEqual(current["config_version"], 2)
         self.assertEqual(current["personal_revision"], 1)
         self.assertEqual(current["contract_version"], 1)

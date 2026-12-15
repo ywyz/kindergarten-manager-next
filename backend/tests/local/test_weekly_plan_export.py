@@ -1571,6 +1571,53 @@ class WeeklyExportTests(LocalTestCase):
                     "家园共育",
                 ):
                     self.assertIn(marker, text, label)
+    def test_single_suggested_filename_and_weekly_body_run_font_size(self) -> None:
+        plan_id, confirmation_id, _ = self._make_confirmation()
+        plan = self.session.get(LocalWeeklyPlan, plan_id)
+        preview = export_service.preview_export(
+            self.session,
+            self.manager,
+            profile_id=self.profile.id,
+            mode="single",
+            weekly_plan_id=plan_id,
+            confirmation_id=confirmation_id,
+        )
+        self.assertEqual(
+            preview["suggested_filename"],
+            f"第{plan.week_number_snapshot}周工作计划.docx",
+        )
+        range_preview = export_service.preview_export(
+            self.session,
+            self.manager,
+            profile_id=self.profile.id,
+            mode="range",
+            start_date=ANCHOR,
+            end_date=ANCHOR + timedelta(days=6),
+        )
+        self.assertEqual(range_preview["suggested_filename"], "周工作计划.docx")
+
+        data = self._export_weekly_docx(plan_id, confirmation_id)
+        root, table = _weekly_table(data)
+        rows = table.findall(f"{_W}tr")
+        for row_index in (1, 2):
+            cells = rows[row_index].findall(f"{_W}tc")[2:]
+            self.assertGreaterEqual(len(cells), 5)
+            for cell in cells:
+                pPr = cell.find(f"{_W}p/{_W}pPr")
+                self.assertIsNotNone(pPr, row_index)
+                alignment = pPr.find(f"{_W}jc")
+                self.assertIsNotNone(alignment, row_index)
+                self.assertEqual(alignment.get(f"{_W}val"), "center")
+                runs = cell.findall(f".//{_W}r")
+                self.assertTrue(runs, row_index)
+                for run in runs:
+                    rPr = run.find(f"{_W}rPr")
+                    self.assertIsNotNone(rPr, row_index)
+                    for tag in ("sz", "szCs"):
+                        size = rPr.find(f"{_W}{tag}")
+                        self.assertIsNotNone(size, f"{row_index}.{tag}")
+                        self.assertEqual(size.get(f"{_W}val"), "24")
+
     def test_attempt_payload_validation_and_size_limit(self) -> None:
         plan_id, confirmation_id, _ = self._make_confirmation()
         preview = export_service.preview_export(

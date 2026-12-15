@@ -489,6 +489,32 @@ def _force_paragraph_alignment(paragraph, value: str) -> None:
     _insert_ordered(pPr, alignment, _PPR_CHILD_ORDER)
 
 
+def _force_run_font_size(run, half_points: int = 24) -> None:
+    """Set an explicit run font size (half-points; 24 = 12pt 小四).
+
+    The weekly template leaves the body run without ``w:sz`` while carrying a
+    paragraph-mark ``w:sz`` of 24, so Word falls back to the style size
+    (五号).  Direct run formatting must carry both ``sz`` and ``szCs``; other
+    run properties and the paragraph properties stay untouched.
+    """
+    rPr = run.find(_w("rPr"))
+    if rPr is None:
+        rPr = etree.Element(_w("rPr"))
+        run.insert(0, rPr)
+    value = str(half_points)
+    for tag in ("sz", "szCs"):
+        for existing in rPr.findall(_w(tag)):
+            rPr.remove(existing)
+        size = etree.Element(_w(tag))
+        size.set(_w("val"), value)
+        _insert_ordered(rPr, size, _RPR_CHILD_ORDER)
+
+
+def _force_cell_runs_font_size(cell, half_points: int = 24) -> None:
+    for run in cell.iter(_w("r")):
+        _force_run_font_size(run, half_points)
+
+
 def _force_run_bold_off(run) -> None:
     """Explicitly turn bold off on one run via direct run formatting.
 
@@ -991,6 +1017,8 @@ def _build_weekly_table(canonical_table, view):
             activity_cells[index],
             _weekly_cell_text(column, "group_activity_theme"),
         )
+        _force_cell_runs_font_size(talk_cells[index], 24)
+        _force_cell_runs_font_size(activity_cells[index], 24)
 
     merged_width = sum(widths)
     outdoor_cell = _cells(rows[3])[2]

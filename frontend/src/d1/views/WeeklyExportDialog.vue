@@ -7,7 +7,9 @@ import {
   fetchWeeklySourceDate,
   formatFrozenWeeklyTarget,
   formatWeeklyFact,
+  weeklyFreeChoiceObjectiveNotice,
   weeklyFrozenSourceDates,
+  weeklyMissingSummary,
   projectWeeklyError,
   type WeeklyConfirmationSummary,
   type WeeklyExportApi,
@@ -61,6 +63,18 @@ let itemDateGeneration = 0
 let itemDateScopeKey = ''
 
 const busy = computed(() => exporting.value || barrier.value)
+const singleMode = computed(() => selectionMode.value === 'single')
+const missingText = computed(() => weeklyMissingSummary(preview.value?.missing ?? []))
+const objectiveNotice = computed(() => {
+  const seen = new Set<string>()
+  for (const item of preview.value?.items ?? []) {
+    const notice = weeklyFreeChoiceObjectiveNotice(
+      item.content as Parameters<typeof weeklyFreeChoiceObjectiveNotice>[0],
+    )
+    if (notice) seen.add(notice)
+  }
+  return [...seen].join('；')
+})
 const hostCalledForCurrent = computed(() => Boolean(
   operation.value && nativeExportId.value === operation.value.export_id,
 ))
@@ -226,8 +240,10 @@ async function loadPreview(generation: number): Promise<void> {
       : { mode: 'single', weekly_plan_id: planId, confirmation_id: confirmationId })
     if (!alive || generation !== openGeneration || planId !== fixedPlan() || mode !== selectionMode.value || confirmationId !== (fixedConfirmation()?.id ?? null) || start !== rangeStart.value || end !== rangeEnd.value) return
     preview.value = result
-    itemDateLoading.value = true
-    void loadItemDates(result.items)
+    if (selectionMode.value === 'range') {
+      itemDateLoading.value = true
+      void loadItemDates(result.items)
+    }
   } catch (error) {
     if (alive && generation === openGeneration && planId === fixedPlan()) notice.value = projectWeeklyError(error).message
   } finally {
@@ -284,7 +300,7 @@ function openPanel(): void {
     itemDateScopeKey = ''
     preview.value = initialPreview
     notice.value = ''
-    void loadItemDates(initialPreview.items)
+    if (selectionMode.value === 'range') void loadItemDates(initialPreview.items)
     return
   }
   if (!preview.value || !barrier.value) void loadPreview(generation)
@@ -321,6 +337,7 @@ function settleHostResult(result: SaveWeeklyExportResult): void {
   if ((result.status === 'saved' || result.status === 'failed' || result.status === 'canceled') && !receiptPending) {
     barrier.value = false
     emit('done', result.status)
+    if (result.status === 'saved') emit('update:open', false)
     return
   }
   barrier.value = true
@@ -639,22 +656,32 @@ watch([rangeStart, rangeEnd], () => {
     <div v-loading="loading">
       <template v-if="preview">
         <p>建议文件名：{{ preview.suggested_filename }}</p>
-        <p>匹配 {{ preview.selection.length }} 周 · 时点 {{ preview.warnings_as_of }}</p>
-        <el-table :data="preview.selection" size="small">
-          <el-table-column prop="week_anchor_date" label="周一" width="110" />
-          <el-table-column prop="date_range.start" label="起" width="110" />
-          <el-table-column prop="date_range.end" label="止" width="110" />
-          <el-table-column prop="confirmation_version" label="确认版本" width="90" />
-          <el-table-column prop="draft_version" label="草稿版本" width="90" />
-        </el-table>
-        <p v-if="itemDateLoading">正在只读核对冻结来源日期…</p>
-        <p v-if="itemDateNotice">来源日期：{{ itemDateNotice }}</p>
-        <div v-for="item in preview.items" :key="item.confirmation_id" class="frozen-item">
-          <h4>确认 v{{ item.confirmation_version }} · 冻结草稿 v{{ item.draft_version }} · {{ item.header.school_name }} {{ item.header.class_name }}</h4>
-          <ul><li v-for="line in formatFrozenWeeklyTarget(item, itemDates[item.confirmation_id] || {})" :key="line">{{ line }}</li></ul>
-        </div>
-        <p v-if="preview.missing.length" data-d1="export-missing">缺项（本次生成将按当前清单留空，不会自动补写）：{{ preview.missing.map(formatWeeklyFact).join('、') }}</p>
-        <p v-if="preview.warnings.length">提示：{{ preview.warnings.map(formatWeeklyFact).join('、') }}</p>
+        <template v-if="singleMode">
+          <p v-if="preview.selection[0]" class="single-summary" data-d1="export-single-summary">
+            第 {{ preview.selection[0].week_number }} 周 ·
+            {{ preview.selection[0].date_range.start }} 至 {{ preview.selection[0].date_range.end }} ·
+            确认 v{{ preview.selection[0].confirmation_version }}
+          </p>
+          <p v-if="objectiveNotice" data-d1="export-objective-notice">{{ objectiveNotice }}</p>
+        </template>
+        <template v-else>
+          <p>匹配 {{ preview.selection.length }} 周 · 时点 {{ preview.warnings_as_of }}</p>
+          <el-table :data="preview.selection" size="small">
+            <el-table-column prop="week_anchor_date" label="周一" width="110" />
+            <el-table-column prop="date_range.start" label="起" width="110" />
+            <el-table-column prop="date_range.end" label="止" width="110" />
+            <el-table-column prop="confirmation_version" label="确认版本" width="90" />
+            <el-table-column prop="draft_version" label="草稿版本" width="90" />
+          </el-table>
+          <p v-if="itemDateLoading">正在只读核对冻结来源日期…</p>
+          <p v-if="itemDateNotice">来源日期：{{ itemDateNotice }}</p>
+          <div v-for="item in preview.items" :key="item.confirmation_id" class="frozen-item">
+            <h4>确认 v{{ item.confirmation_version }} · 冻结草稿 v{{ item.draft_version }} · {{ item.header.school_name }} {{ item.header.class_name }}</h4>
+            <ul><li v-for="line in formatFrozenWeeklyTarget(item, itemDates[item.confirmation_id] || {})" :key="line">{{ line }}</li></ul>
+          </div>
+        </template>
+        <p v-if="preview.missing.length" data-d1="export-missing">{{ missingText }}</p>
+        <p v-if="!singleMode && preview.warnings.length">提示：{{ preview.warnings.map(formatWeeklyFact).join('、') }}</p>
       </template>
       <p v-if="operation">Word 已生成</p>
       <p v-if="hostResult">原生保存：{{ saveStatusLabel(hostResult.status) }}<span v-if="hostResult.receipt_pending">（回执待补记）</span></p>

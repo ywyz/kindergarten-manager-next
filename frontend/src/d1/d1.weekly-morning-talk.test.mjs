@@ -243,4 +243,46 @@ function harness({
   ok('an existing morning talk is preserved and only the blank day is generated')
 }
 
+{
+  const h = harness()
+  let alive = true
+  const readContext = h.hooks.readContext
+  const result = await queue.runMorningTalkQueue(h.days, {
+    ...h.hooks,
+    isAlive: () => alive,
+    readContext: async (date) => {
+      const context = await readContext(date)
+      alive = false
+      return context
+    },
+    delay: async () => {},
+  })
+  assert.equal(result.ok, false)
+  assert.equal(h.getCreated(), 0, 'leaving after reading the basis starts no paid morning-talk task')
+  assert.equal(h.written.length, 0)
+  assert.equal(h.log.includes('save'), false)
+  ok('leaving before task submission stops the morning-talk queue without starting a new task or saving')
+}
+
+{
+  const h = harness()
+  let alive = true
+  const readTask = h.hooks.readTask
+  const result = await queue.runMorningTalkQueue(h.days, {
+    ...h.hooks,
+    isAlive: () => alive,
+    readTask: async (id) => {
+      const task = await readTask(id)
+      alive = false
+      return task
+    },
+    delay: async () => {},
+  })
+  assert.equal(result.ok, false)
+  assert.equal(h.getCreated(), 1, 'the already submitted task is not duplicated after leaving')
+  assert.equal(h.written.length, 0, 'a late result is discarded instead of written after leaving')
+  assert.equal(h.log.includes('save'), false)
+  ok('leaving while waiting discards a late morning-talk result without writing or starting the next day')
+}
+
 console.log(`weekly-morning-talk: ${passed} checks passed`)

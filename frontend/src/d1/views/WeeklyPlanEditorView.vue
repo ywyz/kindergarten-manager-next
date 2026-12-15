@@ -855,13 +855,10 @@ function syncState(): void {
   factsPending.value = controller.isFactsPending()
   factsStale.value = controller.factsAreStale()
   controllerBusy.value = controller.isBusy()
-  busy.value = controller.isBusy() || exportBusy.value || aiBusy.value || themeGateBusy.value || sharedBusy.value || currentDirectionalBusy.value || morningTalkBusy.value || allAiBusy.value
+  busy.value = controller.isBusy() || exportBusy.value || aiBusy.value || themeGateBusy.value || sharedBusy.value || currentDirectionalBusy.value || morningTalkBusy.value
   blocking.value = controller.blockingDraft()
     ?? (themeGateBusy.value
       ? { kind: 'weekly', message: '正在填写并保存本周主题：请先完成或取消后再离开' }
-      : null)
-    ?? (allAiBusy.value
-      ? { kind: 'weekly', message: '一键补齐正在生成或核对结果：请等待完成后再离开' }
       : null)
     ?? (currentDirectionalBusy.value
       ? { kind: 'weekly', message: '当前正文定向修改正在生成或结果待核对：请先处理后再离开' }
@@ -1195,6 +1192,7 @@ function resetForContext(): void {
   clearAllAiNotice()
   allAiConfirmOpen.value = false
   allAiBusy.value = false
+  generationEntryLock = false
   sharedOpen.value = false
   sharedBusy.value = false
   sharedBlocking.value = null
@@ -1274,6 +1272,8 @@ onBeforeUnmount(() => {
   themeGatePromise = null
   themeGateBusy.value = false
   generationEntryLock = false
+  allAiBusy.value = false
+  allAiConfirmOpen.value = false
   clearDraftAutoSaveTimer()
   clearAiStatusTimer()
   clearAllAiNoticeTimer()
@@ -1603,7 +1603,7 @@ function openCurrentDirectional(
   label: string,
   text: string,
 ): void {
-  if (props.disabled || !controller || !text.trim()) return
+  if (props.disabled || !controller || !text.trim() || allAiBusy.value || aiBusy.value) return
   const saved = controller.savedDraftRef()
   const scope: DirectionalScope = {
     kind: 'weekly_record',
@@ -1712,6 +1712,7 @@ async function startMorningTalkLocked(day: WeeklyDay): Promise<void> {
     || loading.value
     || busy.value
     || aiBusy.value
+    || allAiBusy.value
     || morningTalkBusy.value
     || sectionDialogOpen.value
   ) return
@@ -1732,6 +1733,7 @@ async function startMorningTalkLocked(day: WeeklyDay): Promise<void> {
     notice.value = '页面或档案已变化，未发起晨间谈话生成'
     return
   }
+  const planAtStart = props.planId
   const release = controller.beginExternalBusy('weekly-morning-talk')
   morningTalkBusy.value = true
   try {
@@ -1742,7 +1744,9 @@ async function startMorningTalkLocked(day: WeeklyDay): Promise<void> {
         return
       }
     }
-    const context = await api.activityContext(props.planId, day.date)
+    if (!alive || !controller || props.planId !== planAtStart || props.disabled) return
+    const context = await api.activityContext(planAtStart, day.date)
+    if (!alive || !controller || props.planId !== planAtStart || props.disabled) return
     if (!context.can_generate) {
       notice.value = `未生成晨间谈话：${context.reason || '当日活动依据不完整'}`
       return
@@ -1889,7 +1893,7 @@ const missingAiSummary = computed(() => {
 })
 
 async function openGenerateAllLocked(): Promise<void> {
-  if (props.disabled || busy.value || !controller || !content.value) return
+  if (props.disabled || busy.value || allAiBusy.value || !controller || !content.value) return
   if (!missingAiSummary.value.total) {
     showAllAiNotice('当前周计划没有可补齐的空白游戏、晨谈、本周栏目或材料', 'info', 10_000)
     return
@@ -1964,7 +1968,6 @@ async function confirmGenerateAllLocked(): Promise<void> {
   aiStatus.value = null
   clearAiStatusTimer()
   allAiBusy.value = true
-  const release = current.beginExternalBusy('weekly-ai-all')
   syncState()
   try {
     if (current.isDirty()) {
@@ -2033,7 +2036,6 @@ async function confirmGenerateAllLocked(): Promise<void> {
     panel.oneClickProgress('failure', message)
   } finally {
     allAiBusy.value = false
-    release()
     syncState()
   }
 }
@@ -3381,7 +3383,7 @@ defineExpose({ resetForContext })
               type="primary"
               plain
               data-d1="weekly-ai-all"
-              :disabled="disabled || busy || !controller || !aiPanel"
+              :disabled="disabled || busy || allAiBusy || !controller || !aiPanel"
               @click="openGenerateAll"
             >
               一键生成所有空白内容

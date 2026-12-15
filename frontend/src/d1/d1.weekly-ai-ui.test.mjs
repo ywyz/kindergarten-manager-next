@@ -50,6 +50,8 @@ let terminalTaskMode = false
 let progressCalls = 0
 let candidateListCalls = 0
 let progressAttempt = null
+let progressWaitingMode = false
+let progressFailureOnce = false
 let tasksErrorOnce = false
 let candidateErrorOnce = false
 let oldDetailDelay = false
@@ -109,12 +111,12 @@ const aiStub = {
     value
     && value.outdoor_game_slots?.free_choice_1
     && String(value.outdoor_game_slots.free_choice_1.name ?? '').trim()
-    && !String(value.outdoor_game_slots.free_choice_1.shared_objectives ?? '').trim()
+    && weeklyCore.weeklyObjectivePointCount(value.outdoor_game_slots.free_choice_1.shared_objectives) < 3
   ),
   groupStatus: () => 'outcome_unknown',
   groupStatusLabel: () => '结果待核对',
-  targetLabel: (value) => value,
-  gameScopeLabel: (value) => value,
+  targetLabel: (value) => ({ games: '周游戏', key_week_focus: '本周重点', environment_setup: '环境创设', habit_culture: '生活习惯培养', home_cooperation: '家园共育', materials: '材料' })[value] ?? value,
+  gameScopeLabel: (value) => ({ collective_1: '集体游戏一', collective_2: '集体游戏二', free_choice_1: '自选游戏', focus_area: '重点区域' })[value] ?? value,
   taskStatusLabel: (value) => value,
   taskReasonLabel: (value) => value,
   previewLines: (before, after) => ['采用前：' + JSON.stringify(before), '采用后：' + JSON.stringify(after)],
@@ -130,7 +132,12 @@ const aiStub = {
     adopt: async (planId, body) => { calls.push({ kind: 'adopt', planId, body: clone(body) }); if (failAdoptOnce) { failAdoptOnce = false; throw new Error('offline') }; if (malformedAdoptShape === 'null-selections') return { ...clone(adopted), request_id: body.request_id, selections: null }; if (malformedAdoptShape === 'missing-draft') return { ...clone(adopted), request_id: body.request_id, draft: null }; return { ...clone(adopted), request_id: body.request_id } },
     operation: async (planId, requestId) => requestId === 'req-test' ? { request_id: 'req-test', operation_kind: 'games', status: 'committed', result: clone(createOut) } : { request_id: requestId, operation_kind: 'weekly_ai_adopt', status: 'committed', result: { ...clone(adopted), request_id: requestId } },
     taskOperation: async (requestId) => ({ request_id: requestId, operation_kind: 'ai_task_retry', result: { ...task, source_kind: 'weekly_plan', source_id: 'p1', weekly_plan_id: taskOperationWrongPlan ? 'other-plan' : 'p1' }, committed_at: '2026-11-03T00:00:00Z' }),
-    progress: async (_planId, taskId) => { progressCalls += 1; return { available: true, task_id: taskId, execution_id: progressExecution, attempt_id: 'a1', attempt_no: progressAttempt, seq: 2, phase: 'thinking', elapsed_ms: 900, last_data_age_ms: 100, reasoning: '思考增量：先核对周计划来源', content_chars: 18, truncated: false } },
+    progress: async (_planId, taskId) => {
+      progressCalls += 1
+      if (progressFailureOnce) { progressFailureOnce = false; throw new Error('progress read failed') }
+      if (progressWaitingMode) return { available: false, task_id: taskId, execution_id: progressExecution, attempt_id: null, attempt_no: progressAttempt, seq: 0, phase: 'waiting', elapsed_ms: 0, last_data_age_ms: null, reasoning: '', content_chars: 0, truncated: false }
+      return { available: true, task_id: taskId, execution_id: progressExecution, attempt_id: 'a1', attempt_no: progressAttempt, seq: 2, phase: 'thinking', elapsed_ms: 900, last_data_age_ms: 100, reasoning: '思考增量：先核对周计划来源', content_chars: 18, truncated: false }
+    },
     task: async (_planId, taskId) => ({ ...clone(task), task_id: taskId, execution: { id: refreshedExecution } }),
     cancel: async () => { actionCalls.push('cancel'); return task }, resume: async () => { actionCalls.push('resume'); return task }, retry: async () => { actionCalls.push('retry'); if (failActionOnce) { failActionOnce = false; throw new Error('offline') }; return task },
   }),
@@ -243,7 +250,7 @@ assert.equal(
       false,
       `${status} does not claim expired provider text`,
     )
-    assert.equal(state.progressEmptyTextFor(retried), '等待本次尝试返回思考过程…')
+    assert.equal(state.progressEmptyTextFor(retried), '')
   }
   assert.equal(
     state.progressReasoningFor({ ...finished, status: 'dispatching' }),
@@ -1377,6 +1384,136 @@ ok('panel source interpolates teacher text without v-html or JSON dump')
   item = panelState.inlineItems.value.find((entry) => entry.key === 't-auto')
   assert.equal(item?.completionPending, false, 'only the completed adopted batch may start the countdown')
   ok('weekly succeeded tasks wait for auto-adopt before they become completable')
+}
+{
+  progressWaitingMode = true
+  progressAttempt = 1
+  progressExecution = 'e1'
+  const materialTask = {
+    ...clone(liveTask),
+    task_id: 'tm',
+    target: 'materials',
+    task_type: 'materials',
+    status: 'pending',
+    execution: { id: 'e1', attempt_no: 1 },
+    allowed_actions: ['cancel'],
+  }
+  const panelState = mountPanel({ controller: fakeController, planId: 'p1', detail: detail() })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  panelState.tasks.value = [materialTask]
+  panelState.inlineTaskIds.value = { tm: true }
+  const beforeProgress = progressCalls
+  await panelState.loadProgress(materialTask)
+  assert.equal(progressCalls, beforeProgress + 1)
+  const snapshot = panelState.progressFor(materialTask)
+  assert.equal(snapshot?.phase, 'waiting')
+  assert.equal(panelState.progressElapsedFor(materialTask), 0)
+  assert.equal(panelState.progressPhaseFor(materialTask), '排队等待处理')
+  panelState.elapsedNow.value = (snapshot?.receivedAt ?? Date.now()) + 4200
+  assert.ok(
+    (panelState.progressElapsedFor(materialTask) ?? 0) >= 4,
+    'the waiting timer keeps counting past the backend zero elapsed snapshot',
+  )
+  const inline = panelState.inlineItems.value.find((entry) => entry.key === 'tm')
+  assert.equal(inline?.detail, undefined, 'the inline card never exposes the raw internal target key')
+  assert.ok((inline?.elapsedSeconds ?? 0) >= 4, 'the inline card uses the continuing wait timer')
+  await panelState.loadProgress(materialTask)
+  panelState.elapsedNow.value = (panelState.progressFor(materialTask)?.receivedAt ?? Date.now()) + 5000
+  assert.ok(
+    (panelState.progressElapsedFor(materialTask) ?? 0) >= 4,
+    'a refreshed poll snapshot keeps the original wait origin',
+  )
+  assert.doesNotMatch(source, /尝试次数未知|耗时未知|只读诊断|等待本次尝试返回思考过程|detail: task\.target/)
+  progressWaitingMode = false
+  progressAttempt = null
+  ok('material wait shows Chinese target without raw keys or misleading placeholders, and its elapsed timer continues across polls')
+}
+{
+  terminalTaskMode = false
+  progressAttempt = null
+  progressExecution = 'e1'
+  const panelState = mountPanel({ controller: fakeController, planId: 'p1', detail: detail() })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  terminalTaskMode = true
+  panelState.batch.value = {
+    request_id: 'req-terminal',
+    operation_kind: 'games',
+    weekly_plan_id: 'p1',
+    draft: { id: 'd1', version: 8 },
+    tasks: [{ target: 'key_week_focus', task_id: 't2' }],
+    replayed: false,
+  }
+  panelState.tasks.value = []
+  panelState.progress.value = {}
+  progressFailureOnce = true
+  const before = progressCalls
+  await panelState.refreshBatch()
+  assert.equal(progressCalls, before + 1)
+  assert.equal(panelState.progressReadError.value.t2?.executionId, 'e1')
+  await panelState.refreshBatch()
+  assert.equal(
+    progressCalls,
+    before + 2,
+    'a failed terminal progress read is retryable on the next refresh instead of being cached forever',
+  )
+  const terminal = panelState.tasks.value.find((row) => row.task_id === 't2')
+  assert.equal(panelState.progressFor(terminal)?.task_id, 't2')
+  terminalTaskMode = false
+  ok('terminal progress read failures clear their one-shot guard and recover on refresh')
+}
+
+{
+  const saves = []
+  const controller = {
+    ...fakeController,
+    saveCurrent: async () => { saves.push(1); return 'unchanged' },
+  }
+  taskDelay = true
+  let releaseTasks
+  taskGate = new Promise((resolve) => { releaseTasks = resolve })
+  const hookIndex = unmounts.length
+  const panelState = mountPanel({ controller, planId: 'p1', detail: detail() })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  panelState.batch.value = {
+    request_id: 'req-leave',
+    operation_kind: 'games',
+    weekly_plan_id: 'p1',
+    draft: { id: 'd1', version: 8 },
+    tasks: [{ target: 'games', task_id: 't1' }],
+    replayed: false,
+  }
+  panelState.autoAdoptRequest.value = { requestId: 'req-leave' }
+  const adoptsBefore = calls.filter((item) => item.kind === 'adopt').length
+  unmounts[hookIndex]()
+  taskDelay = false
+  taskGate = null
+  releaseTasks({
+    items: [{ ...clone(task), status: 'succeeded', allowed_actions: ['view'], candidate_id: 'c1' }],
+    next_cursor: null,
+  })
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  assert.equal(saves.length, 0, 'an unmounted panel never starts a save from a late AI result')
+  assert.equal(
+    calls.filter((item) => item.kind === 'adopt').length,
+    adoptsBefore,
+    'an unmounted panel never reuses a late result for adoption',
+  )
+  assert.equal(panelState.tasks.value.length, 0, 'late task rows do not pollute the retired panel')
+
+  autoSuccessMode = true
+  const remountHookIndex = unmounts.length
+  const remounted = mountPanel({ controller, planId: 'p1', detail: detail() })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(remounted.autoAdoptRequest.value, null, 'returning never arms auto-adoption for old candidates')
+  assert.equal(
+    calls.filter((item) => item.kind === 'adopt').length,
+    adoptsBefore,
+    'returning shows existing candidates without auto-adopting',
+  )
+  assert.equal(saves.length, 0)
+  unmounts[remountHookIndex]()
+  autoSuccessMode = false
+  ok('leaving during an AI wait discards late results without saving/adopting, and returning never auto-reuses them')
 }
 
 console.log(`weekly-ai-ui: ${passed} checks passed`)

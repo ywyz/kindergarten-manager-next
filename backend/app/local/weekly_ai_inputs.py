@@ -1335,16 +1335,14 @@ def _games_payload(
         if isinstance(existing, Mapping):
             name = existing.get("name")
             objective = existing.get("shared_objectives")
-            if (
-                isinstance(name, str)
-                and name.strip()
-                and not (isinstance(objective, str) and objective.strip())
-            ):
+            if isinstance(name, str) and name.strip():
                 existing_public = {
                     "name": name,
                     "guidance_points": existing.get("guidance_points"),
                     "focus_guidance": existing.get("focus_guidance"),
                 }
+                if isinstance(objective, str) and objective.strip():
+                    existing_public["shared_objectives"] = objective
                 payload["existing_free_choice"] = existing_public
     return payload
 

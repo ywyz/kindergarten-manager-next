@@ -3299,8 +3299,77 @@ def _validate_ai(session: Session, evidence: FixtureEvidence) -> None:
         raise FixtureError(
             "the daily-plan prompt head did not advance past the pinned revision"
         )
-    if old["contract_version"] != 1:
-        raise FixtureError("the old execution contract_version is not 1")
+    old_task = session.get(
+        LocalAITask, evidence.ai_tasks["daily_plan_split"]["task_id"]
+    )
+    if (
+        old_task is None
+        or old_task.task_type != "daily_lesson_split"
+        or old_task.profile_id != evidence.profile_id
+    ):
+        raise FixtureError("the old execution task identity is invalid")
+    old_execution = session.get(LocalAIExecution, old["execution_id"])
+    if (
+        old_execution is None
+        or old_execution.task_id != old_task.id
+        or old_execution.profile_id != evidence.profile_id
+        or old_execution.task_type != old_task.task_type
+        or old_execution.personal_revision != old["personal_revision"]
+        or old_execution.contract_version != old["contract_version"]
+        or old_execution.default_revision != old["default_revision"]
+    ):
+        raise FixtureError(
+            "the old execution prompt pin does not match the stored execution"
+        )
+    pinned_version = session.get(
+        LocalPersonalPromptVersion,
+        (
+            evidence.profile_id,
+            old_task.task_type,
+            old["personal_revision"],
+        ),
+    )
+    if pinned_version is None:
+        raise FixtureError(
+            "the old execution pinned personal prompt version is missing"
+        )
+    if (
+        type(old["contract_version"]) is not int
+        or old["contract_version"] != pinned_version.contract_version
+    ):
+        raise FixtureError(
+            "the old execution contract_version does not match its pinned "
+            "personal prompt version"
+        )
+    if old["default_revision"] != pinned_version.based_default_revision:
+        raise FixtureError(
+            "the old execution default_revision does not match its pinned "
+            "personal prompt version"
+        )
+    pinned_bundle = session.get(
+        LocalPromptBundle,
+        (
+            old_task.task_type,
+            pinned_version.contract_version,
+            pinned_version.based_default_revision,
+        ),
+    )
+    if pinned_bundle is None:
+        raise FixtureError(
+            "the old execution prompt bundle is not registered"
+        )
+    old_candidate = session.get(
+        LocalAICandidate,
+        evidence.ai_tasks["daily_plan_split"]["candidate_id"],
+    )
+    if (
+        old_candidate is None
+        or old_candidate.contract_version != pinned_version.contract_version
+    ):
+        raise FixtureError(
+            "the old execution candidate contract_version does not match "
+            "its pinned personal prompt version"
+        )
     bundles = session.scalars(select(LocalPromptBundle)).all()
     if not bundles:
         raise FixtureError("no prompt bundles were registered")

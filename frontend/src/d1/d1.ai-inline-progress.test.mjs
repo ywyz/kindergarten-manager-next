@@ -293,16 +293,16 @@ function nodeByClass(nodes, className) {
   assert.match(state.reasoningText({ key: 't1', status: 'running', reasoning: '' }), /尚未返回/)
   assert.match(
     state.reasoningText({ key: 't1', status: 'failed', reasoning: '', reasoningUnavailable: true }),
-    /暂无可用思考过程/,
+    /暂无思考过程/,
   )
   assert.equal(
     state.reasoningText({ key: 't1', status: 'pending', reasoning: '旧尝试思考' }),
-    '等待本次尝试返回思考过程…',
+    '供应商尚未返回内容。',
     'pending never shows stale reasoning',
   )
   assert.equal(
     state.reasoningText({ key: 't1', status: 'retry_wait', reasoning: '旧尝试思考' }),
-    '等待本次尝试返回思考过程…',
+    '供应商尚未返回内容。',
     'the automatic retry never shows the failed attempt text as current',
   )
   assert.equal(
@@ -455,7 +455,7 @@ function nodeByClass(nodes, className) {
   )
   assert.equal(
     state.reasoningText({ key: 't1', status: 'pending', reasoning: '旧尝试思考' }),
-    '等待本次尝试返回思考过程…',
+    '供应商尚未返回内容。',
     'a pending task row never shows stale reasoning',
   )
   assert.match(

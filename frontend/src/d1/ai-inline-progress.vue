@@ -208,14 +208,14 @@ function reasoningIsPreAttempt(item: AiInlineItem): boolean {
 }
 
 function reasoningText(item: AiInlineItem): string {
-  if (reasoningIsPreAttempt(item)) return '等待本次尝试返回思考过程…'
+  if (reasoningIsPreAttempt(item)) return '供应商尚未返回内容。'
   if (typeof item.reasoning === 'string' && item.reasoning.trim() !== '') {
     return item.reasoning
   }
   if (item.reasoningUnavailable === true) {
-    return '暂无可用思考过程：供应商未返回，或应用重启后内存缓存已过期。'
+    return '暂无思考过程（供应商未返回或缓存已过期）。'
   }
-  return '供应商尚未返回思考过程。'
+  return '供应商尚未返回内容。'
 }
 
 function reasoningNote(item: AiInlineItem): string {

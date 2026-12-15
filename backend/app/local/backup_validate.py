@@ -10,6 +10,7 @@ cannot pass.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -936,6 +937,106 @@ def _weekly_slot_source_date(
     return day if day in week_dates else None
 
 
+def _weekly_free_choice_objective_evidence(
+    content: dict, slot: dict, group: dict
+) -> bool:
+    """Trust only the documented scoped free-choice objective repair path.
+
+    A daily-plan self-choice slot may legitimately differ from its daily group
+    objective only when the daily group had fewer than three points and a real
+    scoped ``free_choice_1`` adoption receipt proves the objective was
+    generated/supplemented while keeping the exact daily source identity,
+    name and guidance.  The complete candidate/input/execution chain is still
+    verified later by ``_weekly_ai_provenance``; this gate never accepts a
+    bend in identity, name, guidance or a three-point overwrite.
+    """
+    from app.local import weekly_plan_content
+
+    if content.get("schema_version") != weekly_plan_content.SCHEMA2_VERSION:
+        return False
+    if slot.get("source_kind") != "daily_plan":
+        return False
+    provenance_map = (content.get("ai_provenance") or {}).get(
+        weekly_plan_content.SCOPED_GAMES_PROVENANCE_KEY
+    )
+    if not isinstance(provenance_map, dict):
+        return False
+    provenance = provenance_map.get("free_choice_1")
+    if not isinstance(provenance, dict):
+        return False
+    adopted = provenance.get("adopted_value")
+    if not isinstance(adopted, dict):
+        return False
+    adopted_slots = adopted.get("outdoor_game_slots")
+    if not isinstance(adopted_slots, dict) or set(adopted_slots) != {
+        "free_choice_1"
+    }:
+        return False
+    adopted_slot = adopted_slots.get("free_choice_1")
+    if not isinstance(adopted_slot, dict):
+        return False
+    if adopted_slot.get("source_kind") != "daily_plan":
+        return False
+    for field in (
+        "daily_plan_id",
+        "content_id",
+        "content_version",
+        "content_hash",
+        "section",
+        "group_id",
+        "game_id",
+    ):
+        if adopted_slot.get(field) != slot.get(field):
+            return False
+    source_name = _weekly_game_name(group, slot.get("game_id"))
+    if source_name is None:
+        return False
+    source_texts = {
+        "name": source_name,
+        "guidance_points": group.get("guidance_points") or "",
+        "focus_guidance": group.get("focus_guidance") or "",
+    }
+    for field, source_text in source_texts.items():
+        if (adopted_slot.get(field) or "") != source_text:
+            return False
+        if (slot.get(field) or "") != source_text:
+            return False
+    adopted_objective = adopted_slot.get("shared_objectives")
+    slot_objective = slot.get("shared_objectives")
+    if not isinstance(adopted_objective, str) or not adopted_objective.strip():
+        return False
+    if not isinstance(slot_objective, str) or not slot_objective.strip():
+        return False
+    group_objective = group.get("shared_objectives") or ""
+    group_points = weekly_plan_content.parse_free_choice_objective_points(
+        group_objective
+    )
+    if len(group_points) >= 3:
+        return False
+    adopted_points = weekly_plan_content.parse_free_choice_objective_points(
+        adopted_objective
+    )
+    if not adopted_points:
+        return False
+    if group_points:
+        group_keys = [
+            weekly_plan_content._objective_point_key(point)
+            for point in group_points
+        ]
+        adopted_keys = [
+            weekly_plan_content._objective_point_key(point)
+            for point in adopted_points
+        ]
+        if len(adopted_points) != 3:
+            return False
+        if adopted_keys[: len(group_keys)] != group_keys:
+            return False
+    expected_edited = slot_objective != adopted_objective
+    if provenance.get("manual_edited") is not expected_edited:
+        return False
+    return True
+
+
 def _weekly_validate_sources(
     content: dict,
     plan: dict,
@@ -994,6 +1095,12 @@ def _weekly_validate_sources(
         _weekly_require(name is not None, f"outdoor slot {key} game")
         _weekly_require(slot.get("name") == name, f"outdoor slot {key} text")
         for field in ("shared_objectives", "guidance_points", "focus_guidance"):
+            if (
+                field == "shared_objectives"
+                and key == "free_choice_1"
+                and _weekly_free_choice_objective_evidence(content, slot, group)
+            ):
+                continue
             _weekly_require(
                 (slot.get(field) or "") == (group.get(field) or ""),
                 f"outdoor slot {key} {field}",
@@ -1176,10 +1283,27 @@ def _weekly_reconstruct_adoption(connection: sqlite3.Connection, plans: dict[str
     if target == "games":
         ai_ids = {}
         value = provenance["adopted_value"]
+        candidate_slots = candidate_value.get("outdoor_game_slots")
         for slot_key in ("collective_1", "collective_2", "free_choice_1"):
             item = (value.get("outdoor_game_slots") or {}).get(slot_key)
             if isinstance(item, dict) and item.get("source_kind") == "ai_supplement":
                 ai_ids[slot_key] = item["ai_item_id"]
+            else:
+                # A scoped free-choice objective repair merges a generated AI
+                # candidate into a daily/manual item, so the candidate's
+                # stable ai_item_id is intentionally not stored in content.
+                # finalize_games_value still needs a placeholder to rebuild the
+                # candidate before the merge discards it again.
+                candidate_item = (
+                    candidate_slots.get(slot_key)
+                    if isinstance(candidate_slots, dict)
+                    else None
+                )
+                if (
+                    isinstance(candidate_item, dict)
+                    and candidate_item.get("source_kind") == "ai_supplement"
+                ):
+                    ai_ids[slot_key] = f"recon-{slot_key}"
         focus = value.get("focus_area")
         if isinstance(focus, dict) and focus.get("source_kind") == "ai_supplement":
             ai_ids["focus_area"] = focus["ai_item_id"]
@@ -1190,19 +1314,92 @@ def _weekly_reconstruct_adoption(connection: sqlite3.Connection, plans: dict[str
         if target == "games" and game_scope is not None
         else None
     )
-    try:
-        expected = weekly_plan_content.apply_weekly_ai_adoption(
+
+    def _apply_expected(edit_value):
+        return weekly_plan_content.apply_weekly_ai_adoption(
             before["content"], target=target, candidate_value=candidate_value,
             adoption=meta, basis=basis,
-            edited_value=edited_value,
+            edited_value=edit_value,
             server_manifest=manifest if target == "materials" else None,
             ai_item_ids=ai_ids if target == "games" else None,
             game_scope=game_scope,
         )
+
+    try:
+        expected = _apply_expected(edited_value)
     except Exception as exc:  # noqa: BLE001 - pure reconstruction refusal
         raise BackupValidationError(
             "BACKUP_DB_LOGICAL_INVALID", "备份数据库周计划采用目标无法重建"
         ) from exc
+    if target == "games" and game_scope == "free_choice_1":
+        expected_slot = expected["outdoor_game_slots"].get("free_choice_1")
+        origin_slot = origin_content["outdoor_game_slots"].get("free_choice_1")
+        origin_provenance = (
+            (origin_content.get("ai_provenance") or {})
+            .get(weekly_plan_content.SCOPED_GAMES_PROVENANCE_KEY)
+            or {}
+        ).get("free_choice_1")
+        scoped_matches = (
+            isinstance(origin_slot, dict)
+            and isinstance(expected_slot, dict)
+            and expected_slot == origin_slot
+            and expected["focus_area"] == origin_content["focus_area"]
+            and all(
+                expected["outdoor_game_slots"].get(key)
+                == origin_content["outdoor_game_slots"].get(key)
+                for key in ("collective_1", "collective_2")
+            )
+            and ((expected.get("ai_provenance") or {}).get(
+                weekly_plan_content.SCOPED_GAMES_PROVENANCE_KEY
+            ) or {}).get("free_choice_1")
+            == origin_provenance
+        )
+        if not scoped_matches and edited_value is None:
+            from app.local import weekly_ai_adoption
+            # A teacher edit at adoption time is stored in the adoption draft
+            # (the original candidate row itself is never rewritten).  The
+            # merge path stores the effective merged result as adopted_value,
+            # so reconstruct the edit strictly through the documented editable
+            # field contract instead of treating adopted_value as the origin.
+            adopted = provenance.get("adopted_value")
+            adopted_slot = (
+                ((adopted.get("outdoor_game_slots") or {}).get("free_choice_1"))
+                if isinstance(adopted, dict)
+                else None
+            )
+            if (
+                isinstance(origin_slot, dict)
+                and isinstance(expected_slot, dict)
+                and adopted_slot == origin_slot
+            ):
+                differing = {
+                    key
+                    for key in set(expected_slot) | set(origin_slot)
+                    if expected_slot.get(key) != origin_slot.get(key)
+                }
+                editable = set(weekly_ai_adoption._GAME_SLOT_EDIT_FIELDS)
+                if differing and differing.issubset(editable):
+                    try:
+                        edit_fields = {
+                            key: origin_slot.get(key) for key in differing
+                        }
+                        edited_candidate = weekly_ai_adoption._apply_candidate_edit(
+                            "games",
+                            candidate_value,
+                            {"outdoor_game_slots": {"free_choice_1": edit_fields}},
+                        )
+                    except Exception as exc:  # noqa: BLE001 - edit contract refusal
+                        raise BackupValidationError(
+                            "BACKUP_DB_LOGICAL_INVALID",
+                            "备份数据库周计划采用编辑无法重建",
+                        ) from exc
+                    try:
+                        expected = _apply_expected(edited_candidate)
+                    except Exception as exc:  # noqa: BLE001 - pure refusal
+                        raise BackupValidationError(
+                            "BACKUP_DB_LOGICAL_INVALID",
+                            "备份数据库周计划采用目标无法重建",
+                        ) from exc
     if target == "games":
         if game_scope is None:
             _weekly_require(

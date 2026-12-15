@@ -18,7 +18,10 @@ import {
   newWeeklyRequestId,
   projectWeeklyError,
   weeklyErrorFieldLabel,
+  weeklyFreeChoiceObjectiveNotice,
   weeklyFrozenSourceDates,
+  weeklyMissingSummary,
+  weeklyUniqueFacts,
   type WeeklyConfirmationPreview,
   type WeeklyConfirmationSummary,
   type WeeklyExportApi,
@@ -81,6 +84,23 @@ const hostCalledForCurrent = computed(() => Boolean(
   operation.value && nativeExportId.value === operation.value.export_id,
 ))
 const currentTarget = computed(() => preview.value?.target ?? null)
+const weekSummary = computed(() => {
+  const target = currentTarget.value
+  if (!target) return ''
+  return `第 ${target.creation_context.week_number_snapshot} 周 · ${target.date_range.start} 至 ${target.date_range.end} · ${target.header.school_name} ${target.header.class_name}`
+})
+const missingFacts = computed(() => weeklyUniqueFacts([
+  ...(currentTarget.value?.facts?.missing ?? []),
+  ...(exportPreview.value?.missing ?? []),
+]))
+const missingText = computed(() => weeklyMissingSummary(missingFacts.value))
+const objectiveNotice = computed(() => {
+  const target = currentTarget.value
+  if (!target) return ''
+  return weeklyFreeChoiceObjectiveNotice(
+    target.content as Parameters<typeof weeklyFreeChoiceObjectiveNotice>[0],
+  )
+})
 
 watch(busy, (value) => {
   emit('busy', value)
@@ -201,7 +221,6 @@ async function prepareCurrent(): Promise<void> {
     if (!isCurrent(generation)) return
     if (controller.isDirty()) {
       needsSave.value = true
-      notice.value = '当前有未保存修改：本次只打开预览，不会写入。点击“保存并生成”会先保存当前输入并展示将生成的确认版本。'
       return
     }
     if (controller.hasUnknown()) {
@@ -213,8 +232,6 @@ async function prepareCurrent(): Promise<void> {
     if (!isCurrent(generation)) return
     preview.value = next
     previewGuard.value = controller.snapshot()
-    void loadSourceDates(next.target)
-    notice.value = '已生成只读确认预览；点击“保存并生成”将追加确认并生成 Word。'
   } catch (errorValue) {
     if (isCurrent(generation)) error.value = projectWeeklyError(errorValue).message
   } finally {
@@ -272,8 +289,6 @@ async function saveAndPrepare(): Promise<boolean> {
     if (!isCurrent(generation)) return false
     preview.value = next
     previewGuard.value = controller.snapshot()
-    void loadSourceDates(next.target)
-    notice.value = '已保存当前输入并生成确认预览；正在按此版本确认并生成 Word。'
     return true
   } catch (errorValue) {
     if (isCurrent(generation)) {
@@ -297,6 +312,7 @@ function settleHostResult(result: SaveWeeklyExportResult): void {
     if (result.status === 'saved') {
       notice.value = `Word 已生成并保存${result.filename ? `：${result.filename}` : ''}`
       emit('done', 'saved')
+      emit('update:open', false)
     } else if (result.status === 'canceled') {
       notice.value = '已取消原生保存，未写入文件；如需重新生成，请关闭后重新导出'
       emit('done', 'canceled')
@@ -690,42 +706,18 @@ defineExpose({
     <el-alert v-if="notice" :title="notice" type="warning" :closable="false" />
     <div v-loading="loading" data-d1="weekly-current-export">
       <template v-if="preview && currentTarget">
-        <p>
-          当前草稿 v{{ currentTarget.draft_version }} ·
-          {{ currentTarget.date_range.start }} ~ {{ currentTarget.date_range.end }} ·
-          {{ currentTarget.header.school_name }} {{ currentTarget.header.class_name }}
+        <p class="single-summary" data-d1="current-export-summary">
+          {{ weekSummary }} · 草稿 v{{ currentTarget.draft_version }}
         </p>
-        <p class="muted">本次会在当前已保存草稿上追加一个新的历史确认；现有历史快照不会被改写或合并。</p>
-        <h4>完整目标</h4>
-        <ul><li v-for="line in targetLines()" :key="line">{{ line }}</li></ul>
-        <p v-if="dateLoading">正在只读核对冻结来源日期…</p>
-        <p v-if="dateNotice">来源日期：{{ dateNotice }}</p>
-        <h4>缺项/来源变化</h4>
-        <p v-if="!currentTarget.facts.missing.length && !currentTarget.facts.stale_sources.length">无</p>
-        <ul>
-          <li v-for="fact in currentTarget.facts.missing" :key="'m' + fact.code + fact.field_path">{{ formatWeeklyFact(fact) }}</li>
-          <li v-for="fact in currentTarget.facts.stale_sources" :key="'s' + fact.code + fact.field_path">{{ formatWeeklyFact(fact) }}</li>
-        </ul>
-        <p class="muted">点击“保存并生成”即表示已核对并确认此目标；缺项会保持为空，不会自动补写。</p>
+        <p data-d1="current-export-missing">{{ missingText || '无缺项' }}</p>
+        <p v-if="objectiveNotice" data-d1="current-export-objective-notice">{{ objectiveNotice }}</p>
       </template>
       <p v-if="needsSave" class="needs-save" data-d1="current-export-needs-save">
-        当前尚未生成确认预览。打开此窗口没有写入；点击“保存并生成”才会保存当前输入（如有修改），按服务器确认预览确认并生成 Word。关闭此窗口不会写入。
+        点击“保存并生成”将保存并确认当前草稿。
       </p>
       <p v-else-if="!loading && !preview">当前没有可用的只读确认预览；请关闭后重试。</p>
       <p v-if="currentConfirmation">已确认 v{{ currentConfirmation.version }} · 草稿 v{{ currentConfirmation.draft_version }}</p>
-      <template v-if="exportPreview">
-        <p>建议文件名：{{ exportPreview.suggested_filename }}</p>
-        <el-table :data="exportPreview.selection" size="small">
-          <el-table-column prop="week_anchor_date" label="周一" width="110" />
-          <el-table-column prop="date_range.start" label="起" width="110" />
-          <el-table-column prop="date_range.end" label="止" width="110" />
-          <el-table-column prop="confirmation_version" label="确认版本" width="90" />
-          <el-table-column prop="draft_version" label="草稿版本" width="90" />
-        </el-table>
-        <p v-if="exportPreview.missing.length" data-d1="current-export-missing">
-          缺项（本次生成将按当前清单留空）：{{ exportPreview.missing.map(formatWeeklyFact).join('、') }}
-        </p>
-      </template>
+      <p v-if="exportPreview">建议文件名：{{ exportPreview.suggested_filename }}</p>
       <p v-if="operation">Word 已生成</p>
       <p v-if="hostResult">原生保存：{{ hostResult.status }}<span v-if="hostResult.receipt_pending">（回执待补记）</span></p>
       <p v-if="barrier" class="barrier">原请求或原生保存仍未确认；关闭重开不会清除。</p>
