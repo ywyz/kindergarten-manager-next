@@ -13,7 +13,6 @@ import os
 import queue
 import re
 import secrets
-import shutil
 import socket
 import ssl
 import threading
@@ -26,7 +25,12 @@ from urllib.parse import urljoin, urlsplit
 import update_cleanup
 import update_github
 from update_identity import APP_VERSION, AppIdentity, preview_version_grammar
-from update_fs import PathSafetyError, ensure_safe_path
+from update_fs import (
+    PathSafetyError,
+    ensure_safe_path,
+    has_multiple_hard_links,
+    is_reparse_point,
+)
 from update_manifest import (
     MAX_METADATA_BYTES,
     MAX_PACKAGE_BYTES,
@@ -580,6 +584,48 @@ def _close_io(response=None, sock=None, conn=None) -> None:
             pass
 
 
+_STORAGE_METRIC_KEYS = (
+    "total_bytes",
+    "cleanable_bytes",
+    "cleaned_bytes",
+    "total_count",
+    "cleanable_count",
+    "cleaned_count",
+    "retained_count",
+)
+
+
+def _sanitize_storage_metrics(raw: object) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    result: dict[str, Any] = {}
+    for key in _STORAGE_METRIC_KEYS:
+        value = raw.get(key)
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            return None
+        result[key] = value
+    return result
+
+
+def _sanitize_storage_summary(raw: object) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    top = _sanitize_storage_metrics(raw)
+    if top is None:
+        return None
+    if type(raw.get("busy")) is not bool or type(raw.get("failed")) is not bool:
+        return None
+    cache = _sanitize_storage_metrics(raw.get("cache"))
+    backups = _sanitize_storage_metrics(raw.get("backups"))
+    if cache is None or backups is None:
+        return None
+    top["cache"] = cache
+    top["backups"] = backups
+    top["busy"] = raw["busy"]
+    top["failed"] = raw["failed"]
+    return top
+
+
 class UpdateManager:
     def __init__(
         self,
@@ -616,6 +662,8 @@ class UpdateManager:
         )
         self._cache_cleanup_threads: list[threading.Thread] = []
         self._cleanup_attempted = False
+        self._storage_op_lock = threading.Lock()
+        self._owned_staging_dirs: set[Path] = set()
         self.allow_install = bool(allow_install)
         self.install_block_reason = (
             None if self.allow_install else install_block_reason
@@ -690,35 +738,30 @@ class UpdateManager:
         return None
 
     def _start_old_cache_cleanup(self) -> None:
-        """Best-effort background sweep; never blocks or fails an update."""
+        """Best-effort automatic sweep using the same safe storage rules."""
         try:
-            root = self._cleanup_install_root()
-            source = self._manifest_source or self.source
-            if (
-                root is None
-                or source is None
-                or not getattr(source, "public_keys", None)
-            ):
-                return
             with self._lock:
                 if self._cleanup_attempted or self._closed:
                     return
                 self._cleanup_attempted = True
-            protected = [self._staging_dir] if self._staging_dir is not None else []
-            thread = update_cleanup.start_background_cleanup(
-                staging_root=self.staging_root,
-                install_root=root,
-                source=source,
-                data_dir=self.data_dir,
-                credential_root=self.credential_root,
-                protected_paths=protected,
+
+            def worker() -> None:
+                try:
+                    self.cleanup_storage()
+                except Exception:  # noqa: BLE001 - cleanup is best effort only
+                    return
+
+            thread = threading.Thread(
+                target=worker,
+                name="update-storage-cleanup",
+                daemon=True,
             )
-            if thread is not None:
-                with self._lock:
-                    self._cache_cleanup_threads = [
-                        item for item in self._cache_cleanup_threads if item.is_alive()
-                    ]
-                    self._cache_cleanup_threads.append(thread)
+            thread.start()
+            with self._lock:
+                self._cache_cleanup_threads = [
+                    item for item in self._cache_cleanup_threads if item.is_alive()
+                ]
+                self._cache_cleanup_threads.append(thread)
         except Exception:  # noqa: BLE001 - cleanup never affects updates
             return
 
@@ -815,6 +858,143 @@ class UpdateManager:
                 "channel_switch_available": self._channel_switch_available(),
                 "channel_switch_error": self._channel_error,
             }
+
+    def storage_stats(self) -> dict[str, Any]:
+        return self._storage_call("scan")
+
+    def cleanup_storage(self) -> dict[str, Any]:
+        return self._storage_call("cleanup")
+
+    @staticmethod
+    def _storage_error(
+        reason: str,
+        *,
+        available: bool = False,
+        busy: bool = False,
+        failed: bool = False,
+        summary: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "available": available,
+            "busy": busy,
+            "failed": failed,
+            "reason": reason,
+            "summary": summary,
+        }
+
+    def _storage_call(self, mode: str) -> dict[str, Any]:
+        try:
+            with self._lock:
+                if self._closed or self._state == "closed":
+                    return self._storage_error("UPDATE_CLOSED")
+                if (
+                    not self.enabled
+                    or self.source is None
+                    or self._state in ("disabled", "unconfigured")
+                ):
+                    return self._storage_error("UPDATE_STORAGE_UNAVAILABLE")
+                if self._state in ("checking", "downloading", "verifying"):
+                    return self._storage_error(
+                        "UPDATE_STORAGE_BUSY",
+                        available=True,
+                        busy=True,
+                    )
+                source = self._manifest_source or self.source
+                if source is None or not getattr(source, "public_keys", None):
+                    return self._storage_error("UPDATE_STORAGE_UNAVAILABLE")
+                staging_root = self.staging_root
+                data_dir = self.data_dir
+                credential_root = self.credential_root
+                current_download_id = self._download_id
+                metadata_raw = self._metadata_raw
+                protected = (
+                    [self._staging_dir]
+                    if self._staging_dir is not None
+                    else []
+                )
+                identity = self.identity
+            root = self._cleanup_install_root()
+            if root is None:
+                return self._storage_error("UPDATE_STORAGE_UNAVAILABLE")
+            try:
+                ensure_safe_path(root)
+                if (
+                    is_reparse_point(root)
+                    or root.is_symlink()
+                    or not root.is_dir()
+                ):
+                    return self._storage_error("UPDATE_STORAGE_UNAVAILABLE")
+            except (OSError, PathSafetyError):
+                return self._storage_error("UPDATE_STORAGE_UNAVAILABLE")
+            if not self._storage_op_lock.acquire(blocking=False):
+                return self._storage_error(
+                    "UPDATE_STORAGE_BUSY",
+                    available=True,
+                    busy=True,
+                )
+            try:
+                with self._lock:
+                    if self._closed or self._state == "closed":
+                        return self._storage_error("UPDATE_CLOSED")
+                    if self._state in ("checking", "downloading", "verifying"):
+                        return self._storage_error(
+                            "UPDATE_STORAGE_BUSY",
+                            available=True,
+                            busy=True,
+                        )
+                kwargs = {
+                    "install_root": root,
+                    "source": source,
+                    "staging_root": staging_root,
+                    "data_dir": data_dir,
+                    "credential_root": credential_root,
+                    "protected_paths": protected,
+                    "current_identity": identity,
+                    "current_download_id": current_download_id,
+                    "current_download_metadata_raw": metadata_raw,
+                }
+                if mode == "scan":
+                    raw_summary = update_cleanup.scan_update_storage(**kwargs)
+                else:
+                    raw_summary = update_cleanup.cleanup_update_storage(**kwargs)
+                summary = _sanitize_storage_summary(raw_summary)
+                if summary is None:
+                    return self._storage_error(
+                        "UPDATE_STORAGE_FAILED",
+                        available=True,
+                        failed=True,
+                    )
+                if summary["busy"]:
+                    return self._storage_error(
+                        "UPDATE_STORAGE_BUSY",
+                        available=True,
+                        busy=True,
+                        summary=summary,
+                    )
+                if summary["failed"]:
+                    return self._storage_error(
+                        "UPDATE_STORAGE_FAILED",
+                        available=True,
+                        failed=True,
+                        summary=summary,
+                    )
+                return {
+                    "ok": True,
+                    "available": True,
+                    "busy": False,
+                    "failed": False,
+                    "reason": None,
+                    "summary": summary,
+                }
+            finally:
+                self._storage_op_lock.release()
+        except Exception:  # noqa: BLE001 - storage APIs never raise to the host
+            return self._storage_error(
+                "UPDATE_STORAGE_FAILED",
+                available=False,
+                failed=True,
+            )
 
     def state(self) -> dict[str, Any]:
         return self._snapshot()
@@ -1584,8 +1764,10 @@ class UpdateManager:
                 return self._snapshot()
             try:
                 ensure_safe_path(self.staging_root)
+                self.staging_root.mkdir(parents=True, exist_ok=True)
                 ensure_safe_path(self._staging_dir)
-                self._staging_dir.mkdir(parents=True, exist_ok=True)
+                self._staging_dir.mkdir(parents=False, exist_ok=False)
+                self._owned_staging_dirs.add(self._staging_dir)
             except PathSafetyError as exc:
                 self._staging_dir = None
                 self._state = "failed"
@@ -1687,6 +1869,7 @@ class UpdateManager:
                 pass
             if self._cancel.is_set() or not self._is_current(generation):
                 raise UpdateCancelled()
+            self._save_verified_download_proof(generation, staging_dir)
             if not self._publish(
                 generation,
                 "ready",
@@ -2154,8 +2337,118 @@ class UpdateManager:
             _close_io(response=seg_response, sock=seg_sock, conn=seg_conn)
         return self._snapshot()
 
+    def _save_verified_download_proof(
+        self, generation: int, staging_dir: Path
+    ) -> None:
+        try:
+            with self._lock:
+                if (
+                    self._closed
+                    or generation != self._generation
+                    or self._staging_dir != staging_dir
+                ):
+                    return
+                metadata_raw = self._metadata_raw
+                download_id = self._download_id
+                source = self._manifest_source or self.source
+            if (
+                not isinstance(metadata_raw, (bytes, bytearray))
+                or not metadata_raw
+                or not isinstance(download_id, str)
+                or staging_dir.name != download_id
+                or source is None
+                or not getattr(source, "public_keys", None)
+            ):
+                return
+            root = self._cleanup_install_root()
+            if root is None:
+                return
+            update_cleanup.save_verified_download_proof(
+                root,
+                download_id,
+                bytes(metadata_raw),
+                source,
+            )
+        except Exception:  # noqa: BLE001 - proof cache is best effort only
+            return
+
     def _clean_cancel(self, staging_dir: Path) -> None:
-        shutil.rmtree(staging_dir, ignore_errors=True)
+        try:
+            directory = Path(staging_dir)
+            with self._lock:
+                owned = (
+                    directory in self._owned_staging_dirs
+                    and self._download_id == directory.name
+                    and self._staging_dir == directory
+                )
+            if not owned:
+                return
+            if directory.parent != self.staging_root:
+                return
+            name = directory.name
+            if len(name) != 24 or any(
+                char not in "0123456789abcdef" for char in name
+            ):
+                return
+            try:
+                ensure_safe_path(directory)
+            except (OSError, PathSafetyError):
+                return
+            if (
+                directory.is_symlink()
+                or is_reparse_point(directory)
+                or not directory.is_dir()
+            ):
+                return
+            try:
+                entries = sorted(directory.iterdir(), key=lambda item: item.name)
+            except OSError:
+                return
+            for entry in entries:
+                entry_name = entry.name
+                allowed = entry_name in ("package.zip", "package.zip.part")
+                if (
+                    not allowed
+                    and entry_name.startswith("package.zip.seg-")
+                    and len(entry_name) == len("package.zip.seg-") + 3
+                    and entry_name[-3:].isdigit()
+                ):
+                    allowed = True
+                if not allowed:
+                    continue
+                try:
+                    ensure_safe_path(entry)
+                    if (
+                        entry.is_symlink()
+                        or is_reparse_point(entry)
+                        or not entry.is_file()
+                        or has_multiple_hard_links(entry)
+                    ):
+                        continue
+                    entry.unlink()
+                except (OSError, PathSafetyError):
+                    continue
+            try:
+                remaining = list(directory.iterdir())
+            except OSError:
+                return
+            if remaining:
+                return
+            try:
+                ensure_safe_path(directory)
+                if (
+                    directory.is_symlink()
+                    or is_reparse_point(directory)
+                    or not directory.is_dir()
+                ):
+                    return
+                directory.rmdir()
+            except (OSError, PathSafetyError):
+                return
+            with self._lock:
+                self._owned_staging_dirs.discard(directory)
+        except Exception:  # noqa: BLE001 - cancellation cleanup is best effort
+            return
 
     def _preserve_failure(self, staging_dir: Path, code: str, message: str) -> None:
         # Keep the first failed download evidence; never delete it as a

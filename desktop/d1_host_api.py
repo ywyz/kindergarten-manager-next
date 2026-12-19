@@ -93,6 +93,8 @@ BRIDGE_ALLOWED_ENDPOINTS = frozenset(
         "cancel_update_download",
         "install_update",
         "get_update_state",
+        "get_update_storage_stats",
+        "cleanup_update_storage",
         "page_ready",
         "page_business_ready",
         "set_page_busy",
@@ -2699,6 +2701,92 @@ class D1HostApi:
 
     def get_update_state(self) -> dict:
         return self._update_state_or_error()
+
+    @staticmethod
+    def _update_storage_unavailable(
+        reason: str, *, available: bool = False, busy: bool = False, failed: bool = False
+    ) -> dict:
+        return {
+            "ok": False,
+            "available": available,
+            "busy": busy,
+            "failed": failed,
+            "reason": reason,
+            "summary": None,
+        }
+
+    def _update_storage_call(self, mode: str) -> dict:
+        try:
+            if self._retired or self._native_io_blocked:
+                return self._update_storage_unavailable("UPDATE_STORAGE_UNAVAILABLE")
+            if not self._page_ready:
+                return self._update_storage_unavailable("BRIDGE_NOT_READY")
+            manager = self._update_manager
+            if manager is None:
+                return self._update_storage_unavailable("UPDATE_STORAGE_UNAVAILABLE")
+            method_name = (
+                "storage_stats" if mode == "stats" else "cleanup_storage"
+            )
+            method = getattr(manager, method_name, None)
+            if not callable(method):
+                return self._update_storage_unavailable("UPDATE_STORAGE_UNAVAILABLE")
+            if self._maintenance_busy_probe():
+                return self._update_storage_unavailable(
+                    "UPDATE_STORAGE_BUSY", available=True, busy=True
+                )
+            coordinator = self._install_coordinator
+            if coordinator is not None:
+                try:
+                    snapshot = coordinator.state()
+                except Exception:  # noqa: BLE001 - fail closed
+                    return self._update_storage_unavailable("UPDATE_STORAGE_UNAVAILABLE")
+                if not isinstance(snapshot, dict):
+                    return self._update_storage_unavailable("UPDATE_STORAGE_UNAVAILABLE")
+                install_state = snapshot.get("install_state")
+                if install_state in ("pending", "bound", "authorized"):
+                    return self._update_storage_unavailable(
+                        "UPDATE_STORAGE_BUSY", available=True, busy=True
+                    )
+                result = snapshot.get("install_result")
+                install_unresolved = (
+                    install_state in ("unknown", "needs_review")
+                    or snapshot.get("install_reason") == "INSTALL_RESULT_UNKNOWN"
+                    or (
+                        isinstance(result, dict)
+                        and (
+                            result.get("status") == "unknown"
+                            or result.get("code") == "INSTALL_RESULT_UNKNOWN"
+                        )
+                    )
+                )
+                if install_unresolved and mode != "stats":
+                    return self._update_storage_unavailable(
+                        "UPDATE_STORAGE_INSTALL_UNRESOLVED", available=True
+                    )
+            if self._update_busy_probe():
+                return self._update_storage_unavailable(
+                    "UPDATE_STORAGE_BUSY", available=True, busy=True
+                )
+            result = method()
+            if not isinstance(result, dict):
+                return self._update_storage_unavailable(
+                    "UPDATE_STORAGE_FAILED", available=True, failed=True
+                )
+            allowed = ("ok", "available", "busy", "failed", "reason", "summary")
+            clean = {key: result.get(key) for key in allowed}
+            return clean
+        except Exception:  # noqa: BLE001 - bridge never raises
+            return self._update_storage_unavailable(
+                "UPDATE_STORAGE_FAILED", available=False, failed=True
+            )
+
+    def get_update_storage_stats(self) -> dict:
+        """Read-only local update storage usage; the page supplies no options."""
+        return self._update_storage_call("stats")
+
+    def cleanup_update_storage(self) -> dict:
+        """Re-evaluate and clean managed update storage with the same safety rules."""
+        return self._update_storage_call("cleanup")
 
     # -- close protocol ----------------------------------------------------
     def complete_close(self, payload: object = None) -> dict:

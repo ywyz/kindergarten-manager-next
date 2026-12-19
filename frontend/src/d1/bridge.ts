@@ -7,7 +7,7 @@
  * (resolveCloseOutcome, waitForApi) are regression-tested under Node.
  */
 
-import type { AppIdentity, UpdateStatus } from './update'
+import type { AppIdentity, UpdateStatus, UpdateStorageResult } from './update'
 import type {
   BackupRestoreHost,
   BackupTargetSelection,
@@ -181,6 +181,8 @@ export interface HostApi {
     update_state?: UpdateStatus
   }>
   get_update_state?: () => Promise<UpdateStatus>
+  get_update_storage_stats?: () => Promise<UpdateStorageResult>
+  cleanup_update_storage?: () => Promise<UpdateStorageResult>
   get_startup_maintenance_state?: () => Promise<{
     state: 'ready' | 'recovery_required'
     detail?: string
@@ -715,5 +717,62 @@ export function createBackupRestoreHost(): BackupRestoreHost {
       }
       return api.cancel_maintenance(lookupPayload(input))
     },
+  }
+}
+
+
+// ---------------------------------------------------------------------------
+// Parameter-free local update storage endpoints (old hosts degrade gracefully)
+// ---------------------------------------------------------------------------
+
+export async function getUpdateStorageStats(): Promise<UpdateStorageResult> {
+  const api = hostGlobal()?.api
+  if (!api || typeof api.get_update_storage_stats !== 'function') {
+    return {
+      ok: false,
+      available: false,
+      busy: false,
+      failed: false,
+      reason: 'UPDATE_STORAGE_UNAVAILABLE',
+      summary: null,
+    }
+  }
+  try {
+    return (await api.get_update_storage_stats()) as UpdateStorageResult
+  } catch {
+    return {
+      ok: false,
+      available: true,
+      busy: false,
+      failed: true,
+      reason: 'UPDATE_STORAGE_FAILED',
+      summary: null,
+    }
+  }
+}
+
+export async function cleanupUpdateStorage(): Promise<UpdateStorageResult> {
+  const api = hostGlobal()?.api
+  if (!api || typeof api.cleanup_update_storage !== 'function') {
+    return {
+      ok: false,
+      available: false,
+      busy: false,
+      failed: false,
+      reason: 'UPDATE_STORAGE_UNAVAILABLE',
+      summary: null,
+    }
+  }
+  try {
+    return (await api.cleanup_update_storage()) as UpdateStorageResult
+  } catch {
+    return {
+      ok: false,
+      available: true,
+      busy: false,
+      failed: true,
+      reason: 'UPDATE_STORAGE_FAILED',
+      summary: null,
+    }
   }
 }

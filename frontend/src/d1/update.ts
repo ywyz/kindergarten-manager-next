@@ -440,6 +440,130 @@ export function updateProgressText(status: UpdateStatus | null): string {
   return `已下载 ${formatBytes(progress.downloaded)} / ${formatBytes(progress.total)}（${progress.percent}%）`
 }
 
+export interface UpdateStorageMetrics {
+  total_bytes: number
+  cleanable_bytes: number
+  cleaned_bytes: number
+  total_count: number
+  cleanable_count: number
+  cleaned_count: number
+  retained_count: number
+}
+
+export interface UpdateStorageSummary extends UpdateStorageMetrics {
+  cache: UpdateStorageMetrics
+  backups: UpdateStorageMetrics
+  busy: boolean
+  failed: boolean
+}
+
+export interface UpdateStorageResult {
+  ok: boolean
+  available: boolean
+  busy: boolean
+  failed: boolean
+  reason: string | null
+  summary: UpdateStorageSummary | null
+}
+
+const STORAGE_METRIC_KEYS = [
+  'total_bytes',
+  'cleanable_bytes',
+  'cleaned_bytes',
+  'total_count',
+  'cleanable_count',
+  'cleaned_count',
+  'retained_count',
+] as const
+
+function cleanStorageMetrics(raw: unknown): UpdateStorageMetrics | null {
+  if (!raw || typeof raw !== 'object') return null
+  const source = raw as Record<string, unknown>
+  const result = {} as UpdateStorageMetrics
+  for (const key of STORAGE_METRIC_KEYS) {
+    const value = source[key]
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || !Number.isInteger(value)) {
+      return null
+    }
+    result[key] = value
+  }
+  return result
+}
+
+function cleanStorageSummary(raw: unknown): UpdateStorageSummary | null {
+  const top = cleanStorageMetrics(raw)
+  if (!top || !raw || typeof raw !== 'object') return null
+  const source = raw as Record<string, unknown>
+  const cache = cleanStorageMetrics(source.cache)
+  const backups = cleanStorageMetrics(source.backups)
+  if (!cache || !backups) return null
+  if (typeof source.busy !== 'boolean' || typeof source.failed !== 'boolean') return null
+  return { ...top, cache, backups, busy: source.busy, failed: source.failed }
+}
+
+/** Strictly normalize host storage data; malformed/unknown values are never treated as zero. */
+export function normalizeUpdateStorageResult(raw: unknown): UpdateStorageResult {
+  if (!raw || typeof raw !== 'object') {
+    return {
+      ok: false,
+      available: false,
+      busy: false,
+      failed: false,
+      reason: 'UPDATE_STORAGE_UNAVAILABLE',
+      summary: null,
+    }
+  }
+  const source = raw as Record<string, unknown>
+  // Compatibility with a direct C1 summary object.
+  if (source.summary === undefined && source.total_bytes !== undefined) {
+    const direct = cleanStorageSummary(source)
+    if (!direct) {
+      return {
+        ok: false,
+        available: true,
+        busy: false,
+        failed: true,
+        reason: 'UPDATE_STORAGE_FAILED',
+        summary: null,
+      }
+    }
+    return {
+      ok: !direct.failed && !direct.busy,
+      available: true,
+      busy: direct.busy,
+      failed: direct.failed,
+      reason: direct.busy ? 'UPDATE_STORAGE_BUSY' : direct.failed ? 'UPDATE_STORAGE_FAILED' : null,
+      summary: direct,
+    }
+  }
+  const summary = source.summary === null || source.summary === undefined
+    ? null
+    : cleanStorageSummary(source.summary)
+  if (source.summary !== null && source.summary !== undefined && summary === null) {
+    return {
+      ok: false,
+      available: source.available === true,
+      busy: false,
+      failed: true,
+      reason: typeof source.reason === 'string' && source.reason ? source.reason : 'UPDATE_STORAGE_FAILED',
+      summary: null,
+    }
+  }
+  const reason = typeof source.reason === 'string' && source.reason ? source.reason : null
+  const busy = source.busy === true
+  const failed = source.failed === true
+  const available = source.available === true
+  const ok = source.ok === true && !failed && !busy
+  return {
+    ok,
+    available,
+    busy,
+    failed,
+    reason: reason ?? (ok ? null : busy ? 'UPDATE_STORAGE_BUSY' : available ? 'UPDATE_STORAGE_FAILED' : 'UPDATE_STORAGE_UNAVAILABLE'),
+    summary,
+  }
+}
+
 export function formatBytes(value: number): string {
   if (!Number.isFinite(value) || value <= 0) return '0 B'
   if (value < 1024) return `${Math.round(value)} B`

@@ -4,7 +4,8 @@
  * install confirmation. Installation itself runs only after the reviewed
  * close handshake; the page never supplies a path, URL, PID or command.
  */
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { cleanupUpdateStorage, getUpdateStorageStats } from '../bridge'
 import {
   canCancelUpdate,
   canCheckUpdate,
@@ -15,6 +16,8 @@ import {
   effectiveInstallFailure,
   formatBytes,
   fullInstallerName,
+  normalizeUpdateStorageResult,
+  type UpdateStorageResult,
   installFailureHelperVersion,
   installFailureReason,
   installHandoffText,
@@ -281,6 +284,170 @@ function confirmInstall(): void {
   confirmInstallOpen.value = false
   emit('install')
 }
+
+const storageResult = ref<UpdateStorageResult | null>(null)
+const storageBusy = ref(false)
+const storageError = ref('')
+const storageLoaded = ref(false)
+const storageConfirmOpen = ref(false)
+let storageSeq = 0
+let storageAlive = true
+
+const storageActionBlocked = computed(
+  () =>
+    props.frozen
+    || props.operationBusy === true
+    || props.switching === true
+    || ['checking', 'downloading', 'verifying'].includes(props.status?.state ?? '')
+    || installRequested.value
+    || installInProgress.value
+    || installUnresolved.value,
+)
+const storageActive = computed(() => props.embedded && props.open)
+const storageSummary = computed(() => storageResult.value?.summary ?? null)
+const storageRemainingTotal = computed(() => {
+  const summary = storageSummary.value
+  return summary ? Math.max(0, summary.total_bytes - summary.cleaned_bytes) : 0
+})
+const storageRemainingCleanable = computed(() => {
+  const summary = storageSummary.value
+  return summary ? Math.max(0, summary.cleanable_bytes - summary.cleaned_bytes) : 0
+})
+const storageRemainingCleanableCount = computed(() => {
+  const summary = storageSummary.value
+  return summary ? Math.max(0, summary.cleanable_count - summary.cleaned_count) : 0
+})
+const storageCanClean = computed(
+  () =>
+    storageActive.value
+    && !storageBusy.value
+    && !storageActionBlocked.value
+    && storageResult.value?.ok === true
+    && storageResult.value?.available === true
+    && storageResult.value?.busy !== true
+    && storageResult.value?.failed !== true
+    && storageSummary.value?.busy !== true
+    && storageSummary.value?.failed !== true
+    && storageRemainingCleanableCount.value > 0,
+)
+
+function storageReasonText(reason: string | null | undefined): string {
+  switch (reason) {
+    case 'UPDATE_STORAGE_BUSY':
+      return '本地更新存储正忙，请稍后重试。'
+    case 'UPDATE_STORAGE_FAILED':
+      return '更新文件检查未完成，请稍后重试。'
+    case 'UPDATE_STORAGE_INSTALL_UNRESOLVED':
+      return '上次安装结果尚未确认。可以查看占用，但暂不可清理旧文件。'
+    case 'UPDATE_STORAGE_UNAVAILABLE':
+      return '当前安装环境暂不支持查看更新文件占用。'
+    case 'BRIDGE_NOT_READY':
+      return '宿主尚未就绪，请稍后重试。'
+    case 'UPDATE_CLOSED':
+    case 'HOST_UNAVAILABLE':
+    case 'HOST_SWITCHING':
+      return '当前无法处理本地更新存储，请稍后重试。'
+    default:
+      return '本地更新存储暂不可用，请稍后重试。'
+  }
+}
+
+const storageMessage = computed(() => {
+  const result = storageResult.value
+  if (installUnresolved.value) {
+    if (result && (!result.available || result.failed || result.summary?.failed)) {
+      return storageReasonText(result.reason)
+    }
+    if (result && (result.busy || result.summary?.busy)) {
+      return '更新或清理正在进行，请稍后重试。'
+    }
+    return '上次安装结果尚未确认。可以查看占用，但暂不可清理旧文件。'
+  }
+  if (!result) return ''
+  if (!result.available || result.failed || result.summary?.failed) {
+    return storageReasonText(result.reason)
+  }
+  if (result.busy || result.summary?.busy) {
+    return '更新或清理正在进行，请稍后重试。'
+  }
+  if (result.ok && result.summary && result.summary.cleaned_count > 0) {
+    return `已释放 ${formatBytes(result.summary.cleaned_bytes)}。`
+  }
+  return ''
+})
+
+async function refreshStorage(): Promise<void> {
+  if (!storageActive.value || storageBusy.value) return
+  const seq = ++storageSeq
+  storageBusy.value = true
+  storageError.value = ''
+  try {
+    const raw = await getUpdateStorageStats()
+    if (!storageAlive || seq !== storageSeq) return
+    storageResult.value = normalizeUpdateStorageResult(raw)
+    storageLoaded.value = true
+  } catch {
+    if (!storageAlive || seq !== storageSeq) return
+    storageResult.value = null
+    storageLoaded.value = true
+    storageError.value = '无法读取本地更新存储统计，请稍后重试。'
+  } finally {
+    if (storageAlive && seq === storageSeq) storageBusy.value = false
+  }
+}
+
+function requestCleanupStorage(): void {
+  if (!storageActive.value || !storageCanClean.value || storageBusy.value) return
+  storageConfirmOpen.value = true
+}
+
+async function confirmCleanupStorage(): Promise<void> {
+  if (
+    !storageActive.value
+    || !storageConfirmOpen.value
+    || !storageCanClean.value
+    || storageBusy.value
+  ) {
+    storageConfirmOpen.value = false
+    return
+  }
+  storageConfirmOpen.value = false
+  const seq = ++storageSeq
+  storageBusy.value = true
+  storageError.value = ''
+  try {
+    const raw = await cleanupUpdateStorage()
+    if (!storageAlive || seq !== storageSeq) return
+    storageResult.value = normalizeUpdateStorageResult(raw)
+    storageLoaded.value = true
+  } catch {
+    if (!storageAlive || seq !== storageSeq) return
+    storageError.value = '本地更新存储清理未完成，请稍后重试。'
+  } finally {
+    if (storageAlive && seq === storageSeq) storageBusy.value = false
+  }
+}
+
+watch(storageActive, (active) => {
+  if (!active) {
+    storageSeq += 1
+    storageBusy.value = false
+    storageConfirmOpen.value = false
+    return
+  }
+  void refreshStorage()
+})
+watch(storageActionBlocked, (blocked) => {
+  if (blocked) storageConfirmOpen.value = false
+})
+onMounted(() => {
+  if (storageActive.value) void refreshStorage()
+})
+onBeforeUnmount(() => {
+  storageAlive = false
+  storageSeq += 1
+  storageConfirmOpen.value = false
+})
 
 function onDialogValue(value: boolean): void {
   if (props.embedded) return
@@ -587,6 +754,71 @@ function requestChannel(value: string | number | boolean | undefined): void {
           data-d1="update-unavailable"
           :title="unavailableTitle"
         />
+
+        <div v-if="storageActive" class="kgm-sheet section" data-d1="update-storage">
+          <div class="kgm-sheet-header">更新文件</div>
+          <div class="sheet-note">
+            <p class="muted">
+              只清理核验通过的更新缓存和旧程序。不会删除教师档案、照片或教师备份。
+            </p>
+            <div class="update-actions">
+              <el-button
+                data-d1="update-storage-refresh"
+                :loading="storageBusy"
+                :disabled="storageBusy"
+                @click="refreshStorage"
+              >
+                刷新统计
+              </el-button>
+              <el-button
+                type="primary"
+                class="kgm-primary-action"
+                data-d1="update-storage-clean"
+                :disabled="!storageCanClean"
+                @click="requestCleanupStorage"
+              >
+                清理旧文件
+              </el-button>
+            </div>
+            <p
+              v-if="storageError || storageMessage"
+              class="muted"
+              data-d1="update-storage-message"
+            >
+              {{ storageError || storageMessage }}
+            </p>
+            <table
+              v-if="storageSummary"
+              class="kgm-preview-table update-status-table"
+              data-d1="update-storage-summary"
+            >
+              <tbody>
+                <tr data-d1="update-storage-total">
+                  <td>总占用</td>
+                  <td>{{ formatBytes(storageRemainingTotal) }}</td>
+                </tr>
+                <tr data-d1="update-storage-cleanable">
+                  <td>可清理</td>
+                  <td>{{ formatBytes(storageRemainingCleanable) }}</td>
+                </tr>
+                <tr data-d1="update-storage-cleaned">
+                  <td>本次已释放</td>
+                  <td>{{ formatBytes(storageSummary.cleaned_bytes) }}</td>
+                </tr>
+              </tbody>
+            </table>
+            <p
+              v-else-if="!storageBusy && storageLoaded && !storageError && !storageMessage"
+              class="muted"
+              data-d1="update-storage-unavailable"
+            >
+              未能读取本地更新存储信息，请稍后刷新。
+            </p>
+            <p class="muted" data-d1="update-storage-retain-note">
+              保留最近一份可用旧程序和所有待核对的文件。未安装的下载和已解决的失败缓存超过 7 天后才会清理。
+            </p>
+          </div>
+        </div>
       </div>
 
       <aside class="kgm-page-rail" aria-label="更新操作">
@@ -731,6 +963,31 @@ function requestChannel(value: string | number | boolean | undefined): void {
       </el-button>
       <el-button type="primary" data-d1="update-install-confirm-button" @click="confirmInstall">
         确认安装并重启
+      </el-button>
+    </template>
+  </el-dialog>
+
+  <el-dialog
+    v-model="storageConfirmOpen"
+    title="确认清理旧文件"
+    width="460px"
+    :close-on-click-modal="false"
+    data-d1="update-storage-confirm"
+  >
+    <p>
+      预计清理 {{ formatBytes(storageRemainingCleanable) }}。清理前会重新核对文件，并保留最近一份可用旧程序。不会删除教师档案、照片或教师备份。
+    </p>
+    <template #footer>
+      <el-button data-d1="update-storage-confirm-cancel" @click="storageConfirmOpen = false">
+        取消
+      </el-button>
+      <el-button
+        type="primary"
+        data-d1="update-storage-confirm-button"
+        :disabled="!storageCanClean || storageBusy"
+        @click="confirmCleanupStorage"
+      >
+        确认清理
       </el-button>
     </template>
   </el-dialog>

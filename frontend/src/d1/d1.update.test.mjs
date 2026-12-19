@@ -389,8 +389,9 @@ function lastInstallFailure(overrides = {}) {
   }
 }
 
-async function mountPanel(props = {}) {
+async function mountPanel(props = {}, api = null) {
   const harness = new Harness()
+  if (api) harness.window.pywebview = { api }
   const component = harness.component('views/UpdatePanel.vue')
   const emitted = []
   const { root, ops } = createMiniDom()
@@ -421,8 +422,9 @@ async function mountPanel(props = {}) {
   app.component('el-radio-button', DomRadioButtonStub)
   const mountEl = { type: 'element', tag: 'div', text: '', props: {}, children: [], parent: null }
   app.mount(mountEl)
+  harness.runMounted()
   await settle()
-  return { mountEl, emitted }
+  return { mountEl, emitted, harness, app }
 }
 
 async function mountApp({ api, fetchImpl } = {}) {
@@ -2139,6 +2141,213 @@ async function testAppWaitsForBusinessReadyBeforeReadingUpdateState() {
   }
 }
 
+function storageSummary(overrides = {}) {
+  return {
+    total_bytes: 4096,
+    cleanable_bytes: 1024,
+    cleaned_bytes: 0,
+    total_count: 2,
+    cleanable_count: 1,
+    cleaned_count: 0,
+    retained_count: 1,
+    cache: {
+      total_bytes: 2048,
+      cleanable_bytes: 1024,
+      cleaned_bytes: 0,
+      total_count: 2,
+      cleanable_count: 1,
+      cleaned_count: 0,
+      retained_count: 1,
+    },
+    backups: {
+      total_bytes: 2048,
+      cleanable_bytes: 0,
+      cleaned_bytes: 0,
+      total_count: 1,
+      cleanable_count: 0,
+      cleaned_count: 0,
+      retained_count: 1,
+    },
+    busy: false,
+    failed: false,
+    ...overrides,
+  }
+}
+
+function storageResult(summary = storageSummary(), overrides = {}) {
+  return {
+    ok: true,
+    available: true,
+    busy: false,
+    failed: false,
+    reason: null,
+    summary,
+    ...overrides,
+  }
+}
+
+async function testPanelStorageStatsReadOnlyAndConfirmCancel() {
+  const calls = { stats: 0, cleanup: 0 }
+  const api = {
+    get_update_storage_stats: async () => {
+      calls.stats += 1
+      return storageResult()
+    },
+    cleanup_update_storage: async () => {
+      calls.cleanup += 1
+      return storageResult(
+        storageSummary({
+          cleaned_bytes: 1024,
+          cleaned_count: 1,
+          retained_count: 1,
+        }),
+      )
+    },
+  }
+  const panel = await mountPanel({ embedded: true }, api)
+  await waitUntil(() => calls.stats === 1, 'initial read-only storage stats')
+  await settle()
+  assert.equal(calls.cleanup, 0)
+  const summary = byD1(panel.mountEl, 'update-storage-summary')
+  assert.ok(summary)
+  assert.match(nodeText(summary), /4\.0 KB/)
+  assert.match(nodeText(summary), /1\.0 KB/)
+  const clean = byButton(panel.mountEl, 'update-storage-clean')
+  assert.ok(clean)
+  assert.equal(clean.props.disabled, false)
+
+  clean.props.onClick({})
+  await settle()
+  const cancel = byButton(panel.mountEl, 'update-storage-confirm-cancel')
+  const confirm = byButton(panel.mountEl, 'update-storage-confirm-button')
+  assert.ok(cancel && confirm)
+  cancel.props.onClick({})
+  await settle()
+  confirm.props.onClick({})
+  await settle()
+  assert.equal(calls.cleanup, 0, 'canceling confirmation must not clean')
+
+  byButton(panel.mountEl, 'update-storage-clean').props.onClick({})
+  await settle()
+  byButton(panel.mountEl, 'update-storage-confirm-button').props.onClick({})
+  await waitUntil(() => calls.cleanup === 1, 'confirmed cleanup call')
+  await settle()
+  assert.match(nodeText(byD1(panel.mountEl, 'update-storage-message')), /已释放/)
+  assert.equal(byButton(panel.mountEl, 'update-storage-clean').props.disabled, true)
+  assert.equal(byButton(panel.mountEl, 'update-storage-refresh').props.disabled, false)
+
+  assert.match(nodeText(byD1(panel.mountEl, 'update-storage-total')), /3\.0 KB/)
+  assert.match(nodeText(byD1(panel.mountEl, 'update-storage-cleanable')), /0 B/)
+  assert.match(nodeText(byD1(panel.mountEl, 'update-storage-cleaned')), /1\.0 KB/)
+  ok('update storage cleanup reduces displayed total and remaining cleanable')
+
+  byButton(panel.mountEl, 'update-storage-clean').props.onClick({})
+  await settle()
+  assert.equal(calls.cleanup, 1, 'fully cleaned storage must not be cleaned again')
+  ok('update storage clean cannot repeat after cleanup')
+
+  const hiddenPanel = await mountPanel({ embedded: true, open: false }, api)
+  await settle()
+  assert.equal(calls.stats, 1, 'hidden embedded panel must not scan')
+  assert.equal(byD1(hiddenPanel.mountEl, 'update-storage'), null)
+  ok('update storage hidden panel does not scan')
+
+  const dialog = await mountPanel({ embedded: false }, api)
+  assert.equal(byD1(dialog.mountEl, 'update-storage'), null)
+  assert.equal(calls.stats, 1, 'non-embedded dialog must not auto-scan')
+  ok('update storage non-embedded dialog does not scan')
+}
+
+async function testPanelStorageBusyUnavailableAndStaleResponses() {
+  const busyApi = {
+    get_update_storage_stats: async () =>
+      storageResult(storageSummary(), {
+        ok: false,
+        busy: true,
+        reason: 'UPDATE_STORAGE_BUSY',
+      }),
+    cleanup_update_storage: async () => ({
+      ok: false,
+      available: true,
+      busy: true,
+      failed: false,
+      reason: 'UPDATE_STORAGE_BUSY',
+      summary: null,
+    }),
+  }
+  const busyPanel = await mountPanel({ embedded: true }, busyApi)
+  await settle()
+  assert.match(
+    nodeText(byD1(busyPanel.mountEl, 'update-storage-message')),
+    /稍后重试/,
+  )
+  assert.equal(byButton(busyPanel.mountEl, 'update-storage-clean').props.disabled, true)
+
+  const unavailableApi = {
+    get_update_storage_stats: async () => ({
+      ok: false,
+      available: false,
+      busy: false,
+      failed: false,
+      reason: 'UPDATE_STORAGE_UNAVAILABLE',
+      summary: null,
+    }),
+  }
+  const unavailablePanel = await mountPanel({ embedded: true }, unavailableApi)
+  await settle()
+  assert.match(
+    nodeText(byD1(unavailablePanel.mountEl, 'update-storage-message')),
+    /暂不支持/,
+  )
+  assert.equal(byD1(unavailablePanel.mountEl, 'update-storage-summary'), null)
+  assert.equal(byButton(unavailablePanel.mountEl, 'update-storage-clean').props.disabled, true)
+
+  const oldHostPanel = await mountPanel({ embedded: true }, {})
+  await settle()
+  assert.match(
+    nodeText(byD1(oldHostPanel.mountEl, 'update-storage-message')),
+    /暂不支持/,
+  )
+  assert.equal(byButton(oldHostPanel.mountEl, 'update-storage-clean').props.disabled, true)
+
+  const retainedApi = {
+    get_update_storage_stats: async () =>
+      storageResult(
+        storageSummary({
+          total_bytes: 8192,
+          cleanable_bytes: 0,
+          cleanable_count: 0,
+          retained_count: 2,
+        }),
+      ),
+  }
+  const retainedPanel = await mountPanel({ embedded: true }, retainedApi)
+  await settle()
+  assert.match(nodeText(byD1(retainedPanel.mountEl, 'update-storage-total')), /8\.0 KB/)
+  assert.match(nodeText(byD1(retainedPanel.mountEl, 'update-storage-retain-note')), /保留最近一份可用旧程序.*超过 7 天/)
+  assert.match(nodeText(retainedPanel.mountEl), /不会删除教师档案、照片或教师备份/)
+  assert.equal(byButton(retainedPanel.mountEl, 'update-storage-clean').props.disabled, true)
+
+  let resolveStats
+  const pending = new Promise((resolve) => {
+    resolveStats = resolve
+  })
+  let calls = 0
+  const slowApi = {
+    get_update_storage_stats: async () => {
+      calls += 1
+      return pending
+    },
+  }
+  const slowPanel = await mountPanel({ embedded: true }, slowApi)
+  assert.equal(calls, 1)
+  slowPanel.harness.unmount()
+  resolveStats(storageResult())
+  await settle()
+  assert.equal(byD1(slowPanel.mountEl, 'update-storage-total'), null)
+  ok('update storage busy and unavailable states stay bounded')
+}
+
 const tests = [
   testReadyInstallConfirmation,
   testAvailableUnresolvedBlocksDownloadWithRecoveryGuidance,
@@ -2186,6 +2395,8 @@ const tests = [
   testPanelBlocksOnlyProvenIncompatibleHelper,
   testPanelExplainsMetadataInstallFailure,
   testPanelShowsHelperVersionOnlyForKnownIncompatibleTarget,
+  testPanelStorageStatsReadOnlyAndConfirmCancel,
+  testPanelStorageBusyUnavailableAndStaleResponses,
 ]
 
 for (const test of tests) {
