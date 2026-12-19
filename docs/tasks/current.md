@@ -2,7 +2,7 @@
 
 ## 2026-12-19 预览版应用更新
 
-`fix/desktop-feedback-20261219` 已合入开发线。安装结果待核对时暂停重复下载，补充迟到回执与同目录完整安装核对，清理经验证的成功更新缓存。正式版保持 1.0.3。[更新规则](../specs/desktop-application-update.md)和[复现、回归及验证范围](../bootstrap/desktop-feedback-20261219-review.md)
+`fix/desktop-feedback-20261219` 已合入开发线。安装结果待核对时暂停重复下载，补充迟到回执与同目录完整安装核对，清理经验证的成功更新缓存。候选 `1.0.4-test.20261219v1` 已通过静态检查和隔离启动，首次签名未能使用证书。待完成本机签名、安装包生成、升级验证和发布。正式版保持 1.0.3。[更新规则](../specs/desktop-application-update.md)和[复现、回归及验证范围](../bootstrap/desktop-feedback-20261219-review.md)
 
 ## 2026-12-15 周计划、日计划与备份
 
