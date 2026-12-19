@@ -23,6 +23,7 @@ import {
   isInstallUnresolved,
   updateChannelLabel,
   updateChannelNotice,
+  unresolvedInstallCodeReason,
   updateErrorText,
   updatePhaseText,
   updateProgressText,
@@ -102,6 +103,15 @@ const showProgressSheet = computed(
 )
 const installInProgress = computed(() => isInstallInProgress(props.status))
 const installUnresolved = computed(() => isInstallUnresolved(props.status))
+const unresolvedInstall = computed(() => {
+  const raw = props.status?.unresolved_install
+  if (!raw || typeof raw !== 'object') return null
+  const targetVersion = typeof raw.target_version === 'string' ? raw.target_version : ''
+  const code = typeof raw.code === 'string' ? raw.code : ''
+  const updatedAt = typeof raw.updated_at === 'string' ? raw.updated_at : ''
+  if (!targetVersion || !code || !updatedAt) return null
+  return { targetVersion, code, updatedAt }
+})
 const installedChannelLabel = computed(() =>
   updateChannelLabel(
     props.status?.installed_channel ?? props.status?.current?.channel,
@@ -203,7 +213,7 @@ const installBlocked = computed(
     || (props.status?.state === 'ready'
       && props.status.install_available !== true),
 )
-const installBlockedText = computed(() => {
+const installBlockedTitle = computed(() => {
   if (installInProgress.value) {
     if (props.status?.install_reason === 'INSTALL_HELPER_ALIVE') {
       return '独立更新器仍在运行：请等待其完成，当前不会重复下载或安装；'
@@ -212,11 +222,7 @@ const installBlockedText = computed(() => {
     return '安装交接仍在进行；完成前不会重复下载或安装。'
   }
   if (installUnresolved.value) {
-    return `上次安装结果尚未确认：检查更新仍可使用，但已暂停下载和应用内安装。`
-      + `请保留安装目录、更新记录和备份，不要删除或改名安装目录；`
-      + `updates\\staging 中的程序只是校验副本，不要启动。`
-      + `请先完整备份并退出应用，再用${installedChannelLabel.value}完整安装程序覆盖安装（${recoveryInstaller.value}），`
-      + `重新打开应用并核对“已安装版本”。`
+    return '上次安装结果尚未确认'
   }
   const reason = props.status?.install_state ?? ''
   if (reason === 'needs_review') {
@@ -233,6 +239,20 @@ const installBlockedText = computed(() => {
   }
   return '更新包已校验，但当前没有可用的安装交接；请关闭面板后重新打开，或用完整安装包手工安装。'
 })
+const unresolvedDetailLine = computed(() => {
+  const summary = unresolvedInstall.value
+  if (!summary) return ''
+  return `旧目标版本：v${summary.targetVersion} · 旧安装时间（UTC）：${summary.updatedAt} · 底层原因码：${summary.code}`
+})
+const unresolvedReasonLine = computed(() => {
+  const summary = unresolvedInstall.value
+  return summary ? unresolvedInstallCodeReason(summary.code) : ''
+})
+const unresolvedGuidanceLine = '待核对的是上次安装，当前不会启动新的安装。检查更新仍可使用，但已暂停下载。'
+const unresolvedRecoveryLine = `请保留安装目录、更新记录和备份，不要删除或改名安装目录。updates\\staging 中的程序只是校验副本，不要启动，避免重复下载同一更新。`
+const unresolvedActionLine = computed(() =>
+  `请先完整备份并退出应用，再用${installedChannelLabel.value}完整安装程序覆盖安装（覆盖原安装目录，${recoveryInstaller.value}），完成后重新打开应用（从桌面或开始菜单原快捷方式启动）并核对“已安装版本”。`,
+)
 const showUnconfigured = computed(
   () => props.status?.state === 'unconfigured' || props.status?.state === 'disabled',
 )
@@ -469,8 +489,25 @@ function requestChannel(value: string | number | boolean | undefined): void {
           :closable="false"
           class="section"
           data-d1="update-install-blocked"
-          :title="installBlockedText"
+          :title="installBlockedTitle"
         >
+          <template v-if="installUnresolved">
+            <p v-if="unresolvedDetailLine" data-d1="update-unresolved-detail">
+              {{ unresolvedDetailLine }}
+            </p>
+            <p v-if="unresolvedReasonLine" data-d1="update-unresolved-reason">
+              {{ unresolvedReasonLine }}
+            </p>
+            <p data-d1="update-unresolved-guidance">
+              {{ unresolvedGuidanceLine }}
+            </p>
+            <p data-d1="update-unresolved-recovery">
+              {{ unresolvedRecoveryLine }}
+            </p>
+            <p data-d1="update-unresolved-action">
+              {{ unresolvedActionLine }}
+            </p>
+          </template>
           <p
             v-if="props.status?.install_result?.code"
             class="muted"

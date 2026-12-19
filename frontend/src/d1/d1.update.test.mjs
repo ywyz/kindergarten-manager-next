@@ -2002,11 +2002,150 @@ async function testLiveHelperIsInProgressNotImmediateOverwrite() {
   ok('update U1: live helper is presented as in progress, not an immediate overwrite prompt')
 }
 
+async function testUnresolvedSummaryShowsExactDetailsAndGuidesRecovery() {
+  const p10 = await mountPanel({
+    status: status({
+      state: 'available',
+      target: { ...target, channel: 'preview' },
+      current: { ...status().current, channel: 'preview' },
+      installed_channel: 'preview',
+      check_channel: 'preview',
+      download_available: true,
+      install_state: 'needs_review',
+      install_reason: 'INSTALL_RESULT_UNKNOWN',
+      install_result: { status: 'unknown', code: 'INSTALL_PROCESS_EXITED' },
+      unresolved_install: {
+        target_version: '1.0.3-test.20261210v2',
+        code: 'INSTALL_PROCESS_EXITED',
+        updated_at: '2026-12-10T12:47:06Z',
+      },
+    }),
+  })
+  assert.equal(byButton(p10.mountEl, 'update-download'), null)
+  const p10Text = nodeText(byD1(p10.mountEl, 'update-install-blocked'))
+  assert.match(p10Text, /旧目标版本：v1\.0\.3-test\.20261210v2/)
+  assert.match(p10Text, /旧安装时间（UTC）：2026-12-10T12:47:06Z/)
+  assert.match(p10Text, /底层原因码：INSTALL_PROCESS_EXITED/)
+  assert.match(p10Text, /新程序在更新器确认启动成功前已退出/)
+  assert.match(p10Text, /待核对的是上次安装，当前不会启动新的安装/)
+  assert.doesNotMatch(p10Text, /新包未进入安装/)
+  assert.doesNotMatch(p10Text, /尚未完成安装/)
+  assert.doesNotMatch(p10Text, /等待新程序页面就绪回执超时/)
+  assert.match(p10Text, /检查更新仍可使用/)
+  assert.match(p10Text, /完整备份并退出应用/)
+  assert.match(p10Text, /覆盖原安装目录/)
+  assert.match(p10Text, /原快捷方式启动/)
+  assert.match(p10Text, /避免重复下载/)
+  assert.match(p10Text, /KGNext-Windows-x64-Preview-Setup\.exe/)
+  assert.doesNotMatch(p10Text, /KGNext-Windows-x64-Setup\.exe/)
+  assert.ok(byD1(p10.mountEl, 'update-unresolved-detail'))
+  assert.ok(byD1(p10.mountEl, 'update-unresolved-reason'))
+  assert.ok(byD1(p10.mountEl, 'update-unresolved-action'))
+  assert.match(p10Text, /^上次安装结果尚未确认/)
+  assert.notEqual(
+    nodeText(byD1(p10.mountEl, 'update-unresolved-reason')),
+    nodeText(byD1(p10.mountEl, 'update-unresolved-action')),
+  )
+
+  const timeout = await mountPanel({
+    status: status({
+      state: 'ready',
+      target,
+      install_available: true,
+      install_state: 'unknown',
+      install_reason: 'INSTALL_RESULT_UNKNOWN',
+      install_result: { status: 'unknown', code: 'INSTALL_READY_TIMEOUT' },
+      unresolved_install: {
+        target_version: '1.0.3-test.20261210v2',
+        code: 'INSTALL_READY_TIMEOUT',
+        updated_at: '2026-12-10T12:47:06Z',
+      },
+    }),
+  })
+  assert.equal(byD1(timeout.mountEl, 'update-ready'), null)
+  assert.equal(byD1(timeout.mountEl, 'update-downloaded-note'), null)
+  const timeoutText = nodeText(byD1(timeout.mountEl, 'update-install-blocked'))
+  assert.match(timeoutText, /等待新程序页面就绪回执超时/)
+  assert.match(timeoutText, /时限内未能确认/)
+  assert.doesNotMatch(timeoutText, /新程序在更新器确认启动成功前已退出/)
+  assert.doesNotMatch(timeoutText, /新包未进入安装/)
+  assert.match(timeoutText, /INSTALL_READY_TIMEOUT/)
+  assert.match(timeoutText, /KGNext-Windows-x64-Setup\.exe/)
+  ok('update U1: unresolved summary shows target, UTC time and exact P10 exit-vs-timeout reason with same-channel guidance')
+}
+
+async function testAppWaitsForBusinessReadyBeforeReadingUpdateState() {
+  const gate = deferred()
+  let businessCalls = 0
+  let stateCalls = 0
+  const api = {
+    get_bootstrap: async () => ({
+      bridge_protocol: 1,
+      launch_token: 'T',
+      page_ticket: 'ticket-r9',
+    }),
+    page_ready: async (payload) => {
+      assert.equal(payload.page_ticket, 'ticket-r9')
+      return { accepted: true }
+    },
+    page_business_ready: async (payload) => {
+      businessCalls += 1
+      assert.equal(payload.page_ticket, 'ticket-r9')
+      await gate.promise
+      return { accepted: true }
+    },
+    get_app_identity: async () => status().current,
+    get_update_state: async () => {
+      stateCalls += 1
+      return status({
+        state: 'idle',
+        install_state: 'needs_review',
+        install_reason: 'INSTALL_RESULT_UNKNOWN',
+        unresolved_install: {
+          target_version: '1.0.3-test.20261210v2',
+          code: 'INSTALL_PROCESS_EXITED',
+          updated_at: '2026-12-10T12:47:06Z',
+        },
+      })
+    },
+    check_for_update: async () =>
+      status({
+        state: 'up_to_date',
+        install_state: 'needs_review',
+        install_reason: 'INSTALL_RESULT_UNKNOWN',
+        unresolved_install: {
+          target_version: '1.0.3-test.20261210v2',
+          code: 'INSTALL_PROCESS_EXITED',
+          updated_at: '2026-12-10T12:47:06Z',
+        },
+      }),
+  }
+  const { harness } = await mountApp({ api })
+  const app = harness.window.__d1App
+  try {
+    await waitUntil(() => businessCalls === 1, 'business ready call')
+    await settle()
+    assert.equal(stateCalls, 0, 'update state must not be read before the business-ready ack settles')
+    assert.equal(app.updateState(), null)
+    gate.resolve({ accepted: true })
+    await waitUntil(() => stateCalls >= 1, 'post-business update state read')
+    await waitUntil(
+      () => app.updateState()?.unresolved_install?.code === 'INSTALL_PROCESS_EXITED',
+      'unresolved summary applied after business ready',
+    )
+    ok('update U1: startup waits for the page business-ready ack before reading update state')
+  } finally {
+    harness.unmount()
+  }
+}
+
 const tests = [
   testReadyInstallConfirmation,
   testAvailableUnresolvedBlocksDownloadWithRecoveryGuidance,
   testReadyUnresolvedSuppressesInstallAndReadyPrompts,
   testLiveHelperIsInProgressNotImmediateOverwrite,
+  testUnresolvedSummaryShowsExactDetailsAndGuidesRecovery,
+  testAppWaitsForBusinessReadyBeforeReadingUpdateState,
   testAvailableShowsTargetAndDownload,
   testDownloadingProgressAndCancel,
   testProgressAndCloseStayVisibleWhileDownloading,

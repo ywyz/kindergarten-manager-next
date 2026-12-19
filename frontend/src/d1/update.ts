@@ -62,6 +62,12 @@ export interface LastInstallFailure {
   updated_at: string
 }
 
+export interface UnresolvedInstall {
+  target_version: string
+  code: string
+  updated_at: string
+}
+
 export interface UpdateStatus {
   state: UpdateState
   reason: string | null
@@ -76,6 +82,8 @@ export interface UpdateStatus {
   install_available: boolean
   helper_version?: string | null
   helper_preview_capabilities?: PreviewGrammar[] | null
+  /** Bounded, path-free digest of the earliest still-blocked unknown install. */
+  unresolved_install?: UnresolvedInstall | null
   /** Bounded, path-free digest of the latest verified install failure. */
   last_install_failure?: LastInstallFailure | null
   download_available?: boolean
@@ -109,6 +117,7 @@ export const EMPTY_UPDATE_STATUS: UpdateStatus = {
   helper_version: null,
   helper_preview_capabilities: null,
   target_helper_grammar: null,
+  unresolved_install: null,
   last_install_failure: null,
   download_id: null,
   install_block_reason: null,
@@ -198,6 +207,26 @@ export function installFailureReason(code: string): string {
       return '上次安装结果尚未确认：请保留安装目录、更新记录和备份，不要删除或改名安装目录，也不要启动 updates\\staging 中仅用于校验的副本程序。请先完整备份并退出应用，再用当前已安装渠道的完整安装程序覆盖安装（正式版 KGNext-Windows-x64-Setup.exe；预览版 KGNext-Windows-x64-Preview-Setup.exe），重新打开应用并核对“已安装版本”。'
     default:
       return '上次安装未完成；请查看错误代码并重新检查更新后再决定，不要盲目重复安装。'
+  }
+}
+
+/** Explain the original bounded unknown-install code without guessing more. */
+export function unresolvedInstallCodeReason(code: string): string {
+  switch (code) {
+    case 'INSTALL_PROCESS_EXITED':
+      return '新程序在更新器确认启动成功前已退出。'
+    case 'INSTALL_READY_TIMEOUT':
+      return '等待新程序页面就绪回执超时，时限内未能确认安装完成。'
+    case 'INSTALL_PROCESS_UNVERIFIED':
+      return '无法核对新程序进程身份，未能确认安装完成。'
+    case 'INSTALL_RECEIPT_INVALID':
+    case 'INSTALL_RECEIPT_PID_MISMATCH':
+    case 'INSTALL_RECEIPT_PROCESS_MISMATCH':
+    case 'INSTALL_RECEIPT_EXE_MISMATCH':
+    case 'INSTALL_RECEIPT_TARGET_EXE_MISMATCH':
+      return '新程序就绪回执不完整或身份不匹配，未能确认安装完成。'
+    default:
+      return '新程序尚未完成就绪确认。'
   }
 }
 

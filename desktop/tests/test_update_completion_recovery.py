@@ -7,6 +7,8 @@ registry reader is monkeypatched so no real teacher registry key is touched.
 from __future__ import annotations
 
 import json
+import threading
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -73,6 +75,57 @@ def _completion_proof(
     return proof
 
 
+def _set_running_process(
+    monkeypatch,
+    root: Path,
+    *,
+    creation_time: int | None = None,
+    executable: str | Path | None = None,
+) -> ProcessIdentity:
+    exe = (
+        Path(executable)
+        if executable is not None
+        else root / "program" / "app" / "KindergartenManager.exe"
+    )
+    created = (
+        int(creation_time)
+        if creation_time is not None
+        else _filetime(datetime.now(timezone.utc))
+    )
+    running = ProcessIdentity(pid=4321, creation_time=created, executable=str(exe))
+    monkeypatch.setattr(
+        update_install, "current_process_identity", lambda: running
+    )
+    return running
+
+
+def _success_record(plan, updated_at: str) -> None:
+    receipt = {
+        "schema_version": update_install.RECEIPT_SCHEMA,
+        "plan_id": plan.plan_id,
+        "nonce": plan.nonce,
+        "version": plan.target["version"],
+        "build_id": plan.target["build_id"],
+        "app_id": plan.target["app_id"],
+        "package_format": plan.target["package_format"],
+        "database_revision": plan.target["database_revision"],
+        "data_dir": plan.data_dir,
+        "credential_root": plan.credential_root,
+        "runtime_ready": True,
+        "service_ready": True,
+        "page_ready": True,
+        "pid": 1234,
+        "creation_time": 134000000000000000,
+    }
+    _write_record(
+        plan,
+        "success",
+        None,
+        updated_at=updated_at,
+        receipt=receipt,
+    )
+
+
 def test_inno_completion_proof_releases_stale_unknown_without_editing_history(
     tmp_path, monkeypatch
 ):
@@ -94,10 +147,15 @@ def test_inno_completion_proof_releases_stale_unknown_without_editing_history(
         "read_install_completion_proof",
         lambda channel: proof if channel == "preview" else None,
     )
-    state = _coordinator(tmp_path, NEWER_TARGET).state()
+    _set_running_process(monkeypatch, tmp_path)
+    coordinator = _coordinator(tmp_path, NEWER_TARGET)
+    # Explicitly prove the current page's business-ready ack first.
+    coordinator.set_page_business_ready(True)
+    state = coordinator.state()
     assert state["install_available"] is True
     assert state["install_state"] == "idle"
     assert state["install_reason"] is None
+    assert state["unresolved_install"] is None
     assert plan.result_path.read_bytes() == before
     assert update_install.read_result(plan)["status"] == "unknown"
 
@@ -117,6 +175,11 @@ def test_inno_completion_proof_releases_stale_unknown_without_editing_history(
         "version-only",
         "corrupt-time",
         "actual-identity-mismatch",
+        "not-business-ready",
+        "process-before-completion",
+        "process-wrong-exe",
+        "wrong-data-root",
+        "wrong-credential-root",
     ],
 )
 def test_inno_completion_proof_rejections_keep_unknown_blocked(
@@ -163,7 +226,41 @@ def test_inno_completion_proof_rejections_keep_unknown_blocked(
     monkeypatch.setattr(
         update_paths, "read_install_completion_proof", lambda channel: proof
     )
-    state = _coordinator(root, NEWER_TARGET).state()
+    if damage == "process-before-completion":
+        _set_running_process(
+            monkeypatch, root, creation_time=_filetime(completed) - 1
+        )
+    elif damage == "process-wrong-exe":
+        _set_running_process(
+            monkeypatch, root, executable=root / "other" / "KindergartenManager.exe"
+        )
+    else:
+        _set_running_process(monkeypatch, root)
+    if damage == "wrong-data-root":
+        coordinator = update_install.InstallCoordinator(
+            identity=_identity(NEWER_TARGET),
+            data_dir=root / "other-data",
+            credential_root=root / "credentials",
+            install_root=root / "program",
+            app_dir=root / "program" / "app",
+            helper_command=["unused"],
+            test_only=True,
+        )
+    elif damage == "wrong-credential-root":
+        coordinator = update_install.InstallCoordinator(
+            identity=_identity(NEWER_TARGET),
+            data_dir=root / "data",
+            credential_root=root / "other-credentials",
+            install_root=root / "program",
+            app_dir=root / "program" / "app",
+            helper_command=["unused"],
+            test_only=True,
+        )
+    else:
+        coordinator = _coordinator(root, NEWER_TARGET)
+    if damage != "not-business-ready":
+        coordinator.set_page_business_ready(True)
+    state = coordinator.state()
     assert state["install_available"] is False
     assert state["install_reason"] == "INSTALL_RESULT_UNKNOWN"
 
@@ -183,9 +280,13 @@ def test_inno_completion_proof_does_not_bypass_live_helper(tmp_path, monkeypatch
     monkeypatch.setattr(
         update_paths, "read_install_completion_proof", lambda channel: proof
     )
-    state = _coordinator(tmp_path, NEWER_TARGET).state()
+    _set_running_process(monkeypatch, tmp_path)
+    coordinator = _coordinator(tmp_path, NEWER_TARGET)
+    coordinator.set_page_business_ready(True)
+    state = coordinator.state()
     assert state["install_available"] is False
     assert state["install_reason"] == "INSTALL_HELPER_ALIVE"
+    assert state["unresolved_install"] is None
 
 
 def test_inno_completion_history_requires_later_than_each_unknown(
@@ -211,14 +312,19 @@ def test_inno_completion_history_requires_later_than_each_unknown(
     monkeypatch.setattr(
         update_paths, "read_install_completion_proof", lambda channel: proof
     )
-    state = _coordinator(tmp_path, NEWER_TARGET).state()
+    _set_running_process(monkeypatch, tmp_path)
+    coordinator = _coordinator(tmp_path, NEWER_TARGET)
+    coordinator.set_page_business_ready(True)
+    state = coordinator.state()
     assert state["install_available"] is False
     assert state["install_reason"] == "INSTALL_RESULT_UNKNOWN"
     proof = _completion_proof(identity, tmp_path, now - timedelta(minutes=1))
     monkeypatch.setattr(
         update_paths, "read_install_completion_proof", lambda channel: proof
     )
-    assert _coordinator(tmp_path, NEWER_TARGET).state()["install_available"] is True
+    assert _coordinator(tmp_path, NEWER_TARGET).state()["install_available"] is False
+    coordinator.set_page_business_ready(True)
+    assert coordinator.state()["install_available"] is True
 
 
 def test_install_completion_record_parser_is_strict_and_bounded():
@@ -617,3 +723,267 @@ def test_host_normal_idle_coordinator_still_allows_download():
     assert result["state"] == "downloading"
     # One snapshot before download and one for the post-download merge.
     assert coordinator.state_calls == 2
+
+
+P08_VERSION = "1.0.3-test.20261210v1"
+P09_P10_VERSION = "1.0.3-test.20261210v2"
+AFTER_FULL_INSTALL = "1.0.4-test.20261213v1"
+
+
+def test_p08_p09_p10_history_reports_earliest_uncovered_p10_unknown(
+    tmp_path,
+):
+    root = tmp_path / "p08-p09-p10"
+    p08 = _make_plan(root, plan_id=_pid("1"), target_version=P08_VERSION)
+    _success_record(p08, "2026-12-10T12:00:00Z")
+    p09 = _make_plan(root, plan_id=_pid("2"), target_version=P09_P10_VERSION)
+    _write_record(
+        p09,
+        "failed",
+        "INSTALL_SWITCH_FAILED",
+        updated_at="2026-12-10T12:30:00Z",
+    )
+    p10 = _make_plan(root, plan_id=_pid("3"), target_version=P09_P10_VERSION)
+    _write_record(
+        p10,
+        "unknown",
+        "INSTALL_PROCESS_EXITED",
+        updated_at="2026-12-10T12:47:06Z",
+        pid=4321,
+        process_alive=False,
+    )
+    update_install._append_phase(p10, "new_app_moved")
+    update_install._append_phase(p10, "new_process_started", pid=4321)
+    update_install._append_phase(
+        p10, "unknown", code="INSTALL_PROCESS_EXITED"
+    )
+    state = _coordinator(root, AFTER_FULL_INSTALL).state()
+    assert state["install_available"] is False
+    assert state["install_reason"] == "INSTALL_RESULT_UNKNOWN"
+    assert state["unresolved_install"] == {
+        "target_version": P09_P10_VERSION,
+        "code": "INSTALL_PROCESS_EXITED",
+        "updated_at": "2026-12-10T12:47:06Z",
+    }
+    assert state["last_install_failure"] is None
+    rendered = json.dumps(state, ensure_ascii=False)
+    assert p10.plan_id not in rendered
+    assert p10.nonce not in rendered
+    assert str(root) not in rendered
+
+
+def test_unresolved_summary_picks_earliest_uncovered_and_clears_on_success(
+    tmp_path, monkeypatch
+):
+    now = datetime.now(timezone.utc)
+    root = tmp_path / "summary-order"
+    early_covered = _make_plan(
+        root, plan_id=_pid("1"), target_version=FAILED_TARGET
+    )
+    _write_record(
+        early_covered,
+        "unknown",
+        "INSTALL_PROCESS_EXITED",
+        updated_at=_iso(now - timedelta(minutes=40)),
+    )
+    success = _make_plan(root, plan_id=_pid("2"), target_version=FAILED_TARGET)
+    _success_record(success, _iso(now - timedelta(minutes=35)))
+    first_uncovered = _make_plan(
+        root, plan_id=_pid("3"), target_version=NEWER_TARGET
+    )
+    _write_record(
+        first_uncovered,
+        "unknown",
+        "INSTALL_READY_TIMEOUT",
+        updated_at=_iso(now - timedelta(minutes=30)),
+    )
+    second_uncovered = _make_plan(
+        root, plan_id=_pid("4"), target_version=NEWER_TARGET
+    )
+    _write_record(
+        second_uncovered,
+        "unknown",
+        "INSTALL_PROCESS_EXITED",
+        updated_at=_iso(now - timedelta(minutes=25)),
+    )
+    _set_running_process(monkeypatch, root)
+    coordinator = _coordinator(root, NEWER_TARGET)
+    state = coordinator.state()
+    assert state["install_available"] is False
+    assert state["unresolved_install"] == {
+        "target_version": NEWER_TARGET,
+        "code": "INSTALL_READY_TIMEOUT",
+        "updated_at": _iso(now - timedelta(minutes=30)),
+    }
+    later = _make_plan(root, plan_id=_pid("5"), target_version=NEWER_TARGET)
+    _success_record(later, _iso(now - timedelta(minutes=10)))
+    state = coordinator.state()
+    assert state["install_available"] is True
+    assert state["install_reason"] is None
+    assert state["unresolved_install"] is None
+
+
+def test_host_page_business_ready_gates_completion_proof_for_current_ticket(
+    tmp_path, monkeypatch
+):
+    now = datetime.now(timezone.utc)
+    root = tmp_path / "host-ready-gate"
+    unknown_time = now - timedelta(minutes=10)
+    plan = _make_plan(root, plan_id=_pid("a"), target_version=FAILED_TARGET)
+    _write_record(
+        plan,
+        "unknown",
+        "INSTALL_PROCESS_EXITED",
+        updated_at=_iso(unknown_time),
+    )
+    identity = _write_actual_identity(root, NEWER_TARGET)
+    proof = _completion_proof(identity, root, now - timedelta(minutes=1))
+    monkeypatch.setattr(
+        update_paths,
+        "read_install_completion_proof",
+        lambda channel: proof if channel == "preview" else None,
+    )
+    _set_running_process(monkeypatch, root)
+    coordinator = _coordinator(root, NEWER_TARGET)
+    expected_summary = {
+        "target_version": FAILED_TARGET,
+        "code": "INSTALL_PROCESS_EXITED",
+        "updated_at": _iso(unknown_time),
+    }
+
+    class FakeManager:
+        identity = _identity(NEWER_TARGET)
+
+        def state(self):
+            return {
+                "state": "idle",
+                "reason": None,
+                "target": None,
+                "progress": {"downloaded": 0, "total": 0, "percent": 0},
+                "download_available": False,
+                "install_available": False,
+            }
+
+    host = d1_host_api.D1HostApi(
+        launch_token="t",
+        update_manager=FakeManager(),
+        install_coordinator=coordinator,
+    )
+    bootstrap = host.get_bootstrap()
+    ticket = bootstrap["page_ticket"]
+    assert coordinator.state()["install_available"] is False
+    assert coordinator.state()["unresolved_install"] == expected_summary
+
+    # Business-ready before page_ready, with an old/missing ticket, or from a
+    # retired host never marks the coordinator ready.
+    assert host.page_business_ready({"page_ticket": ticket})["accepted"] is False
+    assert coordinator.state()["unresolved_install"] == expected_summary
+    assert host.page_ready(
+        {"bridge_protocol": d1_host_api.BRIDGE_PROTOCOL, "page_ticket": ticket}
+    )["accepted"] is True
+    assert host.page_business_ready({"page_ticket": "old-ticket"})["accepted"] is False
+    assert host.page_business_ready({})["accepted"] is False
+    assert coordinator.state()["install_available"] is False
+    snapshot = host.get_update_state()
+    assert snapshot["unresolved_install"] == expected_summary
+
+    assert host.page_business_ready({"page_ticket": ticket})["accepted"] is True
+    released = coordinator.state()
+    assert released["install_available"] is True
+    assert released["install_reason"] is None
+    assert released["unresolved_install"] is None
+    assert host.get_update_state()["unresolved_install"] is None
+
+    # A fresh bootstrap retires the old ticket and clears the confirmation.
+    fresh = host.get_bootstrap()
+    fresh_ticket = fresh["page_ticket"]
+    assert coordinator.state()["install_available"] is False
+    assert coordinator.state()["unresolved_install"] == expected_summary
+    assert host.page_business_ready({"page_ticket": ticket})["accepted"] is False
+    assert host.page_ready(
+        {
+            "bridge_protocol": d1_host_api.BRIDGE_PROTOCOL,
+            "page_ticket": fresh_ticket,
+        }
+    )["accepted"] is True
+    assert (
+        host.page_business_ready({"page_ticket": fresh_ticket})["accepted"] is True
+    )
+    assert coordinator.state()["install_available"] is True
+
+    host._retire()
+    assert coordinator.state()["install_available"] is False
+    assert coordinator.state()["unresolved_install"] == expected_summary
+    assert (
+        host.page_business_ready({"page_ticket": fresh_ticket})["accepted"] is False
+    )
+
+
+def test_unresolved_summary_falls_back_on_invalid_code_and_uses_utc(tmp_path):
+    now = datetime.now(timezone.utc)
+    # 08:47:06+08:00 is 00:47:06Z.
+    plan = _make_plan(tmp_path, plan_id=_pid("a"), target_version=FAILED_TARGET)
+    _write_record(
+        plan,
+        "unknown",
+        "bad code with spaces/../private\nline",
+        updated_at="2026-12-10T08:47:06+08:00",
+    )
+    state = _coordinator(tmp_path, FAILED_TARGET).state()
+    assert state["install_reason"] == "INSTALL_RESULT_UNKNOWN"
+    assert state["unresolved_install"] == {
+        "target_version": FAILED_TARGET,
+        "code": "INSTALL_RESULT_UNKNOWN",
+        "updated_at": "2026-12-10T00:47:06Z",
+    }
+    rendered = json.dumps(state["unresolved_install"], ensure_ascii=False)
+    assert "private" not in rendered
+    assert str(tmp_path) not in rendered
+
+
+def test_business_ready_publication_is_atomic_with_ticket_swap():
+    class GateCoordinator:
+        def __init__(self):
+            self.ready = False
+            self.entered = threading.Event()
+            self.release = threading.Event()
+
+        def set_page_business_ready(self, ready=True):
+            if ready is True:
+                self.entered.set()
+                assert self.release.wait(5.0)
+            self.ready = ready is True
+
+    coordinator = GateCoordinator()
+    host = d1_host_api.D1HostApi(
+        launch_token="t",
+        install_coordinator=coordinator,
+    )
+    ticket = host.get_bootstrap()["page_ticket"]
+    assert host.page_ready(
+        {"bridge_protocol": d1_host_api.BRIDGE_PROTOCOL, "page_ticket": ticket}
+    )["accepted"] is True
+    ready_results = []
+    ready_thread = threading.Thread(
+        target=lambda: ready_results.append(
+            host.page_business_ready({"page_ticket": ticket})
+        )
+    )
+    ready_thread.start()
+    assert coordinator.entered.wait(5.0)
+    bootstrap_results = []
+    bootstrap_thread = threading.Thread(
+        target=lambda: bootstrap_results.append(host.get_bootstrap())
+    )
+    bootstrap_thread.start()
+    time.sleep(0.05)
+    # The fresh bootstrap must wait for the in-flight ticket check/set to
+    # finish; it cannot reset False in the middle and then be overwritten.
+    assert bootstrap_thread.is_alive()
+    assert bootstrap_results == []
+    coordinator.release.set()
+    ready_thread.join(timeout=5.0)
+    bootstrap_thread.join(timeout=5.0)
+    assert ready_results and ready_results[0]["accepted"] is True
+    assert bootstrap_results and bootstrap_results[0]["page_ticket"] != ticket
+    assert coordinator.ready is False

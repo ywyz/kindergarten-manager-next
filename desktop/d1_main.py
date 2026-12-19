@@ -121,6 +121,18 @@ def _startup_log(message: str) -> None:
         pass
 
 
+def _record_update_startup_stage(stage: str) -> None:
+    """Best-effort stage for a trusted managed update launch only."""
+    if not os.environ.get("KGM_UPDATE_PLAN_FILE"):
+        return
+    try:
+        import update_install
+
+        update_install.record_startup_stage_from_env(stage)
+    except Exception:  # noqa: BLE001 - diagnostics never alter startup
+        return
+
+
 # Dedicated synthetic verification phases: the only phases that may receive a
 # controlled provider resolution / test CA / executor-failure injection. *Every*
 # dedicated phase must be given an explicit synthetic data root (checked before
@@ -568,7 +580,9 @@ def build_runtime(args):
         # Prepare (lock + migrations + prompt-bundle sync) BEFORE the executor
         # starts its cold-start classification, so recovery runs against a
         # ready database and before the API can accept a request.
+        _record_update_startup_stage("runtime_prepare")
         runtime.prepare()
+        _record_update_startup_stage("identity_check")
         # The verified package/cache and built-in fallback must be settled
         # before the executor can claim a pending AI task.  This is
         # synchronous and independent of the later background check.
@@ -592,6 +606,7 @@ def build_runtime(args):
         if executor is None:
             _startup_log(f"build_runtime:AI executor unavailable ({ai_reason})")
         runtime.ai_executor = executor
+        _record_update_startup_stage("service_prepare")
         app = d1_server.build_d1_app(
             runtime=runtime,
             port=port,
@@ -8245,6 +8260,7 @@ def _stop_service(service) -> None:
 
 
 def _run_interactive_session(args, state: dict) -> int:
+    _record_update_startup_stage("webview2_check")
     version = webview2_runtime_version()
     if version is None:
         show_error(
@@ -8266,6 +8282,7 @@ def _run_interactive_session(args, state: dict) -> int:
     except Exception as exc:
         show_error("启动失败", f"初始化本地运行时失败：\n{exc}")
         return 2
+    _record_update_startup_stage("service_start")
     if not service.start_and_wait():
         error = service.error
         _stop_service(service)
@@ -8273,6 +8290,7 @@ def _run_interactive_session(args, state: dict) -> int:
         return 2
     import webview
 
+    _record_update_startup_stage("window_create")
     window = webview.create_window(
         _window_title(PRODUCT_TITLE, _load_verified_identity(runtime)),
         url=f"http://127.0.0.1:{service.port}/",
@@ -8314,6 +8332,7 @@ def _run_interactive_session(args, state: dict) -> int:
     _install_renderer_recovery(
         window, host_api, lifecycle, bundle, runtime, args, recovery_holder
     )
+    _record_update_startup_stage("window_start")
     try:
         webview.start(
             gui="edgechromium",

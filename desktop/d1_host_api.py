@@ -1697,10 +1697,22 @@ class D1HostApi:
     def _bind_maintenance(self, maintenance_host) -> None:
         self._maintenance_host = maintenance_host
 
+    def _set_install_business_ready(self, ready: bool) -> None:
+        coordinator = self._install_coordinator
+        setter = getattr(coordinator, "set_page_business_ready", None)
+        if not callable(setter):
+            return
+        try:
+            setter(ready is True)
+        except Exception:  # noqa: BLE001 - readiness notification is best effort
+            return
+
     def _retire(self) -> None:
         """Retire this host instance before a new engine/page is exposed."""
-        self._retired = True
-        self._page_ready = False
+        with self._page_lock:
+            self._retired = True
+            self._page_ready = False
+            self._set_install_business_ready(False)
         host = self._maintenance_host
         if host is not None:
             try:
@@ -1764,6 +1776,9 @@ class D1HostApi:
                     "document_generation": self._document_generation,
                 }
             self._business_ready.set()
+            # Ticket verification and readiness publication are one atomic
+            # step under _page_lock; the coordinator never takes this lock.
+            self._set_install_business_ready(True)
             return {
                 "accepted": True,
                 "document_generation": self._document_generation,
@@ -2319,6 +2334,10 @@ class D1HostApi:
             }
             if self._maintenance_notice:
                 result["maintenance_notice"] = self._maintenance_notice
+            # A fresh bootstrap retires the old page ticket; its earlier
+            # business-ready confirmation must not carry over to the new
+            # page. Keep this in the same page lock as the ticket swap.
+            self._set_install_business_ready(False)
         if self._ready_receipt is not None:
             result["update_install"] = self._ready_receipt.public_bootstrap()
         return result

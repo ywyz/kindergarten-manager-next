@@ -1561,3 +1561,225 @@ def test_coordinator_blocks_known_old_helper_for_date_indexed_preview(tmp_path):
     assert state["helper_version"] == "1.0.1"
     assert state["helper_preview_capabilities"] == ["listening"]
     assert not (tmp_path / "program" / "install-state").exists()
+
+
+def test_child_exit_records_exit_code_and_helper_evidence(tmp_path):
+    plan, data, cred, old_app = _plan(
+        tmp_path, target_revision=HEAD_REV, old_revision=HEAD_REV
+    )
+    _make_current_db(data, cred, HEAD_REV)
+    ready = tmp_path / "old-ready"
+    stop = tmp_path / "old-stop"
+    old = _start_old(data, cred, ready, stop)
+    try:
+        old_pid = _wait_ready(ready)["pid"]
+        plan = _replace_old_process(plan, old_pid)
+        raw = json.loads(plan.plan_path.read_text(encoding="utf-8"))
+        raw["new_app_command"] = [
+            sys.executable,
+            "-c",
+            "import sys, time; time.sleep(0.3); sys.exit(23)",
+        ]
+        plan.plan_path.write_text(
+            json.dumps(raw, ensure_ascii=False, sort_keys=True, indent=2),
+            encoding="utf-8",
+        )
+        plan = update_install.load_plan(plan.plan_path)
+        (Path(plan.state_dir) / update_install.STARTUP_STAGE_FILE_NAME).write_text(
+            json.dumps({"schema_version": 1, "stage": "window_start"}),
+            encoding="utf-8",
+        )
+        update_install.write_authorization(
+            plan,
+            state="authorized",
+            close_request_id="close-child-exit",
+            close_generation=1,
+        )
+        helper = _start_helper(plan, "--old-timeout", "10", "--ready-timeout", "10")
+        _wait_helper_authorized_with_live_old(plan, old, helper, data=data)
+        stop.write_text("stop", encoding="utf-8")
+        helper.wait(timeout=20)
+        result = _result(plan, timeout=5)
+        assert result["status"] == "unknown"
+        assert result["code"] == "INSTALL_PROCESS_EXITED"
+        assert result["exit_code"] == 23
+        assert result["process_alive"] is False
+        assert result["receipt_present"] is False
+        assert isinstance(result["wait_elapsed_ms"], int)
+        assert result["wait_elapsed_ms"] >= 150
+        assert isinstance(result["creation_time"], int) and result["creation_time"] > 0
+        assert result["helper_sha256"] == hashlib.sha256(
+            HELPER.read_bytes()
+        ).hexdigest()
+        assert "helper_version" in result
+        assert result["startup_stage"] == "window_start"
+        assert old_app.is_dir()
+    finally:
+        if old.poll() is None:
+            old.terminate()
+        _wait_process_exit(old)
+
+
+def test_popen_failure_records_bounded_error_fields(tmp_path, monkeypatch):
+    plan, _data, _cred, old_app = _plan(
+        tmp_path, target_revision=HEAD_REV, old_revision=HEAD_REV
+    )
+    sleeper = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(0.5)"]
+    )
+    try:
+        plan = _replace_old_process(plan, sleeper.pid)
+        sleeper.wait(timeout=10)
+    finally:
+        if sleeper.poll() is None:
+            sleeper.terminate()
+            sleeper.wait(timeout=5)
+    update_install.write_authorization(
+        plan,
+        state="authorized",
+        close_request_id="close-popen-fail",
+        close_generation=1,
+    )
+    error = OSError(13, "secret /private/path text")
+    error.winerror = 5
+
+    def fail_popen(*_args, **_kwargs):
+        raise error
+
+    monkeypatch.setattr(update_helper.subprocess, "Popen", fail_popen)
+    assert update_helper.run(plan.plan_path, verification_context=True) == 0
+    result = update_install.read_result(plan)
+    assert result["status"] == "unknown"
+    assert result["code"] == "INSTALL_NEW_START_FAILED"
+    assert result["step"] == "start"
+    assert result["process_alive"] is False
+    assert result["exit_code"] is None
+    assert result["receipt_present"] is False
+    assert result["action"] == "start_new"
+    assert result["winerror"] == 5
+    assert result["errno"] == 13
+    assert result["attempts"] == 1
+    assert isinstance(result["elapsed_ms"], int) and result["elapsed_ms"] >= 0
+    rendered = json.dumps(result, ensure_ascii=False)
+    assert "secret" not in rendered
+    assert "private" not in rendered
+    assert str(tmp_path) not in rendered
+    assert old_app.is_dir()
+    assert (Path(plan.backup_dir) / "old-marker.txt").is_file()
+
+
+def test_old_rename_failure_records_action_retry_numbers_and_unblocks(
+    tmp_path, monkeypatch
+):
+    plan, data, cred, old_app = _plan(
+        tmp_path, target_revision=HEAD_REV, old_revision=HEAD_REV
+    )
+    old_marker = (old_app / "old-marker.txt").read_bytes()
+    sleeper = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(0.5)"]
+    )
+    try:
+        plan = _replace_old_process(plan, sleeper.pid)
+        sleeper.wait(timeout=10)
+    finally:
+        if sleeper.poll() is None:
+            sleeper.terminate()
+            sleeper.wait(timeout=5)
+    update_install.write_authorization(
+        plan,
+        state="authorized",
+        close_request_id="close-old-rename-fail",
+        close_generation=1,
+    )
+    error = OSError(13, "sharing busy /private/path")
+    error.winerror = 32
+    error._kgm_attempts = 7
+    error._kgm_elapsed_ms = 5000
+
+    def fail_old_move(source, target, timeout=2.0):
+        raise error
+
+    monkeypatch.setattr(update_helper, "_rename_with_retry", fail_old_move)
+    assert update_helper.run(plan.plan_path, verification_context=True) == 0
+    result = update_install.read_result(plan)
+    assert result["status"] == "failed"
+    assert result["code"] == "INSTALL_SWITCH_FAILED"
+    assert result["step"] == "old"
+    assert result["action"] == "rename_old"
+    assert result["winerror"] == 32
+    assert result["errno"] == 13
+    assert result["attempts"] == 7
+    assert result["elapsed_ms"] == 5000
+    assert "private" not in json.dumps(result, ensure_ascii=False)
+    assert (old_app / "old-marker.txt").read_bytes() == old_marker
+    assert not Path(plan.backup_dir).exists()
+    plan.helper_process_path.unlink()
+    coordinator = update_install.InstallCoordinator(
+        identity=_identity(HEAD_REV),
+        data_dir=data,
+        credential_root=cred,
+        install_root=plan.install_root,
+        app_dir=old_app,
+        helper_command=[sys.executable, str(HELPER)],
+        release_config=Path(plan.release_config),
+        test_only=True,
+    )
+    assert coordinator.install_available() is True
+
+
+def test_failed_restore_records_restore_action_and_bounded_retry_numbers(
+    tmp_path, monkeypatch
+):
+    plan, _data, _cred, old_app = _plan(
+        tmp_path, target_revision=HEAD_REV, old_revision=HEAD_REV
+    )
+    sleeper = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(0.5)"]
+    )
+    try:
+        plan = _replace_old_process(plan, sleeper.pid)
+        sleeper.wait(timeout=10)
+    finally:
+        if sleeper.poll() is None:
+            sleeper.terminate()
+            sleeper.wait(timeout=5)
+    update_install.write_authorization(
+        plan,
+        state="authorized",
+        close_request_id="close-restore-fail",
+        close_generation=1,
+    )
+    real_rename = update_helper._rename_with_retry
+    calls = 0
+
+    def fail_new_and_restore(source, target, timeout=2.0):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return real_rename(source, target, timeout)
+        if calls == 2:
+            error = OSError(13, "new move busy /private/path")
+            error.winerror = 32
+            error._kgm_attempts = 2
+            error._kgm_elapsed_ms = 100
+            raise error
+        error = OSError(13, "restore busy /private/path")
+        error.winerror = 5
+        error._kgm_attempts = 6
+        error._kgm_elapsed_ms = 5000
+        raise error
+
+    monkeypatch.setattr(update_helper, "_rename_with_retry", fail_new_and_restore)
+    assert update_helper.run(plan.plan_path, verification_context=True) == 0
+    result = update_install.read_result(plan)
+    assert result["status"] == "unknown"
+    assert result["code"] == "INSTALL_SWITCH_UNKNOWN"
+    assert result["step"] == "new"
+    assert result["action"] == "restore_old"
+    assert result["winerror"] == 5
+    assert result["errno"] == 13
+    assert result["attempts"] == 6
+    assert result["elapsed_ms"] == 5000
+    assert "private" not in json.dumps(result, ensure_ascii=False)
+    assert (Path(plan.backup_dir) / "old-marker.txt").is_file()
+    assert not old_app.exists()

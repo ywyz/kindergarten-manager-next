@@ -2655,12 +2655,17 @@ async function bootstrap(): Promise<void> {
     maintenanceNotice.value = bootstrapNotice
     // page_ready runs before reloadContext: only now has this page loaded the
     // restored profile/business.  The host waits for this ack before it
-    // destroys the old window during a restore.
-    void host.api
-      .page_business_ready?.({
+    // destroys the old window during a restore.  Wait for the host-verified
+    // ack before reading update state so a completion proof is only trusted
+    // for this live ready page; a rejected/failed ack keeps the bounded
+    // unresolved state readable but blocked.
+    try {
+      await host.api.page_business_ready?.({
         page_ticket: pageTicket || undefined,
       })
-      ?.catch(() => undefined)
+    } catch {
+      // Keep the blocked recovery state; startup read below surfaces it.
+    }
     // Read the local authoritative status (including any failed-install
     // digest) first, then start non-blocking network discovery. Neither a
     // normal failed check object nor a delayed/failed discovery may hide the

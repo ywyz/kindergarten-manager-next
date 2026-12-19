@@ -736,6 +736,199 @@ def read_launch_plan_from_env() -> InstallPlan | None:
     return load_plan(value)
 
 
+STARTUP_STAGE_FILE_NAME = "startup-stage.json"
+STARTUP_STAGES = frozenset(
+    {
+        "webview2_check",
+        "runtime_prepare",
+        "identity_check",
+        "service_prepare",
+        "service_start",
+        "window_create",
+        "window_start",
+        "ready_confirmed",
+    }
+)
+
+
+def _diagnostic_launch_plan_from_env() -> InstallPlan | None:
+    """Return the managed launch plan only when env/path/exe/auth all match."""
+    value = os.environ.get(PLAN_ENV)
+    if not value or not os.path.isabs(value):
+        return None
+    ready_value = os.environ.get(READY_ENV)
+    if not ready_value or not os.path.isabs(ready_value):
+        return None
+    try:
+        raw = Path(value)
+        if any(part in (".", "..") for part in raw.parts):
+            return None
+        ready_raw = Path(ready_value)
+        if any(part in (".", "..") for part in ready_raw.parts):
+            return None
+        candidate = Path(os.path.abspath(value))
+        ready_candidate = Path(os.path.abspath(ready_value))
+        ensure_safe_path(candidate)
+        ensure_safe_path(ready_candidate)
+        if ready_candidate.is_symlink():
+            return None
+        if ready_candidate.exists() and has_multiple_hard_links(ready_candidate):
+            return None
+        if (
+            candidate.is_symlink()
+            or not candidate.is_file()
+            or has_multiple_hard_links(candidate)
+        ):
+            return None
+        state_dir = candidate.parent
+        state_root = state_dir.parent
+        install_root = state_root.parent
+        if (
+            candidate.name != "install-plan.json"
+            or state_root.name != "install-state"
+            or _safe_plan_id(state_dir.name) is None
+        ):
+            return None
+        if not getattr(sys, "frozen", False):
+            return None
+        exe = update_paths.raw_path(sys.executable)
+        ensure_safe_path(exe)
+        app_dir = exe.parent
+        if (
+            exe.name != "KindergartenManager.exe"
+            or app_dir.name != "app"
+            or not update_paths.same_path(app_dir, install_root / "app")
+            or not update_paths.same_path(
+                exe, install_root / "app" / "KindergartenManager.exe"
+            )
+            or not update_paths.is_safe_existing(exe)
+        ):
+            return None
+        managed_root = update_paths.resolve_install_root(app_dir)
+        if managed_root is None or not _same_path(managed_root, install_root):
+            return None
+        ensure_safe_path(state_dir)
+        if state_dir.is_symlink() or not state_dir.is_dir():
+            return None
+        plan = load_plan(candidate)
+        if (
+            not _same_path(Path(plan.state_dir), state_dir)
+            or not _same_path(plan.plan_path, candidate)
+            or plan.plan_id != state_dir.name
+            or not _same_path(Path(plan.install_root), install_root)
+            or not _same_path(Path(plan.install_app_dir), app_dir)
+            or not _same_path(Path(plan.new_app_path), exe)
+            or not _same_path(plan.ready_path, ready_candidate)
+            or not _same_path(plan.ready_path, state_dir / "ready.json")
+            or os.path.lexists(plan.result_path)
+        ):
+            return None
+        target = plan.target
+        if not isinstance(target, dict):
+            return None
+        expected_fields = (
+            "app_id",
+            "channel",
+            "version",
+            "build_id",
+            "package_format",
+            "platform",
+            "arch",
+            "database_revision",
+        )
+        if not all(
+            isinstance(target.get(key), str) and target.get(key)
+            for key in expected_fields
+        ):
+            return None
+        from update_identity import load_app_identity
+
+        actual = load_app_identity(
+            database_revision=target["database_revision"],
+            path=app_dir / "_internal" / "build_identity.json",
+            require_packaged=True,
+        )
+        if actual is None:
+            return None
+        for key, value in (
+            ("app_id", actual.app_id),
+            ("channel", actual.channel),
+            ("version", actual.version),
+            ("build_id", actual.build_id),
+            ("package_format", actual.package_format),
+            ("platform", actual.platform),
+            ("arch", actual.arch),
+            ("database_revision", actual.database_revision),
+        ):
+            if target.get(key) != value:
+                return None
+        auth_path = plan.auth_path
+        ensure_safe_path(auth_path)
+        if (
+            auth_path.is_symlink()
+            or not auth_path.is_file()
+            or has_multiple_hard_links(auth_path)
+        ):
+            return None
+        auth = read_authorization(plan)
+        if auth.get("state") != "authorized":
+            return None
+        return plan
+    except Exception:  # noqa: BLE001 - diagnostics never affect startup
+        return None
+
+
+def record_startup_stage_from_env(stage: str) -> None:
+    """Best-effort bounded startup stage; inert for ordinary/untrusted runs."""
+    if stage not in STARTUP_STAGES:
+        return
+    try:
+        plan = _diagnostic_launch_plan_from_env()
+        if plan is None:
+            return
+        state = Path(plan.state_dir)
+        path = state / STARTUP_STAGE_FILE_NAME
+        ensure_safe_path(path)
+        if path.exists() and (
+            path.is_symlink() or has_multiple_hard_links(path)
+        ):
+            return
+        _atomic_json(path, {"schema_version": 1, "stage": stage})
+    except Exception:  # noqa: BLE001 - diagnostics never affect startup
+        return
+
+
+def read_startup_stage(plan: InstallPlan) -> str | None:
+    """Read only a valid bounded enum from this plan's startup-stage file."""
+    try:
+        path = Path(plan.state_dir) / STARTUP_STAGE_FILE_NAME
+        ensure_safe_path(path)
+        if (
+            path.is_symlink()
+            or not path.is_file()
+            or has_multiple_hard_links(path)
+            or path.stat().st_size > 1024
+        ):
+            return None
+        data = strict_json_loads(path.read_bytes(), package=True)
+        if (
+            not isinstance(data, dict)
+            or not isinstance(data.get("schema_version"), int)
+            or isinstance(data.get("schema_version"), bool)
+            or data.get("schema_version") != 1
+            or not set(data) <= {"schema_version", "stage", "updated_at"}
+        ):
+            return None
+        if "updated_at" in data and _bounded_record_time(data.get("updated_at")) is None:
+            return None
+        stage = data.get("stage")
+        if not isinstance(stage, str) or stage not in STARTUP_STAGES:
+            return None
+        return stage
+    except Exception:  # noqa: BLE001 - unreadable diagnostics stay unknown
+        return None
+
+
 class ReadyReceiptWriter:
     """Write the new process's page-ready receipt for the updater.
 
@@ -855,6 +1048,7 @@ class ReadyReceiptWriter:
                 _atomic_json(self.ready_path, value)
             except OSError:
                 return {"accepted": False, "code": "READY_WRITE_FAILED"}
+            record_startup_stage_from_env("ready_confirmed")
             self._written = True
         return {"accepted": True, "plan_id": self.plan.plan_id}
 
@@ -915,7 +1109,18 @@ class InstallCoordinator:
         self._recovery_checked = False
         self._recovery_reason: str | None = None
         self._last_install_failure: dict[str, Any] | None = None
+        self._unresolved_install: dict[str, Any] | None = None
+        self._page_business_ready = False
         self._recovery_check()
+
+    def set_page_business_ready(self, ready: bool = True) -> None:
+        """Record a host-verified ``page_business_ready`` for this process.
+
+        Only the host bridge calls this after its ticket/readiness checks.
+        A fresh bootstrap or a retired host clears it again.
+        """
+        with self._lock:
+            self._page_business_ready = ready is True
 
     def set_destroyer(self, destroyer) -> None:
         with self._lock:
@@ -971,14 +1176,39 @@ class InstallCoordinator:
             return None
         return {key: raw[key] for key in _ACTUAL_IDENTITY_FIELDS}
 
+    @staticmethod
+    def _unresolved_summary(
+        plan: InstallPlan, result: dict[str, Any], unknown_time: datetime
+    ) -> dict[str, Any] | None:
+        target = plan.target
+        version = target.get("version") if isinstance(target, dict) else None
+        if (
+            not isinstance(version, str)
+            or len(version) > 80
+            or _safety_version_key(version) is None
+        ):
+            return None
+        code = _safe_failure_code(result.get("code")) or "INSTALL_RESULT_UNKNOWN"
+        utc = unknown_time.astimezone(timezone.utc)
+        updated_at = utc.strftime("%Y-%m-%dT%H:%M:%S")
+        if utc.microsecond:
+            updated_at += f".{utc.microsecond:06d}"
+        updated_at += "Z"
+        return {
+            "target_version": version,
+            "code": code,
+            "updated_at": updated_at,
+        }
+
     def _scan_persistent_state(self) -> str | None:
         self._last_install_failure = None
+        self._unresolved_install = None
         root = self.install_root / "install-state"
         if not root.is_dir():
             return None
         reason: str | None = None
         successes: list[tuple[datetime, tuple[Any, ...], Path]] = []
-        unknowns: list[tuple[datetime, tuple[Any, ...], Path, object]] = []
+        unknowns: list[dict[str, Any]] = []
         failures: list[tuple[datetime, dict[str, Any]]] = []
 
         def note(value: str) -> None:
@@ -1074,12 +1304,14 @@ class InstallCoordinator:
                     ):
                         continue
                     unknowns.append(
-                        (
-                            unknown_time,
-                            target_key,
-                            Path(plan.install_app_dir),
-                            plan.target.get("channel"),
-                        )
+                        {
+                            "time": unknown_time,
+                            "key": target_key,
+                            "app": Path(plan.install_app_dir),
+                            "channel": plan.target.get("channel"),
+                            "plan": plan,
+                            "result": result,
+                        }
                     )
                 continue
             if status not in ("failed", "revoked"):
@@ -1117,18 +1349,32 @@ class InstallCoordinator:
             failures.append(candidate)
         if reason is not None:
             return reason
-        for unknown_time, unknown_key, unknown_app, unknown_channel in unknowns:
-            if not self._stale_unknown_covered(
-                unknown_time, unknown_key, unknown_app, successes
-            ) and not self._install_completion_covers(
+        for unknown in sorted(
+            unknowns,
+            key=lambda item: (item["time"], item["plan"].plan_id),
+        ):
+            unknown_time = unknown["time"]
+            if self._stale_unknown_covered(
                 unknown_time,
-                unknown_key,
-                unknown_app,
-                unknown_channel,
+                unknown["key"],
+                unknown["app"],
+                successes,
             ):
-                # No later success proves this exact program directory was
-                # completely replaced. Keep the genuine uncertainty blocked.
-                return "INSTALL_RESULT_UNKNOWN"
+                continue
+            if self._install_completion_covers(
+                unknown_time,
+                unknown["key"],
+                unknown["app"],
+                unknown["channel"],
+                plan=unknown["plan"],
+            ):
+                continue
+            self._unresolved_install = self._unresolved_summary(
+                unknown["plan"], unknown["result"], unknown["time"]
+            )
+            # The first still-uncovered historical unknown blocks; keep the
+            # genuine uncertainty and expose only that bounded summary.
+            return "INSTALL_RESULT_UNKNOWN"
         if failures:
             current_key = _safety_version_key(self.identity.version)
             eligible: list[
@@ -1195,15 +1441,20 @@ class InstallCoordinator:
         unknown_key: tuple[Any, ...],
         unknown_app: Path,
         unknown_channel: object,
+        *,
+        plan: InstallPlan | None = None,
     ) -> bool:
         """Whether a later completed full Inno install replaced the app tree.
 
         This is independent evidence from the HKCU uninstall key written at
-        ssDone.  It never edits the historical unknown record and only accepts
-        the exact running canonical app identity/root/channel plus a valid
-        completion time strictly after the unknown record and not in the
-        future.
+        ssDone.  It is usable only after this host's real page_business_ready
+        was accepted with its current ticket; the running canonical process,
+        its creation time (not earlier than completion), original data and
+        credential roots, identity, directory and channel must all match.
+        History is never edited and a future/unbounded time is refused.
         """
+        if not self._page_business_ready:
+            return False
         if unknown_channel not in ("stable", "preview"):
             return False
         if self.identity.channel != unknown_channel:
@@ -1216,7 +1467,44 @@ class InstallCoordinator:
             return False
         if not _same_path(unknown_app, canonical_app):
             return False
+        if plan is None:
+            return False
+        target = plan.target
+        if not isinstance(target, dict) or target.get("app_id") != self.identity.app_id:
+            return False
+        if not _same_path(Path(plan.install_app_dir), canonical_app):
+            return False
+        if not _same_path(Path(plan.new_app_path), canonical_app / "KindergartenManager.exe"):
+            return False
+        try:
+            if Path(plan.data_dir).resolve() != Path(self.data_dir).resolve():
+                return False
+            if Path(plan.credential_root).resolve() != Path(
+                self.credential_root
+            ).resolve():
+                return False
+        except (OSError, TypeError):
+            return False
         if self._actual_installed_identity() is None:
+            return False
+        try:
+            running = current_process_identity()
+        except Exception:  # noqa: BLE001 - unverifiable process is refused
+            return False
+        canonical_exe = os.path.normcase(
+            os.path.abspath(str(canonical_app / "KindergartenManager.exe"))
+        )
+        if (
+            not running.executable
+            or os.path.normcase(os.path.abspath(running.executable))
+            != canonical_exe
+        ):
+            return False
+        if (
+            not isinstance(running.creation_time, int)
+            or isinstance(running.creation_time, bool)
+            or running.creation_time <= 0
+        ):
             return False
         try:
             proof = update_paths.read_install_completion_proof(
@@ -1276,6 +1564,8 @@ class InstallCoordinator:
         if completed <= unknown_time:
             return False
         if completed > datetime.now(timezone.utc):
+            return False
+        if running.creation_time < filetime:
             return False
         return True
 
@@ -1493,6 +1783,12 @@ class InstallCoordinator:
                 "install_plan_id": self._plan.plan_id if self._plan else None,
                 "install_result": result,
                 "install_reason": self._recovery_reason or self._reason,
+                "unresolved_install": (
+                    dict(self._unresolved_install)
+                    if self._recovery_reason == "INSTALL_RESULT_UNKNOWN"
+                    and self._unresolved_install is not None
+                    else None
+                ),
                 "install_available": available,
                 "helper_version": self._helper_version,
                 "helper_preview_capabilities": self._helper_preview_capabilities,

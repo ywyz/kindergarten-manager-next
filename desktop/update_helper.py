@@ -11,6 +11,7 @@ process, never rolls back a database, and never retries a parallel install.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import subprocess
@@ -51,9 +52,92 @@ def _fail(
     code: str,
     **details: Any,
 ) -> int:
+    if "helper_version" not in details or "helper_sha256" not in details:
+        helper_meta = _helper_self_metadata()
+        details.setdefault("helper_version", helper_meta.get("helper_version"))
+        details.setdefault("helper_sha256", helper_meta.get("helper_sha256"))
     _record(plan, status, code=code, **details)
     update_install.write_result(plan, status, code, **details)
     return 0
+
+
+def _elapsed_ms(started: float) -> int:
+    return max(0, int(round((time.monotonic() - started) * 1000)))
+
+
+def _bounded_error_fields(error: BaseException | None) -> dict[str, Any]:
+    fields: dict[str, Any] = {}
+    if error is None:
+        return fields
+    for key in ("winerror", "errno"):
+        value = getattr(error, key, None)
+        if (
+            isinstance(value, int)
+            and not isinstance(value, bool)
+            and value != 0
+        ):
+            fields[key] = value
+    return fields
+
+
+def _action_failure_fields(
+    action: str,
+    error: BaseException | None = None,
+    *,
+    attempts: int = 1,
+    elapsed_ms: int = 0,
+) -> dict[str, Any]:
+    return {
+        "action": action,
+        "attempts": max(1, int(attempts)),
+        "elapsed_ms": max(0, int(elapsed_ms)),
+        **_bounded_error_fields(error),
+    }
+
+
+def _rename_failure_fields(
+    action: str, error: OSError, started: float
+) -> dict[str, Any]:
+    attempts = getattr(error, "_kgm_attempts", 1)
+    if (
+        not isinstance(attempts, int)
+        or isinstance(attempts, bool)
+        or attempts < 1
+    ):
+        attempts = 1
+    elapsed = getattr(error, "_kgm_elapsed_ms", None)
+    if (
+        not isinstance(elapsed, int)
+        or isinstance(elapsed, bool)
+        or elapsed < 0
+    ):
+        elapsed = _elapsed_ms(started)
+    return _action_failure_fields(
+        action, error, attempts=attempts, elapsed_ms=elapsed
+    )
+
+
+def _helper_self_metadata() -> dict[str, Any]:
+    version: str | None = None
+    digest: str | None = None
+    try:
+        target = (
+            Path(sys.executable)
+            if getattr(sys, "frozen", False)
+            else Path(__file__).resolve()
+        )
+        version = update_install._read_helper_version(target)
+        hasher = hashlib.sha256()
+        with target.open("rb") as handle:
+            while True:
+                chunk = handle.read(1024 * 1024)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+        digest = hasher.hexdigest()
+    except Exception:  # noqa: BLE001 - diagnostics never affect install result
+        pass
+    return {"helper_version": version, "helper_sha256": digest}
 
 
 def _trusted_release_config_path() -> Path:
@@ -508,19 +592,47 @@ def _require_same_authorization(
     return False
 
 
-def _rename_with_retry(source: Path, target: Path, timeout: float = 2.0) -> None:
-    """Retry a directory rename through a short Windows sharing transient.
+_RENAME_RETRY_WINDOWS_CONFLICTS = frozenset({5, 32, 33})
+_RENAME_RETRY_WINDOWS_SECONDS = 5.0
 
-    The final failure is still a refusal; this only prevents a scanner or a
-    just-closed handle from turning a valid switch into a false failure.
+
+def _is_retryable_rename_conflict(error: OSError) -> bool:
+    value = getattr(error, "winerror", None)
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and value in _RENAME_RETRY_WINDOWS_CONFLICTS
+    )
+
+
+def _rename_with_retry(source: Path, target: Path, timeout: float = 2.0) -> None:
+    """Retry a directory rename through a bounded Windows sharing transient.
+
+    Confirmed Windows sharing/access conflicts (5/32/33) get up to about five
+    seconds; all other failures keep the original bounded timeout.  The final
+    failure is still a refusal and records only numeric retry diagnostics.
     """
-    deadline = time.monotonic() + timeout
+    started = time.monotonic()
+    deadline: float | None = None
+    attempts = 0
     while True:
+        attempts += 1
         try:
             source.rename(target)
             return
-        except OSError:
-            if time.monotonic() >= deadline:
+        except OSError as exc:
+            now = time.monotonic()
+            if deadline is None:
+                budget = timeout
+                if _is_retryable_rename_conflict(exc):
+                    budget = max(timeout, _RENAME_RETRY_WINDOWS_SECONDS)
+                deadline = started + budget
+            if now >= deadline:
+                try:
+                    exc._kgm_attempts = attempts
+                    exc._kgm_elapsed_ms = max(0, int(round((now - started) * 1000)))
+                except Exception:  # noqa: BLE001 - attributes are best effort
+                    pass
                 raise
             time.sleep(0.05)
 
@@ -806,40 +918,112 @@ def run(
         _record(plan, "package_reverified")
         if not _require_same_authorization(plan, authorized):
             return 0
+        helper_meta = _helper_self_metadata()
         app = Path(plan.install_app_dir)
         backup = Path(plan.backup_dir)
+        action = "check_app"
+        action_started = time.monotonic()
         try:
             ensure_safe_path(app)
+            action = "check_backup"
+            action_started = time.monotonic()
             ensure_safe_path(backup)
+            action = "check_backup_exists"
+            action_started = time.monotonic()
             if backup.exists():
-                return _fail(plan, "failed", "INSTALL_BACKUP_EXISTS")
+                return _fail(
+                    plan,
+                    "failed",
+                    "INSTALL_BACKUP_EXISTS",
+                    step="old",
+                    **helper_meta,
+                    **_action_failure_fields(
+                        action, attempts=1, elapsed_ms=_elapsed_ms(action_started)
+                    ),
+                )
+            action = "check_app_exists"
+            action_started = time.monotonic()
             if not app.is_dir():
-                return _fail(plan, "failed", "INSTALL_APP_MISSING")
+                return _fail(
+                    plan,
+                    "failed",
+                    "INSTALL_APP_MISSING",
+                    step="old",
+                    **helper_meta,
+                    **_action_failure_fields(
+                        action, attempts=1, elapsed_ms=_elapsed_ms(action_started)
+                    ),
+                )
+            action = "create_backup_dir"
+            action_started = time.monotonic()
             backup.parent.mkdir(parents=True, exist_ok=True)
+            action = "rename_old"
+            action_started = time.monotonic()
             _rename_with_retry(app, backup)
-        except (OSError, PathSafetyError):
-            return _fail(plan, "failed", "INSTALL_SWITCH_FAILED", step="old")
+        except (OSError, PathSafetyError) as exc:
+            if isinstance(exc, OSError):
+                details = _rename_failure_fields(action, exc, action_started)
+            else:
+                details = _action_failure_fields(
+                    action, attempts=1, elapsed_ms=_elapsed_ms(action_started)
+                )
+            return _fail(
+                plan,
+                "failed",
+                "INSTALL_SWITCH_FAILED",
+                step="old",
+                **helper_meta,
+                **details,
+            )
         _record(plan, "old_app_backed_up", backup=str(backup))
         if fail_after_old_move:
-            return _fail(plan, "failed", "INSTALL_SWITCH_INTERRUPTED", step="new")
+            return _fail(
+                plan,
+                "failed",
+                "INSTALL_SWITCH_INTERRUPTED",
+                step="new",
+                **helper_meta,
+            )
+        action_started = time.monotonic()
         try:
             _rename_with_retry(verified.root, app)
-        except OSError:
+        except OSError as new_error:
             # Nothing was started; put the unchanged old directory back.  The
             # backup directory is retained as the failure record if this
             # restoration itself cannot complete.
+            new_details = _rename_failure_fields(
+                "rename_new", new_error, action_started
+            )
+            restore_started = time.monotonic()
             try:
                 _rename_with_retry(backup, app)
-            except OSError:
-                return _fail(plan, "unknown", "INSTALL_SWITCH_UNKNOWN", step="new")
+            except OSError as restore_error:
+                return _fail(
+                    plan,
+                    "unknown",
+                    "INSTALL_SWITCH_UNKNOWN",
+                    step="new",
+                    **helper_meta,
+                    **_rename_failure_fields(
+                        "restore_old", restore_error, restore_started
+                    ),
+                )
             _record(plan, "old_app_restored")
-            return _fail(plan, "failed", "INSTALL_SWITCH_FAILED", step="new")
+            return _fail(
+                plan,
+                "failed",
+                "INSTALL_SWITCH_FAILED",
+                step="new",
+                **helper_meta,
+                **new_details,
+            )
         _record(plan, "new_app_moved")
         if test_raise_after_launch:
             raise OSError("controlled post-launch helper failure")
         command, env = _new_app_command(
             plan, verification_context=verification_context
         )
+        start_started = time.monotonic()
         try:
             creationflags = 0
             if os.name == "nt":
@@ -854,9 +1038,26 @@ def run(
                 close_fds=True,
                 creationflags=creationflags,
             )
-        except OSError:
-            return _fail(plan, "unknown", "INSTALL_NEW_START_FAILED", step="start")
+        except OSError as exc:
+            return _fail(
+                plan,
+                "unknown",
+                "INSTALL_NEW_START_FAILED",
+                step="start",
+                process_alive=False,
+                exit_code=None,
+                receipt_present=False,
+                startup_stage=update_install.read_startup_stage(plan),
+                **helper_meta,
+                **_action_failure_fields(
+                    "start_new",
+                    exc,
+                    attempts=1,
+                    elapsed_ms=_elapsed_ms(start_started),
+                ),
+            )
         _record(plan, "new_process_started", pid=process.pid)
+        wait_started = time.monotonic()
         identity = _capture_new_identity(process)
         status, code, receipt = _wait_for_receipt(
             plan,
@@ -866,6 +1067,15 @@ def run(
             allow_launcher=allow_launcher,
             verification_context=verification_context,
         )
+        # Sample process/timing evidence immediately once, before any hashing
+        # or result processing can blur it.
+        wait_elapsed_ms = _elapsed_ms(wait_started)
+        exit_code = process.poll()
+        process_alive = exit_code is None
+        try:
+            receipt_present = Path(plan.ready_path).is_file()
+        except OSError:
+            receipt_present = False
         if status == "success":
             actual_pid = receipt.get("pid") if isinstance(receipt, dict) else process.pid
             update_install.write_result(
@@ -879,15 +1089,35 @@ def run(
                     else (identity.creation_time if identity else None)
                 ),
                 receipt=receipt,
+                wait_elapsed_ms=wait_elapsed_ms,
+                helper_version=helper_meta.get("helper_version"),
+                helper_sha256=helper_meta.get("helper_sha256"),
             )
             _record(plan, "success", pid=actual_pid)
             return 0
+        identity_creation = (
+            getattr(identity, "creation_time", None) if identity is not None else None
+        )
+        creation_time = (
+            identity_creation
+            if isinstance(identity_creation, int)
+            and not isinstance(identity_creation, bool)
+            and identity_creation > 0
+            else None
+        )
         update_install.write_result(
             plan,
             "unknown",
             code,
             pid=process.pid,
-            process_alive=process.poll() is None,
+            process_alive=process_alive,
+            exit_code=exit_code,
+            receipt_present=receipt_present,
+            wait_elapsed_ms=wait_elapsed_ms,
+            creation_time=creation_time,
+            helper_version=helper_meta.get("helper_version"),
+            helper_sha256=helper_meta.get("helper_sha256"),
+            startup_stage=update_install.read_startup_stage(plan),
         )
         _record(plan, "unknown", code=code)
         return 0
