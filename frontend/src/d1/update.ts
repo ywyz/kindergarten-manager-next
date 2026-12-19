@@ -195,7 +195,7 @@ export function installFailureReason(code: string): string {
     case 'UPDATE_INSTALL_HELPER_TOO_OLD':
       return '当前安装的独立更新器不能识别本目标的版本编号，应用内安装不会开始，当前程序、档案和数据未被替换。无需卸载或删除档案；建议先备份。请保留当前渠道档案，退出程序后用当前渠道的完整安装程序覆盖升级更新器（正式版 KGNext-Windows-x64-Setup.exe；预览版 KGNext-Windows-x64-Preview-Setup.exe），再重新检查预览；直接安装预览版时使用预览完整安装程序并作为独立档案处理。'
     case 'INSTALL_RESULT_UNKNOWN':
-      return '上次安装结果尚未确认，当前不会再次发起应用内安装。请保留现场，重新打开应用核对“已安装版本”：若已是目标版本，先做完整备份再继续使用；若仍是当前版本，先完整备份，退出应用后用同一渠道的完整安装程序覆盖安装，不要删除或改名安装目录，也不要手工修改更新记录。仍无法确认时请联系维护者并保留安装目录、更新记录和备份。'
+      return '上次安装结果尚未确认：请保留安装目录、更新记录和备份，不要删除或改名安装目录，也不要启动 updates\\staging 中仅用于校验的副本程序。请先完整备份并退出应用，再用当前已安装渠道的完整安装程序覆盖安装（正式版 KGNext-Windows-x64-Setup.exe；预览版 KGNext-Windows-x64-Preview-Setup.exe），重新打开应用并核对“已安装版本”。'
     default:
       return '上次安装未完成；请查看错误代码并重新检查更新后再决定，不要盲目重复安装。'
   }
@@ -238,10 +238,44 @@ export function updateTargetNeedsNewHelper(status: UpdateStatus | null): boolean
   return !capabilities.includes(grammar)
 }
 
+/**
+ * True while the install handoff or independent helper is still in progress.
+ * These states are not recovery failures and must never prompt an immediate
+ * overwrite while the helper is alive.
+ */
+export function isInstallInProgress(status: UpdateStatus | null): boolean {
+  if (!status) return false
+  if (['pending', 'bound', 'authorized'].includes(status.install_state ?? '')) {
+    return true
+  }
+  return status.install_reason === 'INSTALL_HELPER_ALIVE'
+}
+
+/**
+ * True while a previous install result is unknown or needs review.  Checking
+ * updates stays available, but downloading/installing must stay blocked even
+ * when a stale snapshot still says download_available=true.
+ */
+export function isInstallUnresolved(status: UpdateStatus | null): boolean {
+  if (isInstallInProgress(status)) return false
+  return (
+    status?.install_state === 'unknown'
+    || status?.install_state === 'needs_review'
+    || status?.install_reason === 'INSTALL_RESULT_UNKNOWN'
+    || status?.install_result?.status === 'unknown'
+    || status?.install_result?.code === 'INSTALL_RESULT_UNKNOWN'
+  )
+}
+
+export function isInstallDownloadBlocked(status: UpdateStatus | null): boolean {
+  return isInstallInProgress(status) || isInstallUnresolved(status)
+}
+
 export function canDownloadUpdate(status: UpdateStatus | null): boolean {
   return (
     status?.state === 'available'
     && status.download_available !== false
+    && !isInstallDownloadBlocked(status)
     && !updateTargetNeedsNewHelper(status)
   )
 }
@@ -298,15 +332,9 @@ export function updateChannelNotice(status: UpdateStatus | null): string | null 
 }
 
 export function canInstallUpdate(status: UpdateStatus | null): boolean {
-  if (
-    status?.install_state === 'unknown'
-    || status?.install_state === 'needs_review'
-    || status?.install_reason === 'INSTALL_RESULT_UNKNOWN'
-    || status?.install_result?.status === 'unknown'
-    || status?.install_result?.code === 'INSTALL_RESULT_UNKNOWN'
-  ) {
-    // An unresolved installation must be checked by the teacher first; a
-    // stale "available" flag can never reopen an unsafe in-app install.
+  if (isInstallDownloadBlocked(status)) {
+    // An unresolved/in-flight installation must be checked first; a stale
+    // "available" flag can never reopen an unsafe in-app install.
     return false
   }
   return (

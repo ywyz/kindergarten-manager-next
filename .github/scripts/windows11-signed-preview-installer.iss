@@ -54,6 +54,7 @@
   #define MyUninstallKey "Software\Microsoft\Windows\CurrentVersion\Uninstall\{D3E6F1A2-7B4C-4D8E-A1F9-5C2B8E6D4A70}_is1"
   #define MyOutputBase "KGNext-Windows-x64-Setup"
   #define MyComments "Windows 10 / 11 x64; build "
+  #define MyChannel "stable"
   #define MyOtherDefaultDir "{localappdata}\Programs\KindergartenManagerSignedPreview"
   #define MyOtherDataDir "{localappdata}\KindergartenManagerSignedPreview\data"
   #define MyOtherCredentialDir "{localappdata}\KindergartenManagerSignedPreview\credentials"
@@ -74,6 +75,7 @@
   #define MyUninstallKey "Software\Microsoft\Windows\CurrentVersion\Uninstall\{FD74C3C8-0EEB-4C88-9E7D-3F3042CFF823}_is1"
   #define MyOutputBase "KGNext-Windows-x64-Preview-Setup"
   #define MyComments "Windows 10 / 11 x64; build "
+  #define MyChannel "preview"
   #define MyOtherDefaultDir "{localappdata}\Programs\KindergartenManager"
   #define MyOtherDataDir "{localappdata}\KindergartenManager\data"
   #define MyOtherCredentialDir "{localappdata}\KindergartenManager\credentials"
@@ -211,6 +213,15 @@ const
   GW_HWNDNEXT = 2;
   MAX_TOP_WINDOW_SCAN = 512;
   MAX_WINDOW_TITLE_CHARS = 512;
+
+type
+  TFileTimeRecord = record
+    LowDateTime: Longword;
+    HighDateTime: Longword;
+  end;
+
+procedure GetSystemTimeAsFileTime(var FileTime: TFileTimeRecord);
+  external 'GetSystemTimeAsFileTime@kernel32.dll stdcall';
 
 function GetTopWindow(hWnd: HWND): HWND;
   external 'GetTopWindow@user32.dll stdcall';
@@ -653,6 +664,25 @@ begin
   Result := EnsureWebView2Runtime();
 end;
 
+{ Write one atomic independent full-install completion record into this
+  channel's existing HKCU uninstall key only after a successful setup reaches
+  ssDone.  The single string contains version, build, channel and a UTC
+  FILETIME split into low:high parts; no key/file last-write time is proof. }
+procedure RecordInstallCompletion();
+var
+  FileTime: TFileTimeRecord;
+  RecordValue: String;
+begin
+  if not RegKeyExists(HKCU, '{#MyUninstallKey}') then
+    Exit;
+  GetSystemTimeAsFileTime(FileTime);
+  RecordValue := 'KGM1|' + '{#AppVersion}' + '|' + '{#BuildId}' + '|'
+    + '{#MyChannel}' + '|' + IntToStr(FileTime.LowDateTime) + ':'
+    + IntToStr(FileTime.HighDateTime);
+  RegWriteStringValue(HKCU, '{#MyUninstallKey}', 'KGMInstallCompletedRecord',
+    RecordValue);
+end;
+
 { Record the optional-component choice AFTER the payload is installed.
   The provider descriptor is installed by [Files] with the nextcloud task;
   this neutral record distinguishes an explicit deselection from a setup that
@@ -672,6 +702,8 @@ begin
       MsgBox('无法写入可选组件选择记录。程序本身已安装；如需使用或停用 Nextcloud 文件备份与待办同步，请重新运行安装器并重新选择该组件。现有凭据和数据未被更改。',
         mbInformation, MB_OK);
   end;
+  if CurStep = ssDone then
+    RecordInstallCompletion();
 end;
 
 function InitializeSetup(): Boolean;

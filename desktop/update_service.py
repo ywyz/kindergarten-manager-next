@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
+import update_cleanup
 import update_github
 from update_identity import APP_VERSION, AppIdentity, preview_version_grammar
 from update_fs import PathSafetyError, ensure_safe_path
@@ -595,6 +596,7 @@ class UpdateManager:
         allow_install: bool = True,
         install_block_reason: str | None = None,
         channel_preference_path: str | Path | None = None,
+        install_root: str | Path | None = None,
     ):
         self.identity = identity
         self.source = source
@@ -609,6 +611,11 @@ class UpdateManager:
         self.staging_root = (
             Path(staging_root) if staging_root is not None else _default_staging_root()
         )
+        self._explicit_install_root = (
+            Path(install_root) if install_root is not None else None
+        )
+        self._cache_cleanup_threads: list[threading.Thread] = []
+        self._cleanup_attempted = False
         self.allow_install = bool(allow_install)
         self.install_block_reason = (
             None if self.allow_install else install_block_reason
@@ -664,6 +671,56 @@ class UpdateManager:
         if not self.source.configured:
             self._state = "unconfigured"
             self._reason = "UPDATE_CHANNEL_UNCONFIGURED"
+
+    def _cleanup_install_root(self) -> Path | None:
+        if self._explicit_install_root is not None:
+            return self._explicit_install_root
+        try:
+            import update_paths
+
+            if (
+                self.staging_root.name == update_paths.STAGING_DIR_NAME
+                and self.staging_root.parent.name == update_paths.UPDATES_DIR_NAME
+            ):
+                candidate = self.staging_root.parent.parent
+                if (candidate / "updater").is_dir() or (candidate / "app").is_dir():
+                    return candidate
+        except Exception:  # noqa: BLE001 - cleanup discovery is optional
+            return None
+        return None
+
+    def _start_old_cache_cleanup(self) -> None:
+        """Best-effort background sweep; never blocks or fails an update."""
+        try:
+            root = self._cleanup_install_root()
+            source = self._manifest_source or self.source
+            if (
+                root is None
+                or source is None
+                or not getattr(source, "public_keys", None)
+            ):
+                return
+            with self._lock:
+                if self._cleanup_attempted or self._closed:
+                    return
+                self._cleanup_attempted = True
+            protected = [self._staging_dir] if self._staging_dir is not None else []
+            thread = update_cleanup.start_background_cleanup(
+                staging_root=self.staging_root,
+                install_root=root,
+                source=source,
+                data_dir=self.data_dir,
+                credential_root=self.credential_root,
+                protected_paths=protected,
+            )
+            if thread is not None:
+                with self._lock:
+                    self._cache_cleanup_threads = [
+                        item for item in self._cache_cleanup_threads if item.is_alive()
+                    ]
+                    self._cache_cleanup_threads.append(thread)
+        except Exception:  # noqa: BLE001 - cleanup never affects updates
+            return
 
     def _available_channels(self) -> tuple[str, ...]:
         if self.source is not None and self.source.provider == "github":
@@ -959,14 +1016,17 @@ class UpdateManager:
 
     def _check_worker(self, generation: int, channel: str) -> None:
         if self.source is not None and self.source.provider == "github":
-            if channel == "preview":
-                self._check_github_preview(
-                    generation, time.monotonic() + self.total_timeout
-                )
-            else:
-                self._check_github(
-                    generation, time.monotonic() + self.total_timeout
-                )
+            try:
+                if channel == "preview":
+                    self._check_github_preview(
+                        generation, time.monotonic() + self.total_timeout
+                    )
+                else:
+                    self._check_github(
+                        generation, time.monotonic() + self.total_timeout
+                    )
+            finally:
+                self._start_old_cache_cleanup()
             return
         conn = None
         response = None
@@ -1067,6 +1127,7 @@ class UpdateManager:
                     self._active_response = None
                 if self._active_socket is sock:
                     self._active_socket = None
+            self._start_old_cache_cleanup()
 
     def _check_github(self, generation: int, deadline: float) -> None:
         conn = response = sock = None
@@ -1615,6 +1676,15 @@ class UpdateManager:
             if not self._publish(generation, "verifying"):
                 raise UpdateCancelled()
             verified = verify_package_zip(package, manifest, staging_dir)
+            # Verification remains complete; the helper only needs the ZIP.
+            # Remove only this run's freshly verified extraction copy and
+            # keep package.zip plus any failure scene untouched.
+            try:
+                update_cleanup.cleanup_verified_extraction(
+                    verified.root, staging_dir, verified.files
+                )
+            except Exception:  # noqa: BLE001 - cleanup never affects ready
+                pass
             if self._cancel.is_set() or not self._is_current(generation):
                 raise UpdateCancelled()
             if not self._publish(
@@ -1625,6 +1695,7 @@ class UpdateManager:
                 staging_dir=verified.root.parent,
             ):
                 raise UpdateCancelled()
+            self._start_old_cache_cleanup()
         except UpdateCancelled:
             if not self._closed and generation == self._generation:
                 self._clean_cancel(staging_dir)

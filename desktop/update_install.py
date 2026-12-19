@@ -19,7 +19,7 @@ import threading
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +49,7 @@ from update_process import (
     ProcessIdentity,
     current_process_identity,
     identity_from_dict,
+    probe_file_not_occupied,
     process_identity,
     process_matches,
     wait_for_process_exit,
@@ -126,6 +127,20 @@ def _same_path(left: Path, right: Path) -> bool:
         return False
 
 
+_ACTUAL_IDENTITY_FIELDS = (
+    "app_id",
+    "app_name",
+    "channel",
+    "version",
+    "build_id",
+    "package_format",
+    "platform",
+    "arch",
+    "python",
+    "database_revision",
+)
+
+
 def _safety_version_key(value: object):
     try:
         return version_key(value)
@@ -171,6 +186,49 @@ def _safe_json(path: Path) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise InstallPlanError("INSTALL_RECORD_INVALID", "安装记录不是对象")
     return data
+
+
+def valid_success_receipt(plan: InstallPlan, result: dict[str, Any]) -> bool:
+    """Whether one persisted result carries a complete success receipt."""
+    receipt = result.get("receipt")
+    if not isinstance(receipt, dict):
+        return False
+    target = plan.target
+    checks = (
+        ("schema_version", RECEIPT_SCHEMA),
+        ("plan_id", plan.plan_id),
+        ("nonce", plan.nonce),
+        ("version", target.get("version")),
+        ("build_id", target.get("build_id")),
+        ("app_id", target.get("app_id")),
+        ("package_format", target.get("package_format")),
+        ("database_revision", target.get("database_revision")),
+    )
+    if any(receipt.get(key) != value for key, value in checks):
+        return False
+    if (
+        receipt.get("runtime_ready") is not True
+        or receipt.get("service_ready") is not True
+        or receipt.get("page_ready") is not True
+    ):
+        return False
+    try:
+        if Path(str(receipt.get("data_dir"))).resolve() != Path(plan.data_dir).resolve():
+            return False
+        if Path(str(receipt.get("credential_root"))).resolve() != Path(
+            plan.credential_root
+        ).resolve():
+            return False
+    except (OSError, TypeError):
+        return False
+    return (
+        isinstance(receipt.get("pid"), int)
+        and not isinstance(receipt.get("pid"), bool)
+        and receipt.get("pid") > 0
+        and isinstance(receipt.get("creation_time"), int)
+        and not isinstance(receipt.get("creation_time"), bool)
+        and receipt.get("creation_time") > 0
+    )
 
 
 def _same_volume(left: Path, right: Path) -> bool:
@@ -884,42 +942,34 @@ class InstallCoordinator:
 
     @staticmethod
     def _valid_success_receipt(plan: InstallPlan, result: dict[str, Any]) -> bool:
-        receipt = result.get("receipt")
-        if not isinstance(receipt, dict):
-            return False
-        target = plan.target
-        checks = (
-            ("schema_version", RECEIPT_SCHEMA),
-            ("plan_id", plan.plan_id),
-            ("nonce", plan.nonce),
-            ("version", target.get("version")),
-            ("build_id", target.get("build_id")),
-            ("app_id", target.get("app_id")),
-            ("package_format", target.get("package_format")),
-            ("database_revision", target.get("database_revision")),
-            ("runtime_ready", True),
-            ("service_ready", True),
-            ("page_ready", True),
-        )
-        if any(receipt.get(key) != value for key, value in checks):
-            return False
+        return valid_success_receipt(plan, result)
+
+    def _actual_installed_identity(self) -> dict[str, str] | None:
+        """Read the canonical app's on-disk identity and match the running one."""
+        identity_path = self.app_dir / "_internal" / "build_identity.json"
         try:
-            if Path(str(receipt.get("data_dir"))).resolve() != Path(plan.data_dir).resolve():
-                return False
-            if Path(str(receipt.get("credential_root"))).resolve() != Path(
-                plan.credential_root
-            ).resolve():
-                return False
-        except (OSError, TypeError):
-            return False
-        return (
-            isinstance(receipt.get("pid"), int)
-            and not isinstance(receipt.get("pid"), bool)
-            and receipt.get("pid") > 0
-            and isinstance(receipt.get("creation_time"), int)
-            and not isinstance(receipt.get("creation_time"), bool)
-            and receipt.get("creation_time") > 0
-        )
+            ensure_safe_path(self.app_dir)
+            ensure_safe_path(identity_path)
+            if identity_path.is_symlink() or not identity_path.is_file():
+                return None
+            if has_multiple_hard_links(identity_path):
+                return None
+            raw = strict_json_loads(identity_path.read_bytes(), package=True)
+        except (OSError, PathSafetyError, ManifestError):
+            return None
+        if (
+            not isinstance(raw, dict)
+            or set(raw) != set(_ACTUAL_IDENTITY_FIELDS)
+            or not all(
+                isinstance(raw.get(key), str) and raw.get(key)
+                for key in _ACTUAL_IDENTITY_FIELDS
+            )
+        ):
+            return None
+        expected = self.identity.as_dict()
+        if any(raw.get(key) != expected.get(key) for key in _ACTUAL_IDENTITY_FIELDS):
+            return None
+        return {key: raw[key] for key in _ACTUAL_IDENTITY_FIELDS}
 
     def _scan_persistent_state(self) -> str | None:
         self._last_install_failure = None
@@ -928,7 +978,7 @@ class InstallCoordinator:
             return None
         reason: str | None = None
         successes: list[tuple[datetime, tuple[Any, ...], Path]] = []
-        unknowns: list[tuple[datetime, tuple[Any, ...], Path]] = []
+        unknowns: list[tuple[datetime, tuple[Any, ...], Path, object]] = []
         failures: list[tuple[datetime, dict[str, Any]]] = []
 
         def note(value: str) -> None:
@@ -1019,8 +1069,17 @@ class InstallCoordinator:
                 if unknown_time is None or target_key is None:
                     note("INSTALL_RECOVERY_RECORD_INVALID")
                 else:
+                    if self._late_timeout_receipt_covers(
+                        plan, result, unknown_time
+                    ):
+                        continue
                     unknowns.append(
-                        (unknown_time, target_key, Path(plan.install_app_dir))
+                        (
+                            unknown_time,
+                            target_key,
+                            Path(plan.install_app_dir),
+                            plan.target.get("channel"),
+                        )
                     )
                 continue
             if status not in ("failed", "revoked"):
@@ -1058,9 +1117,14 @@ class InstallCoordinator:
             failures.append(candidate)
         if reason is not None:
             return reason
-        for unknown_time, unknown_key, unknown_app in unknowns:
+        for unknown_time, unknown_key, unknown_app, unknown_channel in unknowns:
             if not self._stale_unknown_covered(
                 unknown_time, unknown_key, unknown_app, successes
+            ) and not self._install_completion_covers(
+                unknown_time,
+                unknown_key,
+                unknown_app,
+                unknown_channel,
             ):
                 # No later success proves this exact program directory was
                 # completely replaced. Keep the genuine uncertainty blocked.
@@ -1124,6 +1188,269 @@ class InstallCoordinator:
                 continue
             return True
         return False
+
+    def _install_completion_covers(
+        self,
+        unknown_time: datetime,
+        unknown_key: tuple[Any, ...],
+        unknown_app: Path,
+        unknown_channel: object,
+    ) -> bool:
+        """Whether a later completed full Inno install replaced the app tree.
+
+        This is independent evidence from the HKCU uninstall key written at
+        ssDone.  It never edits the historical unknown record and only accepts
+        the exact running canonical app identity/root/channel plus a valid
+        completion time strictly after the unknown record and not in the
+        future.
+        """
+        if unknown_channel not in ("stable", "preview"):
+            return False
+        if self.identity.channel != unknown_channel:
+            return False
+        current_key = _safety_version_key(self.identity.version)
+        if current_key is None or current_key < unknown_key:
+            return False
+        canonical_app = Path(self.install_root) / "app"
+        if not _same_path(self.app_dir, canonical_app):
+            return False
+        if not _same_path(unknown_app, canonical_app):
+            return False
+        if self._actual_installed_identity() is None:
+            return False
+        try:
+            proof = update_paths.read_install_completion_proof(
+                self.identity.channel
+            )
+        except Exception:  # noqa: BLE001 - unreadable proof is not evidence
+            return False
+        if not isinstance(proof, dict):
+            return False
+        if proof.get("channel") != self.identity.channel:
+            return False
+        if proof.get("version") != self.identity.version:
+            return False
+        if proof.get("build_id") != self.identity.build_id:
+            return False
+        if proof.get("display_version") != self.identity.version:
+            return False
+        location = proof.get("install_location")
+        if not isinstance(location, str):
+            return False
+        location = location.strip().strip('"')
+        if not location:
+            return False
+        try:
+            if not Path(location).is_absolute():
+                return False
+            if not update_paths.same_path(location, self.install_root):
+                return False
+            if not update_paths.is_safe_existing(location):
+                return False
+            if not update_paths.is_safe_existing(self.app_dir):
+                return False
+        except Exception:  # noqa: BLE001 - path safety is mandatory
+            return False
+        comments = proof.get("comments")
+        if not isinstance(comments, str):
+            return False
+        if not self.identity.build_id or (
+            self.identity.build_id.casefold() not in comments.casefold()
+        ):
+            return False
+        filetime = proof.get("completed_filetime")
+        if (
+            not isinstance(filetime, int)
+            or isinstance(filetime, bool)
+            or filetime <= 0
+        ):
+            return False
+        try:
+            completed = datetime(1601, 1, 1, tzinfo=timezone.utc) + timedelta(
+                microseconds=filetime // 10
+            )
+        except (OverflowError, ValueError):
+            return False
+        if not (_RECORD_MIN_YEAR <= completed.year <= _RECORD_MAX_YEAR):
+            return False
+        if completed <= unknown_time:
+            return False
+        if completed > datetime.now(timezone.utc):
+            return False
+        return True
+
+    def _late_timeout_receipt_covers(
+        self,
+        plan: InstallPlan,
+        result: dict[str, Any],
+        unknown_time: datetime,
+    ) -> bool:
+        """Re-verify a late ready receipt for the same running new process.
+
+        Only a genuine ``INSTALL_READY_TIMEOUT`` unknown may use this narrow
+        path.  The current process must be the exact same PID/creation time
+        that wrote the complete ready receipt into this plan's state dir.
+        """
+        if result.get("status") != "unknown":
+            return False
+        if result.get("code") != "INSTALL_READY_TIMEOUT":
+            return False
+        target = plan.target
+        if not isinstance(target, dict):
+            return False
+        for key, value in (
+            ("app_id", self.identity.app_id),
+            ("channel", self.identity.channel),
+            ("version", self.identity.version),
+            ("build_id", self.identity.build_id),
+            ("package_format", self.identity.package_format),
+            ("database_revision", self.identity.database_revision),
+        ):
+            if target.get(key) != value:
+                return False
+        canonical_app = Path(self.install_root) / "app"
+        if not _same_path(self.app_dir, canonical_app):
+            return False
+        if not _same_path(plan.install_app_dir, canonical_app):
+            return False
+        if self._actual_installed_identity() is None:
+            return False
+        result_pid = result.get("pid")
+        if (
+            not isinstance(result_pid, int)
+            or isinstance(result_pid, bool)
+            or result_pid <= 0
+        ):
+            return False
+        ready_path = Path(plan.ready_path)
+        try:
+            ensure_safe_path(ready_path)
+            if ready_path.is_symlink() or not ready_path.is_file():
+                return False
+            if has_multiple_hard_links(ready_path):
+                return False
+            receipt = strict_json_loads(ready_path.read_bytes(), package=True)
+        except (OSError, PathSafetyError, ManifestError):
+            return False
+        if not isinstance(receipt, dict):
+            return False
+        checks = (
+            ("schema_version", RECEIPT_SCHEMA),
+            ("plan_id", plan.plan_id),
+            ("nonce", plan.nonce),
+            ("version", target.get("version")),
+            ("build_id", target.get("build_id")),
+            ("app_id", target.get("app_id")),
+            ("package_format", target.get("package_format")),
+            ("database_revision", target.get("database_revision")),
+        )
+        if any(receipt.get(key) != value for key, value in checks):
+            return False
+        if (
+            receipt.get("runtime_ready") is not True
+            or receipt.get("service_ready") is not True
+            or receipt.get("page_ready") is not True
+        ):
+            return False
+        try:
+            plan_data = Path(plan.data_dir).resolve()
+            current_data = Path(self.data_dir).resolve()
+            receipt_data = Path(str(receipt.get("data_dir"))).resolve()
+            plan_credential = Path(plan.credential_root).resolve()
+            current_credential = Path(self.credential_root).resolve()
+            receipt_credential = Path(
+                str(receipt.get("credential_root"))
+            ).resolve()
+            if not (
+                plan_data == current_data == receipt_data
+                and plan_credential == current_credential == receipt_credential
+            ):
+                return False
+        except (OSError, TypeError):
+            return False
+        receipt_pid = receipt.get("pid")
+        receipt_created = receipt.get("creation_time")
+        if (
+            not isinstance(receipt_pid, int)
+            or isinstance(receipt_pid, bool)
+            or receipt_pid <= 0
+            or receipt_pid != result_pid
+            or not isinstance(receipt_created, int)
+            or isinstance(receipt_created, bool)
+            or receipt_created <= 0
+        ):
+            return False
+        try:
+            current = current_process_identity()
+        except Exception:  # noqa: BLE001 - unverifiable process is refused
+            return False
+        if current.pid != receipt_pid or current.creation_time != receipt_created:
+            return False
+        canonical_exe = os.path.normcase(
+            os.path.abspath(str(canonical_app / "KindergartenManager.exe"))
+        )
+        expected_exe = os.path.normcase(
+            os.path.abspath(str(plan.new_app_path))
+        )
+        if expected_exe != canonical_exe:
+            return False
+        receipt_exe = receipt.get("executable")
+        if not isinstance(receipt_exe, str) or not receipt_exe:
+            return False
+        if os.path.normcase(os.path.abspath(receipt_exe)) != canonical_exe:
+            return False
+        if not current.executable or os.path.normcase(
+            os.path.abspath(current.executable)
+        ) != canonical_exe:
+            return False
+        written = _bounded_record_time(receipt.get("written_at"))
+        if written is None or written < unknown_time:
+            return False
+        if written > datetime.now(timezone.utc):
+            return False
+        try:
+            phases = read_phases_at(Path(plan.state_dir) / "phases")
+        except InstallPlanError:
+            return False
+        phase_names: set[str] = set()
+        timeout_phase = False
+        started_pid_matched = False
+        for item in phases:
+            if not isinstance(item, dict):
+                return False
+            phase = item.get("phase")
+            if not isinstance(phase, str):
+                return False
+            phase_names.add(phase)
+            if phase in ("failed", "revoked"):
+                return False
+            if phase == "unknown":
+                if item.get("code") != "INSTALL_READY_TIMEOUT":
+                    return False
+                timeout_phase = True
+            if phase == "new_process_started":
+                phase_pid = item.get("pid")
+                if (
+                    not isinstance(phase_pid, int)
+                    or isinstance(phase_pid, bool)
+                    or phase_pid <= 0
+                    or phase_pid != result_pid
+                ):
+                    return False
+                started_pid_matched = True
+        if (
+            not timeout_phase
+            or "new_app_moved" not in phase_names
+            or not started_pid_matched
+        ):
+            return False
+        lock = Path(plan.install_root) / ".update-install.lock"
+        try:
+            if lock.exists() and not probe_file_not_occupied(lock):
+                return False
+        except Exception:  # noqa: BLE001 - busy/unknown lock stays blocked
+            return False
+        return True
 
     # -- public state -----------------------------------------------------
     def _busy_locked(self) -> bool:

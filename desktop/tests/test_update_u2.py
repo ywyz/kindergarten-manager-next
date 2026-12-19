@@ -249,6 +249,60 @@ def _wait_process_exit(process: subprocess.Popen, timeout: float = 10.0) -> None
             process.wait(timeout=5)
 
 
+def _helper_wrote_authorized(plan: update_install.InstallPlan) -> bool:
+    try:
+        if any(
+            item.get("phase") == "authorized"
+            for item in update_install.read_phases(plan)
+        ):
+            return True
+    except update_install.InstallPlanError:
+        pass
+    try:
+        for path in plan.phases_dir.glob("*.json"):
+            try:
+                value = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(value, dict) and value.get("phase") == "authorized":
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def _wait_helper_authorized_with_live_old(
+    plan: update_install.InstallPlan,
+    old: subprocess.Popen,
+    helper: subprocess.Popen,
+    *,
+    data: Path | None = None,
+    require_runtime_lock: bool = True,
+    timeout: float = 15.0,
+) -> None:
+    deadline = time.monotonic() + timeout
+    authorized = False
+    while time.monotonic() < deadline:
+        if _helper_wrote_authorized(plan):
+            old_alive = old.poll() is None
+            lock_held = True
+            if require_runtime_lock:
+                assert data is not None
+                lock_held = not update_process.probe_file_not_occupied(
+                    data / ".app-runtime.lock"
+                )
+            if old_alive and lock_held:
+                authorized = True
+                break
+        if helper.poll() is not None:
+            break
+        time.sleep(0.05)
+    if require_runtime_lock:
+        assert authorized, "helper did not reach authorized while old process held the lock"
+    else:
+        assert authorized, "helper did not reach authorized while old process was alive"
+
+
 def _plan(
     root: Path,
     *,
@@ -631,8 +685,7 @@ def test_helper_reverifies_original_zip_and_switches_directory(tmp_path):
             test_only=True,
         )
         assert observer.install_available() is False
-        # Let the helper wait; then close the old process normally.
-        time.sleep(0.3)
+        _wait_helper_authorized_with_live_old(plan, old, helper, data=data)
         stop.write_text("stop", encoding="utf-8")
         helper.wait(timeout=40)
         result = _result(plan, timeout=5)
@@ -705,7 +758,9 @@ def test_real_0004_to_0006_cold_migration_after_old_handles_release(tmp_path):
             close_generation=1,
         )
         helper = _start_helper(plan, "--ready-timeout", "30", "--allow-launcher")
-        time.sleep(0.3)
+        _wait_helper_authorized_with_live_old(
+            plan, old, helper, data=data, require_runtime_lock=False
+        )
         stop.write_text("stop", encoding="utf-8")
         helper.wait(timeout=60)
         result = _result(plan, timeout=5)
@@ -971,7 +1026,7 @@ def test_real_helper_exception_after_launch_writes_unknown(tmp_path):
             "--test-raise-after-launch",
             verification_context=True,
         )
-        time.sleep(0.3)
+        _wait_helper_authorized_with_live_old(plan, old, helper, data=data)
         stop.write_text("stop", encoding="utf-8")
         helper.wait(timeout=20)
         result = _result(plan, timeout=5)
@@ -1067,7 +1122,7 @@ def test_helper_tampered_zip_leaves_old_program(tmp_path):
             close_generation=1,
         )
         helper = _start_helper(plan, "--old-timeout", "10")
-        time.sleep(0.3)
+        _wait_helper_authorized_with_live_old(plan, old, helper, data=data)
         stop.write_text("stop", encoding="utf-8")
         helper.wait(timeout=20)
         result = _result(plan, timeout=5)
@@ -1100,7 +1155,7 @@ def test_occupied_or_non_directory_target_leaves_old_program_untouched(tmp_path)
             close_generation=1,
         )
         helper = _start_helper(plan, "--old-timeout", "10")
-        time.sleep(0.3)
+        _wait_helper_authorized_with_live_old(plan, old, helper, data=data)
         stop.write_text("stop", encoding="utf-8")
         helper.wait(timeout=20)
         result = _result(plan, timeout=5)
@@ -1133,7 +1188,7 @@ def test_interrupted_directory_switch_keeps_old_backup_without_new_process(tmp_p
         helper = _start_helper(
             plan, "--old-timeout", "10", "--fail-after-old-move"
         )
-        time.sleep(0.3)
+        _wait_helper_authorized_with_live_old(plan, old, helper, data=data)
         stop.write_text("stop", encoding="utf-8")
         helper.wait(timeout=20)
         result = _result(plan, timeout=5)
@@ -1231,7 +1286,7 @@ def test_missing_page_ready_is_unknown_and_keeps_backup(tmp_path):
         helper = _start_helper(
             plan, "--old-timeout", "10", "--ready-timeout", "2", "--allow-launcher"
         )
-        time.sleep(0.3)
+        _wait_helper_authorized_with_live_old(plan, old, helper, data=data)
         stop.write_text("stop", encoding="utf-8")
         helper.wait(timeout=20)
         result = _result(plan, timeout=5)
@@ -1275,7 +1330,9 @@ def test_new_process_migration_failure_is_unknown_and_not_rolled_back(tmp_path):
             close_generation=1,
         )
         helper = _start_helper(plan, "--old-timeout", "10", "--ready-timeout", "10")
-        time.sleep(0.3)
+        _wait_helper_authorized_with_live_old(
+            plan, old, helper, data=data, require_runtime_lock=False
+        )
         stop.write_text("stop", encoding="utf-8")
         helper.wait(timeout=20)
         result = _result(plan, timeout=5)

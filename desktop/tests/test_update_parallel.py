@@ -43,7 +43,7 @@ import update_github
 import update_service
 from tests.local import w3_tls
 from update_identity import AppIdentity
-from update_manifest import canonical_json
+from update_manifest import canonical_json, parse_signed_manifest, verify_package_zip
 from update_service import UpdateManager
 
 CURRENT = AppIdentity(
@@ -464,9 +464,19 @@ def test_parallel_range_download_reaches_ready_with_real_overlap(tmp_path):
         assert fixture.max_concurrent >= 2
         payload = manager.install_payload()
         assert payload["package_zip"].read_bytes() == package
-        assert (
-            payload["staging_dir"] / "KindergartenManager" / "KindergartenManager.exe"
-        ).is_file()
+        assert not (payload["staging_dir"] / "KindergartenManager").exists()
+        manifest_obj = parse_signed_manifest(
+            manifest,
+            fixture.source(),
+            CURRENT.version,
+            CURRENT.database_revision,
+        )
+        reverified = verify_package_zip(
+            payload["package_zip"],
+            manifest_obj,
+            tmp_path / "independent-reverify",
+        )
+        assert (reverified.root / "KindergartenManager.exe").is_file()
         # No segment splice leftovers survive the assembly.
         leftovers = list(payload["staging_dir"].glob("package.zip.seg-*"))
         assert leftovers == []

@@ -115,6 +115,7 @@ class UpdateManifest:
 class VerifiedPackage:
     root: Path
     manifest: UpdateManifest
+    files: tuple[str, ...] = ()
 
 
 def canonical_json(value: Any) -> bytes:
@@ -482,6 +483,7 @@ def verify_package_zip(
     root = staging_dir / manifest.package_root
     if root.exists():
         raise ManifestError("UPDATE_PACKAGE_INVALID", "暂存目标已存在")
+    extracted_files: list[str] = []
     try:
         archive = zipfile.ZipFile(package_zip)
     except (OSError, zipfile.BadZipFile) as exc:
@@ -535,6 +537,13 @@ def verify_package_zip(
                     if not chunk:
                         break
                     destination.write(chunk)
+            extracted_files.append(
+                target.relative_to(root).as_posix()
+            )
         ensure_safe_tree(root)
         _validate_package_manifest(root, manifest)
-    return VerifiedPackage(root=root, manifest=manifest)
+    return VerifiedPackage(
+        root=root,
+        manifest=manifest,
+        files=tuple(sorted(extracted_files)),
+    )

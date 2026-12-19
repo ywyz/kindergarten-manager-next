@@ -33,6 +33,130 @@ PREVIEW_UNINSTALL_KEY = (
 UNINSTALL_KEY = PREVIEW_UNINSTALL_KEY
 UNINSTALL_KEYS = (STABLE_UNINSTALL_KEY, PREVIEW_UNINSTALL_KEY)
 
+CHANNEL_UNINSTALL_KEYS = {
+    "stable": STABLE_UNINSTALL_KEY,
+    "preview": PREVIEW_UNINSTALL_KEY,
+}
+# One atomic record written by the Inno installer at ssDone via
+# RegWriteStringValue.  It is separate from Inno's own uninstall bookkeeping
+# and never relies on registry key/file mtimes.
+INSTALL_COMPLETION_RECORD = "KGMInstallCompletedRecord"
+_INSTALL_COMPLETION_PREFIX = "KGM1"
+
+
+def parse_install_completion_record(
+    record: object, channel: str
+) -> dict[str, object] | None:
+    """Strictly parse one atomic ``KGM1|version|build|channel|low:high`` record."""
+    if channel not in CHANNEL_UNINSTALL_KEYS:
+        return None
+    if not isinstance(record, str) or not record:
+        return None
+    parts = record.split("|")
+    if len(parts) != 5 or parts[0] != _INSTALL_COMPLETION_PREFIX:
+        return None
+    version, build_id, record_channel, filetime_parts = parts[1:]
+    if not version or not build_id or not record_channel:
+        return None
+    if record_channel != channel:
+        return None
+    split = filetime_parts.split(":")
+    if len(split) != 2:
+        return None
+    if not all(
+        part.isascii() and part.isdigit() and len(part) <= 10 for part in split
+    ):
+        return None
+    low, high = int(split[0]), int(split[1])
+    if low > 0xFFFFFFFF or high > 0xFFFFFFFF:
+        return None
+    filetime = (high << 32) | low
+    if filetime <= 0:
+        return None
+    return {
+        "channel": record_channel,
+        "version": version,
+        "build_id": build_id,
+        "completed_filetime": filetime,
+    }
+
+
+def parse_install_completion_values(
+    values: dict[str, object], channel: str
+) -> dict[str, object] | None:
+    """Parse one raw HKCU uninstall-key completion snapshot strictly."""
+    if channel not in CHANNEL_UNINSTALL_KEYS or not isinstance(values, dict):
+        return None
+    for name in (
+        "InstallLocation",
+        "DisplayVersion",
+        "Comments",
+        INSTALL_COMPLETION_RECORD,
+    ):
+        value = values.get(name)
+        if not isinstance(value, str) or not value:
+            return None
+    record = parse_install_completion_record(
+        values[INSTALL_COMPLETION_RECORD], channel
+    )
+    if record is None:
+        return None
+    return {
+        **record,
+        "install_location": values["InstallLocation"],
+        "display_version": values["DisplayVersion"],
+        "comments": values["Comments"],
+    }
+
+
+def read_install_completion_proof(channel: str) -> dict[str, object] | None:
+    """Read this channel's independent completed full-install marker.
+
+    Missing, malformed, partial or unreadable records return ``None``; the
+    caller must not treat mere file/version existence as proof.
+    """
+    key = CHANNEL_UNINSTALL_KEYS.get(channel)
+    if key is None or os.name != "nt":
+        return None
+    try:
+        import winreg
+    except ImportError:  # pragma: no cover - non-Windows
+        return None
+    views = (0,)
+    for attribute in ("KEY_WOW64_64KEY", "KEY_WOW64_32KEY"):
+        value = getattr(winreg, attribute, 0)
+        if value and value not in views:
+            views = views + (value,)
+    for view in views:
+        values: dict[str, object] = {}
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                key,
+                0,
+                winreg.KEY_READ | view,
+            ) as handle:
+                for name in (
+                    "InstallLocation",
+                    "DisplayVersion",
+                    "Comments",
+                    INSTALL_COMPLETION_RECORD,
+                ):
+                    try:
+                        value, _kind = winreg.QueryValueEx(handle, name)
+                    except OSError:
+                        values = {}
+                        break
+                    values[name] = value
+        except OSError:
+            continue
+        if not values:
+            continue
+        proof = parse_install_completion_values(values, channel)
+        if proof is not None:
+            return proof
+    return None
+
 
 def _local_appdata() -> Path:
     value = os.environ.get("LOCALAPPDATA")

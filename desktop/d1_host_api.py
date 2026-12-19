@@ -2499,23 +2499,52 @@ class D1HostApi:
         }
 
     # -- update discovery/download/install --------------------------------
-    def _merge_install_state(self, value: dict) -> dict:
+    @staticmethod
+    def _install_snapshot_blocks_download(state: object) -> bool:
+        """One coordinator snapshot decides unknown/review/in-handoff blocking."""
+        if not isinstance(state, dict):
+            return True
+        if state.get("install_available") is not True:
+            return True
+        if state.get("install_state") in ("unknown", "needs_review"):
+            return True
+        if state.get("install_reason") == "INSTALL_RESULT_UNKNOWN":
+            return True
+        result = state.get("install_result")
+        if isinstance(result, dict) and (
+            result.get("status") == "unknown"
+            or result.get("code") == "INSTALL_RESULT_UNKNOWN"
+        ):
+            return True
+        return False
+
+    def _merge_install_state(
+        self, value: dict, *, coordinator_state: object = None
+    ) -> dict:
         result = dict(value)
         coordinator = self._install_coordinator
-        if (
-            coordinator is not None
-            and self._update_manager is not None
-            and result.get("state") == "ready"
-        ):
-            result["install_available"] = bool(coordinator.install_available())
+        if coordinator is not None:
+            snapshot = coordinator_state
+            if snapshot is None:
+                try:
+                    snapshot = coordinator.state()
+                except Exception:  # noqa: BLE001 - unknown handoff fails closed
+                    snapshot = None
+            if isinstance(snapshot, dict):
+                result.update(snapshot)
+                # Coordinator availability is authoritative only for ready.
+                if result.get("state") == "ready":
+                    result["install_available"] = (
+                        snapshot.get("install_available") is True
+                    )
+                else:
+                    result["install_available"] = False
+            else:
+                result["install_available"] = False
+            if self._install_snapshot_blocks_download(snapshot):
+                result["download_available"] = False
         else:
             result["install_available"] = False
-        if coordinator is not None:
-            result.update(coordinator.state())
-            # ``install_available`` from the coordinator is authoritative only
-            # for a ready U1 package; never advertise install for another state.
-            if result.get("state") != "ready":
-                result["install_available"] = False
         return result
 
     def _update_state_or_error(self) -> dict:
@@ -2581,6 +2610,19 @@ class D1HostApi:
     def start_update_download(self) -> dict:
         if not self._page_ready or self._update_manager is None:
             return self._update_state_or_error()
+        coordinator = self._install_coordinator
+        if coordinator is not None:
+            try:
+                snapshot = coordinator.state()
+            except Exception:  # noqa: BLE001 - unknown handoff fails closed
+                snapshot = None
+            if self._install_snapshot_blocks_download(snapshot):
+                # Refuse before touching the manager/download worker.  The
+                # stale snapshot flag can never reopen downloading while unknown.
+                return self._merge_install_state(
+                    self._update_manager.state(),
+                    coordinator_state=snapshot,
+                )
         try:
             return self._merge_install_state(self._update_manager.download())
         except Exception:  # noqa: BLE001 - bridge never raises

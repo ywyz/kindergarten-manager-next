@@ -18,7 +18,9 @@ import {
   installFailureHelperVersion,
   installFailureReason,
   installHandoffText,
+  isInstallInProgress,
   isInstallRequested,
+  isInstallUnresolved,
   updateChannelLabel,
   updateChannelNotice,
   updateErrorText,
@@ -98,8 +100,24 @@ const showProgressSheet = computed(
       props.status?.state ?? '',
     ),
 )
+const installInProgress = computed(() => isInstallInProgress(props.status))
+const installUnresolved = computed(() => isInstallUnresolved(props.status))
+const installedChannelLabel = computed(() =>
+  updateChannelLabel(
+    props.status?.installed_channel ?? props.status?.current?.channel,
+  ),
+)
+const recoveryInstaller = computed(() =>
+  fullInstallerName(
+    props.status?.installed_channel
+      ?? props.status?.current?.channel
+      ?? props.status?.check_channel,
+  ),
+)
 const installStateLabel = computed(() => {
   if (installRequested.value) return '安装已请求（进行中）'
+  if (installInProgress.value) return '独立更新器仍在运行'
+  if (installUnresolved.value) return '上次安装结果待核对'
   if (props.status?.state === 'ready') return '已下载，尚未安装'
   return '未发起安装'
 })
@@ -138,7 +156,9 @@ const downloadUnavailable = computed(
   () =>
     props.status?.state === 'available' &&
     props.status?.target != null &&
-    props.status?.download_available === false,
+    props.status?.download_available === false &&
+    !installInProgress.value &&
+    !installUnresolved.value,
 )
 const unavailableTitle = computed(() => {
   switch (props.status?.install_block_reason) {
@@ -178,25 +198,25 @@ const unavailableTitle = computed(() => {
 })
 const installBlocked = computed(
   () =>
-    props.status?.state === 'ready'
-    && (props.status.install_available !== true || installResultUnknown.value),
+    installInProgress.value
+    || installUnresolved.value
+    || (props.status?.state === 'ready'
+      && props.status.install_available !== true),
 )
-const installResultUnknown = computed(() => {
-  const result = props.status?.install_result
-  return (
-    props.status?.install_reason === 'INSTALL_RESULT_UNKNOWN'
-    || result?.code === 'INSTALL_RESULT_UNKNOWN'
-    || result?.status === 'unknown'
-  )
-})
 const installBlockedText = computed(() => {
-  if (installResultUnknown.value) {
-    return '上次安装结果尚未确认：当前不会再次发起应用内安装，也不会自动回滚。'
-      + '请先保留现场并关闭、重新打开应用，核对页面上显示的“已安装版本”：'
-      + '若已是目标版本，说明安装已生效，请先做一次完整备份再继续使用；'
-      + `若仍是当前版本 v${currentVersion.value}，请先做完整备份，退出应用后使用同一渠道的完整安装程序覆盖安装`
-      + '（正式版 KGNext-Windows-x64-Setup.exe；预览版 KGNext-Windows-x64-Preview-Setup.exe），'
-      + '不要删除或改名安装目录、不要手工修改更新记录。仍无法确认时请联系维护者，并保留安装目录、更新记录和备份。'
+  if (installInProgress.value) {
+    if (props.status?.install_reason === 'INSTALL_HELPER_ALIVE') {
+      return '独立更新器仍在运行：请等待其完成，当前不会重复下载或安装；'
+        + '请勿重复操作或手工覆盖安装，也不要启动 updates\\staging 中仅用于校验的副本程序。'
+    }
+    return '安装交接仍在进行；完成前不会重复下载或安装。'
+  }
+  if (installUnresolved.value) {
+    return `上次安装结果尚未确认：检查更新仍可使用，但已暂停下载和应用内安装。`
+      + `请保留安装目录、更新记录和备份，不要删除或改名安装目录；`
+      + `updates\\staging 中的程序只是校验副本，不要启动。`
+      + `请先完整备份并退出应用，再用${installedChannelLabel.value}完整安装程序覆盖安装（${recoveryInstaller.value}），`
+      + `重新打开应用并核对“已安装版本”。`
   }
   const reason = props.status?.install_state ?? ''
   if (reason === 'needs_review') {
@@ -409,7 +429,7 @@ function requestChannel(value: string | number | boolean | undefined): void {
         />
 
         <el-alert
-          v-if="props.status?.state === 'ready' && !helperUpgradeRequired"
+          v-if="props.status?.state === 'ready' && !helperUpgradeRequired && !installUnresolved && !installInProgress"
           type="success"
           :closable="false"
           class="section"
@@ -444,7 +464,7 @@ function requestChannel(value: string | number | boolean | undefined): void {
         </el-alert>
 
         <el-alert
-          v-if="installBlocked"
+          v-if="installBlocked && !installRequested"
           type="warning"
           :closable="false"
           class="section"
@@ -624,7 +644,7 @@ function requestChannel(value: string | number | boolean | undefined): void {
             安装请求已发出：请勿重复点击，按系统提示完成关闭与重启。
           </p>
           <p
-            v-else-if="props.status?.state === 'ready' && props.status.install_available === true"
+            v-else-if="props.status?.state === 'ready' && props.status.install_available === true && !installUnresolved && !installInProgress"
             class="muted"
             data-d1="update-downloaded-note"
           >

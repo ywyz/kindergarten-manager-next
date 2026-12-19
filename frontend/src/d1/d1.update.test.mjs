@@ -1911,8 +1911,102 @@ async function testInstallRequestedIsDistinctAndNotRepeatable() {
   ok('update: an install request is distinct, not repeatable, and unknown results stay recoverable')
 }
 
+async function testAvailableUnresolvedBlocksDownloadWithRecoveryGuidance() {
+  const stable = await mountPanel({
+    status: status({
+      state: 'available',
+      target,
+      download_available: true,
+      install_state: 'needs_review',
+      install_reason: 'INSTALL_RESULT_UNKNOWN',
+      install_result: { status: 'unknown', code: 'INSTALL_RESULT_UNKNOWN' },
+    }),
+  })
+  assert.equal(byButton(stable.mountEl, 'update-download'), null)
+  assert.ok(byButton(stable.mountEl, 'update-check'))
+  assert.equal(byD1(stable.mountEl, 'update-unavailable'), null)
+  const stableAlert = byD1(stable.mountEl, 'update-install-blocked')
+  assert.ok(stableAlert)
+  const stableText = nodeText(stableAlert)
+  assert.match(stableText, /检查更新仍可使用/)
+  assert.match(stableText, /完整备份并退出应用/)
+  assert.match(stableText, /KGNext-Windows-x64-Setup\.exe/)
+  assert.doesNotMatch(stableText, /KGNext-Windows-x64-Preview-Setup\.exe/)
+  assert.match(stableText, /updates\\staging 中的程序只是校验副本，不要启动/)
+  assert.match(stableText, /保留安装目录、更新记录和备份/)
+
+  const preview = await mountPanel({
+    status: status({
+      state: 'available',
+      target: { ...target, channel: 'preview' },
+      current: { ...status().current, channel: 'preview' },
+      installed_channel: 'preview',
+      check_channel: 'preview',
+      download_available: true,
+      install_state: 'needs_review',
+      install_reason: 'INSTALL_RESULT_UNKNOWN',
+      install_result: { status: 'unknown', code: 'INSTALL_RESULT_UNKNOWN' },
+    }),
+  })
+  assert.equal(byButton(preview.mountEl, 'update-download'), null)
+  const previewText = nodeText(byD1(preview.mountEl, 'update-install-blocked'))
+  assert.match(previewText, /KGNext-Windows-x64-Preview-Setup\.exe/)
+  assert.doesNotMatch(previewText, /KGNext-Windows-x64-Setup\.exe/)
+  ok('update U1: unresolved installs block stale download flags and show concise same-channel recovery guidance')
+}
+
+async function testReadyUnresolvedSuppressesInstallAndReadyPrompts() {
+  const { mountEl } = await mountPanel({
+    status: status({
+      state: 'ready',
+      target,
+      install_available: true,
+      install_state: 'unknown',
+      install_reason: 'INSTALL_RESULT_UNKNOWN',
+      install_result: { status: 'unknown', code: 'INSTALL_RESULT_UNKNOWN' },
+      progress: { downloaded: 2048, total: 2048, percent: 100 },
+    }),
+  })
+  assert.equal(byButton(mountEl, 'update-install'), null)
+  assert.equal(byD1(mountEl, 'update-ready'), null)
+  assert.equal(byD1(mountEl, 'update-downloaded-note'), null)
+  assert.ok(byD1(mountEl, 'update-install-blocked'))
+  assert.match(nodeText(byD1(mountEl, 'update-status-install')), /上次安装结果待核对/)
+  assert.doesNotMatch(nodeText(mountEl), /需要再次确认才会替换程序/)
+  ok('update U1: ready unresolved state shows only recovery guidance, not ready/install prompts')
+}
+
+async function testLiveHelperIsInProgressNotImmediateOverwrite() {
+  for (const state of ['available', 'ready']) {
+    const { mountEl } = await mountPanel({
+      status: status({
+        state,
+        target,
+        download_available: true,
+        install_available: false,
+        install_state: 'needs_review',
+        install_reason: 'INSTALL_HELPER_ALIVE',
+        progress: { downloaded: 2048, total: 2048, percent: 100 },
+      }),
+    })
+    assert.equal(byButton(mountEl, 'update-download'), null)
+    assert.equal(byD1(mountEl, 'update-unavailable'), null)
+    assert.equal(byD1(mountEl, 'update-ready'), null)
+    const alert = byD1(mountEl, 'update-install-blocked')
+    assert.ok(alert)
+    const text = nodeText(alert)
+    assert.match(text, /独立更新器仍在运行/)
+    assert.doesNotMatch(text, /完整安装程序覆盖安装/)
+    assert.doesNotMatch(text, /请先完整备份并退出应用/)
+  }
+  ok('update U1: live helper is presented as in progress, not an immediate overwrite prompt')
+}
+
 const tests = [
   testReadyInstallConfirmation,
+  testAvailableUnresolvedBlocksDownloadWithRecoveryGuidance,
+  testReadyUnresolvedSuppressesInstallAndReadyPrompts,
+  testLiveHelperIsInProgressNotImmediateOverwrite,
   testAvailableShowsTargetAndDownload,
   testDownloadingProgressAndCancel,
   testProgressAndCloseStayVisibleWhileDownloading,

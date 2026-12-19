@@ -224,6 +224,15 @@ def test_inno_installer_channel_names_publisher_and_icons():
     assert "PrepareShortcutConflicts();" in text
     assert "if CurStep = ssPostInstall then" in text
     assert "RemoveOwnLegacyShortcuts();" in text
+    assert "GetSystemTimeAsFileTime@kernel32.dll" in text
+    assert "procedure RecordInstallCompletion" in text
+    assert "RegWriteStringValue(HKCU" in text
+    assert "KGMInstallCompletedRecord" in text
+    assert "KGM1|" in text
+    assert "if CurStep = ssDone then" in text
+    assert "RecordInstallCompletion();" in text
+    assert "WriteRegStr" not in text
+    assert "WriteRegDWORD" not in text
     assert r"{userprograms}\{#MyShortcutGroup}\{#MyShortcutName}.lnk" in text
     assert (
         r"{userprograms}\幼儿园信息管理系统（预览版）"

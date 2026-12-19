@@ -1174,10 +1174,21 @@ def test_github_real_tls_check_redirect_manifest_download_and_verify(tmp_path):
         assert ready["progress"]["percent"] == 100
         payload = manager.install_payload()
         assert payload["package_zip"].read_bytes() == package.read_bytes()
+        assert not (payload["staging_dir"] / "KindergartenManager").exists()
+        source = fixture.source()
+        manifest_obj = update_manifest.parse_signed_manifest(
+            manifest,
+            source,
+            CURRENT.version,
+            CURRENT.database_revision,
+        )
+        reverified = update_manifest.verify_package_zip(
+            payload["package_zip"],
+            manifest_obj,
+            tmp_path / "independent-reverify",
+        )
         assert (
-            payload["staging_dir"]
-            / "KindergartenManager"
-            / "KindergartenManager.exe"
+            reverified.root / "KindergartenManager.exe"
         ).is_file()
         requests = b"".join(fixture.server.requests)
         assert b"Host: api.github.com" in requests
