@@ -172,6 +172,7 @@ SOURCE_GROUPS: dict[str, tuple[str, ...]] = {
         "desktop/maintenance_host.py",
         "desktop/maintenance_lifecycle.py",
         "desktop/d2_same_origin.py",
+        "desktop/update_cleanup.py",
         "desktop/update_fs.py",
         "desktop/update_github.py",
         "desktop/update_helper.py",

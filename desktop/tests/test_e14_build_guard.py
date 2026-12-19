@@ -1597,6 +1597,17 @@ def test_source_freeze_and_archive_cover_github_update_module():
     assert "update_github" in verify_e14_package.ARCHIVE_REQUIRED_MODULES
 
 
+def test_source_freeze_and_archive_cover_update_cleanup_module():
+    assert "desktop/update_cleanup.py" in build_e14.SOURCE_GROUPS["product"]
+    freeze = build_e14.source_freeze()
+    by_path = {item["path"].replace("\\", "/"): item for item in freeze["files"]}
+    assert "desktop/update_cleanup.py" in by_path
+    assert by_path["desktop/update_cleanup.py"]["group"] == "product"
+    assert "desktop/update_cleanup.py" in verify_e14_package.REQUIRED_FREEZE_PATHS
+    assert "update_cleanup" in verify_e14_package.ARCHIVE_REQUIRED_MODULES
+    assert verify_e14_package._module_class("update_cleanup") == "production"
+
+
 def test_source_freeze_and_archive_cover_renderer_recovery_modules():
 
     freeze = build_e14.source_freeze()
