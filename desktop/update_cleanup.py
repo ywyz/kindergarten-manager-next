@@ -10,8 +10,8 @@ Cleaning is deliberately conservative:
   stay.  Tree proofs are saved before deleting signed ZIPs and download proofs
   can be saved per download id in dedicated updates directories.
 - Only managed ``install_root/backups/<plan_id>`` copies with a matching older
-  signed package tree proof are eligible, and only when a newer verified
-  usable backup exists.  First-install/unproved/unknown/extra content stays.
+  signed package tree proof are eligible.  Every verified eligible copy is
+  reclaimed; first-install/unproved/unknown/extra content stays.
 - Sync APIs: ``scan_update_storage`` (read-only summary),
   ``cleanup_update_storage`` (bounded deletion) and compatibility
   ``cleanup_old_downloads``.  Summaries are path-free counts/bytes/busy/failed.
@@ -2191,9 +2191,6 @@ def _assess_backup_candidate(
 def _delete_verified_backup(
     ctx: _CleanupContext,
     candidate: Path,
-    latest_candidate: Path,
-    records: list[dict[str, Any]],
-    plans_by_id: dict[str, dict[str, Any]],
 ) -> bool:
     try:
         if not _can_delete_now(ctx):
@@ -2212,13 +2209,6 @@ def _delete_verified_backup(
             fresh_ctx, candidate, fresh_records, fresh_by_id
         )
         if fresh is None:
-            return False
-        latest = _assess_backup_candidate(
-            fresh_ctx, latest_candidate, fresh_records, fresh_by_id
-        )
-        if latest is None:
-            return False
-        if not (fresh["success_time"] < latest["success_time"]):
             return False
         if not _can_delete_now(ctx):
             return False
@@ -2495,8 +2485,6 @@ def _run_storage(
 
         if include_backups and backups_exists and not ctx.busy:
             plans_by_id = {record["plan"].plan_id: record for record in ctx.records}
-            assessments: dict[str, dict[str, Any] | None] = {}
-            usable: list[tuple[datetime, Path]] = []
             for entry in backup_entries:
                 bytes_value, safe = backup_occ[entry.name]
                 if not safe:
@@ -2504,36 +2492,16 @@ def _run_storage(
                 assessment = _assess_backup_candidate(
                     ctx, entry, ctx.records, plans_by_id
                 )
-                assessments[entry.name] = assessment
-                if assessment is not None:
-                    usable.append((assessment["success_time"], entry))
-            if usable:
-                latest_time = max(item[0] for item in usable)
-                latest_candidates = [
-                    entry for moment_value, entry in usable if moment_value == latest_time
-                ]
-                latest_candidate = sorted(latest_candidates, key=lambda item: item.name)[0]
-                for entry in backup_entries:
-                    assessment = assessments.get(entry.name)
-                    if assessment is None:
-                        continue
-                    if not (assessment["success_time"] < latest_time):
-                        continue
-                    bytes_value, _safe = backup_occ[entry.name]
-                    backup_metrics["cleanable_count"] += 1
-                    backup_metrics["cleanable_bytes"] += bytes_value
-                    if cleanup_mode:
-                        if _delete_verified_backup(
-                            ctx,
-                            entry,
-                            latest_candidate,
-                            ctx.records,
-                            plans_by_id,
-                        ):
-                            backup_metrics["cleaned_count"] += 1
-                            backup_metrics["cleaned_bytes"] += bytes_value
-                    if ctx.busy or ctx.failed:
-                        break
+                if assessment is None:
+                    continue
+                backup_metrics["cleanable_count"] += 1
+                backup_metrics["cleanable_bytes"] += bytes_value
+                if cleanup_mode:
+                    if _delete_verified_backup(ctx, entry):
+                        backup_metrics["cleaned_count"] += 1
+                        backup_metrics["cleaned_bytes"] += bytes_value
+                if ctx.busy or ctx.failed:
+                    break
         cache_metrics["retained_count"] = cache_metrics["total_count"] - (
             cache_metrics["cleaned_count"]
             if cleanup_mode

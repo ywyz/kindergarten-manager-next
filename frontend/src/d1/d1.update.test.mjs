@@ -2324,7 +2324,11 @@ async function testPanelStorageBusyUnavailableAndStaleResponses() {
   const retainedPanel = await mountPanel({ embedded: true }, retainedApi)
   await settle()
   assert.match(nodeText(byD1(retainedPanel.mountEl, 'update-storage-total')), /8\.0 KB/)
-  assert.match(nodeText(byD1(retainedPanel.mountEl, 'update-storage-retain-note')), /保留最近一份可用旧程序.*超过 7 天/)
+  const retainNote = nodeText(byD1(retainedPanel.mountEl, 'update-storage-retain-note'))
+  assert.match(retainNote, /已核验的旧程序副本会全部清理/)
+  assert.match(retainNote, /需要旧版时，请自行从 GitHub Releases 下载/)
+  assert.match(retainNote, /未安装的下载和已解决的失败缓存超过 7 天后才会清理/)
+  assert.doesNotMatch(retainNote, /保留最近一份可用旧程序/)
   assert.match(nodeText(retainedPanel.mountEl), /不会删除教师档案、照片或教师备份/)
   assert.equal(byButton(retainedPanel.mountEl, 'update-storage-clean').props.disabled, true)
 

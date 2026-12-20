@@ -815,7 +815,7 @@ function requestChannel(value: string | number | boolean | undefined): void {
               未能读取本地更新存储信息，请稍后刷新。
             </p>
             <p class="muted" data-d1="update-storage-retain-note">
-              保留最近一份可用旧程序和所有待核对的文件。未安装的下载和已解决的失败缓存超过 7 天后才会清理。
+              已核验的旧程序副本会全部清理。需要旧版时，请自行从 GitHub Releases 下载。未安装的下载和已解决的失败缓存超过 7 天后才会清理。
             </p>
           </div>
         </div>
@@ -975,7 +975,7 @@ function requestChannel(value: string | number | boolean | undefined): void {
     data-d1="update-storage-confirm"
   >
     <p>
-      预计清理 {{ formatBytes(storageRemainingCleanable) }}。清理前会重新核对文件，并保留最近一份可用旧程序。不会删除教师档案、照片或教师备份。
+      预计清理 {{ formatBytes(storageRemainingCleanable) }}。清理前会重新核对文件，清理后不保留已核验的旧程序副本。不会删除教师档案、照片或教师备份。
     </p>
     <template #footer>
       <el-button data-d1="update-storage-confirm-cancel" @click="storageConfirmOpen = false">

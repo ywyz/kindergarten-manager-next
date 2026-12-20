@@ -663,18 +663,29 @@ def _backup_fixture(root: Path, *, backups: int = 2, tie: bool = False):
     }
 
 
-def test_backup_keeps_newest_verified_and_deletes_older_after_zip_proof(tmp_path):
+def _backup_history_snapshot(fixture):
+    paths = [
+        fixture["plan_o"].plan_path,
+        fixture["plan_o"].result_path,
+    ]
+    for plan in fixture["plans"]:
+        paths.extend([plan.plan_path, plan.result_path])
+    return {path: path.read_bytes() for path in paths}
+
+
+def test_backup_scan_and_cleanup_reclaim_all_verified_copies(tmp_path):
     fixture = _backup_fixture(tmp_path)
+    history_before = _backup_history_snapshot(fixture)
     preview = _scan(fixture)
     assert preview["failed"] is False
-    assert preview["backups"]["cleanable_count"] == 1
+    assert preview["backups"]["cleanable_count"] == 2
     assert preview["backups"]["cleaned_count"] == 0
     assert all(path.is_dir() for path in fixture["backup_dirs"])
     assert not (fixture["program"] / "updates" / "tree-proofs").exists()
     summary = _clean(fixture)
     assert summary["failed"] is False
-    assert summary["backups"]["cleanable_count"] == 1
-    assert summary["backups"]["cleaned_count"] == 1
+    assert summary["backups"]["cleanable_count"] == 2
+    assert summary["backups"]["cleaned_count"] == 2
     assert not fixture["candidate_o"].exists()
     proof = (
         fixture["program"]
@@ -683,15 +694,32 @@ def test_backup_keeps_newest_verified_and_deletes_older_after_zip_proof(tmp_path
         / f"{fixture['package_a']['manifest'].package_sha256}.json"
     )
     assert proof.is_file()
-    assert fixture["backup_dirs"][1].is_dir()
+    assert all(not path.exists() for path in fixture["backup_dirs"])
+    assert _backup_history_snapshot(fixture) == history_before
+    again = _scan(fixture)
+    assert again["backups"]["cleanable_count"] == 0
+    assert again["backups"]["cleaned_count"] == 0
+    repeat = _clean(fixture)
+    assert repeat["backups"]["cleaned_count"] == 0
+    assert _backup_history_snapshot(fixture) == history_before
+
+
+def test_single_verified_backup_is_cleaned(tmp_path):
+    fixture = _backup_fixture(tmp_path, backups=1)
+    preview = _scan(fixture)
+    assert preview["backups"]["cleanable_count"] == 1
+    summary = _clean(fixture)
+    assert summary["backups"]["cleanable_count"] == 1
+    assert summary["backups"]["cleaned_count"] == 1
     assert not fixture["backup_dirs"][0].exists()
 
 
-def test_backup_same_time_tie_is_retained_and_no_proof_keeps_all(tmp_path):
+def test_backup_same_time_tie_all_cleaned_and_no_proof_keeps_all(tmp_path):
     fixture = _backup_fixture(tmp_path, tie=True)
     summary = _clean(fixture)
-    assert summary["backups"]["cleaned_count"] == 0
-    assert all(path.is_dir() for path in fixture["backup_dirs"])
+    assert summary["backups"]["cleanable_count"] == 2
+    assert summary["backups"]["cleaned_count"] == 2
+    assert all(not path.exists() for path in fixture["backup_dirs"])
 
     fixture2 = _backup_fixture(tmp_path / "no-proof")
     fixture2["plan_o"].plan_path.unlink()
@@ -701,29 +729,39 @@ def test_backup_same_time_tie_is_retained_and_no_proof_keeps_all(tmp_path):
     shutil.rmtree(
         fixture2["program"] / "updates" / "tree-proofs", ignore_errors=True
     )
+    preview2 = _scan(fixture2)
+    assert preview2["backups"]["cleanable_count"] == 0
     summary2 = _clean(fixture2)
     assert summary2["backups"]["cleaned_count"] == 0
     assert all(path.is_dir() for path in fixture2["backup_dirs"])
 
 
-def test_backup_extra_file_or_identity_mismatch_is_never_deleted(tmp_path):
+def test_backup_extra_file_or_identity_mismatch_only_cleans_other_valid_copy(tmp_path):
     fixture = _backup_fixture(tmp_path / "extra")
-    older = fixture["backup_dirs"][0]
-    (older / "user-added.txt").write_text("keep", encoding="utf-8")
+    invalid = fixture["backup_dirs"][0]
+    (invalid / "user-added.txt").write_text("keep", encoding="utf-8")
+    preview = _scan(fixture)
+    assert preview["backups"]["cleanable_count"] == 1
     summary = _clean(fixture)
-    assert summary["backups"]["cleaned_count"] == 0
-    assert older.is_dir()
-    assert (older / "user-added.txt").read_text(encoding="utf-8") == "keep"
+    assert summary["backups"]["cleanable_count"] == 1
+    assert summary["backups"]["cleaned_count"] == 1
+    assert invalid.is_dir()
+    assert (invalid / "user-added.txt").read_text(encoding="utf-8") == "keep"
+    assert not fixture["backup_dirs"][1].exists()
 
     fixture2 = _backup_fixture(tmp_path / "identity")
-    older2 = fixture2["backup_dirs"][0]
-    identity_path = older2 / "_internal" / "build_identity.json"
+    invalid2 = fixture2["backup_dirs"][0]
+    identity_path = invalid2 / "_internal" / "build_identity.json"
     identity = json.loads(identity_path.read_text(encoding="utf-8"))
     identity["build_id"] = str(uuid.uuid4())
     identity_path.write_text(json.dumps(identity), encoding="utf-8")
+    preview2 = _scan(fixture2)
+    assert preview2["backups"]["cleanable_count"] == 1
     summary2 = _clean(fixture2)
-    assert summary2["backups"]["cleaned_count"] == 0
-    assert older2.is_dir()
+    assert summary2["backups"]["cleanable_count"] == 1
+    assert summary2["backups"]["cleaned_count"] == 1
+    assert invalid2.is_dir()
+    assert not fixture2["backup_dirs"][1].exists()
 
 
 def test_busy_lock_and_live_helper_defer_all_cleanup(tmp_path):
