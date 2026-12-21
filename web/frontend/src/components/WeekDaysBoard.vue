@@ -1,18 +1,18 @@
 <script setup lang="ts">
-import { GAME_LABELS, WEEK_DAYS } from '../core/constants.ts'
+import { GAME_LABELS } from '../core/constants.ts'
 import { gamesForDate } from '../core/content.ts'
-import { formatMonthDay, gameEntrySummary } from '../core/format.ts'
+import { formatMonthDay, gameEntrySummary, weekdayLabel } from '../core/format.ts'
 import type { WeekContent } from '../core/types.ts'
 import BaseIcon from './BaseIcon.vue'
 
 defineProps<{ content: WeekContent }>()
 
-function weekdayOf(index: number): string {
-  return WEEK_DAYS[index]?.weekday ?? ''
+function weekdayOf(date: string): string {
+  return weekdayLabel(date)
 }
 
-function monthDayOf(index: number, date: string): string {
-  return WEEK_DAYS[index]?.monthDay ?? formatMonthDay(date)
+function monthDayOf(date: string): string {
+  return formatMonthDay(date)
 }
 
 function dayGames(content: WeekContent, date: string) {
@@ -29,8 +29,8 @@ function dayGames(content: WeekContent, date: string) {
     <article v-for="(day, index) in content.days" :key="day.date" class="day-card" role="listitem">
       <header class="day-card-head">
         <div class="day-head-main">
-          <span class="day-weekday">{{ weekdayOf(index) }}</span>
-          <span class="day-date">{{ monthDayOf(index, day.date) }}</span>
+          <span class="day-weekday">{{ weekdayOf(day.date) }}</span>
+          <span class="day-date">{{ monthDayOf(day.date) }}</span>
         </div>
         <span class="day-head-mark" aria-hidden="true">
           <BaseIcon :name="index % 2 === 0 ? 'sun' : 'leaf'" :size="15" />

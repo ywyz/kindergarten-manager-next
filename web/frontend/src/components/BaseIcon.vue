@@ -80,6 +80,12 @@ withDefaults(defineProps<{ name: string; size?: number }>(), { size: 20 })
     <template v-else-if="name === 'chevron-down'">
       <path d="M6 9.2l6 6 6-6" />
     </template>
+    <template v-else-if="name === 'chevron-left'">
+      <path d="M15 6l-6 6 6 6" />
+    </template>
+    <template v-else-if="name === 'chevron-right'">
+      <path d="M9 6l6 6-6 6" />
+    </template>
     <template v-else-if="name === 'arrow-right'">
       <path d="M5 12h13.5" />
       <path d="M13 6.5l5.5 5.5-5.5 5.5" />

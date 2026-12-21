@@ -31,11 +31,16 @@ const confirming = computed(
 const confirmedCurrent = computed(
   () => Boolean(props.state.week) && isVersionConfirmed(props.state.week, props.state.week!.version),
 )
+const notSavedYet = computed(
+  () => !dirty.value && Boolean(props.state.week) && props.state.week!.version <= 0,
+)
 const pendingBlocking = computed(() => {
   const pending = props.state.pending
   return pending && pending.phase !== 'inflight' ? pending : null
 })
-const saveLabel = computed(() => (saving.value ? '保存中…' : dirty.value ? '保存草稿' : '已保存'))
+const saveLabel = computed(() =>
+  saving.value ? '保存中…' : dirty.value ? '保存草稿' : notSavedYet.value ? '尚未保存' : '已保存',
+)
 const confirmLabel = computed(() => (confirming.value ? '确认中…' : confirmedCurrent.value ? '已确认' : '确认本周'))
 </script>
 

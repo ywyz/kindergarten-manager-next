@@ -71,7 +71,7 @@ onBeforeUnmount(() => {
             <p class="eyebrow conflict-eyebrow">版本冲突 · 先核对再保存</p>
             <h2 id="conflict-title" class="conflict-title">对方已保存新版本，请先处理差异</h2>
             <p id="conflict-desc" class="conflict-desc">
-              你开始编辑时是 <strong>v{{ baseVersion }}</strong>，最新版本为
+              你开始编辑时是 <strong>{{ baseVersion > 0 ? `v${baseVersion}` : '尚未保存的空白周' }}</strong>，最新版本为
               <strong>{{ latestVersion !== null ? `v${latestVersion}` : '新版本' }}</strong>。你的输入都已保留，处理完成前不会覆盖对方已保存的内容，也不会自动保存。
             </p>
           </div>
@@ -94,7 +94,7 @@ onBeforeUnmount(() => {
                 <span>重新获取最新版本</span>
               </button>
             </div>
-            <p class="conflict-state-tip">草稿仍保留在本页。需要连接本机模拟服务获取最新版本后才能继续编辑或保存。</p>
+            <p class="conflict-state-tip">草稿仍保留在本页。需要连接服务获取最新版本后才能继续编辑或保存。</p>
           </div>
 
           <template v-else-if="review">

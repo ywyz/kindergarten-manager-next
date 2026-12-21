@@ -1,17 +1,21 @@
 <script setup lang="ts">
+import { computed } from 'vue'
+import { weekRangeFromDays } from '../core/format.ts'
 import type { Week, WeekContent } from '../core/types.ts'
 import BaseIcon from './BaseIcon.vue'
 import ConfirmationHistory from './ConfirmationHistory.vue'
 import WeekDaysBoard from './WeekDaysBoard.vue'
 import WeekGamesList from './WeekGamesList.vue'
 
-defineProps<{
+const props = defineProps<{
   week: Week
   content: WeekContent
   dirty: boolean
 }>()
 
 defineEmits<{ (e: 'edit'): void; (e: 'view-snapshot', confirmationId: string): void }>()
+
+const range = computed(() => weekRangeFromDays(props.content.days))
 </script>
 
 <template>
@@ -34,7 +38,7 @@ defineEmits<{ (e: 'edit'): void; (e: 'view-snapshot', confirmationId: string): v
           </div>
           <span class="section-tag">
             <BaseIcon name="calendar" :size="14" />
-            <span>12月21日 – 12月25日</span>
+            <span>{{ range }}</span>
           </span>
         </header>
         <WeekDaysBoard :content="content" />

@@ -1,0 +1,8 @@
+# Handwritten static-response fixtures only. Keep generated bundles ignored.
+!/tests/server/fixtures/dist/
+/tests/server/fixtures/dist/*
+!/tests/server/fixtures/dist/index.html
+!/tests/server/fixtures/dist/.hidden.txt
+!/tests/server/fixtures/dist/assets/
+/tests/server/fixtures/dist/assets/*
+!/tests/server/fixtures/dist/assets/app.js

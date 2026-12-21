@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { GAME_KEYS, GAME_LABELS, WEEK_DAYS } from '../core/constants.ts'
-import { gameEntrySummary } from '../core/format.ts'
+import { GAME_KEYS, GAME_LABELS } from '../core/constants.ts'
+import { formatShortDate, gameEntrySummary, weekdayLabel } from '../core/format.ts'
 import type { WeekContent } from '../core/types.ts'
 import BaseIcon from './BaseIcon.vue'
 
@@ -43,8 +43,8 @@ defineEmits<{ (e: 'select-day', index: number): void; (e: 'view-all'): void }>()
           @click="$emit('select-day', index)"
         >
           <span class="preview-day-head">
-            <span class="preview-day-name">{{ WEEK_DAYS[index]?.weekday }}</span>
-            <span class="preview-day-date">{{ WEEK_DAYS[index]?.shortDate }}</span>
+            <span class="preview-day-name">{{ weekdayLabel(day.date) }}</span>
+            <span class="preview-day-date">{{ formatShortDate(day.date) }}</span>
           </span>
           <span class="preview-line">
             <em>晨谈</em>

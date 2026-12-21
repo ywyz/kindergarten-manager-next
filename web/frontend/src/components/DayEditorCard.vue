@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { LIMITS, WEEK_DAYS } from '../core/constants.ts'
+import { formatMonthDay, weekdayLabel } from '../core/calendar.ts'
+import { LIMITS } from '../core/constants.ts'
 import type { DayField, DayPlan } from '../core/types.ts'
 import { autoResizeTextarea } from '../ui/dom.ts'
 import BaseIcon from './BaseIcon.vue'
@@ -21,8 +22,8 @@ const emit = defineEmits<{
 const morningEl = ref<HTMLTextAreaElement | null>(null)
 const groupEl = ref<HTMLTextAreaElement | null>(null)
 
-const weekday = computed(() => WEEK_DAYS[props.index]?.weekday ?? '')
-const monthDay = computed(() => WEEK_DAYS[props.index]?.monthDay ?? props.day.date)
+const weekday = computed(() => weekdayLabel(props.day.date))
+const monthDay = computed(() => formatMonthDay(props.day.date))
 const dayNumber = computed(() => {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(props.day.date)
   return match ? String(Number(match[3])) : ''

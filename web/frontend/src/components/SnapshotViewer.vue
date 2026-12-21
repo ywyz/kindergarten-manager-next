@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { confirmantName } from '../core/constants.ts'
 import { formatDateTime } from '../core/format.ts'
 import type { SnapshotViewState } from '../core/state.ts'
 import { focusWithoutScroll } from '../ui/dom.ts'
@@ -90,7 +91,7 @@ onBeforeUnmount(() => {
           <template v-else-if="snapshot">
             <div class="snapshot-readonly-bar">
               <BaseIcon name="lock" :size="15" />
-              <span>只读内容 · 冻结于确认时刻，不会随后续编辑改变；模拟服务重启后清空</span>
+              <span>只读内容 · 冻结于确认时刻，不会随后续编辑改变</span>
             </div>
 
             <dl class="snapshot-meta">
@@ -104,7 +105,7 @@ onBeforeUnmount(() => {
               </div>
               <div class="snapshot-meta-item">
                 <dt>确认人</dt>
-                <dd>{{ snapshot.confirmed_by }}</dd>
+                <dd>{{ confirmantName(snapshot.confirmed_by) }}</dd>
               </div>
               <div class="snapshot-meta-item">
                 <dt>确认时间</dt>

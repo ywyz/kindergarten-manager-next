@@ -1,6 +1,20 @@
-import { GAME_LABELS, WEEK_DAYS, weekdayForDate } from './constants.ts'
+import {
+  formatMonthDay,
+  weekRangeLabel as calendarWeekRangeLabel,
+  weekdayLabel,
+} from './calendar.ts'
+import { GAME_LABELS } from './constants.ts'
 import type { GameEntry, GameKey } from './types.ts'
 import type { FieldComparison, FieldValue } from './diff.ts'
+
+export { confirmantName } from './constants.ts'
+export {
+  dateRangeLabel,
+  formatMonthDay,
+  formatShortDate,
+  weekdayLabel,
+  weekRangeFromDays,
+} from './calendar.ts'
 
 const dateFormatter = new Intl.DateTimeFormat('zh-CN', {
   year: 'numeric',
@@ -32,24 +46,15 @@ export function formatDateTime(iso: string): string {
   }
 }
 
-export function formatMonthDay(iso: string): string {
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso)
-  if (!match) return iso
-  return `${Number(match[2])}月${Number(match[3])}日`
-}
-
-export function weekRangeLabel(weekStart: string | null | undefined, days?: Array<{ date: string }>): string {
-  const first = days && days[0] ? days[0].date : weekStart || WEEK_DAYS[0].date
-  const last = days && days[days.length - 1] ? days[days.length - 1].date : WEEK_DAYS[WEEK_DAYS.length - 1].date
-  if (first === last) return formatMonthDay(first)
-  return `${formatMonthDay(first)} – ${formatMonthDay(last)}`
+export function weekRangeLabel(weekStart: string | null | undefined): string {
+  if (!weekStart) return ''
+  return calendarWeekRangeLabel(weekStart)
 }
 
 export function gameDateLabel(date: string | null | undefined): string {
   if (!date) return '日期未定'
-  const info = WEEK_DAYS.find((d) => d.date === date)
-  if (!info) return date
-  return `${info.weekday} · ${info.monthDay}`
+  const weekday = weekdayLabel(date)
+  return weekday ? `${weekday} · ${formatMonthDay(date)}` : date
 }
 
 export function gameEntrySummary(entry: GameEntry | null | undefined): string {
@@ -80,7 +85,7 @@ export function gameLabel(key: GameKey): string {
 }
 
 export function weekdayOnly(date: string | null | undefined): string {
-  return weekdayForDate(date) || ''
+  return date ? weekdayLabel(date) : ''
 }
 
 export function formatCharCount(value: string, max: number): string {

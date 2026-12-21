@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
-import { GAME_KEYS, GAME_LABELS, WEEK_DAYS } from '../core/constants.ts'
-import { gameEntrySummary } from '../core/format.ts'
+import { GAME_KEYS, GAME_LABELS } from '../core/constants.ts'
+import { formatMonthDay, gameEntrySummary, weekdayLabel } from '../core/format.ts'
 import type { WeekContent } from '../core/types.ts'
 import { focusWithoutScroll } from '../ui/dom.ts'
 import { lockScroll, unlockScroll } from '../ui/scrollLock.ts'
@@ -83,10 +83,10 @@ onBeforeUnmount(() => {
           <section class="confirm-section" aria-labelledby="confirm-days-title">
             <h3 id="confirm-days-title" class="confirm-section-title">五日安排</h3>
             <ul class="confirm-days">
-              <li v-for="(day, index) in content.days" :key="day.date" class="confirm-day">
+              <li v-for="day in content.days" :key="day.date" class="confirm-day">
                 <div class="confirm-day-label">
-                  <strong>{{ WEEK_DAYS[index]?.weekday }}</strong>
-                  <span>{{ WEEK_DAYS[index]?.monthDay }}</span>
+                  <strong>{{ weekdayLabel(day.date) }}</strong>
+                  <span>{{ formatMonthDay(day.date) }}</span>
                 </div>
                 <div class="confirm-day-content">
                   <p>
@@ -118,7 +118,7 @@ onBeforeUnmount(() => {
 
           <p class="confirm-note">
             <BaseIcon name="info" :size="16" />
-            <span>确认的是已保存的内容，不会把当前草稿一起提交；搭班老师刷新后可在「确认记录」中回看，模拟服务重启后清空。</span>
+            <span>确认的是已保存的内容，不会把当前草稿一起提交；搭班老师刷新后可在「确认记录」中回看。</span>
           </p>
         </div>
 

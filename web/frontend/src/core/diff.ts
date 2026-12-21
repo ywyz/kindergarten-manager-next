@@ -1,10 +1,5 @@
-import {
-  DAY_FIELD_LABELS,
-  DAY_LABELS,
-  GAME_KEYS,
-  GAME_LABELS,
-  WEEK_DATES,
-} from './constants.ts'
+import { weekDaysFor } from './calendar.ts'
+import { DAY_FIELD_LABELS, GAME_KEYS, GAME_LABELS } from './constants.ts'
 import { gameEntryEquals, normalizeGameEntry } from './content.ts'
 import type { DayField, GameEntry, GameKey, WeekContent } from './types.ts'
 
@@ -68,17 +63,19 @@ function classify(
 
 /**
  * 三方比较：base 为双方共同起点，mine 为本人草稿，theirs 为对方已保存的最新版本。
- * 只有双方把同一字段改成不同内容时才视为真实冲突。
+ * 只有双方把同一字段改成不同内容时才视为真实冲突；日期与星期由 weekStart 动态推导。
  */
 export function compareThreeWay(
   base: WeekContent,
   mine: WeekContent,
   theirs: WeekContent,
+  weekStart: string,
 ): ThreeWayComparison {
   const fields: FieldComparison[] = []
+  const dayInfos = weekDaysFor(weekStart) ?? []
 
-  for (let index = 0; index < WEEK_DATES.length; index += 1) {
-    const date = WEEK_DATES[index]
+  for (let index = 0; index < 5; index += 1) {
+    const info = dayInfos[index]
     const baseDay = base.days[index]
     const mineDay = mine.days[index]
     const theirsDay = theirs.days[index]
@@ -90,9 +87,9 @@ export function compareThreeWay(
       fields.push({
         id: dayFieldId(index, field),
         kind: 'day',
-        label: `${DAY_LABELS[index]} · ${DAY_FIELD_LABELS[field]}`,
+        label: `${info?.weekday ?? ''} · ${DAY_FIELD_LABELS[field]}`,
         dayIndex: index,
-        dayDate: date,
+        dayDate: info?.date ?? null,
         dayField: field,
         gameKey: null,
         base: baseVal,
@@ -138,11 +135,7 @@ function cloneFieldValue(kind: 'day' | 'game', value: FieldValue): FieldValue {
   return entry ? { name: entry.name, date: entry.date ?? null } : null
 }
 
-function applyValue(
-  content: WeekContent,
-  field: FieldComparison,
-  value: FieldValue,
-): void {
+function applyValue(content: WeekContent, field: FieldComparison, value: FieldValue): void {
   if (field.kind === 'day' && field.dayIndex !== null && field.dayField) {
     const day = content.days[field.dayIndex]
     if (day) day[field.dayField] = value as string
@@ -168,10 +161,12 @@ export interface MergeResult {
 export function mergeThreeWay(
   comparison: ThreeWayComparison,
   choices: Record<string, 'mine' | 'theirs'> = {},
+  weekStart: string,
 ): MergeResult {
+  const dayInfos = weekDaysFor(weekStart) ?? []
   const content: WeekContent = {
-    days: WEEK_DATES.map((date) => ({
-      date,
+    days: dayInfos.map((info) => ({
+      date: info.date,
       morning_talk_topic: '',
       group_activity_theme: '',
     })),

@@ -1,11 +1,35 @@
-export type TeacherKey = 'a' | 'b'
+export interface ClassOption {
+  class_id: string
+  display_name: string
+}
 
-export interface SessionInfo {
-  token: string
-  teacher: TeacherKey
+export interface TermOption {
+  term_id: string
+  name: string
+  start_date: string
+  end_date: string
+}
+
+export interface Context {
+  teacher_id: string
   name: string
   school: string
-  class_name: string
+  class_id: string | null
+  class_name: string | null
+  classes: ClassOption[]
+  terms: TermOption[]
+  csrf: string
+}
+
+export interface WeekTarget {
+  class_id: string
+  term_id: string
+  week_start: string
+}
+
+export interface TargetSelection {
+  term_id: string
+  week_start: string
 }
 
 export interface DayPlan {

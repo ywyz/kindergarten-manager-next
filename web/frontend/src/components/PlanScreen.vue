@@ -1,5 +1,8 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { clampWeekToTerm, localTodayIso, mondayOf, termWeekStarts } from '../core/calendar.ts'
+import { ISOLATION_LABEL } from '../core/constants.ts'
+import { weekRangeLabel } from '../core/format.ts'
 import ActionBar from './ActionBar.vue'
 import BaseIcon from './BaseIcon.vue'
 import BotanicalMark from './BotanicalMark.vue'
@@ -14,9 +17,7 @@ import OverviewView from './OverviewView.vue'
 import SnapshotViewer from './SnapshotViewer.vue'
 import StatusPill from './StatusPill.vue'
 import WeekQuickPreview from './WeekQuickPreview.vue'
-import { CLASS_NAME, SCHOOL_NAME, TEACHERS, TERM_LABEL, WEEK_NUMBER } from '../core/constants.ts'
 import type { PlanController } from '../core/controller.ts'
-import { weekRangeLabel } from '../core/format.ts'
 import {
   canConfirmNow,
   canEditContent,
@@ -42,6 +43,7 @@ const canEdit = computed(() => canEditContent(props.state))
 const status = computed(() => statusInfo(props.state))
 const week = computed(() => props.state.week)
 const draft = computed(() => props.state.draft)
+const context = computed(() => props.state.context)
 
 const gameErrors = computed<Partial<Record<GameKey, string>>>(() => {
   const map: Partial<Record<GameKey, string>> = {}
@@ -60,19 +62,63 @@ const pendingBlocking = computed(() => {
   return pending && pending.phase !== 'inflight' ? pending : null
 })
 
-const schoolName = computed(() => props.state.session?.school || SCHOOL_NAME)
-const className = computed(() => week.value?.class_name || props.state.session?.class_name || CLASS_NAME)
-const termName = computed(() => week.value?.term_name || TERM_LABEL)
-const range = computed(() => weekRangeLabel(week.value?.week_start, draft.value?.days ?? week.value?.content.days))
-const teacherProfile = computed(() => TEACHERS[props.state.session?.teacher ?? 'a'])
-const teacherDisplayName = computed(() => props.state.session?.name || teacherProfile.value.name)
+const schoolName = computed(() => context.value?.school ?? '')
+const teacherName = computed(() => context.value?.name ?? '')
+const teacherInitial = computed(() => teacherName.value.trim().charAt(0) || '师')
+
+const termOptions = computed(() => {
+  const terms = context.value?.terms ?? []
+  return terms
+    .map((term) => ({ term, weeks: termWeekStarts(term) }))
+    .filter((entry) => entry.weeks.length > 0)
+})
+const hasAvailableWeeks = computed(() => termOptions.value.length > 0)
+const selectedTermEntry = computed(
+  () => termOptions.value.find((entry) => entry.term.term_id === props.state.selectedTermId) ?? null,
+)
+const weekOptions = computed(() => {
+  const entry = selectedTermEntry.value
+  if (!entry) return []
+  return entry.weeks.map((value, index) => ({
+    value,
+    weekNumber: index + 1,
+    label: `第${index + 1}周`,
+  }))
+})
+const selectedWeekIndex = computed(() =>
+  weekOptions.value.findIndex((option) => option.value === props.state.selectedWeekStart),
+)
+
+const className = computed(() => week.value?.class_name || context.value?.class_name || '')
+const termName = computed(() => week.value?.term_name || selectedTermEntry.value?.term.name || '')
+const activeWeekStart = computed(() => week.value?.week_start ?? props.state.selectedWeekStart ?? '')
+const weekNumber = computed(() => {
+  const entry = selectedTermEntry.value
+  const start = activeWeekStart.value
+  if (!entry || !start) return null
+  const index = entry.weeks.indexOf(start)
+  return index >= 0 ? index + 1 : null
+})
+const range = computed(() => (activeWeekStart.value ? weekRangeLabel(activeWeekStart.value) : ''))
 
 const activeDayData = computed(() => draft.value?.days[props.state.activeDay] ?? null)
 const baseDayData = computed(() => week.value?.content.days[props.state.activeDay] ?? null)
 
+const switchLocked = computed(
+  () => props.state.loadingWeek || props.state.refreshing || Boolean(props.state.pending),
+)
+const canSwitchTerm = computed(() => !switchLocked.value && termOptions.value.length > 1)
+const canPrevWeek = computed(() => !switchLocked.value && selectedWeekIndex.value > 0)
+const canNextWeek = computed(
+  () =>
+    !switchLocked.value &&
+    selectedWeekIndex.value >= 0 &&
+    selectedWeekIndex.value < weekOptions.value.length - 1,
+)
+
 const canRefresh = computed(
   () =>
-    Boolean(props.state.session) &&
+    Boolean(props.state.context) &&
     Boolean(props.state.week) &&
     !props.state.loadingWeek &&
     !props.state.refreshing &&
@@ -83,6 +129,11 @@ const canRefresh = computed(
 const confirmOpen = ref(false)
 const confirmBusy = ref(false)
 const discardGuardOpen = ref(false)
+const switchGuard = reactive<{ open: boolean; termId: string; weekStart: string }>({
+  open: false,
+  termId: '',
+  weekStart: '',
+})
 
 const NOTICE_META: Record<Notice['kind'], { cls: string; icon: string }> = {
   success: { cls: 'banner-success', icon: 'check-circle' },
@@ -152,6 +203,90 @@ function onRestoreGame(key: GameKey, entry: GameEntry): void {
   props.controller.editGameEntry(key, entry)
 }
 
+function defaultWeekForTerm(termId: string): string | null {
+  const entry = termOptions.value.find((item) => item.term.term_id === termId)
+  if (!entry) return null
+  return clampWeekToTerm(entry.term, mondayOf(localTodayIso()))
+}
+
+function requestTargetChange(termId: string, weekStart: string | null): 'started' | 'guarded' | 'ignored' {
+  if (!termId || !weekStart) return 'ignored'
+  if (termId === props.state.selectedTermId && weekStart === props.state.selectedWeekStart && week.value) {
+    return 'ignored'
+  }
+  if (switchLocked.value) return 'ignored'
+  if (dirty.value || props.state.conflict) {
+    switchGuard.termId = termId
+    switchGuard.weekStart = weekStart
+    switchGuard.open = true
+    return 'guarded'
+  }
+  void props.controller.switchTarget(termId, weekStart)
+  return 'started'
+}
+
+function onTermSelect(event: Event): void {
+  const el = event.target as HTMLSelectElement | null
+  if (!el) return
+  const termId = el.value
+  const weekStart = defaultWeekForTerm(termId)
+  const result = weekStart ? requestTargetChange(termId, weekStart) : 'ignored'
+  if (result !== 'started') el.value = props.state.selectedTermId ?? ''
+}
+
+function onWeekSelect(event: Event): void {
+  const el = event.target as HTMLSelectElement | null
+  if (!el) return
+  const weekStart = el.value
+  const termId = props.state.selectedTermId ?? ''
+  const result = requestTargetChange(termId, weekStart)
+  if (result !== 'started') el.value = props.state.selectedWeekStart ?? ''
+}
+
+function stepWeek(delta: number): void {
+  const index = selectedWeekIndex.value
+  if (index < 0) return
+  const next = weekOptions.value[index + delta]
+  if (!next || !props.state.selectedTermId) return
+  requestTargetChange(props.state.selectedTermId, next.value)
+}
+
+const switchTargetLabel = computed(() => {
+  const term = context.value?.terms.find((item) => item.term_id === switchGuard.termId)
+  const weekStart = switchGuard.weekStart
+  const weekLabel = weekStart ? weekRangeLabel(weekStart) : ''
+  let numberLabel = '所选周次'
+  if (term && weekStart) {
+    const index = termWeekStarts(term).indexOf(weekStart)
+    if (index >= 0) numberLabel = `第${index + 1}周`
+  }
+  const termLabel = term?.name ?? '所选学期'
+  return weekLabel ? `${termLabel} · ${numberLabel}（${weekLabel}）` : termLabel
+})
+
+const switchMessage = computed(() => {
+  if (props.state.conflict) {
+    return `当前有尚未处理的版本差异。切换到「${switchTargetLabel.value}」将放弃本页草稿和待处理差异，且无法恢复。`
+  }
+  return `你还有未保存的修改。切换到「${switchTargetLabel.value}」将放弃这些内容，且无法恢复。`
+})
+
+function confirmTargetSwitch(): void {
+  const termId = switchGuard.termId
+  const weekStart = switchGuard.weekStart
+  switchGuard.open = false
+  switchGuard.termId = ''
+  switchGuard.weekStart = ''
+  if (!termId || !weekStart) return
+  void props.controller.switchTarget(termId, weekStart, { discardDraft: true })
+}
+
+function cancelTargetSwitch(): void {
+  switchGuard.open = false
+  switchGuard.termId = ''
+  switchGuard.weekStart = ''
+}
+
 function openDiscardGuard(): void {
   if (!dirty.value || props.state.pending || props.state.conflict || props.state.refreshing) return
   discardGuardOpen.value = true
@@ -161,6 +296,13 @@ function confirmDiscard(): void {
   discardGuardOpen.value = false
   props.controller.discardDraft()
 }
+
+const discardMessage = computed(() => {
+  const version = week.value?.version ?? 0
+  return version > 0
+    ? `将放弃你尚未保存的全部修改，内容恢复到已保存的 v${version} 版本。`
+    : '将放弃你尚未保存的全部修改，内容恢复为空白周。'
+})
 
 function openConfirmDialog(): void {
   if (!canConfirmNow(props.state)) return
@@ -205,24 +347,27 @@ function viewLastSnapshot(): void {
           <BotanicalMark :size="34" />
           <div class="brand-text">
             <span class="brand-school">{{ schoolName }}</span>
-            <span class="brand-sub">{{ className }} · 第{{ WEEK_NUMBER }}周</span>
+            <span class="brand-sub">{{ className }} · {{ teacherName }}</span>
           </div>
-          <span class="sim-chip" title="本机模拟环境，请勿填写真实信息">本机模拟</span>
+          <span class="sim-chip" :title="ISOLATION_LABEL">隔离试用</span>
         </div>
         <div class="topbar-actions">
-          <span v-if="state.session" class="teacher-chip" :title="`当前身份：${state.session.name}`">
-            <span class="teacher-avatar-mini" :class="`tone-${teacherProfile.tone}`" aria-hidden="true">
-              {{ teacherProfile.avatarChar }}
-            </span>
-            <span class="teacher-chip-name">{{ state.session.name }}</span>
+          <span v-if="state.context" class="teacher-chip" :title="`当前教师：${teacherName}`">
+            <span class="teacher-avatar-mini" aria-hidden="true">{{ teacherInitial }}</span>
+            <span class="teacher-chip-name">{{ teacherName }}</span>
           </span>
           <button
-            v-if="week"
             type="button"
             class="icon-btn topbar-btn"
             :disabled="!canRefresh"
-            :aria-label="state.refreshing ? '正在刷新' : '刷新最新版本'"
-            :title="canRefresh ? '刷新最新版本' : state.refreshing ? '正在刷新' : '当前状态下暂不能刷新'"
+            :aria-label="state.refreshing ? '正在刷新' : '主动刷新最新版本'"
+            :title="
+              canRefresh
+                ? '主动刷新获取搭班老师最新保存内容（无实时推送）'
+                : state.refreshing
+                  ? '正在刷新'
+                  : '当前状态下暂不能刷新'
+            "
             @click="onRefresh"
           >
             <BaseIcon name="refresh" :size="19" :class="{ spin: state.refreshing }" />
@@ -231,231 +376,332 @@ function viewLastSnapshot(): void {
           <button
             type="button"
             class="icon-btn topbar-btn"
-            aria-label="切换身份"
-            title="切换身份"
+            aria-label="退出登录"
+            title="退出登录"
             @click="emit('request-logout')"
           >
             <BaseIcon name="switch" :size="19" />
-            <span class="btn-label">切换身份</span>
+            <span class="btn-label">退出</span>
           </button>
         </div>
       </div>
     </header>
 
-    <main v-if="!week" class="plan-loading">
-      <div v-if="state.loadingWeek || !state.loadError" class="loading-card card">
-        <span class="spinner big-spinner" aria-hidden="true"></span>
-        <h1 class="loading-title">正在载入共享周计划…</h1>
-        <p class="loading-sub">{{ className }} · 第 {{ WEEK_NUMBER }} 周</p>
-      </div>
-      <div v-else class="loading-card card" role="alert">
-        <span class="loading-error-icon" aria-hidden="true"><BaseIcon name="alert" :size="26" /></span>
-        <h1 class="loading-title">暂时无法载入共享周计划</h1>
-        <p class="loading-error-msg">{{ state.loadError }}</p>
+    <main v-if="!hasAvailableWeeks" class="plan-loading">
+      <div class="loading-card card" role="status">
+        <span class="loading-error-icon info" aria-hidden="true"><BaseIcon name="info" :size="26" /></span>
+        <h1 class="loading-title">当前班级暂无可用的完整工作周</h1>
+        <p class="loading-error-msg">服务未返回包含完整周一至周五的学期周次，请联系部署方确认合成学期与班级信息。</p>
         <div class="loading-actions">
-          <button type="button" class="btn btn-primary" @click="controller.retryLoad()">
-            <BaseIcon name="refresh" :size="17" />
-            <span>重新载入</span>
-          </button>
-          <button type="button" class="btn btn-ghost" @click="emit('request-logout')">返回身份选择</button>
+          <button type="button" class="btn btn-ghost" @click="emit('request-logout')">退出登录</button>
         </div>
       </div>
     </main>
 
-    <template v-else-if="draft && state.session">
-      <main class="plan-main">
-        <section class="week-heading" aria-labelledby="week-title">
-          <p class="eyebrow">
-            <BaseIcon name="leaf" :size="15" />
-            <span>第 {{ WEEK_NUMBER }} 周 · {{ termName }}</span>
-          </p>
-          <div class="heading-row">
-            <h1 id="week-title" class="week-title">共享周计划</h1>
-            <div class="segmented" role="group" aria-label="切换整周查看或编辑计划">
-              <button
-                type="button"
-                class="seg-btn"
-                :class="{ 'is-active': state.mode === 'overview' }"
-                :aria-pressed="state.mode === 'overview'"
-                @click="setMode('overview')"
-              >
-                <BaseIcon name="eye" :size="16" />
-                <span>整周查看</span>
-              </button>
-              <button
-                type="button"
-                class="seg-btn"
-                :class="{ 'is-active': state.mode === 'edit' }"
-                :aria-pressed="state.mode === 'edit'"
-                @click="setMode('edit')"
-              >
-                <BaseIcon name="edit" :size="15" />
-                <span>编辑计划</span>
-              </button>
-            </div>
-          </div>
-          <div class="heading-meta">
-            <span class="meta-item">
-              <BaseIcon name="users" :size="15" />
-              <span>{{ className }}</span>
-            </span>
-            <span class="meta-dot" aria-hidden="true">·</span>
-            <span class="meta-item">
-              <BaseIcon name="calendar" :size="15" />
-              <span>{{ range }}</span>
-            </span>
-            <span class="meta-teacher meta-dot" aria-hidden="true">·</span>
-            <span class="meta-item meta-teacher">当前教师：{{ teacherDisplayName }}</span>
-            <StatusPill :tone="status.tone" :label="status.label" />
-          </div>
-          <p class="sim-note">
-            <BaseIcon name="info" :size="13" />
-            <span>本机模拟：内容仅保存在本次模拟中，服务重启后清空；保存后搭班老师刷新可见。</span>
-          </p>
-        </section>
-
-        <div v-if="state.lastConfirmed || state.notice" class="plan-banners">
-          <div v-if="state.lastConfirmed" class="banner banner-success banner-action" role="status">
-            <BaseIcon name="lock" :size="18" />
-            <p class="banner-text">
-              <strong>已确认 v{{ state.lastConfirmed.version }}</strong>
-              <span>第 {{ state.lastConfirmed.confirmation_version }} 次确认的只读快照已生成，可在确认记录中回看（模拟服务重启后清空）。</span>
-            </p>
-            <button type="button" class="btn btn-soft btn-sm" @click="viewLastSnapshot">
-              <BaseIcon name="eye" :size="15" />
-              <span>查看快照</span>
+    <main v-else class="plan-main">
+      <section class="week-heading" aria-labelledby="week-title">
+        <p class="eyebrow">
+          <BaseIcon name="leaf" :size="15" />
+          <span>
+            <template v-if="weekNumber">第 {{ weekNumber }} 周 · </template>{{ termName }}
+          </span>
+        </p>
+        <div class="heading-row">
+          <h1 id="week-title" class="week-title">共享周计划</h1>
+          <div
+            v-if="week && draft"
+            class="segmented"
+            role="group"
+            aria-label="切换整周查看或编辑计划"
+          >
+            <button
+              type="button"
+              class="seg-btn"
+              :class="{ 'is-active': state.mode === 'overview' }"
+              :aria-pressed="state.mode === 'overview'"
+              @click="setMode('overview')"
+            >
+              <BaseIcon name="eye" :size="16" />
+              <span>整周查看</span>
             </button>
             <button
               type="button"
-              class="icon-btn small"
-              aria-label="关闭已确认提示"
-              @click="controller.dismissLastConfirmed()"
+              class="seg-btn"
+              :class="{ 'is-active': state.mode === 'edit' }"
+              :aria-pressed="state.mode === 'edit'"
+              @click="setMode('edit')"
             >
-              <BaseIcon name="close" :size="16" />
-            </button>
-          </div>
-
-          <div v-if="state.notice" class="banner banner-action" :class="noticeClass" role="status">
-            <BaseIcon :name="noticeIcon" :size="18" />
-            <p class="banner-text">{{ state.notice.message }}</p>
-            <button type="button" class="icon-btn small" aria-label="关闭提示" @click="controller.dismissNotice()">
-              <BaseIcon name="close" :size="16" />
+              <BaseIcon name="edit" :size="15" />
+              <span>编辑计划</span>
             </button>
           </div>
         </div>
 
-        <OverviewView
-          v-if="state.mode === 'overview'"
-          :week="week"
-          :content="draft"
-          :dirty="dirty"
-          @edit="setMode('edit')"
-          @view-snapshot="onViewSnapshot"
-        />
+        <div class="week-controls" role="group" aria-label="选择学期和周次">
+          <label class="control-field">
+            <span class="control-label">学期</span>
+            <div class="select-wrap">
+              <select
+                class="select-input control-select"
+                :value="state.selectedTermId ?? ''"
+                :disabled="!canSwitchTerm"
+                aria-label="选择学期"
+                @change="onTermSelect"
+              >
+                <option v-for="opt in termOptions" :key="opt.term.term_id" :value="opt.term.term_id">
+                  {{ opt.term.name }}
+                </option>
+              </select>
+              <BaseIcon name="calendar" :size="16" class="select-icon" />
+              <BaseIcon name="chevron-down" :size="16" class="select-chevron" />
+            </div>
+          </label>
 
-        <div v-else class="edit-layout">
-          <div class="edit-main">
-            <DayStrip
-              :days="draft.days"
-              :base-days="week.content.days"
-              :active="state.activeDay"
-              :disabled="!canEdit"
-              @select="onSelectDay"
-            />
-            <DayEditorCard
-              v-if="activeDayData && baseDayData"
-              :day="activeDayData"
-              :base-day="baseDayData"
-              :index="state.activeDay"
-              :disabled="!canEdit"
-              :dirty="dirty"
-              @update="onEditDayField"
-              @discard="openDiscardGuard"
-            />
-            <GamesEditorCard
-              :games="draft.games"
-              :disabled="!canEdit"
-              :errors="gameErrors"
-              @name="onGameName"
-              @date="onGameDate"
-              @clear="onClearGame"
-              @restore="onRestoreGame"
-            />
-            <div class="edit-mobile-history">
-              <ConfirmationHistory
-                :confirmations="week.confirmations"
-                :active-version="week.version"
-                collapsible
-                @view="onViewSnapshot"
-              />
+          <label class="control-field control-week">
+            <span class="control-label">周次</span>
+            <div class="week-stepper">
+              <button
+                type="button"
+                class="icon-btn step-btn"
+                :disabled="!canPrevWeek"
+                aria-label="上一周"
+                title="上一周"
+                @click="stepWeek(-1)"
+              >
+                <BaseIcon name="chevron-left" :size="18" />
+              </button>
+              <div class="select-wrap week-select-wrap">
+                <select
+                  class="select-input control-select week-select"
+                  :value="state.selectedWeekStart ?? ''"
+                  :disabled="switchLocked || weekOptions.length <= 1"
+                  aria-label="选择周次"
+                  @change="onWeekSelect"
+                >
+                  <option v-for="opt in weekOptions" :key="opt.value" :value="opt.value">
+                    {{ opt.label }}
+                  </option>
+                </select>
+                <BaseIcon name="calendar" :size="16" class="select-icon" />
+                <BaseIcon name="chevron-down" :size="16" class="select-chevron" />
+              </div>
+              <button
+                type="button"
+                class="icon-btn step-btn"
+                :disabled="!canNextWeek"
+                aria-label="下一周"
+                title="下一周"
+                @click="stepWeek(1)"
+              >
+                <BaseIcon name="chevron-right" :size="18" />
+              </button>
+            </div>
+          </label>
+        </div>
+
+        <div class="heading-meta">
+          <span class="meta-item">
+            <BaseIcon name="users" :size="15" />
+            <span>{{ className }}</span>
+          </span>
+          <span class="meta-dot" aria-hidden="true">·</span>
+          <span class="meta-item">
+            <BaseIcon name="calendar" :size="15" />
+            <span>{{ range }}</span>
+          </span>
+          <span class="meta-dot meta-teacher" aria-hidden="true">·</span>
+          <span class="meta-item meta-teacher">教师：{{ teacherName }}</span>
+          <StatusPill :tone="status.tone" :label="status.label" />
+        </div>
+        <p class="sim-note">
+          <BaseIcon name="info" :size="13" />
+          <span>
+            <strong>隔离试用 · 仅使用模拟数据，请勿填写真实信息。</strong>
+            保存后搭班老师需主动刷新（无实时推送）。
+          </span>
+        </p>
+      </section>
+
+      <div class="plan-body">
+        <div v-if="!week" class="week-state-wrap">
+          <div v-if="state.loadingWeek" class="loading-card card" role="status">
+            <span class="spinner big-spinner" aria-hidden="true"></span>
+            <h1 class="loading-title">正在载入共享周计划…</h1>
+            <p class="loading-sub">
+              {{ className }} · {{ termName }}<template v-if="weekNumber"> · 第 {{ weekNumber }} 周</template>
+            </p>
+          </div>
+          <div v-else class="loading-card card" role="alert">
+            <span class="loading-error-icon" aria-hidden="true"><BaseIcon name="alert" :size="26" /></span>
+            <h1 class="loading-title">暂时无法载入共享周计划</h1>
+            <p class="loading-error-msg">{{ state.loadError || '请稍后重试。' }}</p>
+            <div class="loading-actions">
+              <button type="button" class="btn btn-primary" @click="controller.retryLoad()">
+                <BaseIcon name="refresh" :size="17" />
+                <span>重新载入</span>
+              </button>
+              <button type="button" class="btn btn-ghost" @click="emit('request-logout')">退出登录</button>
+            </div>
+          </div>
+        </div>
+
+        <template v-else-if="draft && state.context">
+          <div v-if="state.lastConfirmed || state.notice" class="plan-banners">
+            <div v-if="state.lastConfirmed" class="banner banner-success banner-action" role="status">
+              <BaseIcon name="lock" :size="18" />
+              <p class="banner-text">
+                <strong>已确认 v{{ state.lastConfirmed.version }}</strong>
+                <span>第 {{ state.lastConfirmed.confirmation_version }} 次确认的只读快照已生成，可在确认记录中回看。</span>
+              </p>
+              <button type="button" class="btn btn-soft btn-sm" @click="viewLastSnapshot">
+                <BaseIcon name="eye" :size="15" />
+                <span>查看快照</span>
+              </button>
+              <button
+                type="button"
+                class="icon-btn small"
+                aria-label="关闭已确认提示"
+                @click="controller.dismissLastConfirmed()"
+              >
+                <BaseIcon name="close" :size="16" />
+              </button>
+            </div>
+
+            <div v-if="state.notice" class="banner banner-action" :class="noticeClass" role="status">
+              <BaseIcon :name="noticeIcon" :size="18" />
+              <p class="banner-text">{{ state.notice.message }}</p>
+              <button type="button" class="icon-btn small" aria-label="关闭提示" @click="controller.dismissNotice()">
+                <BaseIcon name="close" :size="16" />
+              </button>
             </div>
           </div>
 
-          <aside class="edit-aside" aria-label="整周速览与确认记录">
-            <WeekQuickPreview
-              :content="draft"
-              :active-day="state.activeDay"
-              :week-version="week.version"
-              :dirty="dirty"
-              @select-day="onSelectDay"
-              @view-all="setMode('overview')"
-            />
-            <ConfirmationHistory
-              :confirmations="week.confirmations"
-              :active-version="week.version"
-              @view="onViewSnapshot"
-            />
-          </aside>
-        </div>
-      </main>
+          <OverviewView
+            v-if="state.mode === 'overview'"
+            :week="week"
+            :content="draft"
+            :dirty="dirty"
+            @edit="setMode('edit')"
+            @view-snapshot="onViewSnapshot"
+          />
 
-      <ActionBar
-        :state="state"
-        @save="onSave"
-        @confirm="openConfirmDialog"
-        @reconcile="controller.reconcilePending()"
-      />
+          <div v-else class="edit-layout">
+            <div class="edit-main">
+              <DayStrip
+                :days="draft.days"
+                :base-days="week.content.days"
+                :active="state.activeDay"
+                :disabled="!canEdit"
+                @select="onSelectDay"
+              />
+              <DayEditorCard
+                v-if="activeDayData && baseDayData"
+                :day="activeDayData"
+                :base-day="baseDayData"
+                :index="state.activeDay"
+                :disabled="!canEdit"
+                :dirty="dirty"
+                @update="onEditDayField"
+                @discard="openDiscardGuard"
+              />
+              <GamesEditorCard
+                :games="draft.games"
+                :week-start="week.week_start"
+                :disabled="!canEdit"
+                :errors="gameErrors"
+                @name="onGameName"
+                @date="onGameDate"
+                @clear="onClearGame"
+                @restore="onRestoreGame"
+              />
+              <div class="edit-mobile-history">
+                <ConfirmationHistory
+                  :confirmations="week.confirmations"
+                  :active-version="week.version"
+                  collapsible
+                  @view="onViewSnapshot"
+                />
+              </div>
+            </div>
 
-      <ConfirmDialog
-        v-if="confirmOpen"
-        :content="draft"
-        :version="week.version"
-        :teacher-name="teacherDisplayName"
-        :class-name="className"
-        :range="range"
-        :submitting="confirmBusy"
-        @confirm="submitConfirm"
-        @cancel="cancelConfirm"
-      />
+            <aside class="edit-aside" aria-label="整周速览与确认记录">
+              <WeekQuickPreview
+                :content="draft"
+                :active-day="state.activeDay"
+                :week-version="week.version"
+                :dirty="dirty"
+                @select-day="onSelectDay"
+                @view-all="setMode('overview')"
+              />
+              <ConfirmationHistory
+                :confirmations="week.confirmations"
+                :active-version="week.version"
+                @view="onViewSnapshot"
+              />
+            </aside>
+          </div>
+        </template>
+      </div>
+    </main>
 
-      <SnapshotViewer
-        v-if="state.snapshotView"
-        :view="state.snapshotView"
-        @close="controller.closeSnapshot()"
-        @retry="onRetrySnapshot"
-      />
+    <ActionBar
+      v-if="week && draft"
+      :state="state"
+      @save="onSave"
+      @confirm="openConfirmDialog"
+      @reconcile="controller.reconcilePending()"
+    />
 
-      <ConflictDialog
-        v-if="state.conflict"
-        :conflict="state.conflict"
-        :base-version="week.version"
-        @choose="controller.setConflictChoice"
-        @choose-all="controller.setAllConflictChoices"
-        @apply="controller.applyConflictResolution()"
-        @take-latest="controller.takeLatest()"
-        @retry="controller.retryConflictFetch()"
-      />
+    <ConfirmDialog
+      v-if="confirmOpen && week && draft"
+      :content="draft"
+      :version="week.version"
+      :teacher-name="teacherName"
+      :class-name="className"
+      :range="range"
+      :submitting="confirmBusy"
+      @confirm="submitConfirm"
+      @cancel="cancelConfirm"
+    />
 
-      <GuardDialog
-        :open="discardGuardOpen"
-        title="放弃未保存的修改？"
-        :message="`将放弃你尚未保存的全部修改，内容恢复到已保存的 v${week.version} 版本。`"
-        confirm-label="放弃修改"
-        cancel-label="继续编辑"
-        @confirm="confirmDiscard"
-        @cancel="discardGuardOpen = false"
-      />
-    </template>
+    <SnapshotViewer
+      v-if="state.snapshotView"
+      :view="state.snapshotView"
+      @close="controller.closeSnapshot()"
+      @retry="onRetrySnapshot"
+    />
+
+    <ConflictDialog
+      v-if="state.conflict && week"
+      :conflict="state.conflict"
+      :base-version="week.version"
+      @choose="controller.setConflictChoice"
+      @choose-all="controller.setAllConflictChoices"
+      @apply="controller.applyConflictResolution()"
+      @take-latest="controller.takeLatest()"
+      @retry="controller.retryConflictFetch()"
+    />
+
+    <GuardDialog
+      :open="discardGuardOpen"
+      title="放弃未保存的修改？"
+      :message="discardMessage"
+      confirm-label="放弃修改"
+      cancel-label="继续编辑"
+      @confirm="confirmDiscard"
+      @cancel="discardGuardOpen = false"
+    />
+
+    <GuardDialog
+      :open="switchGuard.open"
+      title="切换学期或周次并放弃当前修改？"
+      :message="switchMessage"
+      confirm-label="放弃并切换"
+      cancel-label="留在当前周"
+      tone="danger"
+      @confirm="confirmTargetSwitch"
+      @cancel="cancelTargetSwitch"
+    />
   </div>
 </template>
 
@@ -513,11 +759,11 @@ function viewLastSnapshot(): void {
   align-items: center;
   padding: 2px 8px;
   border-radius: 999px;
-  background: var(--emerald-soft);
-  border: 1px solid #cbe5da;
-  color: var(--emerald-deep);
+  background: var(--apricot-soft);
+  border: 1px solid #efd5be;
+  color: var(--apricot-ink);
   font-size: 11.5px;
-  font-weight: 700;
+  font-weight: 800;
   line-height: 1.5;
   letter-spacing: 0.02em;
   white-space: nowrap;
@@ -537,6 +783,8 @@ function viewLastSnapshot(): void {
   font-size: 11.5px;
   color: var(--ink-muted);
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .topbar-actions {
@@ -571,11 +819,6 @@ function viewLastSnapshot(): void {
   flex: none;
 }
 
-.teacher-avatar-mini.tone-apricot {
-  background: #f0a76d;
-  color: #4b2a15;
-}
-
 .teacher-chip-name {
   font-size: 12.5px;
   font-weight: 700;
@@ -596,6 +839,13 @@ function viewLastSnapshot(): void {
   align-items: center;
   justify-content: center;
   padding: 32px var(--page-pad) 80px;
+}
+
+.week-state-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 36px 0 64px;
 }
 
 .loading-card {
@@ -638,6 +888,11 @@ function viewLastSnapshot(): void {
   background: var(--danger-soft);
   color: var(--danger);
   margin-bottom: 4px;
+}
+
+.loading-error-icon.info {
+  background: var(--amber-soft);
+  color: var(--amber);
 }
 
 .loading-error-msg {
@@ -725,6 +980,76 @@ function viewLastSnapshot(): void {
   box-shadow: 0 0 0 2px var(--emerald);
 }
 
+/* Term / week selector */
+.week-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px 14px;
+  margin-top: 14px;
+}
+
+.control-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  flex: 1 1 230px;
+}
+
+.control-week {
+  flex: 1.45 1 340px;
+}
+
+.control-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink-muted);
+  line-height: 1.4;
+}
+
+.control-select {
+  height: 44px;
+  font-size: 14px;
+  padding-left: 36px;
+  padding-right: 32px;
+  background-color: var(--surface-pure);
+  font-weight: 600;
+}
+
+.week-stepper {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+  min-width: 0;
+}
+
+.week-stepper .step-btn {
+  flex: none;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface-pure);
+  color: var(--ink-soft);
+}
+
+.week-stepper .step-btn:hover:not(:disabled) {
+  border-color: var(--line-strong);
+  background: var(--surface-tint);
+  color: var(--ink);
+}
+
+.week-select-wrap {
+  flex: 1;
+  min-width: 0;
+}
+
+.week-select {
+  padding-left: 36px;
+}
+
 .heading-meta {
   display: flex;
   align-items: center;
@@ -765,10 +1090,19 @@ function viewLastSnapshot(): void {
   color: var(--ink-muted);
 }
 
+.sim-note strong {
+  color: var(--apricot-ink);
+  font-weight: 700;
+}
+
 .sim-note .base-icon {
   margin-top: 2px;
   flex: none;
   color: var(--apricot-strong);
+}
+
+.plan-body {
+  min-height: 220px;
 }
 
 .plan-banners {
@@ -852,27 +1186,23 @@ function viewLastSnapshot(): void {
 
   .sim-chip {
     font-size: 10.5px;
-    padding: 2px 5px;
+    padding: 2px 6px;
+  }
+
+  .teacher-chip {
+    display: none;
+  }
+
+  .meta-teacher {
+    display: inline-flex;
+  }
+
+  .meta-dot.meta-teacher {
+    display: inline;
   }
 
   .topbar-actions {
     gap: 2px;
-  }
-
-  .teacher-chip {
-    padding: 2px 7px 2px 3px;
-    margin-right: 0;
-    gap: 5px;
-  }
-
-  .teacher-avatar-mini {
-    width: 26px;
-    height: 26px;
-    font-size: 12px;
-  }
-
-  .teacher-chip-name {
-    font-size: 12px;
   }
 
   .topbar-btn {
@@ -882,56 +1212,95 @@ function viewLastSnapshot(): void {
   }
 
   .plan-main {
-    padding: 16px 16px 20px;
+    padding: 10px 14px 20px;
   }
 
   .week-heading {
-    margin-bottom: 13px;
+    margin-bottom: 8px;
+  }
+
+  .eyebrow {
+    font-size: 11.5px;
+    line-height: 1.4;
   }
 
   .heading-row {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 10px;
-    margin-top: 6px;
+    flex-direction: row;
+    flex-wrap: nowrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    margin-top: 2px;
   }
 
   .week-title {
-    font-size: 25px;
+    flex: 1 1 auto;
+    min-width: 0;
+    font-size: 20px;
     line-height: 1.35;
+    letter-spacing: 0;
+    white-space: nowrap;
   }
 
   .segmented {
-    width: 100%;
-    padding: 4px;
-    border-radius: 14px;
-    gap: 3px;
+    flex: 0 0 auto;
+    width: auto;
+    padding: 3px;
+    border-radius: 12px;
+    gap: 2px;
   }
 
   .seg-btn {
-    flex: 1;
+    flex: none;
     min-height: 44px;
-    padding: 0 10px;
-    font-size: 13.5px;
-    gap: 5px;
-    border-radius: 10px;
+    padding: 0 6px;
+    font-size: 12.5px;
+    gap: 3px;
+    border-radius: 8px;
   }
 
   .seg-btn .base-icon {
-    width: 16px;
-    height: 16px;
+    width: 15px;
+    height: 15px;
+  }
+
+  .week-controls {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 5px;
+    margin-top: 6px;
+  }
+
+  .control-field,
+  .control-week {
+    flex: 1 1 auto;
+  }
+
+  .control-label {
+    display: none;
+  }
+
+  .control-select {
+    height: 46px;
+    font-size: 16px;
+  }
+
+  .week-stepper .step-btn {
+    width: 46px;
+    height: 46px;
   }
 
   .heading-meta {
-    margin-top: 9px;
-    font-size: 12.5px;
-    gap: 5px 7px;
+    margin-top: 6px;
+    font-size: 12px;
+    line-height: 1.45;
+    gap: 4px 6px;
   }
 
   .sim-note {
-    margin-top: 5px;
+    margin-top: 4px;
     font-size: 11.5px;
-    line-height: 1.55;
+    line-height: 1.5;
   }
 
   .plan-banners {
@@ -954,19 +1323,16 @@ function viewLastSnapshot(): void {
   .edit-main {
     gap: 12px;
   }
+
+  .week-state-wrap {
+    padding: 20px 0 48px;
+  }
 }
 
 @media (max-width: 384px) {
-  .teacher-chip {
-    display: none;
-  }
-
-  .meta-teacher {
-    display: inline-flex;
-  }
-
-  .meta-dot.meta-teacher {
-    display: inline;
+  .sim-chip {
+    font-size: 10px;
+    padding: 2px 5px;
   }
 }
 
@@ -982,11 +1348,6 @@ function viewLastSnapshot(): void {
 
   .brand-school {
     font-size: 13px;
-  }
-
-  .sim-chip {
-    font-size: 10px;
-    padding: 2px 4px;
   }
 
   .brand-sub {

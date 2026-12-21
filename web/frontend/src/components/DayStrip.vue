@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref } from 'vue'
-import { WEEK_DAYS } from '../core/constants.ts'
+import { formatShortDate, weekdayLabel } from '../core/calendar.ts'
 import type { DayPlan } from '../core/types.ts'
 
 const props = withDefaults(
@@ -76,8 +76,8 @@ function setTabRef(el: unknown, index: number): void {
       @keydown.home.prevent="goTo(0)"
       @keydown.end.prevent="goTo(days.length - 1)"
     >
-      <span class="day-tab-weekday">{{ WEEK_DAYS[index]?.weekday }}</span>
-      <span class="day-tab-date">{{ WEEK_DAYS[index]?.shortDate }}</span>
+      <span class="day-tab-weekday">{{ weekdayLabel(day.date) }}</span>
+      <span class="day-tab-date">{{ formatShortDate(day.date) }}</span>
       <span class="day-tab-dot" aria-hidden="true"></span>
       <span v-if="isChanged(index)" class="sr-only">已修改</span>
     </button>

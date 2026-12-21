@@ -1,25 +1,17 @@
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
 
-const webProxy = {
-  '/api/web/': {
-    target: 'http://127.0.0.1:8018',
-    changeOrigin: false,
-  },
-}
-
+// P2 试用只提供构建产物；本地预览仅绑定独立回环端口，不配置任何开发代理。
 export default defineConfig({
   plugins: [vue()],
   server: {
     host: '127.0.0.1',
-    port: 5178,
+    port: 5180,
     strictPort: true,
-    proxy: webProxy,
   },
   preview: {
     host: '127.0.0.1',
-    port: 5178,
+    port: 5180,
     strictPort: true,
-    proxy: webProxy,
   },
 })

@@ -1,4 +1,5 @@
-import { GAME_KEYS, LIMITS, WEEK_DATES } from './constants.ts'
+import { weekDatesFor, weekDaysFor } from './calendar.ts'
+import { GAME_KEYS, LIMITS, confirmantName } from './constants.ts'
 import type {
   ConfirmationSummary,
   DayPlan,
@@ -50,7 +51,7 @@ export function cloneSummary(summary: ConfirmationSummary): ConfirmationSummary 
     confirmation_id: summary.confirmation_id,
     confirmation_version: summary.confirmation_version,
     version: summary.version,
-    confirmed_by: summary.confirmed_by,
+    confirmed_by: confirmantName(summary.confirmed_by),
     confirmed_at: summary.confirmed_at,
   }
 }
@@ -120,12 +121,17 @@ export function contentEquals(a: WeekContent | null | undefined, b: WeekContent 
   return true
 }
 
-export function validateContent(content: WeekContent): ValidationIssue[] {
+/** 按目标周的周一至周五校验正文；日期必须动态匹配当天。 */
+export function validateContent(content: WeekContent, weekStart: string): ValidationIssue[] {
   const issues: ValidationIssue[] = []
+  const dates = weekDatesFor(weekStart)
+  if (!dates) {
+    return [{ path: 'week_start', message: '周开始日期不是有效的 ISO 周一。' }]
+  }
   if (!content || !Array.isArray(content.days)) {
     return [{ path: 'content.days', message: '周计划内容格式不正确。' }]
   }
-  if (content.days.length !== WEEK_DATES.length) {
+  if (content.days.length !== dates.length) {
     issues.push({ path: 'content.days', message: '周计划必须包含周一至周五共五天。' })
   }
   content.days.forEach((day, index) => {
@@ -133,7 +139,7 @@ export function validateContent(content: WeekContent): ValidationIssue[] {
       issues.push({ path: `days.${index}`, message: '日期内容格式不正确。' })
       return
     }
-    if (day.date !== WEEK_DATES[index]) {
+    if (day.date !== dates[index]) {
       issues.push({ path: `days.${index}.date`, message: '日期顺序与本周不匹配。' })
     }
     if (typeof day.morning_talk_topic !== 'string') {
@@ -177,7 +183,7 @@ export function validateContent(content: WeekContent): ValidationIssue[] {
       }
     }
     if (entry.date !== null && entry.date !== undefined) {
-      if (typeof entry.date !== 'string' || !WEEK_DATES.includes(entry.date)) {
+      if (typeof entry.date !== 'string' || !dates.includes(entry.date)) {
         issues.push({ path: `games.${key}.date`, message: '游戏日期必须在本周周一至周五内。' })
       }
     }
@@ -250,7 +256,7 @@ export function summaryFromSnapshot(snapshot: Snapshot): ConfirmationSummary {
     confirmation_id: snapshot.confirmation_id,
     confirmation_version: snapshot.confirmation_version,
     version: snapshot.version,
-    confirmed_by: snapshot.confirmed_by,
+    confirmed_by: confirmantName(snapshot.confirmed_by),
     confirmed_at: snapshot.confirmed_at,
   }
 }
@@ -270,4 +276,18 @@ export function mergeConfirmations(
 
 export function upsertConfirmation(week: Week, summary: ConfirmationSummary): void {
   week.confirmations = mergeConfirmations(week.confirmations ?? [], [summary])
+}
+
+/** 仅用于界面需要列出五天时兜底；空列表表示周起始日无效。 */
+export function emptyWeekContent(weekStart: string): WeekContent | null {
+  const days = weekDaysFor(weekStart)
+  if (!days) return null
+  return {
+    days: days.map((day) => ({
+      date: day.date,
+      morning_talk_topic: '',
+      group_activity_theme: '',
+    })),
+    games: emptyGames(),
+  }
 }

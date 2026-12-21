@@ -1,3 +1,4 @@
+import { isWeekInTerm, localTodayIso, pickDefaultSelection } from './calendar.ts'
 import {
   cloneContent,
   cloneSnapshot,
@@ -25,27 +26,38 @@ import {
   type ViewMode,
 } from './state.ts'
 import type {
+  ConfirmationSummary,
+  Context,
   DayField,
   GameEntry,
   GameKey,
-  SessionInfo,
   Snapshot,
-  TeacherKey,
+  TargetSelection,
   Week,
   WeekContent,
+  WeekTarget,
 } from './types.ts'
-import type { WebApi } from './web-api.ts'
+import type { ApiResult, WebApi } from './web-api.ts'
 
 export interface PlanControllerDeps {
   state: PlanState
   api: WebApi
   initialMode?: ViewMode
   newId?: () => string
+  today?: () => string
 }
 
 export interface PlanController {
-  selectTeacher(teacher: TeacherKey): Promise<void>
+  bootstrap(): Promise<void>
+  retryBootstrap(): Promise<void>
+  login(code: string): Promise<void>
+  logout(force?: boolean): Promise<void>
+  retryLogout(): Promise<void>
+  revalidateSession(): Promise<void>
+  retryRevalidate(): Promise<void>
   discardStash(): void
+  selectClass(classId: string): Promise<void>
+  switchTarget(termId: string, weekStart: string, options?: { discardDraft?: boolean }): Promise<boolean>
   retryLoad(): Promise<void>
   refresh(): Promise<void>
   setMode(mode: ViewMode): void
@@ -64,7 +76,6 @@ export interface PlanController {
   applyConflictResolution(): boolean
   takeLatest(): void
   retryConflictFetch(): Promise<void>
-  logout(force?: boolean): Promise<void>
   openSnapshot(confirmationId: string): Promise<void>
   closeSnapshot(): void
   dismissNotice(): void
@@ -82,20 +93,89 @@ export function createPlanController(deps: PlanControllerDeps): PlanController {
   const s = deps.state
   const defaultMode: ViewMode = deps.initialMode ?? 'overview'
   const newId = deps.newId ?? createRequestId
+  const todayIso = deps.today ?? localTodayIso
   let noticeSeq = 0
+  let contextEpoch = 0
+  let loadSeq = 0
+  let bootInFlight = false
+  let logoutAttempt = 0
+  const history = new Map<string, ConfirmationSummary[]>()
+  let historyOwner: string | null = null
+
+  function isModalBlocked(): boolean {
+    return s.logoutState !== 'idle' || s.revalidating || s.revalidateError !== null
+  }
 
   function setNotice(kind: Notice['kind'], message: string): void {
     noticeSeq += 1
     s.notice = { id: noticeSeq, kind, message }
   }
 
+  function targetKeyOf(target: WeekTarget): string {
+    return `${target.class_id}|${target.term_id}|${target.week_start}`
+  }
+
+  function selectedTarget(): WeekTarget | null {
+    const context = s.context
+    if (!context || !context.class_id || !s.selectedTermId || !s.selectedWeekStart) return null
+    return {
+      class_id: context.class_id,
+      term_id: s.selectedTermId,
+      week_start: s.selectedWeekStart,
+    }
+  }
+
+  function isTargetAvailable(context: Context, termId: string, weekStart: string): boolean {
+    if (!context.class_id) return false
+    const term = context.terms.find((item) => item.term_id === termId)
+    return Boolean(term && isWeekInTerm(term, weekStart))
+  }
+
+  function ensureHistoryOwner(teacherId: string): void {
+    if (historyOwner !== teacherId) {
+      history.clear()
+      historyOwner = teacherId
+    }
+  }
+
+  /** 本次运行内按“班级 + 学期 + 周”合并已见确认摘要；内容仍由上游响应提供。 */
+  function recordHistory(target: WeekTarget, summaries: ConfirmationSummary[]): ConfirmationSummary[] {
+    const key = targetKeyOf(target)
+    const merged = mergeConfirmations(history.get(key) ?? [], summaries ?? [])
+    history.set(key, merged)
+    return merged
+  }
+
+  function applyWeekFromServer(target: WeekTarget, week: Week): Week {
+    const merged = recordHistory(target, week.confirmations ?? [])
+    const copy = cloneWeek(week)
+    copy.confirmations = merged
+    return copy
+  }
+
   function buildReview(baseServer: Week, latest: Week, draft: WeekContent): ConflictState {
+    const weekStart = latest.week_start || baseServer.week_start
     return {
       status: 'review',
       latest: cloneWeek(latest),
-      comparison: compareThreeWay(baseServer.content, draft, latest.content),
+      comparison: compareThreeWay(baseServer.content, draft, latest.content, weekStart),
       choices: {},
     }
+  }
+
+  function clearPlanData(): void {
+    s.week = null
+    s.draft = null
+    s.activeDay = 0
+    s.mode = defaultMode
+    s.pending = null
+    s.conflict = null
+    s.refreshing = false
+    s.loadingWeek = false
+    s.loadError = null
+    s.snapshotView = null
+    s.lastConfirmed = null
+    s.notice = null
   }
 
   function installPlan(week: Week, draft: WeekContent): void {
@@ -110,9 +190,8 @@ export function createPlanController(deps: PlanControllerDeps): PlanController {
     s.loadError = null
     s.snapshotView = null
     s.lastConfirmed = null
-    s.identityError = null
-    s.identityNotice = null
-    s.identityPending = null
+    s.classError = null
+    s.classPending = false
   }
 
   function initFresh(week: Week): void {
@@ -121,33 +200,36 @@ export function createPlanController(deps: PlanControllerDeps): PlanController {
     s.lastConfirmed = null
   }
 
-  function resetToIdentity(): void {
-    s.session = null
-    s.week = null
-    s.draft = null
-    s.pending = null
-    s.conflict = null
-    s.refreshing = false
-    s.loadingWeek = false
-    s.loadError = null
-    s.snapshotView = null
-    s.lastConfirmed = null
-    s.notice = null
-    s.identityPending = null
-    s.identityError = null
-    s.identityNotice = null
-    s.stash = null
-    s.mode = defaultMode
-    s.activeDay = 0
+  function returnToLoginWithStash(message: string, stash: SuspendedWork | null): void {
+    contextEpoch += 1
+    loadSeq += 1
+    if (stash) s.stash = stash
+    s.context = null
+    s.selectedTermId = null
+    s.selectedWeekStart = null
+    clearPlanData()
+    s.classPending = false
+    s.classError = null
+    s.loginPending = false
+    s.loginError = null
+    s.loginNotice = message
+    s.bootstrapping = false
+    s.bootError = null
+    s.logoutState = 'idle'
+    s.logoutError = null
+    s.revalidating = false
+    s.revalidateError = null
   }
 
   /**
    * 401 会话失效：把尚未保存的草稿 / 待核实的原操作留在内存中的 stash，
-   * 回到身份选择页；重新选择同一位老师后恢复并核对，避免静默丢稿。
+   * 回到登录页；只有重新登录同一教师且同一班级、周次可用时才恢复。
    */
-  function handleUnauthorized(message = '会话已过期，请重新选择身份。'): void {
-    const session = s.session
-    if (session && s.week && s.draft) {
+  function handleUnauthorized(message = '会话已过期，请重新登录。'): void {
+    if (s.logoutState !== 'idle' || s.revalidating) return
+    const context = s.context
+    let stash: SuspendedWork | null = null
+    if (context && context.class_id && s.week && s.draft && s.selectedTermId && s.selectedWeekStart) {
       const dirty = isDirty(s)
       let stashPending: OperationRecord | null = null
       if (s.pending) {
@@ -156,42 +238,47 @@ export function createPlanController(deps: PlanControllerDeps): PlanController {
         else if (stashPending.phase === 'inflight') stashPending = null
       }
       if (dirty || stashPending) {
-        s.stash = {
-          teacher: session.teacher,
+        stash = {
+          teacher_id: context.teacher_id,
+          teacher_name: context.name,
+          class_id: context.class_id,
+          class_name: s.week.class_name || context.class_name || '',
+          term_id: s.selectedTermId,
+          term_name: s.week.term_name || '',
+          week_start: s.selectedWeekStart,
           server: cloneWeek(s.week),
           draft: cloneContent(s.draft),
           pending: stashPending,
         }
       }
     }
-    s.session = null
-    s.week = null
-    s.draft = null
-    s.pending = null
-    s.conflict = null
-    s.refreshing = false
-    s.loadingWeek = false
-    s.loadError = null
-    s.snapshotView = null
-    s.notice = null
-    s.lastConfirmed = null
-    s.identityPending = null
-    s.identityError = null
-    s.identityNotice = message
-    s.mode = defaultMode
-    s.activeDay = 0
+    returnToLoginWithStash(message, stash ?? s.stash)
   }
 
-  async function resumeStash(session: SessionInfo, fetched: Week, stash: SuspendedWork): Promise<void> {
+  async function resumeStash(
+    context: Context,
+    fetchedBase: Week,
+    stash: SuspendedWork,
+    target: WeekTarget,
+  ): Promise<void> {
     const draft = cloneContent(stash.draft)
     const oldServer = cloneWeek(stash.server)
-    const token = session.token
-    s.session = session
+    const csrf = context.csrf
+    const epoch = contextEpoch
+    s.context = context
+
+    const combined = recordHistory(target, [
+      ...(stash.server.confirmations ?? []),
+      ...(fetchedBase.confirmations ?? []),
+    ])
+    const fetched = cloneWeek(fetchedBase)
+    fetched.confirmations = combined
+    oldServer.confirmations = mergeConfirmations(oldServer.confirmations, combined)
 
     if (stash.pending) {
       const pending: OperationRecord = { ...cloneOperation(stash.pending), phase: 'unknown' }
-      const res = await deps.api.getOperation(token, pending.request_id)
-      if (!s.session || s.session.token !== token) return
+      const res = await deps.api.getOperation(csrf, target, pending.request_id)
+      if (epoch !== contextEpoch || !s.context) return
 
       if (res.ok) {
         if (res.data.kind !== pending.kind) {
@@ -202,7 +289,7 @@ export function createPlanController(deps: PlanControllerDeps): PlanController {
           return
         }
         if (pending.kind === 'save') {
-          const result = cloneWeek(res.data.result as Week)
+          const result = applyWeekFromServer(target, res.data.result as Week)
           const savedExactlyPayload = pending.content ? contentEquals(draft, pending.content) : false
           const restoredDraft = savedExactlyPayload ? cloneContent(result.content) : draft
           if (fetched.version > result.version) {
@@ -227,9 +314,11 @@ export function createPlanController(deps: PlanControllerDeps): PlanController {
         }
 
         const snapshot = res.data.result as Snapshot
-        const summary = summaryFromSnapshot(snapshot)
+        const summary = cloneSummary(summaryFromSnapshot(snapshot))
         const head = cloneWeek(fetched)
-        head.confirmations = mergeConfirmations(head.confirmations, [summary])
+        const merged = recordHistory(target, [summary])
+        head.confirmations = mergeConfirmations(fetched.confirmations, [summary])
+        history.set(targetKeyOf(target), mergeConfirmations(merged, head.confirmations))
         const noLocalEdits = contentEquals(draft, oldServer.content)
         const lastConfirmed = {
           id: summary.confirmation_id,
@@ -267,15 +356,22 @@ export function createPlanController(deps: PlanControllerDeps): PlanController {
 
       const err = res.error
       if (err.kind === 'http' && err.status === 401) {
-        s.session = null
-        s.stash = { teacher: session.teacher, server: oldServer, draft, pending: cloneOperation(pending) }
-        s.identityPending = null
-        s.identityNotice = '会话已过期，请重新选择身份。你的输入和原操作编号已保留，重新选择同一位老师可继续核实。'
-        s.week = null
-        s.draft = null
-        s.pending = null
-        s.conflict = null
-        s.snapshotView = null
+        const nextStash: SuspendedWork = {
+          teacher_id: context.teacher_id,
+          teacher_name: context.name,
+          class_id: target.class_id,
+          class_name: oldServer.class_name || context.class_name || '',
+          term_id: target.term_id,
+          term_name: oldServer.term_name || '',
+          week_start: target.week_start,
+          server: cloneWeek(oldServer),
+          draft: cloneContent(draft),
+          pending: cloneOperation(pending),
+        }
+        returnToLoginWithStash(
+          '会话已过期，请重新登录。你的输入和原操作编号已保留，重新登录同一身份后可继续核实。',
+          nextStash,
+        )
         return
       }
       if (err.kind === 'http' && err.status === 404) {
@@ -312,58 +408,20 @@ export function createPlanController(deps: PlanControllerDeps): PlanController {
     setNotice('info', '已有新版本，已保留你的修改，请核对差异后再继续。')
   }
 
-  async function selectTeacher(teacher: TeacherKey): Promise<void> {
-    if (s.identityPending) return
-    s.identityPending = teacher
-    s.identityError = null
-    const res = await deps.api.createSession(teacher)
-    if (!res.ok) {
-      s.identityPending = null
-      s.identityError = res.error.message
-      return
-    }
-    const session = res.data
-    const sameStash = s.stash && s.stash.teacher === teacher ? s.stash : null
-    if (s.stash && s.stash.teacher !== teacher) s.stash = null
-
-    s.session = session
-    s.identityError = null
-    s.identityPending = null
+  async function loadSelectedTarget(): Promise<void> {
+    const context = s.context
+    const target = selectedTarget()
+    if (!context || !context.class_id || !target) return
+    const epoch = contextEpoch
+    const seq = ++loadSeq
+    clearPlanData()
     s.loadingWeek = true
-    s.loadError = null
-    s.notice = null
-    s.snapshotView = null
-    const token = session.token
-    const weekRes = await deps.api.getWeek(token)
-    if (!s.session || s.session.token !== token) return
-    s.loadingWeek = false
-    if (!weekRes.ok) {
-      if (weekRes.error.kind === 'http' && weekRes.error.status === 401) {
-        s.session = null
-        s.identityNotice = '会话已失效，请重新选择身份。'
-        return
-      }
-      s.loadError = weekRes.error.message
-      return
-    }
-    if (sameStash) {
-      s.stash = null
-      await resumeStash(session, weekRes.data, sameStash)
-    } else {
-      initFresh(weekRes.data)
-    }
-  }
-
-  async function retryLoad(): Promise<void> {
-    const session = s.session
-    if (!session || s.loadingWeek) return
-    s.loadingWeek = true
-    s.loadError = null
-    const token = session.token
-    const res = await deps.api.getWeek(token)
-    if (!s.session || s.session.token !== token) return
-    s.loadingWeek = false
+    const res = await deps.api.getWeek(context.csrf, target)
+    if (epoch !== contextEpoch || seq !== loadSeq) return
+    if (!s.context || s.context.csrf !== context.csrf) return
+    if (s.selectedTermId !== target.term_id || s.selectedWeekStart !== target.week_start) return
     if (!res.ok) {
+      s.loadingWeek = false
       if (res.error.kind === 'http' && res.error.status === 401) {
         handleUnauthorized()
         return
@@ -371,23 +429,371 @@ export function createPlanController(deps: PlanControllerDeps): PlanController {
       s.loadError = res.error.message
       return
     }
-    const stash = s.stash && s.stash.teacher === session.teacher ? s.stash : null
-    if (stash) {
+    const fetched = applyWeekFromServer(target, res.data)
+    const stash = s.stash
+    if (
+      stash &&
+      stash.teacher_id === context.teacher_id &&
+      stash.class_id === target.class_id &&
+      stash.term_id === target.term_id &&
+      stash.week_start === target.week_start
+    ) {
       s.stash = null
-      await resumeStash(session, res.data, stash)
+      s.context = context
+      await resumeStash(context, fetched, stash, target)
     } else {
-      initFresh(res.data)
+      initFresh(fetched)
     }
   }
 
+  async function enterContext(context: Context): Promise<void> {
+    contextEpoch += 1
+    const epoch = contextEpoch
+    loadSeq += 1
+    ensureHistoryOwner(context.teacher_id)
+    s.context = context
+    s.bootstrapping = false
+    s.bootError = null
+    s.loginPending = false
+    s.loginError = null
+    s.loginNotice = null
+    s.classPending = false
+    s.classError = null
+    s.logoutState = 'idle'
+    s.logoutError = null
+    s.revalidating = false
+    s.revalidateError = null
+    s.selectedTermId = null
+    s.selectedWeekStart = null
+    clearPlanData()
+    if (s.stash && s.stash.teacher_id !== context.teacher_id) s.stash = null
+    if (context.class_id === null) return
+
+    let postNotice: { kind: Notice['kind']; message: string } | null = null
+    let stashTarget: TargetSelection | null = null
+    if (s.stash) {
+      if (
+        s.stash.teacher_id === context.teacher_id &&
+        s.stash.class_id === context.class_id &&
+        isTargetAvailable(context, s.stash.term_id, s.stash.week_start)
+      ) {
+        stashTarget = { term_id: s.stash.term_id, week_start: s.stash.week_start }
+      } else {
+        const old = s.stash
+        s.stash = null
+        postNotice = {
+          kind: 'info',
+          message: `原草稿所属的班级、学期或周次已不可用（${old.class_name} · ${old.term_name}），未恢复。`,
+        }
+      }
+    }
+    const target = stashTarget ?? pickDefaultSelection(context.terms, todayIso())
+    if (!target) {
+      s.loadError = '当前班级没有可用的完整工作周。'
+      return
+    }
+    s.selectedTermId = target.term_id
+    s.selectedWeekStart = target.week_start
+    await loadSelectedTarget()
+    if (epoch !== contextEpoch) return
+    if (postNotice && s.context && s.context.csrf === context.csrf && !s.loadError && !s.notice) {
+      setNotice(postNotice.kind, postNotice.message)
+    }
+  }
+
+  async function bootstrap(): Promise<void> {
+    if (bootInFlight || s.bootstrapping || s.loginPending || s.context || isModalBlocked()) return
+    bootInFlight = true
+    s.bootstrapping = true
+    s.bootError = null
+    const res = await deps.api.getSession()
+    bootInFlight = false
+    if (res.ok) {
+      await enterContext(res.data)
+      return
+    }
+    s.bootstrapping = false
+    if (res.error.kind === 'http' && res.error.status === 401) {
+      s.context = null
+      return
+    }
+    s.bootError = res.error.message
+  }
+
+  async function retryBootstrap(): Promise<void> {
+    await bootstrap()
+  }
+
+  async function login(code: string): Promise<void> {
+    if (s.loginPending || s.bootstrapping || s.context || isModalBlocked()) return
+    const value = typeof code === 'string' ? code.trim() : ''
+    if (!value) {
+      s.loginError = '请输入一次性测试码或恢复码。'
+      return
+    }
+    s.loginPending = true
+    s.loginError = null
+    const epoch = contextEpoch
+    const res = await deps.api.login(value)
+    if (epoch !== contextEpoch) {
+      s.loginPending = false
+      return
+    }
+    if (!res.ok) {
+      s.loginPending = false
+      s.loginError = res.error.message
+      return
+    }
+    const context = res.data
+    if (s.stash && s.stash.teacher_id !== context.teacher_id) {
+      const teacherName = s.stash.teacher_name || '另一位老师'
+      try {
+        await deps.api.logout(context.csrf)
+      } catch {
+        // 丢弃新会话失败时仍不进入页面，避免把新身份与旧草稿混用
+      }
+      s.loginPending = false
+      s.loginError = `当前页面保留着${teacherName}的未保存内容。请先用该身份重新登录，或先放弃草稿后再使用其他身份。`
+      return
+    }
+    s.loginPending = false
+    await enterContext(context)
+  }
+
+  function finishLogout(notice: string): void {
+    logoutAttempt += 1
+    contextEpoch += 1
+    loadSeq += 1
+    s.context = null
+    s.selectedTermId = null
+    s.selectedWeekStart = null
+    clearPlanData()
+    s.stash = null
+    s.classPending = false
+    s.classError = null
+    s.loginPending = false
+    s.loginError = null
+    s.loginNotice = notice
+    s.logoutState = 'idle'
+    s.logoutError = null
+    s.revalidating = false
+    s.revalidateError = null
+    s.bootstrapping = false
+    s.bootError = null
+    history.clear()
+    historyOwner = null
+  }
+
+  /**
+   * 退出必须先确认服务已注销（204）或本机会话已失效（401）才清空并放行登录；
+   * 403 表示 Cookie 已换新身份，只关闭旧页面，绝不注销新身份。
+   */
+  async function performLogoutAttempt(): Promise<void> {
+    const context = s.context
+    if (!context) return
+    contextEpoch += 1
+    loadSeq += 1
+    const attempt = ++logoutAttempt
+    const csrf = context.csrf
+    s.logoutState = 'pending'
+    s.logoutError = null
+    let res: ApiResult<void>
+    try {
+      res = await deps.api.logout(csrf)
+    } catch {
+      res = {
+        ok: false,
+        error: { kind: 'unknown', reason: 'network', message: '网络连接失败或已中断，未收到服务响应。' },
+      }
+    }
+    if (attempt !== logoutAttempt) return
+    if (!s.context) {
+      if (s.logoutState === 'pending') s.logoutState = 'idle'
+      return
+    }
+    if (s.context.csrf !== csrf) {
+      if (s.logoutState === 'pending') s.logoutState = 'idle'
+      s.logoutError = null
+      return
+    }
+    if (res.ok) {
+      finishLogout('已退出登录，请重新输入测试码。')
+      return
+    }
+    if (res.error.kind === 'http') {
+      if (res.error.status === 401) {
+        finishLogout('登录状态已失效，已安全退出本页，请重新输入测试码。')
+        return
+      }
+      if (res.error.status === 403) {
+        finishLogout(
+          '登录状态已变化，本页旧身份已关闭；未注销其他页面的新登录。请重新输入测试码进入。',
+        )
+        return
+      }
+    }
+    s.logoutState = 'failed'
+    s.logoutError = res.error.message
+  }
+
+  async function logout(force = false): Promise<void> {
+    const context = s.context
+    if (!context) return
+    if (s.logoutState === 'pending') return
+    if (s.logoutState === 'failed' && !force) return
+    if (!force && (isDirty(s) || s.pending || s.conflict || s.stash)) return
+    await performLogoutAttempt()
+  }
+
+  async function retryLogout(): Promise<void> {
+    if (s.logoutState !== 'failed' || !s.context) return
+    await performLogoutAttempt()
+  }
+
+  /**
+   * 页面从 BFCache 恢复时核实会话：隐藏旧内容直到确认仍在同一会话；
+   * 身份变化时只关闭旧页面并放弃旧草稿，不注销新身份、不串用草稿。
+   */
+  async function revalidateSession(): Promise<void> {
+    if (s.bootstrapping || s.loginPending) return
+    if (s.logoutState !== 'idle') {
+      await performLogoutAttempt()
+      return
+    }
+    if (!s.context || s.revalidating) return
+    s.revalidating = true
+    s.revalidateError = null
+    const epoch = contextEpoch
+    const res = await deps.api.getSession()
+    if (epoch !== contextEpoch) {
+      s.revalidating = false
+      return
+    }
+    s.revalidating = false
+    if (!s.context) return
+    if (!res.ok) {
+      if (res.error.kind === 'http' && res.error.status === 401) {
+        handleUnauthorized('登录状态已失效或已退出，请重新输入测试码。')
+        return
+      }
+      s.revalidateError = res.error.message
+      return
+    }
+    const next = res.data
+    const current = s.context
+    const sameSession =
+      next.teacher_id === current.teacher_id &&
+      next.csrf === current.csrf &&
+      next.class_id === current.class_id
+    if (!sameSession) {
+      finishLogout('登录状态已变化，本页旧身份已关闭，旧草稿未保留；请重新输入测试码进入。')
+      return
+    }
+    if (
+      next.class_id !== null &&
+      (!s.selectedTermId ||
+        !s.selectedWeekStart ||
+        !isTargetAvailable(next, s.selectedTermId, s.selectedWeekStart))
+    ) {
+      await enterContext(next)
+      if (s.context && s.context.csrf === next.csrf && !s.loadError) {
+        setNotice('info', '学期或班级信息已更新，已重新载入。')
+      }
+      return
+    }
+    s.context = next
+  }
+
+  async function retryRevalidate(): Promise<void> {
+    if (s.revalidateError === null) return
+    await revalidateSession()
+  }
+
+  function discardStash(): void {
+    if (s.context && s.context.class_id !== null) return
+    if (!s.stash) return
+    s.stash = null
+    s.loginNotice = null
+  }
+
+  async function selectClass(classId: string): Promise<void> {
+    const context = s.context
+    if (!context || context.class_id !== null || s.classPending || isModalBlocked()) return
+    if (!context.classes.some((item) => item.class_id === classId)) {
+      s.classError = '请选择列表中的班级。'
+      return
+    }
+    s.classPending = true
+    s.classError = null
+    const epoch = contextEpoch
+    const res = await deps.api.selectClass(context.csrf, classId)
+    if (epoch !== contextEpoch) return
+    s.classPending = false
+    if (!res.ok) {
+      if (res.error.kind === 'http' && res.error.status === 401) {
+        handleUnauthorized()
+        return
+      }
+      s.classError = res.error.message
+      return
+    }
+    if (res.data.class_id !== classId) {
+      s.classError = '班级绑定未生效，请重试。'
+      return
+    }
+    await enterContext(res.data)
+  }
+
+  async function switchTarget(
+    termId: string,
+    weekStart: string,
+    options: { discardDraft?: boolean } = {},
+  ): Promise<boolean> {
+    const context = s.context
+    if (!context || !context.class_id) return false
+    if (s.loadingWeek || isModalBlocked()) return false
+    if (s.pending) {
+      setNotice('warning', '请先等待当前保存或确认结果核实完成，再切换学期或周次。')
+      return false
+    }
+    if (s.refreshing) {
+      setNotice('info', '正在刷新最新内容，请稍候再切换。')
+      return false
+    }
+    if (!isTargetAvailable(context, termId, weekStart)) {
+      setNotice('error', '所选学期或周次不在可用范围内。')
+      return false
+    }
+    if (termId === s.selectedTermId && weekStart === s.selectedWeekStart && s.week) return true
+    const hasLocal = isDirty(s) || s.conflict !== null
+    if (hasLocal && !options.discardDraft) return false
+    s.selectedTermId = termId
+    s.selectedWeekStart = weekStart
+    await loadSelectedTarget()
+    return true
+  }
+
+  async function retryLoad(): Promise<void> {
+    const context = s.context
+    if (!context || !context.class_id || s.loadingWeek || isModalBlocked()) return
+    if (!selectedTarget()) return
+    s.loadError = null
+    await loadSelectedTarget()
+  }
+
   async function refresh(): Promise<void> {
-    const session = s.session
-    if (!session || !s.week || !s.draft) return
-    if (s.loadingWeek || s.refreshing || s.pending || s.conflict) return
+    const context = s.context
+    const target = selectedTarget()
+    if (!context || !context.class_id || !target || !s.week || !s.draft) return
+    if (s.loadingWeek || s.refreshing || s.pending || s.conflict || isModalBlocked()) return
     s.refreshing = true
-    const token = session.token
-    const res = await deps.api.getWeek(token)
-    if (!s.session || s.session.token !== token) return
+    const epoch = contextEpoch
+    const csrf = context.csrf
+    const tKey = targetKeyOf(target)
+    const res = await deps.api.getWeek(csrf, target)
+    if (epoch !== contextEpoch || !s.context) return
+    const current = selectedTarget()
+    if (!current || targetKeyOf(current) !== tKey) return
     s.refreshing = false
     if (!res.ok) {
       if (res.error.kind === 'http' && res.error.status === 401) {
@@ -397,7 +803,7 @@ export function createPlanController(deps: PlanControllerDeps): PlanController {
       setNotice('error', `刷新失败：${res.error.message}`)
       return
     }
-    const latest = res.data
+    const latest = applyWeekFromServer(target, res.data)
     const wasDirty = isDirty(s)
     if (!wasDirty) {
       s.week = cloneWeek(latest)
@@ -479,7 +885,7 @@ export function createPlanController(deps: PlanControllerDeps): PlanController {
   }
 
   function discardDraft(): void {
-    if (!s.session || !s.week || !s.draft) return
+    if (!s.context || !s.week || !s.draft || isModalBlocked()) return
     if (s.pending || s.conflict || s.refreshing) return
     if (!isDirty(s)) return
     s.draft = cloneContent(s.week.content)
@@ -499,12 +905,17 @@ export function createPlanController(deps: PlanControllerDeps): PlanController {
     }
   }
 
-  async function fetchLatestForConflict(): Promise<void> {
-    const session = s.session
-    if (!session || !s.week || !s.draft) return
-    const token = session.token
-    const res = await deps.api.getWeek(token)
-    if (!s.session || s.session.token !== token) return
+  async function fetchLatestForConflict(reason?: string): Promise<void> {
+    const context = s.context
+    const target = selectedTarget()
+    if (!context || !target || !s.week || !s.draft) return
+    const epoch = contextEpoch
+    const csrf = context.csrf
+    const tKey = targetKeyOf(target)
+    const res = await deps.api.getWeek(csrf, target)
+    if (epoch !== contextEpoch || !s.context) return
+    const current = selectedTarget()
+    if (!current || targetKeyOf(current) !== tKey) return
     if (!res.ok) {
       if (res.error.kind === 'http' && res.error.status === 401) {
         handleUnauthorized()
@@ -513,11 +924,14 @@ export function createPlanController(deps: PlanControllerDeps): PlanController {
       s.conflict = { status: 'error', message: res.error.message }
       return
     }
-    const latest = res.data
+    const latest = applyWeekFromServer(target, res.data)
     if (s.week && latest.version === s.week.version) {
       s.week = cloneWeek(latest)
       s.conflict = null
-      setNotice('error', '保存未成功：版本未发生变化，本次操作未生效，请重试。')
+      setNotice(
+        'error',
+        reason ? `保存未成功：${reason}` : '保存未成功：版本未发生变化，本次操作未生效，请重试。',
+      )
       return
     }
     if (s.week && s.draft) {
@@ -526,12 +940,13 @@ export function createPlanController(deps: PlanControllerDeps): PlanController {
   }
 
   async function save(): Promise<void> {
-    const session = s.session
-    if (!session || !s.week || !s.draft) return
-    if (s.pending || s.conflict || s.refreshing || s.loadingWeek) return
+    const context = s.context
+    const target = selectedTarget()
+    if (!context || !context.class_id || !target || !s.week || !s.draft) return
+    if (s.pending || s.conflict || s.refreshing || s.loadingWeek || isModalBlocked()) return
     if (!isDirty(s)) return
     const wire = toWireContent(s.draft)
-    const issues = validateContent(wire)
+    const issues = validateContent(wire, s.week.week_start)
     if (issues.length > 0) {
       setNotice('error', issues[0].message)
       return
@@ -545,17 +960,22 @@ export function createPlanController(deps: PlanControllerDeps): PlanController {
     }
     s.pending = op
     s.notice = null
-    const token = session.token
-    const res = await deps.api.saveWeek(token, {
+    const epoch = contextEpoch
+    const csrf = context.csrf
+    const tKey = targetKeyOf(target)
+    const res = await deps.api.saveWeek(csrf, target, {
       request_id: op.request_id,
       expected_version: op.expected_version,
       content: op.content!,
     })
-    if (!s.session || s.session.token !== token) return
+    if (epoch !== contextEpoch || !s.context) return
+    const current = selectedTarget()
+    if (!current || targetKeyOf(current) !== tKey) return
     if (!s.pending || s.pending.request_id !== op.request_id) return
 
     if (res.ok) {
-      applySaveSuccess(op, res.data)
+      const merged = applyWeekFromServer(target, res.data)
+      applySaveSuccess(op, merged)
       return
     }
     const err = res.error
@@ -568,7 +988,7 @@ export function createPlanController(deps: PlanControllerDeps): PlanController {
       if (err.status === 409) {
         s.pending = null
         s.conflict = { status: 'loading' }
-        await fetchLatestForConflict()
+        await fetchLatestForConflict(err.message)
         return
       }
       s.pending = null
@@ -584,8 +1004,9 @@ export function createPlanController(deps: PlanControllerDeps): PlanController {
   function applyReconciledSave(op: OperationRecord, result: Week): void {
     const newer = s.draft !== null && !contentEquals(s.draft, op.content ?? null)
     if (!s.week || result.version >= s.week.version) {
-      s.week = result
-      if (!newer) s.draft = cloneContent(result.content)
+      const resultWeek = cloneWeek(result)
+      s.week = resultWeek
+      if (!newer) s.draft = cloneContent(resultWeek.content)
       s.pending = null
       if (newer) {
         setNotice('success', `已核实：保存成功（v${result.version}），后续的新修改尚未保存。`)
@@ -600,10 +1021,13 @@ export function createPlanController(deps: PlanControllerDeps): PlanController {
   }
 
   function applyReconciledConfirm(snapshot: Snapshot): void {
-    const summary = summaryFromSnapshot(snapshot)
+    const summary = cloneSummary(summaryFromSnapshot(snapshot))
+    const target = selectedTarget()
+    if (target) recordHistory(target, [summary])
     if (s.week) {
       const week = cloneWeek(s.week)
-      week.confirmations = mergeConfirmations(week.confirmations, [summary])
+      upsertConfirmation(week, summary)
+      if (target) week.confirmations = recordHistory(target, week.confirmations)
       s.week = week
     }
     s.pending = null
@@ -620,13 +1044,18 @@ export function createPlanController(deps: PlanControllerDeps): PlanController {
 
   async function reconcilePending(): Promise<void> {
     const op = s.pending
-    const session = s.session
-    if (!op || !session) return
+    const context = s.context
+    const target = selectedTarget()
+    if (!op || !context || !target || isModalBlocked()) return
     if (op.phase !== 'unknown') return
     op.phase = 'reconciling'
-    const token = session.token
-    const res = await deps.api.getOperation(token, op.request_id)
-    if (!s.session || s.session.token !== token) return
+    const epoch = contextEpoch
+    const csrf = context.csrf
+    const tKey = targetKeyOf(target)
+    const res = await deps.api.getOperation(csrf, target, op.request_id)
+    if (epoch !== contextEpoch || !s.context) return
+    const current = selectedTarget()
+    if (!current || targetKeyOf(current) !== tKey) return
     if (!s.pending || s.pending.request_id !== op.request_id) return
 
     if (res.ok) {
@@ -637,7 +1066,8 @@ export function createPlanController(deps: PlanControllerDeps): PlanController {
         return
       }
       if (op.kind === 'save') {
-        applyReconciledSave(op, cloneWeek(res.data.result as Week))
+        const result = applyWeekFromServer(target, res.data.result as Week)
+        applyReconciledSave(op, result)
       } else {
         applyReconciledConfirm(res.data.result as Snapshot)
       }
@@ -647,8 +1077,10 @@ export function createPlanController(deps: PlanControllerDeps): PlanController {
     if (err.kind === 'http') {
       if (err.status === 401) {
         op.phase = 'unknown'
-        op.error = '会话已过期，请重新选择身份后核实。'
-        handleUnauthorized('会话已过期，请重新选择身份。你的输入和原操作编号已保留，重新选择同一位老师后可继续核实。')
+        op.error = '会话已过期，请重新登录后核实。'
+        handleUnauthorized(
+          '会话已过期，请重新登录。你的输入和原操作编号已保留，使用同一身份重新登录后可继续核实。',
+        )
         return
       }
       if (err.status === 404) {
@@ -678,12 +1110,17 @@ export function createPlanController(deps: PlanControllerDeps): PlanController {
     )
   }
 
-  async function handleConfirmConflict(): Promise<void> {
-    const session = s.session
-    if (!session || !s.week || !s.draft) return
-    const token = session.token
-    const res = await deps.api.getWeek(token)
-    if (!s.session || s.session.token !== token) return
+  async function handleConfirmConflict(reason?: string): Promise<void> {
+    const context = s.context
+    const target = selectedTarget()
+    if (!context || !target || !s.week || !s.draft) return
+    const epoch = contextEpoch
+    const csrf = context.csrf
+    const tKey = targetKeyOf(target)
+    const res = await deps.api.getWeek(csrf, target)
+    if (epoch !== contextEpoch || !s.context) return
+    const current = selectedTarget()
+    if (!current || targetKeyOf(current) !== tKey) return
     if (!res.ok) {
       if (res.error.kind === 'http' && res.error.status === 401) {
         handleUnauthorized()
@@ -695,10 +1132,16 @@ export function createPlanController(deps: PlanControllerDeps): PlanController {
       )
       return
     }
-    const latest = res.data
+    const latest = applyWeekFromServer(target, res.data)
     if (!s.week) return
-    const draftHasNewEdits = !contentEquals(s.draft, s.week.content)
+    const draftHasNewEdits = s.draft !== null && !contentEquals(s.draft, s.week.content)
+    const sameVersion = latest.version === s.week.version
     if (!draftHasNewEdits) {
+      if (sameVersion && !isVersionConfirmed(latest, latest.version)) {
+        s.week = cloneWeek(latest)
+        setNotice('error', `确认未成功：${reason ?? '版本已变化或该版本已确认'}。请核对后再确认。`)
+        return
+      }
       s.week = cloneWeek(latest)
       s.draft = cloneContent(latest.content)
       setNotice(
@@ -709,10 +1152,7 @@ export function createPlanController(deps: PlanControllerDeps): PlanController {
     }
     if (latest.version !== s.week.version) {
       s.conflict = buildReview(s.week, latest, s.draft)
-      setNotice(
-        'warning',
-        '确认未成功：版本已变化或该版本已确认。出现了新版本，你的新修改已保留，请处理差异。',
-      )
+      setNotice('warning', '确认未成功：版本已变化或该版本已确认。出现了新版本，你的新修改已保留，请处理差异。')
       return
     }
     s.week = cloneWeek(latest)
@@ -720,11 +1160,16 @@ export function createPlanController(deps: PlanControllerDeps): PlanController {
   }
 
   async function confirm(): Promise<void> {
-    const session = s.session
-    if (!session || !s.week || !s.draft) return
-    if (s.pending || s.conflict || s.refreshing || s.loadingWeek) return
+    const context = s.context
+    const target = selectedTarget()
+    if (!context || !context.class_id || !target || !s.week || !s.draft) return
+    if (s.pending || s.conflict || s.refreshing || s.loadingWeek || isModalBlocked()) return
     if (isDirty(s)) {
       setNotice('warning', '请先保存草稿，再确认共享周计划。')
+      return
+    }
+    if (s.week.version <= 0) {
+      setNotice('warning', '本周尚未保存任何内容，请先填写并保存后再确认。')
       return
     }
     if (isVersionConfirmed(s.week, s.week.version)) {
@@ -739,20 +1184,26 @@ export function createPlanController(deps: PlanControllerDeps): PlanController {
     }
     s.pending = op
     s.notice = null
-    const token = session.token
-    const res = await deps.api.confirmWeek(token, {
+    const epoch = contextEpoch
+    const csrf = context.csrf
+    const tKey = targetKeyOf(target)
+    const res = await deps.api.confirmWeek(csrf, target, {
       request_id: op.request_id,
       expected_version: op.expected_version,
     })
-    if (!s.session || s.session.token !== token) return
+    if (epoch !== contextEpoch || !s.context) return
+    const current = selectedTarget()
+    if (!current || targetKeyOf(current) !== tKey) return
     if (!s.pending || s.pending.request_id !== op.request_id) return
 
     if (res.ok) {
       const snapshot = res.data
       const summary = cloneSummary(summaryFromSnapshot(snapshot))
+      recordHistory(target, [summary])
       if (s.week) {
         const week = cloneWeek(s.week)
         upsertConfirmation(week, summary)
+        week.confirmations = recordHistory(target, week.confirmations)
         s.week = week
       }
       s.pending = null
@@ -773,7 +1224,7 @@ export function createPlanController(deps: PlanControllerDeps): PlanController {
       }
       if (err.status === 409) {
         s.pending = null
-        await handleConfirmConflict()
+        await handleConfirmConflict(err.message)
         return
       }
       s.pending = null
@@ -802,6 +1253,7 @@ export function createPlanController(deps: PlanControllerDeps): PlanController {
   }
 
   function applyConflictResolution(): boolean {
+    if (isModalBlocked()) return false
     const c = s.conflict
     if (!c || c.status !== 'review' || !s.week || !s.draft) return false
     const unresolved = c.comparison.conflicts.filter(
@@ -811,7 +1263,7 @@ export function createPlanController(deps: PlanControllerDeps): PlanController {
       setNotice('warning', `还有 ${unresolved.length} 项冲突未选择，请先选择每一项保留哪一方。`)
       return false
     }
-    const merged = mergeThreeWay(c.comparison, c.choices)
+    const merged = mergeThreeWay(c.comparison, c.choices, c.latest.week_start)
     s.week = cloneWeek(c.latest)
     s.draft = merged.content
     s.conflict = null
@@ -824,6 +1276,7 @@ export function createPlanController(deps: PlanControllerDeps): PlanController {
   }
 
   function takeLatest(): void {
+    if (isModalBlocked()) return
     const c = s.conflict
     if (!c || c.status !== 'review') return
     s.week = cloneWeek(c.latest)
@@ -833,34 +1286,24 @@ export function createPlanController(deps: PlanControllerDeps): PlanController {
   }
 
   async function retryConflictFetch(): Promise<void> {
-    if (!s.conflict || s.conflict.status === 'review' || !s.session) return
+    if (!s.conflict || s.conflict.status === 'review' || !s.context || isModalBlocked()) return
     s.conflict = { status: 'loading' }
     await fetchLatestForConflict()
   }
 
-  async function logout(force = false): Promise<void> {
-    const session = s.session
-    if (!session) return
-    if (!force && (isDirty(s) || s.pending || s.conflict)) return
-    const token = session.token
-    try {
-      await deps.api.deleteSession(token)
-    } catch {
-      // 本地会话只在内存中，即使退出请求失败也不保留令牌
-    }
-    if (s.session && s.session.token === token) {
-      resetToIdentity()
-    }
-  }
-
   async function openSnapshot(confirmationId: string): Promise<void> {
-    const session = s.session
-    if (!session) return
-    const token = session.token
+    const context = s.context
+    const target = selectedTarget()
+    if (!context || !target || isModalBlocked()) return
+    const epoch = contextEpoch
+    const csrf = context.csrf
+    const tKey = targetKeyOf(target)
     s.snapshotView = { confirmationId, status: 'loading', snapshot: null, error: null }
-    const res = await deps.api.getConfirmation(token, confirmationId)
-    if (!s.session || s.session.token !== token) return
+    const res = await deps.api.getConfirmation(csrf, target, confirmationId)
+    if (epoch !== contextEpoch || !s.context) return
     if (!s.snapshotView || s.snapshotView.confirmationId !== confirmationId) return
+    const current = selectedTarget()
+    if (!current || targetKeyOf(current) !== tKey) return
     if (res.ok) {
       s.snapshotView = {
         confirmationId,
@@ -887,11 +1330,6 @@ export function createPlanController(deps: PlanControllerDeps): PlanController {
     s.snapshotView = null
   }
 
-  function discardStash(): void {
-    if (s.session) return
-    s.stash = null
-  }
-
   function dismissNotice(): void {
     s.notice = null
   }
@@ -901,8 +1339,16 @@ export function createPlanController(deps: PlanControllerDeps): PlanController {
   }
 
   return {
-    selectTeacher,
+    bootstrap,
+    retryBootstrap,
+    login,
+    logout,
+    retryLogout,
+    revalidateSession,
+    retryRevalidate,
     discardStash,
+    selectClass,
+    switchTarget,
     retryLoad,
     refresh,
     setMode,
@@ -921,7 +1367,6 @@ export function createPlanController(deps: PlanControllerDeps): PlanController {
     applyConflictResolution,
     takeLatest,
     retryConflictFetch,
-    logout,
     openSnapshot,
     closeSnapshot,
     dismissNotice,

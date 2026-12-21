@@ -1,6 +1,8 @@
 # ADR 0007　教师浏览器端与 Windows 桌面版并行开发
 
-**2026-12-21 仅接受 P1 本机模拟边界。** 在 `codex/web-p1` 单独实现，P2 及以后的外部服务与数据归属仍待决定。[ADR 0004](0004-local-desktop-architecture-proposal.md) 和 [ADR 0005](0005-optional-online-class-collaboration.md) 继续约束桌面版及协作服务。
+**已暂停。** 以下决定仅记录本次试用，见[复盘和暂停记录](../bootstrap/web-p2-review.md)。新架构待单独讨论。
+
+**2026-12-21 试用范围扩展到 P2–P4。** `codex/web-p1` 保留本机模拟，`codex/web-p2` 使用独立协作实例、专用合成库与同源 HTTPS 入口。仅限试用，共享数据以试用库为准。正式服务与数据归属仍待决定。[ADR 0004](0004-local-desktop-architecture-proposal.md) 和 [ADR 0005](0005-optional-online-class-collaboration.md) 继续约束桌面版及协作服务。
 
 ## 要验证的问题
 
@@ -12,9 +14,9 @@
 - [E14 构建](../../desktop/build_e14.py) 的 `SOURCE_GROUPS` 与 `_iter_source_files` 会递归采集 `frontend/src` 和 `backend/app` 的文件。[桌面类型检查](../../frontend/tsconfig.json) 也包含整个前端源码目录。即使没有页面引用，在其中新增 Web 文件也会改变桌面来源指纹。
 - [协作合同](../modules/online-collaboration.md#共享周计划) 已定义成员关系、字段、冲突和确认快照。[桌面客户端](../../frontend/src/d1/weekly-collaboration.ts) 仍经本机代理访问，浏览器需独立会话和请求入口。
 
-## 本轮决定与后续提议
+## 试用决定
 
-P1 的浏览器与内存模拟服务只在本机回环运行。每页独立选择合成教师，使用内存临时标识，手动刷新共享周，服务重启清空。具体接口见 [P1 合同](../specs/web-p1.md)。以下涉及上游令牌、协作服务或 MySQL 的内容仅为后续提议。
+P1 的浏览器与内存模拟服务只在本机回环运行。每页独立选择合成教师，使用内存临时标识，手动刷新共享周，服务重启清空。具体接口见 [P1 合同](../specs/web-p1.md)。P2 起由教师兑换一次性测试码，各自使用独立浏览器会话。详见 [P2–P4 合同](../specs/web-p2.md)。
 
 1. **同仓、独立工作树。** 浏览器端增量放在仓库顶层 `web/`，独立依赖、锁文件、构建、测试和运行配置。原三棵代码目录及桌面发行链保持原样。Web 先复用现有业务接口与合同，避免复制整套桌面端或回退到旧云端入口。
 2. **独立会话。** Vue 3 浏览器页面与 FastAPI Web 服务同源。Web 服务仅调用明列的教师协作接口，使用隔离部署的同版本协作服务及专用 MySQL 8.4 合成库。浏览器不持有协作服务的长期令牌。桌面应用与 Web 服务间没有直连。

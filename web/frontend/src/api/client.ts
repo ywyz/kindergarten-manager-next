@@ -1,15 +1,13 @@
-import { API_BASE, WEEK_PATH, isTeacherKey } from '../core/constants.ts'
+import { API_BASE } from '../core/constants.ts'
 import { defaultHttpMessage, extractErrorMessage } from '../core/errors.ts'
-import type {
-  ConfirmRequestBody,
-  OperationResult,
-  SaveRequestBody,
-  SessionInfo,
-  Snapshot,
-  TeacherKey,
-  Week,
-} from '../core/types.ts'
-import type { ApiError, ApiResult, WebApi } from '../core/web-api.ts'
+import {
+  parseContext,
+  parseOperationResult,
+  parseSnapshot,
+  parseWeek,
+} from '../core/parse.ts'
+import type { Context, WeekTarget } from '../core/types.ts'
+import type { ApiResult, WebApi } from '../core/web-api.ts'
 
 type FetchLike = (input: string, init?: RequestInit) => Promise<Response>
 
@@ -17,58 +15,6 @@ export interface HttpWebApiOptions {
   baseUrl?: string
   fetchImpl?: FetchLike
   timeoutMs?: number
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-}
-
-function isWeekShape(value: unknown): value is Week {
-  if (!isRecord(value)) return false
-  if (typeof value.version !== 'number' || !Number.isFinite(value.version)) return false
-  if (!isRecord(value.content)) return false
-  if (!Array.isArray(value.content.days) || value.content.days.length !== 5) return false
-  if (!isRecord(value.content.games)) return false
-  if (!Array.isArray(value.confirmations)) return false
-  if (typeof value.class_name !== 'string' || typeof value.term_name !== 'string') return false
-  if (typeof value.class_id !== 'string' || typeof value.term_id !== 'string') return false
-  if (typeof value.week_start !== 'string') return false
-  for (const day of value.content.days) {
-    if (!isRecord(day)) return false
-    if (typeof day.date !== 'string') return false
-    if (typeof day.morning_talk_topic !== 'string') return false
-    if (typeof day.group_activity_theme !== 'string') return false
-  }
-  for (const key of ['collective_1', 'collective_2', 'free_choice_1', 'focus_area']) {
-    const entry = (value.content.games as Record<string, unknown>)[key]
-    if (entry === null || entry === undefined) continue
-    if (!isRecord(entry)) return false
-    if (typeof entry.name !== 'string') return false
-    if (!(typeof entry.date === 'string' || entry.date === null)) return false
-  }
-  return true
-}
-
-function isSnapshotShape(value: unknown): value is Snapshot {
-  if (!isRecord(value)) return false
-  if (typeof value.confirmation_id !== 'string' || value.confirmation_id === '') return false
-  if (typeof value.confirmation_version !== 'number') return false
-  if (typeof value.version !== 'number') return false
-  if (typeof value.confirmed_by !== 'string') return false
-  if (typeof value.confirmed_at !== 'string') return false
-  if (!isRecord(value.content)) return false
-  if (!Array.isArray(value.content.days) || !isRecord(value.content.games)) return false
-  return true
-}
-
-function isSessionShape(value: unknown): value is SessionInfo {
-  if (!isRecord(value)) return false
-  if (typeof value.token !== 'string' || value.token === '') return false
-  if (!isTeacherKey(value.teacher)) return false
-  if (typeof value.name !== 'string' || typeof value.school !== 'string' || typeof value.class_name !== 'string') {
-    return false
-  }
-  return true
 }
 
 function parseJsonSafe(text: string): unknown {
@@ -80,12 +26,20 @@ function parseJsonSafe(text: string): unknown {
   }
 }
 
-interface RequestOptions {
-  method: 'GET' | 'POST' | 'DELETE'
+function weekPath(target: WeekTarget, suffix = ''): string {
+  const base =
+    `/classes/${encodeURIComponent(target.class_id)}` +
+    `/weekly/${encodeURIComponent(target.term_id)}` +
+    `/${encodeURIComponent(target.week_start)}`
+  return `${base}${suffix}`
+}
+
+interface RequestOptions<T> {
+  method: 'GET' | 'POST' | 'PUT' | 'DELETE'
   path: string
-  token?: string
+  csrf?: string
   body?: unknown
-  validate: (data: unknown) => boolean
+  parse: (data: unknown) => T | null
   allowEmpty?: boolean
 }
 
@@ -101,10 +55,10 @@ export function createHttpWebApi(options: HttpWebApiOptions = {}): WebApi {
       return globalThis.fetch(input, init)
     })
 
-  async function request<T>(opts: RequestOptions): Promise<ApiResult<T>> {
+  async function request<T>(opts: RequestOptions<T>): Promise<ApiResult<T>> {
     const headers: Record<string, string> = { Accept: 'application/json' }
     if (opts.body !== undefined) headers['Content-Type'] = 'application/json; charset=utf-8'
-    if (opts.token !== undefined) headers.Authorization = `Bearer ${opts.token}`
+    if (opts.csrf !== undefined) headers['X-CSRF-Token'] = opts.csrf
 
     const controller = new AbortController()
     let timedOut = false
@@ -129,7 +83,8 @@ export function createHttpWebApi(options: HttpWebApiOptions = {}): WebApi {
         headers,
         body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
         cache: 'no-store',
-        credentials: 'omit',
+        credentials: 'same-origin',
+        redirect: 'error',
         signal: controller.signal,
       })
     } catch {
@@ -192,91 +147,113 @@ export function createHttpWebApi(options: HttpWebApiOptions = {}): WebApi {
       }
     }
 
-    if (opts.allowEmpty && (text === '' || payload === undefined) && opts.method === 'DELETE') {
+    if (opts.allowEmpty && (text === '' || payload === undefined)) {
       return { ok: true, data: undefined as T }
     }
-    if (payload === undefined || !opts.validate(payload)) {
+    if (payload === undefined) {
       return {
         ok: false,
         error: { kind: 'unknown', reason: 'malformed', message: '服务返回的内容无法识别，结果未知。' },
       }
     }
-    return { ok: true, data: payload as T }
+    const parsed = opts.parse(payload)
+    if (parsed === null || parsed === undefined) {
+      return {
+        ok: false,
+        error: { kind: 'unknown', reason: 'malformed', message: '服务返回的内容无法识别，结果未知。' },
+      }
+    }
+    return { ok: true, data: parsed }
   }
 
   return {
-    createSession(teacher: TeacherKey) {
-      return request<SessionInfo>({
+    login(code: string) {
+      return request<Context>({
         method: 'POST',
         path: '/session',
-        body: { teacher },
-        validate: isSessionShape,
+        body: { code },
+        parse: parseContext,
       })
     },
-    deleteSession(token: string) {
+    getSession() {
+      return request<Context>({
+        method: 'GET',
+        path: '/session',
+        parse: parseContext,
+      })
+    },
+    logout(csrf: string) {
       return request<void>({
         method: 'DELETE',
         path: '/session',
-        token,
-        validate: () => true,
+        csrf,
+        parse: () => undefined as void,
         allowEmpty: true,
       })
     },
-    getWeek(token: string) {
-      return request<Week>({
-        method: 'GET',
-        path: WEEK_PATH,
-        token,
-        validate: isWeekShape,
+    selectClass(csrf: string, classId: string) {
+      return request<Context>({
+        method: 'PUT',
+        path: '/me/class',
+        csrf,
+        body: { class_id: classId },
+        parse: (data) => {
+          const context = parseContext(data)
+          if (!context || context.class_id !== classId) return null
+          return context
+        },
       })
     },
-    saveWeek(token: string, body: SaveRequestBody) {
-      return request<Week>({
+    getWeek(csrf: string, target: WeekTarget) {
+      return request({
+        method: 'GET',
+        path: weekPath(target),
+        csrf,
+        parse: (data) => parseWeek(data, target),
+      })
+    },
+    saveWeek(csrf: string, target: WeekTarget, body) {
+      return request({
         method: 'POST',
-        path: `${WEEK_PATH}/save`,
-        token,
+        path: weekPath(target, '/save'),
+        csrf,
         body: {
           request_id: body.request_id,
           expected_version: body.expected_version,
           content: body.content,
         },
-        validate: isWeekShape,
+        parse: (data) => parseWeek(data, target),
       })
     },
-    confirmWeek(token: string, body: ConfirmRequestBody) {
-      return request<Snapshot>({
+    confirmWeek(csrf: string, target: WeekTarget, body) {
+      return request({
         method: 'POST',
-        path: `${WEEK_PATH}/confirm`,
-        token,
+        path: weekPath(target, '/confirm'),
+        csrf,
         body: {
           request_id: body.request_id,
           expected_version: body.expected_version,
         },
-        validate: isSnapshotShape,
+        parse: (data) => parseSnapshot(data, target),
       })
     },
-    getConfirmation(token: string, confirmationId: string) {
-      return request<Snapshot>({
+    getConfirmation(csrf: string, target: WeekTarget, confirmationId: string) {
+      return request({
         method: 'GET',
-        path: `${WEEK_PATH}/confirmations/${encodeURIComponent(confirmationId)}`,
-        token,
-        validate: isSnapshotShape,
+        path: weekPath(target, `/confirmations/${encodeURIComponent(confirmationId)}`),
+        csrf,
+        parse: (data) => parseSnapshot(data, target),
       })
     },
-    getOperation(token: string, requestId: string) {
-      return request<OperationResult>({
+    getOperation(csrf: string, target: WeekTarget, requestId: string) {
+      return request({
         method: 'GET',
-        path: `${WEEK_PATH}/operations/${encodeURIComponent(requestId)}`,
-        token,
-        validate: (data) => {
-          if (!isRecord(data)) return false
-          if (data.kind === 'save') return isWeekShape(data.result)
-          if (data.kind === 'confirm') return isSnapshotShape(data.result)
-          return false
-        },
+        path: weekPath(target, `/operations/${encodeURIComponent(requestId)}`),
+        csrf,
+        parse: (data) => parseOperationResult(data, target),
       })
     },
   }
 }
 
-export type { ApiError }
+export type { ApiError } from '../core/web-api.ts'

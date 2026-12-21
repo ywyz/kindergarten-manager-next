@@ -1,17 +1,21 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, reactive } from 'vue'
-import { GAME_KEYS, GAME_LABELS, LIMITS, WEEK_DAYS } from '../core/constants.ts'
+import { computed, nextTick, onBeforeUnmount, reactive } from 'vue'
+import { weekDaysFor } from '../core/calendar.ts'
+import { GAME_KEYS, GAME_LABELS, LIMITS } from '../core/constants.ts'
 import type { GameEntry, GameKey, GamesPlan } from '../core/types.ts'
 import BaseIcon from './BaseIcon.vue'
 
 const props = withDefaults(
   defineProps<{
     games: GamesPlan
+    weekStart: string
     disabled?: boolean
     errors?: Partial<Record<GameKey, string>>
   }>(),
   { disabled: false, errors: () => ({}) },
 )
+
+const weekDays = computed(() => weekDaysFor(props.weekStart) ?? [])
 
 const emit = defineEmits<{
   (e: 'name', key: GameKey, value: string): void
@@ -179,7 +183,7 @@ onBeforeUnmount(() => {
                 @change="onDate(key, $event)"
               >
                 <option value="">日期未定</option>
-                <option v-for="day in WEEK_DAYS" :key="day.date" :value="day.date">{{ day.weekday }} · {{ day.monthDay }}</option>
+                <option v-for="day in weekDays" :key="day.date" :value="day.date">{{ day.weekday }} · {{ day.monthDay }}</option>
               </select>
               <BaseIcon name="chevron-down" :size="16" class="select-chevron" />
             </div>

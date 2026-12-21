@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
 import { formatDateTime } from '../core/format.ts'
+import { confirmantName } from '../core/constants.ts'
 import type { ConfirmationSummary } from '../core/types.ts'
 import BaseIcon from './BaseIcon.vue'
 
@@ -34,7 +35,7 @@ watch(
           <span>确认记录</span>
           <span v-if="confirmations.length" class="history-count">{{ confirmations.length }}</span>
         </h2>
-        <p class="card-sub">每次确认都会冻结一份只读快照，模拟服务重启前可回看。</p>
+        <p class="card-sub">每次确认都会冻结一份只读快照；这里列出本次运行中已看到的记录，打开时仍会向服务核对权限。</p>
       </div>
       <button
         v-if="collapsible"
@@ -53,7 +54,7 @@ watch(
         <span class="history-empty-icon" aria-hidden="true">
           <BaseIcon name="feather" :size="22" />
         </span>
-        <p>还没有确认记录。核对整周内容后，点击底部「确认本周」即可生成第一份只读快照。</p>
+        <p>还没有确认记录。核对整周内容并保存后，点击底部「确认本周」即可生成第一份只读快照。</p>
       </div>
       <ol v-else class="history-list">
         <li v-for="item in confirmations" :key="item.confirmation_id" class="history-item">
@@ -64,7 +65,7 @@ watch(
               <span v-if="item.version === activeVersion" class="current-chip">当前草稿版本</span>
             </div>
             <p class="history-meta">
-              <span>{{ item.confirmed_by }}</span>
+              <span>{{ confirmantName(item.confirmed_by) }}</span>
               <span class="meta-sep" aria-hidden="true">·</span>
               <time :datetime="item.confirmed_at">{{ formatDateTime(item.confirmed_at) }}</time>
             </p>

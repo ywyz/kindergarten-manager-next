@@ -1,11 +1,11 @@
 import type {
   ConfirmRequestBody,
+  Context,
   OperationResult,
   SaveRequestBody,
-  SessionInfo,
   Snapshot,
-  TeacherKey,
   Week,
+  WeekTarget,
 } from './types.ts'
 
 export interface HttpApiError {
@@ -24,11 +24,13 @@ export type ApiError = HttpApiError | UnknownApiError
 export type ApiResult<T> = { ok: true; data: T } | { ok: false; error: ApiError }
 
 export interface WebApi {
-  createSession(teacher: TeacherKey): Promise<ApiResult<SessionInfo>>
-  deleteSession(token: string): Promise<ApiResult<void>>
-  getWeek(token: string): Promise<ApiResult<Week>>
-  saveWeek(token: string, body: SaveRequestBody): Promise<ApiResult<Week>>
-  confirmWeek(token: string, body: ConfirmRequestBody): Promise<ApiResult<Snapshot>>
-  getConfirmation(token: string, confirmationId: string): Promise<ApiResult<Snapshot>>
-  getOperation(token: string, requestId: string): Promise<ApiResult<OperationResult>>
+  login(code: string): Promise<ApiResult<Context>>
+  getSession(): Promise<ApiResult<Context>>
+  logout(csrf: string): Promise<ApiResult<void>>
+  selectClass(csrf: string, classId: string): Promise<ApiResult<Context>>
+  getWeek(csrf: string, target: WeekTarget): Promise<ApiResult<Week>>
+  saveWeek(csrf: string, target: WeekTarget, body: SaveRequestBody): Promise<ApiResult<Week>>
+  confirmWeek(csrf: string, target: WeekTarget, body: ConfirmRequestBody): Promise<ApiResult<Snapshot>>
+  getConfirmation(csrf: string, target: WeekTarget, confirmationId: string): Promise<ApiResult<Snapshot>>
+  getOperation(csrf: string, target: WeekTarget, requestId: string): Promise<ApiResult<OperationResult>>
 }
