@@ -17,6 +17,47 @@ const panelFile = path.join(d1Dir, 'views', 'CollaborationPanel.vue')
 const apiFile = path.join(d1Dir, 'collaboration.ts')
 const panel = fs.readFileSync(panelFile, 'utf8')
 const api = fs.readFileSync(apiFile, 'utf8')
+const parsed = parse(panel, { filename: panelFile })
+
+const PROTECTED_TARGETS = ['本地数据库', '浏览器存储', '备份']
+const SORTED_PROTECTED_TARGETS = [...PROTECTED_TARGETS].sort()
+const REDEMPTION_ENCRYPTION_CLAUSE =
+  '登录凭据由Windows当前用户DPAPI加密保存在本机'
+const ALERT_ENCRYPTION_CLAUSE =
+  '登录凭据由Windows当前用户加密保存在本机'
+const ARCHIVE_CLAUSE = '按档案与服务地址分别保存'
+const RESTORE_CLAUSE = '下次打开同一档案时只在服务端确认后恢复'
+
+function compact(text) {
+  return text.replace(/\s+/g, '')
+}
+function clausesOf(text) {
+  return compact(text).split(/[。；，：！？;,:!?]+/).filter(Boolean)
+}
+function hasExactStorageNoWriteClause(text) {
+  const targetClauses = clausesOf(text).filter((clause) =>
+    PROTECTED_TARGETS.some((target) => clause.includes(target)),
+  )
+  if (targetClauses.length !== 1) return false
+  const clause = targetClauses[0]
+  if (!clause.startsWith('不写入')) return false
+  const items = clause.slice('不写入'.length).split(/[、或]/).sort()
+  return items.length === SORTED_PROTECTED_TARGETS.length
+    && items.every((item, index) => item === SORTED_PROTECTED_TARGETS[index])
+}
+function collectStaticAlertTitles(node, titles = []) {
+  if (!node || typeof node !== 'object') return titles
+  if (node.tag === 'el-alert') {
+    const title = (node.props || []).find(
+      (prop) => prop.name === 'title' && typeof prop.value?.content === 'string',
+    )
+    if (title) titles.push(title.value.content)
+  }
+  for (const child of node.children || []) {
+    collectStaticAlertTitles(child, titles)
+  }
+  return titles
+}
 
 let passed = 0
 function ok(name) {
@@ -29,7 +70,6 @@ function check(condition, name) {
 }
 
 {
-  const parsed = parse(panel, { filename: panelFile })
   assert.deepEqual(parsed.errors, [], 'CollaborationPanel parses')
   const script = compileScript(parsed.descriptor, { id: 'collaboration-remembered' })
   const template = compileTemplate({
@@ -42,10 +82,54 @@ function check(condition, name) {
   ok('panel still parses and compiles')
 }
 
-check(/Windows 当前用户加密保存/.test(panel),
-  'the redeem notice states the credential is sealed for this Windows user')
-check(/不写入本地数据库和浏览器存储/.test(panel),
-  'the notice still tells the teacher no database/browser copy exists')
+const redeemBody = parsed.descriptor.scriptSetup?.content.match(
+  /async\s+function\s+redeemWithCode\b[\s\S]*?\r?\n}/,
+)?.[0] ?? ''
+const successfulNotices = [
+  ...redeemBody.matchAll(/noticeText\.value\s*=\s*(['"`])([\s\S]*?)\1/g),
+]
+  .map((match) => match[2])
+  .filter((value) => value.trim() !== '')
+check(
+  successfulNotices.length === 1,
+  'exactly one successful noticeText assignment is scoped to redeemWithCode',
+)
+const redemptionNotice = successfulNotices[0]
+
+const alertTitles = collectStaticAlertTitles(parsed.descriptor.template.ast)
+const storageAlertTitles = alertTitles.filter((title) =>
+  PROTECTED_TARGETS.some((target) => compact(title).includes(target)),
+)
+check(
+  storageAlertTitles.length === 1,
+  'exactly one static el-alert title states the credential storage policy',
+)
+const securityAlertTitle = storageAlertTitles[0]
+
+check(
+  clausesOf(redemptionNotice).includes(REDEMPTION_ENCRYPTION_CLAUSE),
+  'the redemption notice states affirmative Windows current-user DPAPI encryption',
+)
+check(
+  hasExactStorageNoWriteClause(redemptionNotice),
+  'the redemption notice has one 不写入 clause listing local database, browser storage and backups',
+)
+check(
+  clausesOf(redemptionNotice).includes(ARCHIVE_CLAUSE),
+  'the redemption notice isolates the saved credential by archive and service address',
+)
+check(
+  clausesOf(redemptionNotice).includes(RESTORE_CLAUSE),
+  'the redemption notice restores only after server confirmation',
+)
+check(
+  clausesOf(securityAlertTitle).includes(ALERT_ENCRYPTION_CLAUSE),
+  'the visible el-alert title states affirmative Windows current-user encryption',
+)
+check(
+  hasExactStorageNoWriteClause(securityAlertTitle),
+  'the visible el-alert title has one 不写入 clause listing local database, browser storage and backups',
+)
 check(!/不写入本地数据库或浏览器存储/.test(panel),
   'the old claim that nothing at all is stored is gone')
 check(!/localStorage|sessionStorage/.test(panel),
