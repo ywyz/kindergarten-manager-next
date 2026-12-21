@@ -342,10 +342,53 @@ class ObservationMigrationTests(LocalTestCase):
             "SELECT task_type,contract_version,default_revision,bundle_hash "
             "FROM local_prompt_bundles ORDER BY task_type,contract_version,default_revision",
         )
-        old_daily_version = query_rows(
+        version_columns = (
+            "profile_id,task_type,revision,contract_version,based_default_revision,"
+            "guidance_json,orphaned_guidance_json,action,rejected_default_revision,created_at"
+        )
+        old_split_versions = query_rows(
             source,
-            "SELECT profile_id,task_type,revision,guidance_json "
-            "FROM local_personal_prompt_versions ORDER BY task_type,revision",
+            f"SELECT {version_columns} FROM local_personal_prompt_versions "
+            "WHERE task_type = 'daily_lesson_split' ORDER BY profile_id,revision",
+        )
+        old_split_heads = query_rows(
+            source,
+            "SELECT profile_id,task_type,current_revision,required_contract_version,"
+            "latest_default_revision,created_at,updated_at "
+            "FROM local_personal_prompt_heads "
+            "WHERE task_type = 'daily_lesson_split' ORDER BY profile_id",
+        )
+        old_guidance_raw = json.dumps({"theme": "旧指导"})
+        self.assertEqual(
+            old_split_versions,
+            [
+                {
+                    "profile_id": "prof1",
+                    "task_type": "daily_lesson_split",
+                    "revision": 1,
+                    "contract_version": 1,
+                    "based_default_revision": 1,
+                    "guidance_json": old_guidance_raw,
+                    "orphaned_guidance_json": None,
+                    "action": "initial",
+                    "rejected_default_revision": None,
+                    "created_at": NOW,
+                }
+            ],
+        )
+        self.assertEqual(
+            old_split_heads,
+            [
+                {
+                    "profile_id": "prof1",
+                    "task_type": "daily_lesson_split",
+                    "current_revision": 1,
+                    "required_contract_version": 1,
+                    "latest_default_revision": 1,
+                    "created_at": NOW,
+                    "updated_at": NOW,
+                }
+            ],
         )
         data_dir = self.tmp_root / "runtime-data"
         data_dir.mkdir(parents=True)
@@ -368,16 +411,72 @@ class ObservationMigrationTests(LocalTestCase):
         )
         for row in old_prompt_rows:
             self.assertIn(row, new_daily_prompt_rows)
+        new_split_versions = query_rows(
+            db,
+            f"SELECT {version_columns} FROM local_personal_prompt_versions "
+            "WHERE task_type = 'daily_lesson_split' ORDER BY profile_id,revision",
+        )
+        # 旧行逐字段（含原始 guidance 文本）保持原样；仅追加一条合法升级行。
+        self.assertEqual(len(new_split_versions), 2)
+        old_row = old_split_versions[0]
+        upgraded_row = new_split_versions[1]
+        self.assertEqual(new_split_versions[0], old_row)
+        self.assertEqual(
+            {
+                key: value
+                for key, value in upgraded_row.items()
+                if key != "created_at"
+            },
+            {
+                "profile_id": "prof1",
+                "task_type": "daily_lesson_split",
+                "revision": 2,
+                "contract_version": 2,
+                "based_default_revision": 1,
+                "guidance_json": old_guidance_raw,
+                # r1 迁移原行是 SQL NULL；r2 经 SQLAlchemy JSON 绑定序列化为 JSON 文本 "null"。
+                "orphaned_guidance_json": "null",
+                "action": "initial",
+                "rejected_default_revision": None,
+            },
+        )
+        self.assertEqual(upgraded_row["guidance_json"], old_row["guidance_json"])
+        self.assertEqual(
+            json.loads(upgraded_row["guidance_json"]), {"theme": "旧指导"}
+        )
+        self.assertIsInstance(upgraded_row["created_at"], str)
+        self.assertTrue(upgraded_row["created_at"])
+        new_split_heads = query_rows(
+            db,
+            "SELECT profile_id,task_type,current_revision,required_contract_version,"
+            "latest_default_revision,created_at,updated_at "
+            "FROM local_personal_prompt_heads "
+            "WHERE task_type = 'daily_lesson_split' ORDER BY profile_id",
+        )
+        self.assertEqual(len(new_split_heads), 1)
+        new_head = new_split_heads[0]
+        self.assertEqual(
+            {key: value for key, value in new_head.items() if key != "updated_at"},
+            {
+                "profile_id": "prof1",
+                "task_type": "daily_lesson_split",
+                "current_revision": 2,
+                "required_contract_version": 2,
+                "latest_default_revision": 1,
+                "created_at": old_split_heads[0]["created_at"],
+            },
+        )
+        self.assertIsInstance(new_head["updated_at"], str)
+        self.assertTrue(new_head["updated_at"])
+        self.assertNotEqual(
+            new_head["updated_at"], old_split_heads[0]["updated_at"]
+        )
+        self.assertEqual(new_head["updated_at"], upgraded_row["created_at"])
         new_daily_versions = query_rows(
             db,
             "SELECT profile_id,task_type,revision,guidance_json "
             "FROM local_personal_prompt_versions WHERE task_type LIKE 'daily_%' "
             "ORDER BY task_type,revision",
-        )
-        old_task_types = {row["task_type"] for row in old_daily_version}
-        self.assertEqual(
-            [row for row in new_daily_versions if row["task_type"] in old_task_types],
-            old_daily_version,
         )
         reflection_versions = [
             row
@@ -416,6 +515,25 @@ class ObservationMigrationTests(LocalTestCase):
         self.assertTrue(
             {"game_observation_generate", "game_observation_rewrite"} <= heads
         )
+        state_before_restart = {
+            "bundles": query_rows(
+                db,
+                "SELECT task_type,contract_version,default_revision,bundle_hash "
+                "FROM local_prompt_bundles "
+                "ORDER BY task_type,contract_version,default_revision",
+            ),
+            "versions": query_rows(
+                db,
+                f"SELECT {version_columns} FROM local_personal_prompt_versions "
+                "ORDER BY profile_id,task_type,revision",
+            ),
+            "heads": query_rows(
+                db,
+                "SELECT profile_id,task_type,current_revision,required_contract_version,"
+                "latest_default_revision,created_at,updated_at "
+                "FROM local_personal_prompt_heads ORDER BY profile_id,task_type",
+            ),
+        }
         counts_before = (
             query_scalar(db, "SELECT count(*) FROM local_prompt_bundles"),
             query_scalar(db, "SELECT count(*) FROM local_personal_prompt_versions"),
@@ -426,6 +544,44 @@ class ObservationMigrationTests(LocalTestCase):
         self.addCleanup(runtime2.dispose)
         runtime2.prepare()
         self.assertIsNone(runtime2.prompt_sync_error)
+        self.assertEqual(query_rows(db, "PRAGMA foreign_key_check"), [])
+        restarted_split_versions = query_rows(
+            db,
+            f"SELECT {version_columns} FROM local_personal_prompt_versions "
+            "WHERE task_type = 'daily_lesson_split' ORDER BY profile_id,revision",
+        )
+        self.assertEqual(restarted_split_versions, new_split_versions)
+        restarted_split_heads = query_rows(
+            db,
+            "SELECT profile_id,task_type,current_revision,required_contract_version,"
+            "latest_default_revision,created_at,updated_at "
+            "FROM local_personal_prompt_heads "
+            "WHERE task_type = 'daily_lesson_split' ORDER BY profile_id",
+        )
+        self.assertEqual(restarted_split_heads, new_split_heads)
+        self.assertEqual(
+            restarted_split_versions[1]["guidance_json"], old_guidance_raw
+        )
+        state_after_restart = {
+            "bundles": query_rows(
+                db,
+                "SELECT task_type,contract_version,default_revision,bundle_hash "
+                "FROM local_prompt_bundles "
+                "ORDER BY task_type,contract_version,default_revision",
+            ),
+            "versions": query_rows(
+                db,
+                f"SELECT {version_columns} FROM local_personal_prompt_versions "
+                "ORDER BY profile_id,task_type,revision",
+            ),
+            "heads": query_rows(
+                db,
+                "SELECT profile_id,task_type,current_revision,required_contract_version,"
+                "latest_default_revision,created_at,updated_at "
+                "FROM local_personal_prompt_heads ORDER BY profile_id,task_type",
+            ),
+        }
+        self.assertEqual(state_after_restart, state_before_restart)
         counts_after = (
             query_scalar(db, "SELECT count(*) FROM local_prompt_bundles"),
             query_scalar(db, "SELECT count(*) FROM local_personal_prompt_versions"),

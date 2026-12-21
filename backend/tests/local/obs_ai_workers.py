@@ -102,7 +102,11 @@ def observation_worker_entry(conn):
         if mode == "exit_after_send":
             return
         if mode == "silent_after_send":
-            time.sleep(5.0)
+            if conn.poll(30.0):
+                try:
+                    conn.recv_bytes(64 * 1024)
+                except Exception:  # noqa: BLE001
+                    pass
             return
         payload = json.loads(request["user_text"])
         if request.get("protocol") != ai_transport.VISION_PROTOCOL_ID:

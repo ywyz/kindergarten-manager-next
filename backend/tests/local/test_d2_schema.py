@@ -1,7 +1,7 @@
 """R01 持久测试：0004 物理迁移与 D2 初始化。
 
 使用真实 Alembic（不只是 create_all）验证：
-- 新空库基线到 head：15 张 D2 表、全部 FK/UQ/CHECK/索引、3 个冻结 bundle、created_at
+- 新空库基线到 head：15 张 D2 表、全部 FK/UQ/CHECK/索引、44 条当前/历史冻结 bundle、created_at
 - 旧 0001/0002/0003 库升级：D1 历史不变、AI state/个人提示头/空游戏头一次性种子、不增 D1 config_version
 - profile_service.initialize 新档案：与迁移种子等价
 - 负例：active nonce=NULL、非法整数/枚举/版本、跨计划关系、双活跃任务、伪 execution/config/personal/bundle 引用
@@ -130,12 +130,15 @@ EXPECTED_PROMPT_BUNDLES = (
     ("curriculum_split", 1, 1),
     ("daily_lesson_split", 1, 1),
     ("daily_lesson_split", 1, 2),
+    ("daily_lesson_split", 2, 1),
     ("daily_other_activities", 1, 1),
     ("daily_other_activities", 1, 2),
     ("daily_other_activities", 1, 3),
     ("daily_process_adapt", 1, 1),
     ("daily_process_adapt", 1, 2),
     ("daily_process_adapt", 1, 3),
+    ("daily_process_adapt", 2, 1),
+    ("daily_process_adapt", 3, 1),
     ("daily_reflection_generate", 1, 1),
     ("daily_reflection_generate", 1, 2),
     ("daily_reflection_generate", 1, 3),
@@ -172,9 +175,9 @@ EXPECTED_PROMPT_HEADS = {
     "curriculum_edit": (1, 1, 1),
     "curriculum_review": (1, 1, 1),
     "curriculum_split": (1, 1, 1),
-    "daily_lesson_split": (1, 1, 2),
+    "daily_lesson_split": (1, 2, 1),
     "daily_other_activities": (1, 1, 3),
-    "daily_process_adapt": (1, 1, 3),
+    "daily_process_adapt": (1, 3, 1),
     "daily_reflection_generate": (1, 1, 3),
     "directional_revision": (1, 1, 3),
     "game_observation_generate": (1, 1, 3),
@@ -191,6 +194,36 @@ EXPECTED_PROMPT_HEADS = {
     "weekly_key_week_focus": (1, 1, 1),
     "weekly_materials_generate": (1, 2, 1),
 }
+
+# 当前构建静态清单所选三份日任务提示包的独立预期身份：
+# split 独立契约 2 r1，adapt 独立契约 3 r1，other 契约 1 r3。
+CURRENT_DAILY_BUNDLE_KEYS = (
+    ("daily_lesson_split", 2, 1),
+    ("daily_process_adapt", 3, 1),
+    ("daily_other_activities", 1, 3),
+)
+
+# 新档三个日任务的全部历史与当前 bundle 版本，逐版校验 hash/schema。
+ALL_DAILY_BUNDLE_KEYS = (
+    ("daily_lesson_split", 1, 1),
+    ("daily_lesson_split", 1, 2),
+    ("daily_lesson_split", 2, 1),
+    ("daily_other_activities", 1, 1),
+    ("daily_other_activities", 1, 2),
+    ("daily_other_activities", 1, 3),
+    ("daily_process_adapt", 1, 1),
+    ("daily_process_adapt", 1, 2),
+    ("daily_process_adapt", 1, 3),
+    ("daily_process_adapt", 2, 1),
+    ("daily_process_adapt", 3, 1),
+)
+
+# 仅执行 0004 物理迁移、不经过运行时提示包同步时，三任务仍是 c1r1 迁移种子。
+LEGACY_0004_DAILY_BUNDLE_KEYS = (
+    ("daily_lesson_split", 1, 1),
+    ("daily_process_adapt", 1, 1),
+    ("daily_other_activities", 1, 1),
+)
 
 D2_TABLES_WITH_CREATED_AT = {
     "local_ai_executions",
@@ -1479,23 +1512,79 @@ class D2SchemaTests(LocalTestCase):
 
     # -- 项目 6：冻结 bundle 与种子等价 ---------------------------------
 
-    def _load_bundles(self, db):
+    def _load_bundles(self, db, expected_keys, *, exact_task_rows=False):
+        """按 (task_type, contract_version, default_revision) 精确读取并校验静态预期。"""
+        expected_keys = tuple(expected_keys)
+        for key in expected_keys:
+            self.assertIn(key, EXPECTED_PROMPT_BUNDLES)
+        where = " OR ".join(
+            "(task_type = ? AND contract_version = ? AND default_revision = ?)"
+            for _ in expected_keys
+        )
+        params = tuple(value for key in expected_keys for value in key)
         rows = query_rows(
             db,
-            "SELECT task_type, input_schema_json, output_schema_json, "
-            "guidance_defaults_json, bundle_hash FROM local_prompt_bundles "
-            "WHERE task_type IN ('daily_lesson_split', 'daily_process_adapt', "
-            "'daily_other_activities') ORDER BY task_type, default_revision",
+            "SELECT task_type, contract_version, default_revision, "
+            "input_schema_json, output_schema_json, guidance_defaults_json, "
+            "bundle_hash FROM local_prompt_bundles "
+            f"WHERE {where} "
+            "ORDER BY task_type, contract_version, default_revision",
+            params,
         )
         out = {}
         for row in rows:
-            out[row["task_type"]] = {
+            key = (
+                row["task_type"],
+                row["contract_version"],
+                row["default_revision"],
+            )
+            self.assertNotIn(key, out)
+            out[key] = {
                 "input": json.loads(row["input_schema_json"]),
                 "output": json.loads(row["output_schema_json"]),
                 "guidance": json.loads(row["guidance_defaults_json"]),
                 "hash": row["bundle_hash"],
             }
+        self.assertEqual(set(out), set(expected_keys))
+        if exact_task_rows:
+            task_types = tuple(sorted({key[0] for key in expected_keys}))
+            placeholders = ", ".join("?" for _ in task_types)
+            all_rows = query_rows(
+                db,
+                "SELECT task_type, contract_version, default_revision "
+                "FROM local_prompt_bundles "
+                f"WHERE task_type IN ({placeholders}) "
+                "ORDER BY task_type, contract_version, default_revision",
+                task_types,
+            )
+            self.assertEqual(
+                [
+                    (
+                        row["task_type"],
+                        row["contract_version"],
+                        row["default_revision"],
+                    )
+                    for row in all_rows
+                ],
+                sorted(expected_keys),
+            )
         return out
+
+    def _assert_frozen_bundle_integrity(self, bundles):
+        for key, b in bundles.items():
+            with self.subTest(bundle=key):
+                self.assertEqual(len(b["hash"]), 64)
+                self.assertEqual(
+                    b["hash"],
+                    self._canonical_bundle_hash(
+                        b["input"], b["output"], b["guidance"]
+                    ),
+                )
+                for schema in (b["input"], b["output"]):
+                    self.assertEqual(schema.get("$schema"), self._DRAFT_2020_12)
+                    blob = self._canonical_json(schema)
+                    self.assertNotIn("prefixItems", blob)
+                    self.assertNotIn("additionalItems", blob)
 
     @staticmethod
     def _canonical_bundle_hash(input_schema, output_schema, guidance):
@@ -1516,27 +1605,22 @@ class D2SchemaTests(LocalTestCase):
         )
 
     def test_frozen_bundles_and_seed_equivalence(self):
-        """3 个冻结 bundle 内容/hash；新档案初始化与迁移种子逐字段等价。
+        """新档案三份日任务全部历史/当前冻结 bundle 内容/hash 与 personal r1 逐字段等价。
 
         重复 initialize 不新增提示头/版本。无独立 validator，只做结构/规则
         与等价断言（W2/W3 才做运行时输出验证）。
         """
         runtime = self.make_runtime()
         db = runtime.db_path
-        bundles = self._load_bundles(db)
-        self.assertEqual(set(bundles), set(self._ALL_TASKS))
-        for task, b in bundles.items():
-            with self.subTest(task=task):
-                self.assertEqual(len(b["hash"]), 64)
-                self.assertEqual(
-                    b["hash"],
-                    self._canonical_bundle_hash(b["input"], b["output"], b["guidance"]),
-                )
-                for schema in (b["input"], b["output"]):
-                    self.assertEqual(schema.get("$schema"), self._DRAFT_2020_12)
-                    blob = self._canonical_json(schema)
-                    self.assertNotIn("prefixItems", blob)
-                    self.assertNotIn("additionalItems", blob)
+        bundles = self._load_bundles(db, ALL_DAILY_BUNDLE_KEYS, exact_task_rows=True)
+        self.assertEqual({key[0] for key in bundles}, set(self._ALL_TASKS))
+        self._assert_frozen_bundle_integrity(bundles)
+        current_bundles = {
+            key: bundles[key] for key in CURRENT_DAILY_BUNDLE_KEYS
+        }
+        self.assertEqual(
+            {key[0] for key in current_bundles}, set(self._ALL_TASKS)
+        )
 
         session = runtime.session()
         try:
@@ -1548,16 +1632,21 @@ class D2SchemaTests(LocalTestCase):
         finally:
             session.close()
 
-        # 新档案 personal guidance 与冻结 bundle 逐字段等价。
-        for task, b in bundles.items():
+        # 新档案 personal revision=1 与所选 bundle 的契约/默认修订/guidance 逐字段等价。
+        for (task, contract_version, default_revision), b in current_bundles.items():
             rows = query_rows(
                 db,
-                "SELECT guidance_json FROM local_personal_prompt_versions "
+                "SELECT contract_version, based_default_revision, guidance_json "
+                "FROM local_personal_prompt_versions "
                 "WHERE profile_id = ? AND task_type = ? AND revision = 1",
                 (profile_id, task),
             )
             self.assertEqual(len(rows), 1, task)
-            self.assertEqual(json.loads(rows[0]["guidance_json"]), b["guidance"])
+            self.assertEqual(rows[0]["contract_version"], contract_version, task)
+            self.assertEqual(
+                rows[0]["based_default_revision"], default_revision, task
+            )
+            self.assertEqual(json.loads(rows[0]["guidance_json"]), b["guidance"], task)
 
         # 空游戏 payload 的内容与 hash 与初始化一致。
         head = query_rows(
@@ -1596,7 +1685,7 @@ class D2SchemaTests(LocalTestCase):
             query_scalar(db, "SELECT config_version FROM local_settings"), 1)
 
     def test_old_upgrade_seed_matches_fresh_bundle(self):
-        """旧 0001/0002/0003 库升级后的 guidance/空游戏与冻结 bundle 等价。"""
+        """仅物理迁移 0004（无 runtime 提示包同步）时三任务保持 c1r1 种子。"""
         self.enterContext(calendar_provider(StaticCalendarProvider()))
         data_dir = self.tmp_root / "d2-upgrade-seed"
         data_dir.mkdir(parents=True, exist_ok=True)
@@ -1605,17 +1694,26 @@ class D2SchemaTests(LocalTestCase):
         self._seed_d1_old_schema(db)
         ensure_local_schema(db)
 
-        bundles = self._load_bundles(db)
-        self.assertEqual(set(bundles), set(self._ALL_TASKS))
-        for task, b in bundles.items():
+        bundles = self._load_bundles(
+            db, LEGACY_0004_DAILY_BUNDLE_KEYS, exact_task_rows=True
+        )
+        self.assertEqual({key[0] for key in bundles}, set(self._ALL_TASKS))
+        self._assert_frozen_bundle_integrity(bundles)
+        for (task, contract_version, default_revision), b in bundles.items():
             rows = query_rows(
                 db,
-                "SELECT guidance_json FROM local_personal_prompt_versions "
+                "SELECT revision, contract_version, based_default_revision, "
+                "guidance_json FROM local_personal_prompt_versions "
                 "WHERE profile_id = ? AND task_type = ?",
                 (OLD_PROFILE_ID, task),
             )
             self.assertEqual(len(rows), 1, task)
-            self.assertEqual(json.loads(rows[0]["guidance_json"]), b["guidance"])
+            self.assertEqual(rows[0]["revision"], 1, task)
+            self.assertEqual(rows[0]["contract_version"], contract_version, task)
+            self.assertEqual(
+                rows[0]["based_default_revision"], default_revision, task
+            )
+            self.assertEqual(json.loads(rows[0]["guidance_json"]), b["guidance"], task)
 
         head = query_rows(
             db, "SELECT current_revision_id FROM local_class_game_heads WHERE class_id = ?",
@@ -1639,15 +1737,27 @@ class D2SchemaTests(LocalTestCase):
     def test_frozen_schema_shape_rules(self):
         """纯 schema 有限结构断言（无 validator；W2/W3 才做运行时验证）。"""
         runtime = self.make_runtime()
-        bundles = self._load_bundles(runtime.db_path)
-        for task, b in bundles.items():
-            with self.subTest(task=task, io="input"):
-                self.assertEqual(b["input"].get("$schema"), self._DRAFT_2020_12)
-            with self.subTest(task=task, io="output"):
-                self.assertEqual(b["output"].get("$schema"), self._DRAFT_2020_12)
+        bundles = self._load_bundles(
+            runtime.db_path, ALL_DAILY_BUNDLE_KEYS, exact_task_rows=True
+        )
+        self.assertEqual({key[0] for key in bundles}, set(self._ALL_TASKS))
+        self._assert_frozen_bundle_integrity(bundles)
 
-        # SPLIT 输出：group_activity 六个必需 string（可空字符串）。
-        split = bundles["daily_lesson_split"]["output"]
+        split_key = ("daily_lesson_split", 2, 1)
+        adapt_key = ("daily_process_adapt", 3, 1)
+        other_key = ("daily_other_activities", 1, 3)
+        for key in (split_key, adapt_key, other_key):
+            with self.subTest(bundle=key, io="input"):
+                self.assertEqual(
+                    bundles[key]["input"].get("$schema"), self._DRAFT_2020_12
+                )
+            with self.subTest(bundle=key, io="output"):
+                self.assertEqual(
+                    bundles[key]["output"].get("$schema"), self._DRAFT_2020_12
+                )
+
+        # SPLIT c2r1 输出：group_activity 六个必需 string（可空字符串）。
+        split = bundles[split_key]["output"]
         self.assertEqual(split["required"], ["group_activity"])
         ga_out = split["properties"]["group_activity"]
         self.assertEqual(
@@ -1657,11 +1767,11 @@ class D2SchemaTests(LocalTestCase):
         self.assertEqual(set(ga_out["properties"]), set(ga_out["required"]))
         for field in ga_out["required"]:
             self.assertEqual(ga_out["properties"][field]["type"], "string")
-        # ADAPT 输出：仅 process。
-        self.assertEqual(bundles["daily_process_adapt"]["output"]["required"], ["process"])
+        # ADAPT c3r1 输出：仅 process。
+        self.assertEqual(bundles[adapt_key]["output"]["required"], ["process"])
 
-        # OTHER 输出：4 块、至少 1 块、递归拒绝额外字段。
-        out = bundles["daily_other_activities"]["output"]
+        # OTHER c1r3 输出：4 块、至少 1 块、递归拒绝额外字段。
+        out = bundles[other_key]["output"]
         self.assertEqual(out["minProperties"], 1)
         self.assertIs(out["additionalProperties"], False)
         self.assertEqual(
@@ -1696,7 +1806,7 @@ class D2SchemaTests(LocalTestCase):
                     self.assertEqual(item["properties"][field]["type"], "string")
 
         # OTHER 输入：未填写/未拆分合法。
-        inp = bundles["daily_other_activities"]["input"]
+        inp = bundles[other_key]["input"]
         snapshot = inp["properties"]["daily_plan_snapshot"]
         self.assertNotIn("required", snapshot)
         ga = snapshot["properties"]["group_activity"]

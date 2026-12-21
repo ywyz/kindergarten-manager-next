@@ -1668,6 +1668,22 @@ class ObservationAiRealTransportTests(ObservationAiCase):
 
     def test_observation_attempt_uses_vision_budget_and_unknown_after_deadline(self):
         observation_id, _asset_id = self._ready_observation()
+        base_ticks = 10_000
+        sent_at_ns = None
+        events = []
+
+        def clock():
+            if sent_at_ns is None:
+                return base_ticks
+            elapsed_ms = (time.monotonic_ns() - sent_at_ns) // 1_000_000
+            return base_ticks + elapsed_ms
+
+        def on_event(name, claim, _info=None):
+            nonlocal sent_at_ns
+            events.append((name, claim))
+            if name == "sent":
+                sent_at_ns = time.monotonic_ns()
+
         with mock.patch.object(
             observation_ai_service.ai_transport,
             "VISION_ATTEMPT_BUDGET_MS",
@@ -1677,16 +1693,66 @@ class ObservationAiRealTransportTests(ObservationAiCase):
                 self.runtime,
                 worker_target=observation_worker_entry,
                 synthetic_transport={"obs_mode": "silent_after_send"},
+                clock=clock,
+                on_event=on_event,
             )
             executor.start()
             self.addCleanup(executor.dispose)
             task = self._create_task(observation_id)
             executor.notify()
             self.assertEqual(self._wait_status(task["id"], timeout=15), "outcome_unknown")
+        event_names = [name for name, _claim in events]
+        self.assertEqual(
+            [
+                name
+                for name in event_names
+                if name in ("claimed", "ready", "marked", "sent")
+            ],
+            ["claimed", "ready", "marked", "sent"],
+        )
+        self.assertNotIn("result_received", event_names)
+        claimed = [claim for name, claim in events if name == "claimed"]
+        self.assertEqual(len(claimed), 1)
+        claim = claimed[0]
+        self.assertEqual(claim.attempt_budget_ms, 1500)
         attempts = query_scalar(
             self.runtime.db_path, "SELECT count(*) FROM local_ai_attempts"
         )
         self.assertEqual(attempts, 1)
+        self.assertEqual(
+            query_scalar(self.runtime.db_path, "SELECT id FROM local_ai_attempts"),
+            claim.attempt_id,
+        )
+        self.assertIsNotNone(
+            query_scalar(
+                self.runtime.db_path,
+                "SELECT dispatch_marked_at FROM local_ai_attempts WHERE id = ?",
+                (claim.attempt_id,),
+            )
+        )
+        self.assertEqual(
+            query_scalar(
+                self.runtime.db_path,
+                "SELECT state FROM local_ai_attempts WHERE id = ?",
+                (claim.attempt_id,),
+            ),
+            "outcome_unknown",
+        )
+        self.assertEqual(
+            query_scalar(
+                self.runtime.db_path,
+                "SELECT evidence_code FROM local_ai_attempts WHERE id = ?",
+                (claim.attempt_id,),
+            ),
+            "timeout_after_dispatch",
+        )
+        duration_ms = query_scalar(
+            self.runtime.db_path,
+            "SELECT duration_ms FROM local_ai_attempts WHERE id = ?",
+            (claim.attempt_id,),
+        )
+        self.assertIsNotNone(duration_ms)
+        self.assertGreaterEqual(duration_ms, 1500)
         executor.notify()
         time.sleep(0.5)
         self.assertEqual(
