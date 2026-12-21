@@ -15,6 +15,7 @@ import { fileURLToPath } from 'node:url'
 import { compileScript, parse } from '@vue/compiler-sfc'
 import ts from 'typescript'
 import * as vue from 'vue'
+import { mountSetup } from './test-support/vue-lifecycle.mjs'
 
 const d1Dir = path.dirname(fileURLToPath(import.meta.url))
 const file = path.join(d1Dir, 'ai-inline-progress.vue')
@@ -94,7 +95,7 @@ function item(overrides = {}) {
   }
 }
 const items = vue.reactive([item()])
-const state = component.setup({ items }, { expose() {}, emit() {} })
+const { state, unmount } = mountSetup(component, { items }, { expose() {}, emit() {} })
 
 assert.equal(state.visibleItems.value.length, 1)
 assert.equal(timers.size, 0, 'incomplete work has no auto-hide timer')
@@ -185,5 +186,9 @@ items[0].attemptNo = 3
 await vue.nextTick()
 assert.equal(state.visibleItems.value.length, 1, 'a new same-key operation restores the card')
 assert.equal(timers.size, 1, 'the new operation gets its own completion countdown')
+const pendingTimer = [...timers.keys()][0]
+unmount()
+assert.equal(timers.size, 0, 'unmount clears the pending auto-hide timer')
+assert.ok(cleared.includes(pendingTimer), 'the cleared completion timer is released on unmount')
 
 console.log('inline-progress-autohide: 1 check passed')

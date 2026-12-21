@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { compileScript, compileTemplate, parse } from '@vue/compiler-sfc'
 import ts from 'typescript'
 import * as vue from 'vue'
+import { mountSetup } from './test-support/vue-lifecycle.mjs'
 
 const d1Dir = path.dirname(fileURLToPath(import.meta.url))
 
@@ -364,12 +365,24 @@ const props = vue.reactive({
 
   ensureSaved: async () => ensureSavedResult,
 })
-const state = component.setup(props, {
+const { state, unmount: unmountInitial } = mountSetup(component, props, {
   expose: () => undefined,
   emit: (...args) => emitted.push(args),
 })
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0))
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+function unmountPanel({ unmount, emitted: panelEmitted }) {
+  const emittedBeforeUnmount = panelEmitted.length
+  unmount()
+  assert.deepEqual(
+    panelEmitted.slice(emittedBeforeUnmount),
+    [
+      ['busy', false],
+      ['draft', false],
+    ],
+    'unmount clears phase flags and releases busy/draft state',
+  )
+}
 await tick()
 await tick()
 
@@ -537,7 +550,7 @@ const props2 = vue.reactive({
 
   ensureSaved: async () => ensureSavedResult,
 })
-const state2 = component.setup(props2, {
+const { state: state2, unmount: unmount2 } = mountSetup(component, props2, {
   expose: () => undefined,
   emit: (...args) => emitted2.push(args),
 })
@@ -602,6 +615,7 @@ await tick()
 assert.equal(state2.taskLoading.value, false)
 assert.equal(state2.busy.value, false)
 assert.equal(calls.list.at(-1)[1], 'science')
+unmountPanel({ unmount: unmount2, emitted: emitted2 })
 
 // The rail exposes the three existing generation choices as direct actions.
 {
@@ -625,7 +639,7 @@ assert.equal(calls.list.at(-1)[1], 'science')
 
     ensureSaved: async () => ensureSavedResult,
   })
-  const state3 = component.setup(props3, {
+  const { state: state3, unmount: unmount3 } = mountSetup(component, props3, {
     expose: () => undefined,
     emit: (...args) => emitted3.push(args),
   })
@@ -656,6 +670,7 @@ assert.equal(calls.list.at(-1)[1], 'science')
   )
   assert.match(source, /data-d1="listening-ai-run-note"/)
   assert.match(source, /data-d1="listening-ai-run-evaluation"/)
+  unmountPanel({ unmount: unmount3, emitted: emitted3 })
 }
 
 async function mountNotePanel(groups) {
@@ -670,38 +685,41 @@ async function mountNotePanel(groups) {
 
     ensureSaved: async () => ensureSavedResult,
   })
-  const state = component.setup(props, {
+  const { state, unmount } = mountSetup(component, props, {
     expose: () => undefined,
     emit: (...args) => emitted.push(args),
   })
   await tick()
   await tick()
-  return { state, props }
+  return { state, props, emitted, unmount }
 }
 
 // No valid photos means the note action is unavailable and does not submit.
 {
   calls.create.length = 0
   ensureSavedResult = 5
-  const { state } = await mountNotePanel([
+  const panel = await mountNotePanel([
     { group_id: 'group-0', position: 0, asset_id: null, listening_text: '' },
   ])
+  const { state } = panel
   assert.equal(state.photoGroups.value.length, 0)
   assert.equal(state.canRunField('note'), false)
   state.startField('note')
   await tick()
   await tick()
   assert.equal(calls.create.length, 0)
+  unmountPanel(panel)
 }
 
 // A photo in a non-first group is still sendable across the whole domain.
 {
   calls.create.length = 0
   ensureSavedResult = 5
-  const { state } = await mountNotePanel([
+  const panel = await mountNotePanel([
     { group_id: 'group-0', position: 0, asset_id: null, listening_text: '' },
     { group_id: 'group-1', position: 1, asset_id: 'asset-1', listening_text: '' },
   ])
+  const { state } = panel
   assert.equal(state.photoGroups.value.length, 1)
   assert.equal(state.canRunField('note'), true)
   state.startField('note')
@@ -711,15 +729,17 @@ async function mountNotePanel(groups) {
   assert.equal(payload.taskType, 'listening_group_notes')
   assert.equal(payload.groupId, null)
   assert.equal(payload.expectedRevision, 5)
+  unmountPanel(panel)
 }
 
 // Removing the last photo disables the note action and blocks submission.
 {
   calls.create.length = 0
   ensureSavedResult = 5
-  const { state, props } = await mountNotePanel([
+  const panel = await mountNotePanel([
     { group_id: 'group-0', position: 0, asset_id: 'asset-0', listening_text: '' },
   ])
+  const { state, props } = panel
   assert.equal(state.canRunField('note'), true)
   props.groups[0].asset_id = null
   await vue.nextTick()
@@ -731,16 +751,18 @@ async function mountNotePanel(groups) {
   await tick()
   await tick()
   assert.equal(calls.create.length, before)
+  unmountPanel(panel)
 }
 
 // Two valid photos are sent as one whole-domain note task with no group id.
 {
   calls.create.length = 0
   ensureSavedResult = 5
-  const { state } = await mountNotePanel([
+  const panel = await mountNotePanel([
     { group_id: 'group-0', position: 0, asset_id: 'asset-0', listening_text: '' },
     { group_id: 'group-1', position: 1, asset_id: 'asset-1', listening_text: '' },
   ])
+  const { state } = panel
   assert.equal(state.photoGroups.value.length, 2)
   state.startField('note')
   await tick()
@@ -749,6 +771,7 @@ async function mountNotePanel(groups) {
   assert.equal(payload.taskType, 'listening_group_notes')
   assert.equal(payload.groupId, null)
   assert.equal(payload.expectedRevision, 5)
+  unmountPanel(panel)
 }
 
 async function mountCandidatePanel(groups) {
@@ -763,13 +786,13 @@ async function mountCandidatePanel(groups) {
 
     ensureSaved: async () => 5,
   })
-  const state = component.setup(props, {
+  const { state, unmount } = mountSetup(component, props, {
     expose: () => undefined,
     emit: (...args) => emitted.push(args),
   })
   await tick()
   await tick()
-  return { state, props }
+  return { state, props, emitted, unmount }
 }
 
 // A normal single task auto-adopts its own candidate once; a revision change
@@ -788,7 +811,7 @@ async function mountCandidatePanel(groups) {
     profileEpoch: 1,
     ensureSaved: async () => 5,
   })
-  const stateAuto = component.setup(propsAuto, {
+  const { state: stateAuto, unmount: unmountAuto } = mountSetup(component, propsAuto, {
     expose: () => undefined,
     emit: (...args) => emittedAuto.push(args),
   })
@@ -844,6 +867,7 @@ async function mountCandidatePanel(groups) {
   )
   assert.match(stateAuto.error.value, /未自动写入/)
   assert.ok(stateAuto.candidate.value, 'the candidate stays for explicit review')
+  unmountPanel({ unmount: unmountAuto, emitted: emittedAuto })
 }
 
 // Note-draft candidate: AI may draft quotes, existing text is separate, and
@@ -881,7 +905,7 @@ async function mountCandidatePanel(groups) {
     },
     revision: 5,
   })
-  const { state, props } = await mountCandidatePanel([
+  const panel = await mountCandidatePanel([
     {
       group_id: 'group-0',
       position: 0,
@@ -889,6 +913,7 @@ async function mountCandidatePanel(groups) {
       listening_text: savedText,
     },
   ])
+  const { state, props } = panel
   state.activeTaskId.value = 'task-1'
   await state.pollTask()
   await tick()
@@ -907,6 +932,7 @@ async function mountCandidatePanel(groups) {
   assert.equal(state.draft.value, false)
   assert.equal(props.groups[0].listening_text, savedText)
   assert.equal(calls.adopt.length, adopts)
+  unmountPanel(panel)
 }
 
 // A photo-only AI note is still adopted into the draft; its provenance
@@ -945,7 +971,7 @@ async function mountCandidatePanel(groups) {
     },
     revision: 5,
   })
-  const { state } = await mountCandidatePanel([
+  const panel = await mountCandidatePanel([
     {
       group_id: 'group-0',
       position: 0,
@@ -953,6 +979,7 @@ async function mountCandidatePanel(groups) {
       listening_text: savedText,
     },
   ])
+  const { state } = panel
   state.activeTaskId.value = 'task-1'
   await state.pollTask()
   await tick()
@@ -983,6 +1010,7 @@ async function mountCandidatePanel(groups) {
   assert.equal(calls.adopt.length, before + 1, 'the AI-draft note still auto-adopts')
   assert.match(state.adoptedMessage.value, /没有可辨字迹/)
   assert.equal(state.draft.value, false)
+  unmountPanel(panel)
 }
 
 // Whole-domain group-note candidate: same notice path, existing original
@@ -1034,7 +1062,7 @@ async function mountCandidatePanel(groups) {
     },
     revision: 5,
   })
-  const { state, props } = await mountCandidatePanel([
+  const panel = await mountCandidatePanel([
     {
       group_id: 'group-0',
       position: 0,
@@ -1042,6 +1070,7 @@ async function mountCandidatePanel(groups) {
       listening_text: savedText,
     },
   ])
+  const { state, props } = panel
   state.activeTaskId.value = 'task-1'
   await state.pollTask()
   await tick()
@@ -1060,6 +1089,7 @@ async function mountCandidatePanel(groups) {
   assert.equal(state.draft.value, false)
   assert.equal(props.groups[0].listening_text, savedText)
   assert.equal(calls.adopt.length, adopts)
+  unmountPanel(panel)
 }
 
 // Narrow right-rail footer: actual CSS stack and label-width calculation.
@@ -1207,9 +1237,10 @@ async function mountCandidatePanel(groups) {
 
       ensureSaved: async () => 5,
     })
-    const state = component.setup(props, {
+    const emittedBatch = []
+    const { state, unmount: unmountBatch } = mountSetup(component, props, {
       expose: () => undefined,
-      emit: () => undefined,
+      emit: (...args) => emittedBatch.push(args),
     })
     await tick()
     await tick()
@@ -1252,6 +1283,7 @@ async function mountCandidatePanel(groups) {
       state.inlineItems.value.length <= 4,
       'the inline stack does not become a second unbounded task dialog',
     )
+    unmountPanel({ unmount: unmountBatch, emitted: emittedBatch })
   } finally {
     ai.createListeningAITask = previousCreate
     ai.getListeningAITask = previousGetTask
@@ -1382,5 +1414,7 @@ async function mountCandidatePanel(groups) {
   )
   ai.getListeningAIProgress = original
 }
+
+unmountPanel({ unmount: unmountInitial, emitted })
 
 console.log('listening-ai-ui: 45 checks passed')

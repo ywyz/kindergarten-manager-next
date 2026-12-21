@@ -68,6 +68,116 @@ function resolveTsFile(spec, fromFile) {
   waitForApi: async () => false,
 }
 
+function createShellComponentStub(name, { props = [], emits = [] } = {}) {
+  return {
+    name,
+    inheritAttrs: false,
+    props,
+    emits,
+    setup(_props, { attrs, slots }) {
+      return () =>
+        vue.h(
+          'div',
+          { ...attrs, 'data-stub': name },
+          Object.values(slots).map((slot) => slot?.() ?? []),
+        )
+    },
+  }
+}
+
+const SHELL_VUE_STUBS = {
+  ThemeToggle: createShellComponentStub('ThemeToggle', {
+    props: ['mode', 'disabled', 'pending'],
+    emits: ['change'],
+  }),
+  SetupView: createShellComponentStub('SetupView', {
+    props: ['context', 'setupServicesSeen', 'nextcloudInstalled'],
+    emits: ['initialized', 'open-maintenance', 'services-seen'],
+  }),
+  SetupServicesStep: createShellComponentStub('SetupServicesStep', {
+    props: ['mode', 'frozen', 'profileId', 'initial', 'nextcloudInstalled'],
+    emits: ['collected', 'finished', 'busy'],
+  }),
+  GuidanceOverlay: createShellComponentStub('GuidanceOverlay', {
+    props: ['view', 'subview', 'autoShow', 'autoReady', 'nextcloudInstalled'],
+    emits: ['auto-seen'],
+  }),
+  WorkbenchView: createShellComponentStub('WorkbenchView', {
+    props: ['context', 'nextcloudInstalled', 'panel', 'frozen', 'todoStore'],
+    emits: [
+      'open-todos', 'open-editor', 'open-weekly-plans', 'open-observations',
+      'open-listening', 'open-curriculum', 'open-settings', 'check-update',
+      'open-feedback', 'reload-context',
+    ],
+  }),
+  EditorView: createShellComponentStub('EditorView', {
+    props: ['context', 'planDate', 'initialMode', 'planId', 'frozen', 'navigationTarget'],
+    emits: [
+      'register-editor', 'leave', 'open-settings', 'open-editor',
+      'refresh-context', 'export-busy',
+    ],
+  }),
+  ObservationsView: createShellComponentStub('ObservationsView', {
+    props: ['context', 'frozen', 'preselect'],
+    emits: ['open-observation', 'back', 'busy', 'preselect-consumed'],
+  }),
+  ObservationEditorView: createShellComponentStub('ObservationEditorView', {
+    props: ['context', 'observationId', 'frozen', 'navigationTarget'],
+    emits: ['register-editor', 'request-export', 'leave', 'refresh-context', 'busy'],
+  }),
+  SettingsView: createShellComponentStub('SettingsView', {
+    props: [
+      'context', 'frozen', 'section', 'focusPrompt', 'reloadContext',
+      'updateStatus', 'updateOperationBusy', 'updateSwitching',
+      'navigationTarget', 'nextcloudInstalled', 'maintenanceBusy',
+    ],
+    emits: [
+      'backup-section', 'backup-open', 'draft-active', 'draft-targets',
+      'section', 'leave', 'replay-setup', 'check-update', 'update-download',
+      'update-cancel', 'update-retry', 'update-install',
+      'update-switch-channel', 'update-refresh',
+    ],
+  }),
+  UpdatePanel: createShellComponentStub('UpdatePanel', {
+    props: ['open', 'status', 'frozen', 'operationBusy', 'switching', 'embedded'],
+    emits: [
+      'update:open', 'check', 'download', 'cancel', 'retry', 'install',
+      'switch-channel', 'refresh',
+    ],
+  }),
+  BackupRestorePanel: createShellComponentStub('BackupRestorePanel', {
+    props: ['embedded', 'view', 'open', 'mode', 'host', 'frozen'],
+    emits: ['update:open', 'busy', 'blocking', 'recovered', 'completed'],
+  }),
+  WeeklyPlansView: createShellComponentStub('WeeklyPlansView', {
+    props: ['disabled', 'createPreset'],
+    emits: ['open', 'busy', 'preset-consumed'],
+  }),
+  WeeklyPlanEditorView: createShellComponentStub('WeeklyPlanEditorView', {
+    props: ['planId', 'disabled', 'profileEpoch', 'host', 'navigationTarget'],
+    emits: ['register-editor', 'busy', 'back', 'navigate-week'],
+  }),
+  ListeningRecordsView: createShellComponentStub('ListeningRecordsView', {
+    props: ['context', 'initialTermId', 'frozen', 'disabled', 'profileEpoch'],
+    emits: ['open-record', 'back', 'busy', 'term-change', 'register-editor'],
+  }),
+  ListeningEditorView: createShellComponentStub('ListeningEditorView', {
+    props: ['context', 'recordId', 'frozen', 'disabled', 'profileEpoch', 'navigationTarget'],
+    emits: ['register-editor', 'busy', 'back', 'open-settings'],
+  }),
+  CurriculumPlansView: createShellComponentStub('CurriculumPlansView', {
+    props: ['frozen', 'disabled', 'profileEpoch'],
+    emits: ['back', 'open-record'],
+  }),
+  CurriculumEditorView: createShellComponentStub('CurriculumEditorView', {
+    props: [
+      'recordId', 'isNew', 'initialDefaults', 'frozen', 'disabled',
+      'profileEpoch', 'defaultAgeGroup', 'navigationTarget',
+    ],
+    emits: ['register-editor', 'busy', 'back'],
+  }),
+}
+
 class Harness {
   constructor({ overrides = {} } = {}) {
     this.overrides = overrides
@@ -131,7 +241,11 @@ class Harness {
     if (Object.prototype.hasOwnProperty.call(this.overrides, spec)) {
       return this.overrides[spec]
     }
-    if (spec.endsWith('.vue')) return {}
+    if (spec.endsWith('.vue')) {
+      const name = path.basename(spec, '.vue')
+      const component = SHELL_VUE_STUBS[name] ?? createShellComponentStub(name)
+      return { __esModule: true, default: component }
+    }
     const file = resolveTsFile(spec, fromFile)
     if (!file) throw new Error(`cannot resolve ${spec} from ${fromFile}`)
     if (this.moduleCache.has(file)) return this.moduleCache.get(file)
@@ -238,16 +352,13 @@ function installStubs(app) {
     })
   }
   for (const name of [
-    'ThemeToggle', 'SetupView', 'WorkbenchView', 'EditorView',
-    'ObservationsView', 'ObservationEditorView', 'SettingsView',
-    'UpdatePanel', 'BackupRestorePanel', 'WeeklyPlansView',
+    'ThemeToggle', 'SetupView', 'SetupServicesStep', 'GuidanceOverlay',
+    'WorkbenchView', 'EditorView', 'ObservationsView', 'ObservationEditorView',
+    'SettingsView', 'UpdatePanel', 'BackupRestorePanel', 'WeeklyPlansView',
     'WeeklyPlanEditorView', 'ListeningRecordsView', 'ListeningEditorView',
     'CurriculumPlansView', 'CurriculumEditorView',
   ]) {
-    app.component(name, {
-      name,
-      setup: () => () => vue.h('div', { 'data-stub': name }),
-    })
+    app.component(name, SHELL_VUE_STUBS[name] ?? createShellComponentStub(name))
   }
 }
 

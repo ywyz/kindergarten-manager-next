@@ -498,7 +498,17 @@ class Harness {
       }
     }
     if (spec === 'element-plus') return { ElMessage: this.message }
-    if (spec.endsWith('.vue')) return {}
+    if (spec.endsWith('.vue')) {
+      const file = path.resolve(path.dirname(fromFile), spec)
+      if (!fs.existsSync(file) || !fs.statSync(file).isFile()) {
+        throw new Error(`cannot resolve "${spec}" from ${fromFile}`)
+      }
+      if (this.moduleCache.has(file)) return this.moduleCache.get(file)
+      const component = this.loadSfc(file)
+      const exportsObject = { __esModule: true, default: component }
+      this.moduleCache.set(file, exportsObject)
+      return exportsObject
+    }
     const file = resolveTsFile(spec, fromFile)
     if (!file) throw new Error(`cannot resolve "${spec}" from ${fromFile}`)
     if (this.moduleCache.has(file)) return this.moduleCache.get(file)

@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url'
 import { compileScript, compileTemplate, parse } from '@vue/compiler-sfc'
 import ts from 'typescript'
 import * as vue from 'vue'
+import { mountSetup } from './test-support/vue-lifecycle.mjs'
 
 const d1Dir = path.dirname(fileURLToPath(import.meta.url))
 let passed = 0
@@ -22,6 +23,31 @@ function ok(name) {
 
 function jsonResponse(status, body) {
   return { ok: status >= 200 && status < 300, status, json: async () => body }
+}
+
+function createSandboxWindow() {
+  const listeners = new Map()
+  return {
+    matchMedia: (query) => ({
+      matches: false,
+      media: query,
+      addEventListener() {},
+      removeEventListener() {},
+      addListener() {},
+      removeListener() {},
+    }),
+    addEventListener(type, handler) {
+      const handlers = listeners.get(type) ?? new Set()
+      handlers.add(handler)
+      listeners.set(type, handlers)
+    },
+    removeEventListener(type, handler) {
+      listeners.get(type)?.delete(handler)
+    },
+    listenerCount(type) {
+      return listeners.get(type)?.size ?? 0
+    },
+  }
 }
 
 function resolveTsFile(spec, fromFile) {
@@ -39,6 +65,7 @@ class Harness {
     this.moduleCache = new Map()
     this.currentFile = ''
     this.messages = []
+    this.window = createSandboxWindow()
     const message = (value) => this.messages.push(String(value))
     message.success = message
     message.warning = message
@@ -114,6 +141,7 @@ class Harness {
       encodeURIComponent,
       decodeURIComponent,
       crypto: { randomUUID: () => '00000000-0000-4000-8000-000000000011' },
+      window: harness.window,
     }
   }
 
@@ -365,7 +393,8 @@ async function testSplitModifyRevision() {
     },
     'GET /api/daily-plans/p1': () => jsonResponse(200, serverPlan),
   })
-  const { state } = setupEditor(fetchImpl)
+  const editor = await setupEditor(fetchImpl)
+  const { state } = editor
   state.applyPlan(serverPlan)
   await settle()
   state.onAiActionStart('daily_lesson_split')
@@ -490,6 +519,7 @@ async function testSplitModifyRevision() {
   assert.equal(generic[0].type, 'daily_process_adapt')
   assert.equal(generic[0].options.instruction, '泛化修改')
 
+  editor.unmount()
   ok('split modify: linked revision carries the exact instruction, replaces only the right result, accepts, and keeps generic modify')
 }
 
@@ -719,7 +749,7 @@ function planFixture(version = 1, adopted = EDITOR_CONTENT) {
   }
 }
 
-function setupEditor(fetchImpl) {
+async function setupEditor(fetchImpl) {
   const harness = new Harness({ fetchImpl })
   const component = harness.loadSfc('EditorView.vue')
   const props = vue.reactive({
@@ -739,11 +769,27 @@ function setupEditor(fetchImpl) {
     frozen: false,
   })
   const emitted = []
-  const state = component.setup(props, {
-    expose() {},
+  const { state, unmount } = mountSetup(component, props, {
+    expose: () => {},
     emit: (...args) => emitted.push(args),
   })
-  return { state, props, emitted }
+  assert.ok(harness.window.__d1Editor, 'EditorView onMounted publishes the editor hook')
+  assert.equal(harness.window.listenerCount('resize'), 1, 'EditorView onMounted listens for resize')
+  assert.equal(harness.window.listenerCount('kgm-request-undo'), 1, 'EditorView onMounted listens for undo')
+  await settle()
+  return {
+    state,
+    props,
+    emitted,
+    unmount() {
+      const emittedBeforeUnmount = emitted.length
+      unmount()
+      assert.equal(harness.window.__d1Editor, undefined, 'EditorView unmount removes the test hook')
+      assert.equal(harness.window.listenerCount('resize'), 0, 'EditorView unmount removes the resize listener')
+      assert.equal(harness.window.listenerCount('kgm-request-undo'), 0, 'EditorView unmount removes the undo listener')
+      assert.deepEqual(emitted.slice(emittedBeforeUnmount), [['register-editor', null]])
+    },
+  }
 }
 
 async function testEditorApplyAndSourcePayload() {
@@ -758,7 +804,8 @@ async function testEditorApplyAndSourcePayload() {
       return jsonResponse(200, next)
     },
   })
-  const { state } = setupEditor(fetchImpl)
+  const editor = await setupEditor(fetchImpl)
+  const { state } = editor
   state.applyPlan(planFixture())
   await settle()
   state.applyLibraryToDraft({
@@ -870,7 +917,7 @@ async function testEditorApplyAndSourcePayload() {
       return jsonResponse(201, planFixture(1, body.adopted_content))
     },
   })
-  const draft = setupEditor(createFetch)
+  const draft = await setupEditor(createFetch)
   draft.state.startDraft()
   draft.state.applyLibraryToDraft({
     activity_id: 'act-2',
@@ -898,6 +945,8 @@ async function testEditorApplyAndSourcePayload() {
   assert.deepEqual(posts[0].activity_sources, {
     group_activity: { activity_id: 'act-2', version_no: 5 },
   })
+  editor.unmount()
+  draft.unmount()
   ok('editor: per-section preserve/apply, row ids and raw stay, save/create carry activity_sources')
 }
 
@@ -1147,7 +1196,7 @@ async function testGradeDefaultsForNewDrafts() {
   assert.match(source, /props\.context\.class\?\.grade/)
   assert.match(source, /:current-grade="classGrade"/)
 
-  const editor = setupEditor(router({}))
+  const editor = await setupEditor(router({}))
   editor.props.context.class.grade = 'large'
   editor.state.startDraft()
   await settle()
@@ -1155,6 +1204,7 @@ async function testGradeDefaultsForNewDrafts() {
   editor.state.openLibraryBrowser('group')
   assert.equal(editor.state.libraryBrowserOpen.value, true)
   assert.equal(editor.state.libraryInitialSection.value, 'group_activity')
+  editor.unmount()
   ok('grades: new unsaved plans use the class grade for share and browse defaults')
 }
 
@@ -1176,7 +1226,8 @@ async function testConflictKeepsPendingSources() {
       return jsonResponse(200, next)
     },
   })
-  const { state } = setupEditor(fetchImpl)
+  const editor = await setupEditor(fetchImpl)
+  const { state } = editor
   state.applyPlan(planFixture(1))
   await settle()
   state.applyLibraryToDraft({
@@ -1211,6 +1262,7 @@ async function testConflictKeepsPendingSources() {
     {},
     'a successful resubmission clears the sources that are now saved',
   )
+  editor.unmount()
   ok('conflict: pending library sources survive refresh and resubmission with the correct version')
 }
 
@@ -1226,7 +1278,8 @@ async function testSparseUntouchedSectionsSurviveLibrarySave() {
       return jsonResponse(200, next)
     },
   })
-  const { state } = setupEditor(fetchImpl)
+  const editor = await setupEditor(fetchImpl)
+  const { state } = editor
   state.applyPlan(planFixture(1, SPARSE_CONTENT))
   await settle()
   // A real edit predating the library lookup (and then explicitly replaced).
@@ -1291,7 +1344,7 @@ async function testSparseUntouchedSectionsSurviveLibrarySave() {
       return jsonResponse(201, planFixture(1, body.adopted_content))
     },
   })
-  const draft = setupEditor(createFetch)
+  const draft = await setupEditor(createFetch)
   draft.state.startDraft()
   draft.state.applyLibraryToDraft({
     activity_id: 'act-new',
@@ -1330,6 +1383,8 @@ async function testSparseUntouchedSectionsSurviveLibrarySave() {
     morning_talk: { activity_id: 'act-new', version_no: 2 },
     group_activity: { activity_id: 'act-new', version_no: 2 },
   })
+  editor.unmount()
+  draft.unmount()
   ok('sparse plan: untouched subsections/IDs stay byte-exact; imports and one explicit replace save; new draft works')
 }
 
@@ -1343,7 +1398,8 @@ async function testPredatedEditsAndClearsSurviveLibrarySave() {
       return jsonResponse(200, next)
     },
   })
-  const { state } = setupEditor(fetchImpl)
+  const editor = await setupEditor(fetchImpl)
+  const { state } = editor
   state.applyPlan(planFixture(1, SPARSE_CONTENT))
   await settle()
   // These edits predate opening/finding the library and are not imported.
@@ -1375,6 +1431,7 @@ async function testPredatedEditsAndClearsSurviveLibrarySave() {
   assert.deepEqual(patches[0].activity_sources, {
     morning_talk: { activity_id: 'act-predated', version_no: 1 },
   })
+  editor.unmount()
   ok('sparse plan: edits and explicit clears made before lookup stay live; untouched sections remain exact')
 }
 
@@ -1536,7 +1593,8 @@ async function testSplitAutofillAndAdaptComparison() {
       return jsonResponse(200, planFixture(2, body.adopted_content))
     },
   })
-  const { state } = setupEditor(fetchImpl)
+  const editor = await setupEditor(fetchImpl)
+  const { state } = editor
   state.applyPlan(originalBlankPlan)
   await settle()
   state.onAiActionStart('daily_lesson_split')
@@ -1677,7 +1735,7 @@ async function testSplitAutofillAndAdaptComparison() {
   assert.equal(await state.saveCurrent(), 'unchanged')
   assert.equal(patches.length, 0, 'adoption already saved; no duplicate manual write')
 
-  const reopened = setupEditor(router({}))
+  const reopened = await setupEditor(router({}))
   reopened.state.applyPlan(serverPlan)
   await settle()
   assert.equal(
@@ -1701,7 +1759,7 @@ async function testSplitAutofillAndAdaptComparison() {
   assert.ok(reopenedSegments.some((segment) => segment.changed))
 
   // A genuine edit started before the async split result must not be replaced.
-  const lateEdit = setupEditor(router({
+  const lateEdit = await setupEditor(router({
     'GET /api/daily-plans/p1/ai-candidates/split-cand': () => jsonResponse(200, splitDetail),
   }))
   lateEdit.state.applyPlan(planFixture(1, EDITOR_CONTENT))
@@ -1725,7 +1783,7 @@ async function testSplitAutofillAndAdaptComparison() {
   )
 
   // Explicit cancel on a clean review restores the original split process.
-  const cancelState = setupEditor(router({
+  const cancelState = await setupEditor(router({
     'GET /api/daily-plans/p1/ai-candidates/split-cand': () => jsonResponse(200, splitDetail),
     'GET /api/daily-plans/p1/ai-candidates/adapt-cand': () => jsonResponse(200, adaptDetail),
   }))
@@ -1769,6 +1827,10 @@ async function testSplitAutofillAndAdaptComparison() {
     'cancel never discards an unrelated newer edit',
   )
   assert.equal(cancelState.state.splitFlow.value.cancelled, true)
+  editor.unmount()
+  reopened.unmount()
+  lateEdit.unmount()
+  cancelState.unmount()
   ok('split: auto-fills group and focuses immediately; stale edits protected; accept/modify/cancel; save/reopen')
 }
 

@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url'
 import { compileScript, compileTemplate, parse } from '@vue/compiler-sfc'
 import ts from 'typescript'
 import * as vue from 'vue'
+import { mountSetup } from './test-support/vue-lifecycle.mjs'
 
 const d1Dir = path.dirname(fileURLToPath(import.meta.url))
 const file = path.join(d1Dir, 'components/ListeningAiPanel.vue')
@@ -433,7 +434,7 @@ async function mount(options) {
 
     ensureSaved: async () => 5,
   })
-  const state = component.setup(props, {
+  const { state, unmount } = mountSetup(component, props, {
     expose: () => undefined,
     emit: (...args) => emitted.push(args),
   })
@@ -455,11 +456,24 @@ async function mount(options) {
   await tick()
   assert.ok(state.candidate.value)
   assert.ok(state.preview.value)
-  return { state, emitted, props }
+  return { state, emitted, props, unmount }
 }
 
 function adoptedEvent(emitted) {
   return emitted.filter(([event]) => event === 'adopted').at(-1)?.[1]
+}
+
+function unmountAdoptPanel({ unmount, emitted }) {
+  const emittedBeforeUnmount = emitted.length
+  unmount()
+  assert.deepEqual(
+    emitted.slice(emittedBeforeUnmount),
+    [
+      ['busy', false],
+      ['draft', false],
+    ],
+    'unmount clears phase flags and releases busy/draft state',
+  )
 }
 
 // Text + one star in one domain-evaluation request, leaving support unselected.
@@ -479,7 +493,8 @@ function adoptedEvent(emitted) {
     ],
     replayed: false,
   }
-  const { state, emitted } = await mount({ mode: 'domain' })
+  const panel = await mount({ mode: 'domain' })
+  const { state, emitted } = panel
   state.overallText.value = '综合改写'
   state.setItemStars('health_1', '3')
   state.toggleTarget('overall_evaluation', true)
@@ -504,6 +519,7 @@ function adoptedEvent(emitted) {
   assert.equal('support_strategy' in event.patch, false, 'unselected left alone')
   assert.equal(event.revision, 6)
   assert.equal(state.draft.value, false)
+  unmountAdoptPanel(panel)
   ok('text + star share one adoption POST and one revision; unselected stays')
 }
 
@@ -548,7 +564,8 @@ function adoptedEvent(emitted) {
     ],
     replayed: false,
   }
-  const { state, emitted } = await mount({ mode: 'group' })
+  const panel = await mount({ mode: 'group' })
+  const { state, emitted } = panel
   assert.equal(state.groupNotes.value.length, 2)
   assert.equal(state.selectedTargets.value.length, 0)
   state.setGroupNoteText('health_0', '第 1 组改写')
@@ -572,6 +589,7 @@ function adoptedEvent(emitted) {
   })
   assert.equal('evaluation' in event.patch, false)
   assert.equal(event.revision, 6)
+  unmountAdoptPanel(panel)
   ok('two group positions share one POST/revision and stay on their groups')
 }
 
@@ -604,7 +622,8 @@ function adoptedEvent(emitted) {
     ],
     replayed: false,
   }
-  const { state, emitted } = await mount({ mode: 'group' })
+  const panel = await mount({ mode: 'group' })
+  const { state, emitted } = panel
   state.setGroupNoteText('health_0', '只采用第 1 组')
   state.toggleTarget('health_0', true)
   const before = calls.adopt.length
@@ -623,6 +642,7 @@ function adoptedEvent(emitted) {
     undefined,
     'unchecked group is not marked adopted',
   )
+  unmountAdoptPanel(panel)
   ok('an unchecked sent group position stays out of the one adopt patch')
 }
 
@@ -630,7 +650,8 @@ function adoptedEvent(emitted) {
 {
   adoptedTargets.clear()
   mode = 'group'
-  const { state } = await mount({ mode: 'group' })
+  const panel = await mount({ mode: 'group' })
+  const { state } = panel
   state.setGroupNoteText('health_0', '失败后保留一')
   state.setGroupNoteText('health_2', '失败后保留二')
   state.toggleTarget('health_0', true)
@@ -691,6 +712,7 @@ function adoptedEvent(emitted) {
   await state.adopt()
   assert.equal(calls.adopt.length, before + 1)
   assert.equal(calls.adopt.at(-1).selections.length, 2)
+  unmountAdoptPanel(panel)
   ok('explicit retry after failure still submits the preserved selection once')
 }
 
@@ -699,7 +721,8 @@ function adoptedEvent(emitted) {
 {
   adoptedTargets.clear()
   mode = 'group'
-  const { state, emitted } = await mount({ mode: 'group' })
+  const panel = await mount({ mode: 'group' })
+  const { state, emitted } = panel
   state.setGroupNoteText('health_0', '回执正文一')
   state.setGroupNoteText('health_2', '回执正文二')
   state.toggleTarget('health_0', true)
@@ -773,6 +796,7 @@ function adoptedEvent(emitted) {
     JSON.parse(JSON.stringify(state.selectedTargets.value)),
     [],
   )
+  unmountAdoptPanel(panel)
   ok('same-key receipt recovers both group targets without another POST')
 }
 
@@ -781,7 +805,8 @@ function adoptedEvent(emitted) {
 {
   adoptedTargets.clear()
   mode = 'group'
-  const { state, emitted } = await mount({ mode: 'group' })
+  const panel = await mount({ mode: 'group' })
+  const { state, emitted } = panel
   state.setGroupNoteText('health_0', '未决正文一')
   state.setGroupNoteText('health_2', '未决正文二')
   state.toggleTarget('health_0', true)
@@ -879,6 +904,7 @@ function adoptedEvent(emitted) {
     adoptedBefore + 1,
     'a cleared receipt is not applied twice',
   )
+  unmountAdoptPanel(panel)
   ok('typed 503 and same-key failure keep the ticket; receipt applies once')
 }
 
@@ -887,7 +913,8 @@ function adoptedEvent(emitted) {
 {
   adoptedTargets.clear()
   mode = 'group'
-  const { state, emitted } = await mount({ mode: 'group' })
+  const panel = await mount({ mode: 'group' })
+  const { state, emitted } = panel
   state.setGroupNoteText('health_0', '未决重试一')
   state.setGroupNoteText('health_2', '未决重试二')
   state.toggleTarget('health_0', true)
@@ -956,6 +983,7 @@ function adoptedEvent(emitted) {
     emitted.filter(([event]) => event === 'adopted').length,
     adoptedBefore + 1,
   )
+  unmountAdoptPanel(panel)
   ok('same-key retry reuses the frozen request id, token and selections')
 }
 
@@ -964,7 +992,8 @@ function adoptedEvent(emitted) {
 {
   adoptedTargets.clear()
   mode = 'group'
-  const { state } = await mount({ mode: 'group' })
+  const panel = await mount({ mode: 'group' })
+  const { state } = panel
   state.setGroupNoteText('health_0', '普通失败')
   state.toggleTarget('health_0', true)
   adoptError = new ApiError(
@@ -1008,6 +1037,7 @@ function adoptedEvent(emitted) {
   }
   await state.adopt()
   assert.notEqual(calls.adopt.at(-1).requestId, failedRequestId)
+  unmountAdoptPanel(panel)
   ok('plain 503 stays definite and does not freeze a receipt ticket')
 }
 
@@ -1016,7 +1046,8 @@ function adoptedEvent(emitted) {
 {
   adoptedTargets.clear()
   mode = 'group'
-  const { state, emitted } = await mount({ mode: 'group' })
+  const panel = await mount({ mode: 'group' })
+  const { state, emitted } = panel
   state.setGroupNoteText('health_0', '空响应一')
   state.setGroupNoteText('health_2', '空响应二')
   state.toggleTarget('health_0', true)
@@ -1084,6 +1115,7 @@ function adoptedEvent(emitted) {
     'the valid receipt applies once',
   )
   assert.equal(state.adoptRequestId.value, '')
+  unmountAdoptPanel(panel)
   ok('201 {} after commit keeps the ticket and applies only the valid receipt')
 }
 
@@ -1092,7 +1124,8 @@ function adoptedEvent(emitted) {
 {
   adoptedTargets.clear()
   mode = 'group'
-  const { state, emitted } = await mount({ mode: 'group' })
+  const panel = await mount({ mode: 'group' })
+  const { state, emitted } = panel
   state.setGroupNoteText('health_0', '错身份正文')
   state.toggleTarget('health_0', true)
   const valid = {
@@ -1161,6 +1194,7 @@ function adoptedEvent(emitted) {
     1,
   )
   assert.equal(state.adoptRequestId.value, '')
+  unmountAdoptPanel(panel)
   ok('wrong identity and malformed receipt stay pending until a valid one')
 }
 
@@ -1178,7 +1212,8 @@ function adoptedEvent(emitted) {
     adopted: [{ target: 'goal', value: '编辑后的观察目标' }],
     replayed: false,
   }
-  const { state, emitted } = await mount({ mode: 'goal' })
+  const panel = await mount({ mode: 'goal' })
+  const { state, emitted } = panel
   assert.equal(state.goalText.value, '建议目标')
   state.goalText.value = '编辑后的观察目标'
   state.toggleTarget('goal', true)
@@ -1197,6 +1232,7 @@ function adoptedEvent(emitted) {
   assert.equal('groups' in event.patch, false)
   assert.equal(event.revision, 6)
   assert.equal(state.draft.value, false)
+  unmountAdoptPanel(panel)
   ok('goal suggestion edits and adopts only the goal field')
 }
 
@@ -1204,7 +1240,8 @@ function adoptedEvent(emitted) {
 {
   adoptedTargets.clear()
   mode = 'goal'
-  const { state, emitted } = await mount({ mode: 'goal' })
+  const panel = await mount({ mode: 'goal' })
+  const { state, emitted } = panel
   state.goalText.value = '取消前修改'
   state.toggleTarget('goal', true)
   const before = calls.adopt.length
@@ -1217,6 +1254,7 @@ function adoptedEvent(emitted) {
     [],
   )
   assert.equal(emitted.filter(([event]) => event === 'adopted').length, 0)
+  unmountAdoptPanel(panel)
   ok('cancelling the goal candidate performs no adoption')
 }
 

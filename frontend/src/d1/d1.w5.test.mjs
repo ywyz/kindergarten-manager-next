@@ -781,7 +781,7 @@ const DomCardStub = {
 }
 
 const DomSelectStub = {
-  props: { modelValue: String, disabled: Boolean },
+  props: { modelValue: [String, Number], disabled: Boolean },
   emits: ['update:modelValue'],
   setup(_props, { slots }) {
     return () => vue.h('div', {}, slots.default?.())
@@ -789,9 +789,14 @@ const DomSelectStub = {
 }
 
 const DomOptionStub = {
-  props: { label: String, value: String },
-  setup() {
-    return () => null
+  props: { label: String, value: [String, Number] },
+  setup(props, { slots }) {
+    return () =>
+      vue.h(
+        'option',
+        { value: props.value },
+        slots.default?.() ?? props.label ?? String(props.value ?? ''),
+      )
   },
 }
 
@@ -4203,6 +4208,100 @@ const AiSettingsPanelStub = {
   setup: () => () => null,
 }
 
+const UpdatePanelStub = {
+  props: {
+    open: Boolean,
+    status: Object,
+    frozen: Boolean,
+    operationBusy: Boolean,
+    switching: Boolean,
+    embedded: Boolean,
+  },
+  emits: ['update:open', 'check', 'download', 'cancel', 'retry', 'install', 'switch-channel', 'refresh'],
+  setup(props, { attrs }) {
+    return () =>
+      vue.h(
+        'section',
+        { class: 'kgm-sheet', 'data-d1': attrs['data-d1'] ?? 'update-panel' },
+        [
+          vue.h('div', { class: 'kgm-sheet-header' }, '应用更新'),
+          vue.h('p', {}, props.frozen ? '应用更新已冻结。' : '应用更新检查、下载与安装确认。'),
+        ],
+      )
+  },
+}
+
+const FeedbackPanelStub = {
+  props: { frozen: Boolean, open: Boolean, submitInRail: Boolean },
+  emits: ['draft-active'],
+  setup(props, { attrs, expose }) {
+    expose({
+      focus: () => {},
+      submit: async () => {},
+      canSubmit: false,
+      submitting: false,
+    })
+    return () =>
+      vue.h(
+        'div',
+        { class: 'feedback-panel', 'data-d1': attrs['data-d1'] ?? 'feedback' },
+        [
+          vue.h('h3', {}, '问题反馈'),
+          vue.h('p', {}, props.frozen ? '问题反馈已冻结。' : '填写反馈内容并核对诊断信息后提交。'),
+        ],
+      )
+  },
+}
+
+const AboutLegalNoticesStub = {
+  props: { version: String, channel: String },
+  setup(props, { attrs }) {
+    return () => {
+      const installed = props.channel === 'preview'
+        ? '幼儿园信息管理系统（预览版）'
+        : '幼儿园信息管理系统'
+      const version = (props.version ?? '').trim().replace(/^v/i, '')
+      const title = version ? `${installed} v${version}` : installed
+      return vue.h(
+        'div',
+        { class: 'about-legal', 'data-d1': attrs['data-d1'] ?? 'settings-legal-notices' },
+        [
+          vue.h('h3', { class: 'about-title', 'data-d1': 'settings-app-title' }, title),
+          vue.h('p', { class: 'about-copyright' }, 'Copyright © 2026 ywyz'),
+          vue.h('p', {}, '原创代码和文档采用 MIT 许可证；第三方组件适用各自许可条款。'),
+        ],
+      )
+    }
+  },
+}
+
+const CollaborationPanelStub = {
+  props: { frozen: Boolean, navigationTarget: String, navigationVisible: Boolean },
+  emits: ['draft-active'],
+  setup(props, { attrs, expose }) {
+    expose({
+      isDraftActive: () => false,
+      draftTargets: () => [],
+      currentStatus: () => ({ connected: false }),
+      currentPreview: () => null,
+      currentPublishPreview: () => null,
+      pendingWrite: () => null,
+      pendingPromotion: () => null,
+      promotionStale: () => false,
+      focusDirectory: async () => {},
+    })
+    return () =>
+      vue.h(
+        'section',
+        { class: 'collaboration', 'data-d1': attrs['data-d1'] ?? 'collaboration' },
+        [
+          vue.h('h3', {}, '在线协作（独立于本地）'),
+          vue.h('p', {}, props.frozen ? '在线协作已冻结。' : '当前未连接在线协作；本地数据独立保存。'),
+        ],
+      )
+  },
+}
+
 async function mountSettingsWithGameConfigDom({ routes, context = contextFixture(), reloadContext = () => new Promise(() => {}) }) {
   const fetchImpl = router(routes)
   const harness = new Harness({ fetchImpl })
@@ -4216,6 +4315,10 @@ async function mountSettingsWithGameConfigDom({ routes, context = contextFixture
   const gameComponent = harness._evaluate(gameCompiled, gameFile).default
   harness.overrides['./GameConfigPanel.vue'] = gameComponent
   harness.overrides['./AiSettingsPanel.vue'] = AiSettingsPanelStub
+  harness.overrides['./UpdatePanel.vue'] = UpdatePanelStub
+  harness.overrides['./FeedbackPanel.vue'] = FeedbackPanelStub
+  harness.overrides['./AboutLegalNotices.vue'] = AboutLegalNoticesStub
+  harness.overrides['./CollaborationPanel.vue'] = CollaborationPanelStub
   const settingsFile = path.join(d1Dir, 'views/SettingsView.vue')
   const settingsSource = fs.readFileSync(settingsFile, 'utf8')
   const { descriptor } = parse(settingsSource, { filename: settingsFile })
@@ -4240,6 +4343,8 @@ async function mountSettingsWithGameConfigDom({ routes, context = contextFixture
   app.component('el-card', DomCardStub)
   app.component('el-button', DomButtonStub)
   app.component('el-input', DomInputStub)
+  app.component('el-checkbox', DomCheckboxStub)
+  app.component('el-dialog', DomDialogStub)
   app.component('el-select', DomSelectStub)
   app.component('el-option', DomOptionStub)
   app.component('el-tag', DomTagStub)

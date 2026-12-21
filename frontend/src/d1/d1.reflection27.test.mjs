@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url'
 import { compileScript, parse } from '@vue/compiler-sfc'
 import * as vue from 'vue'
 import ts from 'typescript'
+import { mountDayComponent } from './test-support/day-lifecycle.mjs'
 
 const d1Dir = path.dirname(fileURLToPath(import.meta.url))
 const viewFile = path.join(d1Dir, 'views', 'EditorView.vue')
@@ -265,29 +266,16 @@ function evaluateView(client) {
   return module.exports.default
 }
 function createEditor({ initialMode, planId, api, planDate = '2026-09-15', frozen = false }) {
-  const emitted = []
-  const props = {
+  const props = vue.reactive({
     context: contextFixture(),
     planDate,
     initialMode,
     planId,
     frozen,
-  }
+  })
   const component = evaluateView(api.client)
-  const previousWarn = console.warn
-  let state
-  try {
-    console.warn = () => {}
-    state = component.setup(props, {
-      expose() {},
-      emit: (...args) => emitted.push(args),
-      attrs: {},
-      slots: {},
-    })
-  } finally {
-    console.warn = previousWarn
-  }
-  return { state, emitted, props }
+  const mounted = mountDayComponent(component, props)
+  return { state: mounted.state, emitted: mounted.emitted, props, unmount: mounted.unmount }
 }
 function fillDraft(state, suffix = '') {
   const tag = suffix ? ` ${suffix}` : ''
@@ -399,8 +387,7 @@ async function waitFor(condition, label) {
     postWithStatus: async () => ({ status: 201, data: planFixture() }),
     patch: async () => planFixture(),
   })
-  const { state } = createEditor({ initialMode: 'open', planId: 'p1', api })
-  await state.load()
+  const { state, unmount } = createEditor({ initialMode: 'open', planId: 'p1', api })
   await waitEditorLoaded(state)
   state.reflectionMaterials.value = '第一次教师合成实施材料'
   await state.createReflectionTask()
@@ -422,6 +409,7 @@ async function waitFor(condition, label) {
   await waitFor(() => state.candidateId.value !== '', 'current candidate open')
   assert.equal(state.candidateId.value, 'cand-reflection-2')
   assert.equal(state.candidateOpen.value, true)
+  unmount()
   ok('a late task-1 refresh cannot replace task 2 or open candidate 1')
 }
 
@@ -441,8 +429,7 @@ async function waitFor(condition, label) {
     postWithStatus: async () => ({ status: 201, data: planFixture() }),
     patch: async () => planFixture(),
   })
-  const { state } = createEditor({ initialMode: 'open', planId: 'p1', api })
-  await state.load()
+  const { state, unmount } = createEditor({ initialMode: 'open', planId: 'p1', api })
   await waitEditorLoaded(state)
   state.reflectionMaterials.value = '合成材料'
   await state.createReflectionTask()
@@ -450,6 +437,7 @@ async function waitFor(condition, label) {
   assert.equal(state.reflectionTask.value.id, 'task-reflection-1')
   assert.equal(state.reflectionTask.value.candidate_id, 'cand-reflection-1')
   assert.match(state.reflectionError.value, /不一致/)
+  unmount()
   ok('a refresh with wrong plan/type/version is rejected without replacing the task')
 }
 
@@ -482,8 +470,7 @@ async function waitFor(condition, label) {
     postWithStatus: async () => ({ status: 201, data: planFixture() }),
     patch: async () => planFixture(),
   })
-  const { state } = createEditor({ initialMode: 'open', planId: 'p1', api })
-  await state.load()
+  const { state, unmount } = createEditor({ initialMode: 'open', planId: 'p1', api })
   await waitEditorLoaded(state)
   state.reflectionMaterials.value = '合成材料'
   await state.createReflectionTask()
@@ -501,6 +488,7 @@ async function waitFor(condition, label) {
   assert.equal(state.reflectionPending.value, null)
   assert.equal(state.reflectionTask.value.id, 'task-reflection-1')
   assert.equal(api.calls.filter((call) => call.method === 'POST').length, 2)
+  unmount()
   ok('unknown submit keeps the same ticket after a failed same-key retry and resolves by receipt')
 }
 
@@ -529,8 +517,7 @@ async function waitFor(condition, label) {
     postWithStatus: async () => ({ status: 201, data: planFixture() }),
     patch: async () => planFixture(),
   })
-  const { state } = createEditor({ initialMode: 'open', planId: 'p1', api })
-  await state.load()
+  const { state, unmount } = createEditor({ initialMode: 'open', planId: 'p1', api })
   await waitEditorLoaded(state)
   state.reflectionMaterials.value = '合成材料'
   await state.createReflectionTask()
@@ -540,6 +527,7 @@ async function waitFor(condition, label) {
   assert.equal(state.reflectionPending.value.requestId, pending.requestId)
   assert.equal(state.reflectionTask.value, null)
   assert.match(state.reflectionError.value, /不一致/)
+  unmount()
   ok('an unrelated receipt keeps the original ticket and never opens another plan task')
 }
 
@@ -563,14 +551,14 @@ async function waitFor(condition, label) {
     postWithStatus: async () => ({ status: 201, data: planFixture() }),
     patch: async () => planFixture(),
   })
-  const { state } = createEditor({ initialMode: 'open', planId: 'p1', api })
-  await state.load()
+  const { state, unmount } = createEditor({ initialMode: 'open', planId: 'p1', api })
   await waitEditorLoaded(state)
   state.reflectionMaterials.value = '合成材料'
   await state.createReflectionTask()
   assert.equal(state.reflectionTask.value, null)
   assert.ok(state.reflectionPending.value)
   assert.match(state.reflectionError.value, /不一致/)
+  unmount()
   ok('a create response with the wrong source version stays pending and opens no candidate')
 }
 
@@ -605,8 +593,7 @@ async function waitFor(condition, label) {
       }))
     }),
   })
-  const { state } = createEditor({ initialMode: 'open', planId: 'p1', api })
-  await state.load()
+  const { state, unmount } = createEditor({ initialMode: 'open', planId: 'p1', api })
   await waitEditorLoaded(state)
   state.reflectionMaterials.value = '合成材料'
   await state.createReflectionTask()
@@ -618,6 +605,7 @@ async function waitFor(condition, label) {
   await tick(10)
   assert.equal(state.candidateId.value, '')
   assert.equal(state.candidateOpen.value, false)
+  unmount()
   ok('a task replaced during the pre-open save cannot open its stale candidate')
 }
 
@@ -648,8 +636,7 @@ async function waitFor(condition, label) {
     postWithStatus: async () => ({ status: 201, data: planFixture() }),
     patch: async () => planFixture(),
   })
-  const { state } = createEditor({ initialMode: 'open', planId: 'p1', api })
-  await state.load()
+  const { state, unmount } = createEditor({ initialMode: 'open', planId: 'p1', api })
   await waitEditorLoaded(state)
   state.reflectionMaterials.value = '合成材料'
   const submitting = state.createReflectionTask()
@@ -700,6 +687,7 @@ async function waitFor(condition, label) {
   })
   assert.equal(left, 'left')
   assert.equal(ran, 1)
+  unmount()
   ok('a sent-unconfirmed reflection request blocks return/date/settings/close until receipt recovery')
 }
 
@@ -715,8 +703,7 @@ async function waitFor(condition, label) {
     postWithStatus: async () => ({ status: 201, data: planFixture() }),
     patch: async () => planFixture(),
   })
-  const { state } = createEditor({ initialMode: 'open', planId: 'p1', api })
-  await state.load()
+  const { state, unmount } = createEditor({ initialMode: 'open', planId: 'p1', api })
   await waitEditorLoaded(state)
   state.reflectionMaterials.value = '合成材料'
   await state.createReflectionTask()
@@ -739,6 +726,7 @@ async function waitFor(condition, label) {
   })
   assert.equal(outcome, 'left')
   assert.equal(ran, true)
+  unmount()
   ok('a definite reflection failure does not block leaving')
 }
 
@@ -793,7 +781,6 @@ async function reflectionFillSetup({ detailGate, unknown = false, failedReads = 
   })
   api.client.getSessionEpoch = () => sessionEpoch
   const editor = createEditor({ initialMode: 'open', planId: 'p1', api })
-  await editor.state.load()
   await waitEditorLoaded(editor.state)
   const observed = []
   editor.state.aiTaskPanelRef.value = { observeReflectionTask: (task) => { observed.push(clone(task)); return true } }
@@ -803,7 +790,7 @@ async function reflectionFillSetup({ detailGate, unknown = false, failedReads = 
 }
 
 {
-  const { state, api, done, detail, observed } = await reflectionFillSetup()
+  const { state, api, done, detail, observed, unmount } = await reflectionFillSetup()
   assert.equal(observed.length, 1, 'accepted pending task enters the shared progress panel immediately')
   assert.equal(observed[0].status, 'pending')
   await state.onReflectionUpdated(done)
@@ -826,6 +813,7 @@ async function reflectionFillSetup({ detailGate, unknown = false, failedReads = 
   assert.equal(api.calls.filter((call) => call.path.includes('/ai-candidates/')).length, 1)
   assert.equal(api.calls.filter((call) => call.method === 'POST').length, 1)
   assert.equal(patches(api.calls).length, 1)
+  unmount()
   ok('reflection enters shared progress immediately, fills and saves its draft field once, without candidate review')
 }
 
@@ -845,14 +833,17 @@ async function reflectionFillSetup({ detailGate, unknown = false, failedReads = 
     (x) => { x.state.historyBusy.value = true },
     (x) => { x.state.candidateOpen.value = true },
     (x) => { x.state.editorAlive = false },
+    (x) => { x.unmount() },
   ]
   for (const change of changes) {
     const x = await reflectionFillSetup()
     change(x)
+    await vue.nextTick()
     const text = x.state.form.value.reflection
     await x.state.onReflectionUpdated(x.done)
     assert.equal(x.state.form.value.reflection, text)
     assert.equal(patches(x.api.calls).length, 0)
+    x.unmount()
   }
   ok('new input, even reverted input, identity/version changes, closing, composition and unmount prevent automatic overwrite')
 }
@@ -864,6 +855,7 @@ async function reflectionFillSetup({ detailGate, unknown = false, failedReads = 
     (x) => { x.state.plan.value.current_content_version = 2 },
     (x) => { x.changeSession() },
     (x) => { x.state.editorAlive = false },
+    (x) => { x.unmount() },
     (x) => { x.state.setReflectionTask(reflectionTaskFixture('replacement', 'new-candidate')) },
   ]) {
     const gate = deferred()
@@ -871,10 +863,13 @@ async function reflectionFillSetup({ detailGate, unknown = false, failedReads = 
     const filling = x.state.onReflectionUpdated(x.done)
     await waitFor(() => x.api.calls.some((c) => c.path.includes('/ai-candidates/')), 'candidate read')
     change(x)
+    await vue.nextTick()
     const text = x.state.form.value.reflection
     gate.resolve(x.detail)
     await filling
     assert.equal(x.state.form.value.reflection, text)
+    assert.equal(patches(x.api.calls).length, 0)
+    x.unmount()
   }
   ok('all live write and identity guards are rechecked after the candidate read')
 }
@@ -900,6 +895,7 @@ async function reflectionFillSetup({ detailGate, unknown = false, failedReads = 
     const reads = x.api.calls.filter((c) => c.path.includes('/ai-candidates/')).length
     await x.state.fillPendingReflection()
     assert.equal(x.api.calls.filter((c) => c.path.includes('/ai-candidates/')).length, reads)
+    x.unmount()
   }
   ok('candidate, execution, source version/hash/grade/materials and reflection output must match the accepted request')
 }
@@ -919,6 +915,7 @@ async function reflectionFillSetup({ detailGate, unknown = false, failedReads = 
   assert.equal(x.state.form.value.reflection, x.detail.raw_candidate.reflection)
   assert.equal(x.api.calls.filter((call) => call.method === 'POST').length, 1)
   assert.equal(patches(x.api.calls).length, 1, 'explicit recovery persists the generated reflection')
+  x.unmount()
   ok('unknown create keeps the original ticket and text, then permits explicit fill and save after read-only receipt recovery')
 }
 
@@ -931,6 +928,7 @@ async function reflectionFillSetup({ detailGate, unknown = false, failedReads = 
   await x.state.onReflectionUpdated({ ...x.done, input_summary: { ...x.done.input_summary, content_version: 2 } })
   assert.equal(x.state.form.value.reflection, '原有反思')
   assert.equal(x.state.reflectionTask.value.status, 'failed')
+  x.unmount()
   ok('failed generation and unrelated task updates preserve the existing reflection without extra writes')
 }
 
@@ -950,6 +948,7 @@ async function reflectionFillSetup({ detailGate, unknown = false, failedReads = 
   assert.equal(x.state.reflectionFillBlockedReason.value, '', 'reverting to the same saved version enables explicit recovery')
   await x.state.fillPendingReflection()
   assert.equal(x.state.form.value.reflection, x.detail.raw_candidate.reflection)
+  x.unmount()
   ok('recovery remains disabled with dirty input and becomes usable after reverting to the same saved version')
 }
 
@@ -962,6 +961,7 @@ async function reflectionFillSetup({ detailGate, unknown = false, failedReads = 
   await x.state.fillPendingReflection()
   assert.equal(x.api.calls.filter((c) => c.path.includes('/ai-candidates/')).length, 0)
   assert.equal(x.state.form.value.reflection, '原有反思')
+  x.unmount()
   ok('a new saved version disables recovery and explicitly requires regeneration')
 }
 
@@ -989,6 +989,7 @@ async function reflectionFillSetup({ detailGate, unknown = false, failedReads = 
     assert.equal(x.state.reflectionFillBlockedReason.value, '')
     await x.state.fillPendingReflection()
     assert.equal(x.state.form.value.reflection, x.detail.raw_candidate.reflection)
+    x.unmount()
   }
   ok('changed implementation materials block both pre-read and post-read fill, independently of DOM editEpoch events')
 }
@@ -1002,6 +1003,7 @@ async function reflectionFillSetup({ detailGate, unknown = false, failedReads = 
   assert.equal(x.state.form.value.reflection, x.detail.raw_candidate.reflection)
   assert.equal(x.api.calls.filter((c) => c.path.includes('/ai-candidates/')).length, 2)
   assert.equal(x.api.calls.filter((c) => c.method === 'POST').length, 1)
+  x.unmount()
   ok('a temporary candidate read failure permits a usable read-only retry without another AI request')
 }
 

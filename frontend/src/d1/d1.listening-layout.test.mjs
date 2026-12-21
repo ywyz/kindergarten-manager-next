@@ -309,7 +309,25 @@ class Harness {
           spec === '../components/DirectionalRevisionDialog.vue' ||
           spec === '../components/DirectionalRevisionTrigger.vue'
         ) {
-          return { default: {} }
+          const stubName = spec.split('/').pop().replace(/\.vue$/, '')
+          return {
+            __esModule: true,
+            default: {
+              name: `${stubName}LocalStub`,
+              inheritAttrs: false,
+              setup(_props, { attrs, slots }) {
+                return () => vue.h(
+                  'div',
+                  { ...attrs, 'data-local-stub': stubName },
+                  Object.keys(slots).flatMap((slotName) => {
+                    const content = slots[slotName]?.()
+                    if (!content) return []
+                    return Array.isArray(content) ? content : [content]
+                  }),
+                )
+              },
+            },
+          }
         }
         if (spec === '../listening-ai') {
           return {
@@ -1241,6 +1259,65 @@ const DomSelectStub = {
   },
 }
 const DomOptionStub = { setup: () => () => null }
+const radioGroupKey = Symbol('dom-radio-group')
+const DomRadioGroupStub = {
+  props: { modelValue: [String, Number, Boolean], disabled: Boolean },
+  emits: ['update:modelValue', 'change'],
+  setup(props, { slots, emit, attrs }) {
+    const group = {
+      get modelValue() {
+        return props.modelValue
+      },
+      get disabled() {
+        return !!props.disabled
+      },
+      select(value) {
+        emit('update:modelValue', value)
+        emit('change', value)
+      },
+    }
+    vue.provide(radioGroupKey, group)
+    return () =>
+      vue.h('div', attrs, slots.default ? slots.default() : [])
+  },
+}
+const DomRadioStub = {
+  props: {
+    modelValue: [String, Number, Boolean],
+    value: [String, Number, Boolean],
+    disabled: Boolean,
+    label: [String, Number],
+  },
+  emits: ['update:modelValue', 'change'],
+  setup(props, { slots, emit, attrs }) {
+    const group = vue.inject(radioGroupKey, null)
+    return () => {
+      const checked = group
+        ? group.modelValue === props.value
+        : props.modelValue === props.value
+      const disabled = !!props.disabled || !!group?.disabled
+      const select = () => {
+        if (disabled) return
+        if (group) {
+          group.select(props.value)
+          return
+        }
+        emit('update:modelValue', props.value)
+        emit('change', props.value)
+      }
+      return vue.h('label', attrs, [
+        vue.h('input', {
+          type: 'radio',
+          value: props.value,
+          checked,
+          disabled,
+          onChange: select,
+        }),
+        slots.default ? slots.default() : [],
+      ])
+    }
+  },
+}
 const DomDialogStub = {
   props: { modelValue: Boolean },
   setup(props, { slots, attrs }) {
@@ -1392,10 +1469,11 @@ async function mountListeningDom(
   app.component('el-date-picker', DomDatePickerStub)
   app.component('el-select', DomSelectStub)
   app.component('el-option', DomOptionStub)
+  app.component('el-radio-group', DomRadioGroupStub)
+  app.component('el-radio', DomRadioStub)
   app.component('el-dialog', DomDialogStub)
   app.directive('loading', {})
 
-  app.config.warnHandler = () => {}
   app.mount(appRoot)
   for (let i = 0; i < 200; i += 1) {
     if (

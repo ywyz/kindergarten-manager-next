@@ -152,7 +152,36 @@ class Harness {
     if (spec === 'element-plus') {
       return { ElMessage: this.message }
     }
-    if (spec.endsWith('.vue')) return {}
+    if (spec.endsWith('.vue')) {
+      if (spec === '../ai-inline-progress.vue') {
+        const file = path.resolve(path.dirname(fromFile), spec)
+        if (!fs.existsSync(file) || !fs.statSync(file).isFile()) {
+          throw new Error(`cannot resolve "${spec}" from ${fromFile}`)
+        }
+        if (this.moduleCache.has(file)) return this.moduleCache.get(file)
+        const source = fs.readFileSync(file, 'utf8')
+        const { descriptor, errors } = parse(source, { filename: file })
+        if (errors.length) throw new Error(`failed to parse ${file}`)
+        const compiled = compileScript(descriptor, {
+          id: 'ai-inline-progress',
+          inlineTemplate: true,
+        }).content
+        const exportsObject = this._evaluate(compiled, file)
+        this.moduleCache.set(file, exportsObject)
+        return exportsObject
+      }
+      const name = path.basename(spec, '.vue')
+      return {
+        __esModule: true,
+        default: {
+          name,
+          setup(_props, { attrs, slots }) {
+            return () =>
+              vue.h('div', { ...attrs, 'data-stub': name }, Object.values(slots).map((slot) => slot?.() ?? []))
+          },
+        },
+      }
+    }
     const file = resolveTsFile(spec, fromFile)
     if (!file) throw new Error(`cannot resolve "${spec}" from ${fromFile}`)
     if (this.moduleCache.has(file)) return this.moduleCache.get(file)

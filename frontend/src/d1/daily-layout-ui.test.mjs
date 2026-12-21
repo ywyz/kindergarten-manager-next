@@ -534,6 +534,26 @@ const AlertStub = {
   },
 }
 
+const SwitchStub = {
+  props: { modelValue: Boolean, disabled: Boolean },
+  emits: ['update:modelValue', 'change'],
+  setup(props, { emit, attrs }) {
+    return () =>
+      vue.h('input', {
+        ...attrs,
+        type: 'checkbox',
+        role: 'switch',
+        checked: !!props.modelValue,
+        disabled: !!props.disabled,
+        onChange: (event) => {
+          const checked = !!event.target.checked
+          emit('update:modelValue', checked)
+          emit('change', checked)
+        },
+      })
+  },
+}
+
 const PopconfirmStub = {
   props: { title: String, confirmButtonText: String, cancelButtonText: String },
   setup(_props, { slots, attrs }) {
@@ -621,6 +641,7 @@ async function mountEditor(routes, propsOverrides = {}, options = {}) {
   app.component('el-date-picker', DatePickerStub)
   app.component('el-tag', TagStub)
   app.component('el-alert', AlertStub)
+  app.component('el-switch', SwitchStub)
   app.component('el-popconfirm', PopconfirmStub)
   app.component('el-select', SelectStub)
   app.component('el-option', OptionStub)

@@ -245,6 +245,88 @@ const DomEmptyStub = {
   },
 }
 
+const DomCheckboxStub = {
+  props: { modelValue: Boolean, disabled: Boolean, label: [String, Number] },
+  emits: ['update:modelValue', 'change'],
+  setup(props, { slots, emit, attrs }) {
+    return () => {
+      const { 'data-d1': dataD1, ...labelAttrs } = attrs
+      const toggle = (event) => {
+        if (props.disabled) return
+        const checked = !!event.target.checked
+        emit('update:modelValue', checked)
+        emit('change', checked)
+      }
+      return vue.h('label', labelAttrs, [
+        vue.h('input', {
+          type: 'checkbox',
+          'data-d1': dataD1,
+          checked: !!props.modelValue,
+          disabled: !!props.disabled,
+          onChange: toggle,
+        }),
+        slots.default?.() ?? props.label ?? '',
+      ])
+    }
+  },
+}
+
+const DomDialogStub = {
+  props: {
+    modelValue: Boolean,
+    title: String,
+    width: [String, Number],
+    showClose: { type: Boolean, default: true },
+  },
+  emits: ['update:modelValue', 'open', 'opened', 'close', 'closed'],
+  setup(props, { slots, emit, attrs }) {
+    let manualClose = false
+    const requestClose = () => {
+      if (!props.modelValue) return
+      manualClose = true
+      emit('update:modelValue', false)
+      emit('close')
+      emit('closed')
+    }
+    vue.watch(() => props.modelValue, (value, oldValue) => {
+      if (value && !oldValue) {
+        manualClose = false
+        emit('open')
+        emit('opened')
+      } else if (!value && oldValue) {
+        if (!manualClose) {
+          emit('close')
+          emit('closed')
+        }
+        manualClose = false
+      }
+    }, { immediate: true })
+    return () => {
+      if (!props.modelValue) return null
+      return vue.h('div', {
+        ...attrs,
+        role: 'dialog',
+        'aria-modal': 'true',
+        'aria-label': props.title,
+      }, [
+        vue.h('header', { class: 'el-dialog__header' }, [
+          slots.header?.() ?? vue.h('h3', { class: 'el-dialog__title' }, props.title ?? ''),
+          props.showClose === false
+            ? null
+            : vue.h('button', {
+                type: 'button',
+                class: 'el-dialog__headerbtn',
+                'aria-label': '关闭',
+                onClick: requestClose,
+              }, '×'),
+        ]),
+        vue.h('div', { class: 'el-dialog__body' }, slots.default?.()),
+        vue.h('footer', { class: 'el-dialog__footer' }, slots.footer?.()),
+      ])
+    }
+  },
+}
+
 function walkElements(node, out = []) {
   if (node && node.type === 'element') out.push(node)
   for (const child of node?.children ?? []) walkElements(child, out)
@@ -387,6 +469,8 @@ async function mountPanel(api, { profileId = 'p1', disabled = false, today = '20
   app.component('el-date-picker', DomDatePickerStub)
   app.component('el-alert', DomAlertStub)
   app.component('el-empty', DomEmptyStub)
+  app.component('el-checkbox', DomCheckboxStub)
+  app.component('el-dialog', DomDialogStub)
   app.directive('loading', {})
   app.mount(mountEl)
   await settle()

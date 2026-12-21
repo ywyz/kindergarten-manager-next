@@ -14,6 +14,7 @@ import { compileScript, compileTemplate, parse } from '@vue/compiler-sfc'
 import * as vue from 'vue'
 import { renderToString } from 'vue/server-renderer'
 import ts from 'typescript'
+import { mountDayComponent } from './test-support/day-lifecycle.mjs'
 
 const d1Dir = path.dirname(fileURLToPath(import.meta.url))
 const viewFile = process.env.KGM_WORKBENCH_VIEW || path.join(d1Dir, 'views', 'WorkbenchView.vue')
@@ -276,27 +277,14 @@ function createWorkbench({
   panel = 'daily',
   omitPanel = false,
 } = {}) {
-  const emitted = []
   const component = evaluateComponent({ items, now, apiGet })
   const props = vue.reactive({
     context,
     frozen,
     ...(omitPanel ? {} : { panel }),
   })
-  const previousWarn = console.warn
-  let state
-  try {
-    console.warn = () => {}
-    state = component.setup(props, {
-      expose() {},
-      emit: (...args) => emitted.push(args),
-      attrs: {},
-      slots: {},
-    })
-  } finally {
-    console.warn = previousWarn
-  }
-  return { state, emitted, props }
+  const mounted = mountDayComponent(component, props)
+  return { state: mounted.state, emitted: mounted.emitted, props, unmount: mounted.unmount }
 }
 async function renderWorkbench(state, props) {
   const wrapper = {
@@ -316,13 +304,12 @@ async function mountWorkbench({
   context,
   frozen,
 } = {}) {
-  const { state, emitted, props } = createWorkbench({ items, now, apiGet, context, frozen })
+  const { state, emitted, props, unmount } = createWorkbench({ items, now, apiGet, context, frozen })
   if (month) state.month.value = month
-  await state.load()
-  await new Promise((resolve) => setTimeout(resolve, 0))
+  await settle()
   await waitLoaded(state)
   const html = await renderWorkbench(state, props)
-  return { state, emitted, html, props }
+  return { state, emitted, html, props, unmount }
 }
 function calendarSection(html) {
   const start = html.indexOf('data-d1="calendar"')
@@ -381,7 +368,7 @@ function assertMonthGrid(section, month) {
     }
     return calendarItem(date)
   })
-  const { state, emitted, html } = await mountWorkbench({ items })
+  const { state, emitted, html, unmount } = await mountWorkbench({ items })
   assert.equal(state.month.value, '2026-02', 'initial local month is preserved')
   const section = calendarSection(html)
   const { tokens, layout } = assertMonthGrid(section, month)
@@ -409,6 +396,7 @@ function assertMonthGrid(section, month) {
   assert.equal(emitted.length, 0)
   state.clickDay(items.find((day) => day.date === '2026-02-12'))
   assert.deepEqual(emitted, [['open-editor', '2026-02-12', 'create']])
+  unmount()
   ok('Sunday-start month renders Monday-first weeks, blank edges, today, plan, unavailable and click rules')
 }
 
@@ -416,11 +404,12 @@ function assertMonthGrid(section, month) {
 {
   const month = '2026-06'
   const items = monthDates(month).map((date) => calendarItem(date))
-  const { html } = await mountWorkbench({ items, month })
+  const { html, unmount } = await mountWorkbench({ items, month })
   const section = calendarSection(html)
   const { layout } = assertMonthGrid(section, month)
   assert.equal(layout.leading, 0)
   assert.equal(layout.trailing, 5)
+  unmount()
   ok('Monday-start month starts in the first column and pads only the tail')
 }
 
@@ -428,13 +417,14 @@ function assertMonthGrid(section, month) {
 {
   const month = '2028-02'
   const items = monthDates(month).map((date) => calendarItem(date))
-  const { html } = await mountWorkbench({ items, month })
+  const { html, unmount } = await mountWorkbench({ items, month })
   const section = calendarSection(html)
   const { tokens, layout, dates } = assertMonthGrid(section, month)
   assert.equal(layout.days, 29)
   assert.equal(dates.at(-1), '2028-02-29')
   assert.ok(tokens.days.some((day) => day.date === '2028-02-29'))
   assert.equal(tokens.days.some((day) => day.date?.endsWith('-03-01')), false)
+  unmount()
   ok('leap February keeps 29 days and both cross-month edges blank')
 }
 
@@ -454,7 +444,7 @@ function assertMonthGrid(section, month) {
     if (target.startsWith('/api/daily-plans')) return { items: [], next_cursor: null }
     throw new Error(`unexpected apiGet ${target}`)
   }
-  const { state } = await mountWorkbench({ now: () => now, apiGet })
+  const { state, props, unmount } = await mountWorkbench({ now: () => now, apiGet })
   assert.equal(state.month.value, '2026-02')
   assert.equal(state.heading.value, '当前月份')
   state.month.value = '2026-01'
@@ -479,10 +469,11 @@ function assertMonthGrid(section, month) {
   assert.equal(state.todayIso.value, '2026-03-01')
   assert.equal(state.heading.value, '当前月份')
   assert.equal(state.monthDays.value[0].date, '2026-03-01')
-  const html = await renderWorkbench(state, state.props)
+  const html = await renderWorkbench(state, props)
   assert.match(html, /data-d1="term-all"/)
   assert.match(html, /回到今天/)
   assert.match(html, /data-d1="month-picker"/)
+  unmount()
   ok('return-to-today recovers a no-term browsed month, survives repeats and a local date change')
 }
 
@@ -502,7 +493,7 @@ function assertMonthGrid(section, month) {
     if (target.startsWith('/api/daily-plans')) return { items: [], next_cursor: null }
     throw new Error(`unexpected apiGet ${target}`)
   }
-  const { state } = await mountWorkbench({ context: termsContext(), apiGet })
+  const { state, props, unmount } = await mountWorkbench({ context: termsContext(), apiGet })
   state.selectTerm('t1')
   await settle()
   await waitLoaded(state)
@@ -530,20 +521,23 @@ function assertMonthGrid(section, month) {
   await waitLoaded(state)
   assert.equal(state.termFilter.value, 't2')
   assert.equal(state.month.value, '2027-02')
-  state.props.frozen = true
+  props.frozen = true
+  await vue.nextTick()
   state.returnToToday()
   state.selectTerm('t1')
   assert.equal(state.termFilter.value, 't2', 'frozen return/select are inert')
   assert.equal(state.month.value, '2027-02')
-  state.props.frozen = false
+  props.frozen = false
+  await vue.nextTick()
   state.returnToToday()
   await settle()
   await waitLoaded(state)
-  const html = await renderWorkbench(state, state.props)
+  const html = await renderWorkbench(state, props)
   assert.match(html, /data-d1="term-all"/)
   assert.match(html, /data-d1="term-t1"/)
   assert.match(html, /data-d1="term-t2"/)
   assert.match(html, /data-d1="month-picker"/)
+  unmount()
   ok('term start month, in-term manual browsing, today reset, context-only ids and freeze guard stay consistent')
 }
 
@@ -564,7 +558,7 @@ function assertMonthGrid(section, month) {
     if (target.startsWith('/api/daily-plans')) return { items: [], next_cursor: null }
     throw new Error(`unexpected apiGet ${target}`)
   }
-  const { state } = createWorkbench({ context: contextFixture(), apiGet })
+  const { state, unmount } = createWorkbench({ context: contextFixture(), apiGet })
   state.month.value = '2026-01'
   await waitFor(() => januaryStarted, 'old month calendar request')
   state.returnToToday()
@@ -577,6 +571,7 @@ function assertMonthGrid(section, month) {
   assert.equal(state.month.value, '2026-02')
   assert.equal(state.monthDays.value[0].date, '2026-02-01')
   assert.equal(state.monthDays.value.some((day) => day.date.startsWith('2026-01')), false)
+  unmount()
   ok('late old month calendar cannot overwrite return-to-today')
 }
 
@@ -602,7 +597,7 @@ function assertMonthGrid(section, month) {
     if (target.startsWith('/api/daily-plans')) return { items: [], next_cursor: null }
     throw new Error(`unexpected apiGet ${target}`)
   }
-  const { state } = createWorkbench({ context: termsContext(), apiGet })
+  const { state, unmount } = createWorkbench({ context: termsContext(), apiGet })
   state.selectTerm('t1')
   await waitFor(() => statusStarted, 'old term status request')
   assert.equal(state.month.value, '2026-09')
@@ -622,6 +617,7 @@ function assertMonthGrid(section, month) {
   await settle()
   assert.equal(Object.keys(state.termStatusByDate.value).length, 0)
   assert.equal(state.monthDays.value[0].date, '2026-02-01')
+  unmount()
   ok('late buildTermStatus cannot overwrite return-to-today state')
 }
 
@@ -684,7 +680,7 @@ function assertMonthGrid(section, month) {
     if (target.startsWith('/api/local/terms/t1/daily-plans')) return { items: [], next_cursor: null }
     throw new Error(`unexpected apiGet ${target}`)
   }
-  const { state } = createWorkbench({ context: termsContext(), apiGet })
+  const { state, unmount } = createWorkbench({ context: termsContext(), apiGet })
   state.selectTerm('t1')
   await settle()
   assert.equal(state.month.value, '2026-09')
@@ -702,6 +698,7 @@ function assertMonthGrid(section, month) {
   await settle()
   assert.equal(state.month.value, '2027-01', 'December steps into the next year')
   assert.ok(loaded.includes('2026-09') && loaded.includes('2026-08'))
+  unmount()
   ok('previous/next month step the grid, keep the term and cross the year boundary')
 }
 
@@ -721,33 +718,33 @@ function assertMonthGrid(section, month) {
     if (target.startsWith('/api/daily-plans')) return { items: [], next_cursor: null }
     throw new Error(`unexpected apiGet ${target}`)
   }
-  const { state } = await mountWorkbench({ apiGet })
+  const { state, props, unmount } = await mountWorkbench({ apiGet })
   assert.equal(state.activePanel.value, 'daily')
   const callsAfterMount = calendarCalls
   const monthBefore = state.month.value
-  state.props.panel = 'todos'
+  props.panel = 'todos'
   await vue.nextTick()
   assert.equal(state.activePanel.value, 'todos')
   await settle()
   assert.equal(calendarCalls, callsAfterMount)
   assert.equal(state.month.value, monthBefore)
-  const todosHtml = await renderWorkbench(state, state.props)
+  const todosHtml = await renderWorkbench(state, props)
   assert.match(todosHtml, /data-d1="workbench-todos-pane"/)
   assert.doesNotMatch(todosHtml, /data-d1="workbench-daily-pane"/)
   assert.doesNotMatch(todosHtml, /data-d1="workbench-home-pane"/)
-  state.props.panel = 'home'
+  props.panel = 'home'
   await vue.nextTick()
   assert.equal(state.activePanel.value, 'home')
   await settle()
   assert.equal(calendarCalls, callsAfterMount, 'home does not load the teaching calendar')
-  const homeHtml = await renderWorkbench(state, state.props)
+  const homeHtml = await renderWorkbench(state, props)
   assert.match(homeHtml, /data-d1="workbench-home-pane"/)
   assert.doesNotMatch(homeHtml, /data-d1="workbench-todos-pane"/)
   assert.doesNotMatch(homeHtml, /data-d1="workbench-daily-pane"/)
-  state.props.panel = 'daily'
+  props.panel = 'daily'
   await vue.nextTick()
   assert.equal(state.activePanel.value, 'daily')
-  const dailyHtml = await renderWorkbench(state, state.props)
+  const dailyHtml = await renderWorkbench(state, props)
   assert.doesNotMatch(dailyHtml, /data-d1="workbench-home-pane"/)
   assert.doesNotMatch(dailyHtml, /data-d1="workbench-todos-pane"/)
   assert.match(dailyHtml, /data-d1="workbench-daily-pane"/)
@@ -756,7 +753,7 @@ function assertMonthGrid(section, month) {
   assert.match(dailyHtml, /data-d1="term-/)
   assert.match(dailyHtml, /data-d1="daily-view-tabs"/)
   state.dailyView.value = 'saved'
-  const savedHtml = await renderWorkbench(state, state.props)
+  const savedHtml = await renderWorkbench(state, props)
   assert.match(savedHtml, /history-sheet/)
   assert.match(savedHtml, /data-d1="month-picker"/)
   assert.match(savedHtml, /data-d1="term-/)
@@ -785,6 +782,8 @@ function assertMonthGrid(section, month) {
   const defaultHtml = await renderWorkbench(defaultWorkbench.state, defaultWorkbench.props)
   assert.match(defaultHtml, /data-d1="workbench-home-pane"/)
   assert.doesNotMatch(defaultHtml, /data-d1="workbench-daily-pane"/)
+  unmount()
+  defaultWorkbench.unmount()
   ok('top-level entry defaults to home and selects home/todos/daily without a second workbench nav')
 }
 
@@ -831,8 +830,11 @@ function assertMonthGrid(section, month) {
     if (target.startsWith('/api/local/terms/')) return { items: [], next_cursor: null }
     throw new Error(`unexpected apiGet ${target}`)
   }
-  const { state, emitted } = createWorkbench({ panel: 'home', apiGet, now: '2026-02-15T12:00:00' })
-  await state.refreshHomePlanStatus()
+  const { state, emitted, unmount } = createWorkbench({ panel: 'home', apiGet, now: '2026-02-15T12:00:00' })
+  await waitFor(
+    () => state.homeTodayStatus.value.exists && !state.homeTodayStatus.value.loading,
+    'mounted home plan status',
+  )
   assert.equal(state.homeTodayStatus.value.exists, true)
   assert.match(state.homeStatusText(state.homeTodayStatus.value), /已有日计划/)
   state.openHomePlan(state.homeTodayStatus.value)
@@ -859,6 +861,7 @@ function assertMonthGrid(section, month) {
   assert.equal(state.homeSelectedStatus.value.eligible, true)
   state.openHomePlan(state.homeSelectedStatus.value)
   assert.deepEqual(emitted.at(-1), ['open-editor', '2026-02-12', 'create', undefined])
+  unmount()
   ok('home daily status: today and selected date show has/no plan and open the correct saved/draft entry')
 }
 

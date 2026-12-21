@@ -242,6 +242,102 @@ const DomGenericStub = {
   },
 }
 
+const radioGroupKey = Symbol('dom-radio-group')
+const DomRadioGroupStub = {
+  props: { modelValue: [String, Number, Boolean], disabled: Boolean },
+  emits: ['update:modelValue', 'change'],
+  setup(props, { slots, emit, attrs }) {
+    const group = {
+      get modelValue() {
+        return props.modelValue
+      },
+      get disabled() {
+        return !!props.disabled
+      },
+      select(value) {
+        emit('update:modelValue', value)
+        emit('change', value)
+      },
+    }
+    vue.provide(radioGroupKey, group)
+    return () => vue.h('div', attrs, slots.default?.() ?? [])
+  },
+}
+const DomRadioStub = {
+  props: {
+    modelValue: [String, Number, Boolean],
+    value: [String, Number, Boolean],
+    disabled: Boolean,
+    label: [String, Number],
+  },
+  emits: ['update:modelValue', 'change'],
+  setup(props, { slots, emit, attrs }) {
+    const group = vue.inject(radioGroupKey, null)
+    return () => {
+      const checked = group
+        ? group.modelValue === props.value
+        : props.modelValue === props.value
+      const disabled = !!props.disabled || !!group?.disabled
+      const select = () => {
+        if (disabled) return
+        if (group) {
+          group.select(props.value)
+          return
+        }
+        emit('update:modelValue', props.value)
+        emit('change', props.value)
+      }
+      return vue.h('label', attrs, [
+        vue.h('input', {
+          type: 'radio',
+          value: props.value,
+          checked,
+          disabled,
+          onChange: select,
+        }),
+        slots.default?.(),
+      ])
+    }
+  },
+}
+const DomRadioButtonStub = {
+  props: {
+    modelValue: [String, Number, Boolean],
+    value: [String, Number, Boolean],
+    disabled: Boolean,
+    label: [String, Number],
+  },
+  emits: ['update:modelValue', 'change'],
+  setup(props, { slots, emit, attrs }) {
+    const group = vue.inject(radioGroupKey, null)
+    return () => {
+      const checked = group
+        ? group.modelValue === props.value
+        : props.modelValue === props.value
+      const disabled = !!props.disabled || !!group?.disabled
+      const select = () => {
+        if (disabled) return
+        if (group) {
+          group.select(props.value)
+          return
+        }
+        emit('update:modelValue', props.value)
+        emit('change', props.value)
+      }
+      return vue.h('label', attrs, [
+        vue.h('input', {
+          type: 'radio',
+          value: props.value,
+          checked,
+          disabled,
+          onChange: select,
+        }),
+        slots.default?.(),
+      ])
+    }
+  },
+}
+
 function walkElements(node, out = []) {
   if (node && node.type === 'element') out.push(node)
   for (const child of node?.children ?? []) walkElements(child, out)
@@ -384,8 +480,9 @@ async function mountList({ items } = {}) {
   app.component('el-option', DomGenericStub)
   app.component('el-form', DomGenericStub)
   app.component('el-form-item', DomGenericStub)
-  app.component('el-radio-group', DomGenericStub)
-  app.component('el-radio', DomGenericStub)
+  app.component('el-radio-group', DomRadioGroupStub)
+  app.component('el-radio', DomRadioStub)
+  app.component('el-radio-button', DomRadioButtonStub)
   app.directive('loading', {})
   const mountEl = { type: 'element', tag: 'div', text: '', props: {}, children: [], parent: null }
   app.mount(mountEl)

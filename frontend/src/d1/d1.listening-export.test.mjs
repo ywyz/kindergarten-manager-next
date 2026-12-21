@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url'
 import { compileScript, compileTemplate, parse } from '@vue/compiler-sfc'
 import ts from 'typescript'
 import * as vue from 'vue'
+import { mountSetup } from './test-support/vue-lifecycle.mjs'
 
 const d1Dir = path.dirname(fileURLToPath(import.meta.url))
 let uuidCounter = 0
@@ -238,7 +239,7 @@ async function makeDialog(mocks, props = {}) {
     ...props,
   })
   const emitted = []
-  const bindings = component.setup(propsValue, {
+  const { state: bindings, unmount } = mountSetup(component, propsValue, {
     expose: () => undefined,
     emit: (...args) => emitted.push(args),
   })
@@ -262,8 +263,19 @@ async function makeDialog(mocks, props = {}) {
     props: propsValue,
     bindings,
     emitted,
+    unmount,
     rerender: () => render(makeContext(), []),
   }
+}
+
+function unmountDialog(dialog) {
+  const emittedBeforeUnmount = dialog.emitted.length
+  dialog.unmount()
+  assert.deepEqual(
+    dialog.emitted.slice(emittedBeforeUnmount),
+    [['busy', false]],
+    'unmount releases the busy barrier once',
+  )
 }
 
 const records = [
@@ -422,6 +434,7 @@ const pure = loadPure()
     dialog.emitted.some(([event, value]) => event === 'busy' && value === true),
     'generation/preview marks the page busy for close/maintenance barriers',
   )
+  unmountDialog(dialog)
 }
 
 // ---- terminal save state chooses a new preview, never the same export ------
@@ -471,6 +484,7 @@ const pure = loadPure()
       )
     }
   }
+  unmountDialog(dialog)
 }
 
 // ---- missing facts freeze and event guard ----------------------------------
@@ -534,6 +548,7 @@ const pure = loadPure()
   assert.equal(mocks.calls.generate[1].ack_missing, true)
   assert.equal(mocks.calls.generate[1].request_id, mocks.calls.generate[0].request_id)
   assert.equal(mocks.calls.generate[1].filename, mocks.calls.generate[0].filename)
+  unmountDialog(dialog)
 }
 
 console.log('listening export tests passed')

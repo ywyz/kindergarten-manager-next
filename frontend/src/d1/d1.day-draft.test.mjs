@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url'
 import { compileScript, parse } from '@vue/compiler-sfc'
 import * as vue from 'vue'
 import ts from 'typescript'
+import { mountDayComponent } from './test-support/day-lifecycle.mjs'
 
 const d1Dir = path.dirname(fileURLToPath(import.meta.url))
 const viewFile = path.join(d1Dir, 'views', 'EditorView.vue')
@@ -230,29 +231,16 @@ function evaluateView(client) {
   return module.exports.default
 }
 function createEditor({ initialMode, planId, api, planDate = '2026-09-15', frozen = false }) {
-  const emitted = []
-  const props = {
+  const props = vue.reactive({
     context: contextFixture(),
     planDate,
     initialMode,
     planId,
     frozen,
-  }
+  })
   const component = evaluateView(api.client)
-  const previousWarn = console.warn
-  let state
-  try {
-    console.warn = () => {}
-    state = component.setup(props, {
-      expose() {},
-      emit: (...args) => emitted.push(args),
-      attrs: {},
-      slots: {},
-    })
-  } finally {
-    console.warn = previousWarn
-  }
-  return { state, emitted, props }
+  const mounted = mountDayComponent(component, props)
+  return { state: mounted.state, emitted: mounted.emitted, props, unmount: mounted.unmount }
 }
 function fillDraft(state, suffix = '') {
   const tag = suffix ? ` ${suffix}` : ''
@@ -304,8 +292,7 @@ async function waitEditorLoaded(state) {
     postWithStatus: async () => ({ status: 201, data: planFixture() }),
     patch: async () => planFixture(),
   })
-  const { state, emitted } = createEditor({ initialMode: 'create', api })
-  await state.load()
+  const { state, emitted, unmount } = createEditor({ initialMode: 'create', api })
   await waitEditorLoaded(state)
   assert.equal(state.phase.value, 'ready')
   assert.equal(state.draftActive.value, true)
@@ -328,6 +315,7 @@ async function waitEditorLoaded(state) {
   state.openCandidate('c1')
   assert.equal(api.calls.filter((call) => call.method === 'GET').length, 1)
   assert.equal(posts(api.calls).length, 0)
+  unmount()
   ok('create mode opens an unsaved draft, blocks plan-dependent tools and clean leave writes nothing')
 }
 
@@ -353,8 +341,7 @@ async function waitEditorLoaded(state) {
       throw new Error('unexpected PATCH')
     },
   })
-  const { state } = createEditor({ initialMode: 'create', api })
-  await state.load()
+  const { state, unmount } = createEditor({ initialMode: 'create', api })
   await waitEditorLoaded(state)
   const identityBefore = state.bridge.identity()
   fillDraft(state)
@@ -385,10 +372,11 @@ async function waitEditorLoaded(state) {
       patch: async () => planFixture(),
     }),
   })
-  await reopened.state.load()
   await waitEditorLoaded(reopened.state)
   assert.equal(reopened.state.plan.value.id, 'created-1')
   assert.equal(reopened.state.form.value.group_activity.theme, '真实主题')
+  unmount()
+  reopened.unmount()
   ok('manual save posts one non-empty create and the same editor identity reopens the saved content')
 }
 
@@ -411,8 +399,7 @@ async function waitEditorLoaded(state) {
     },
     patch: async () => planFixture(),
   })
-  const { state, emitted } = createEditor({ initialMode: 'create', api })
-  await state.load()
+  const { state, emitted, unmount } = createEditor({ initialMode: 'create', api })
   await waitEditorLoaded(state)
   fillDraft(state, '切换')
   const identity = state.bridge.identity()
@@ -427,6 +414,7 @@ async function waitEditorLoaded(state) {
   assert.equal(posted, 1)
   assert.deepEqual(emitted.at(-1), ['open-editor', '2026-09-16', 'create'])
   assert.equal(created.plan_date, '2026-09-15')
+  unmount()
   ok('the first switch from a dirty draft creates once and keeps the original date/input')
 }
 
@@ -457,7 +445,6 @@ async function waitEditorLoaded(state) {
     patch: async () => planFixture(),
   })
   const byDate = createEditor({ initialMode: 'create', planDate: '2026-09-20', api })
-  await byDate.state.load()
   await waitEditorLoaded(byDate.state)
   assert.equal(byDate.state.plan.value.id, 'existing-1')
   assert.equal(byDate.state.draftActive.value, false)
@@ -473,11 +460,12 @@ async function waitEditorLoaded(state) {
     patch: async () => planFixture(),
   })
   const byId = createEditor({ initialMode: 'open', planId: 'existing-1', api: byIdApi })
-  await byId.state.load()
   await waitEditorLoaded(byId.state)
   assert.equal(byId.state.plan.value.id, 'existing-1')
   assert.equal(byId.state.form.value.group_activity.theme, '已有主题')
   assert.equal(posts(byIdApi.calls).length, 0)
+  byDate.unmount()
+  byId.unmount()
   ok('existing same-day records open by date or id without any create write')
 }
 
@@ -506,8 +494,7 @@ async function waitEditorLoaded(state) {
     postWithStatus: async () => ({ status: 200, data: existing }),
     patch: async () => planFixture(),
   })
-  const { state } = createEditor({ initialMode: 'create', api })
-  await state.load()
+  const { state, unmount } = createEditor({ initialMode: 'create', api })
   await waitEditorLoaded(state)
   fillDraft(state, '并发')
   const identity = state.bridge.identity()
@@ -524,6 +511,7 @@ async function waitEditorLoaded(state) {
   assert.equal(state.form.value.group_activity.theme, '其他窗口主题')
   assert.equal(state.dirty.value, false)
   assert.equal(state.phase.value, 'ready')
+  unmount()
   ok('concurrent same-day create keeps local input, reports conflict and only an explicit discard adopts the other version')
 }
 
@@ -548,7 +536,6 @@ async function waitEditorLoaded(state) {
     patch: async () => planFixture(),
   })
   const lost = createEditor({ initialMode: 'create', api: lostApi })
-  await lost.state.load()
   await waitEditorLoaded(lost.state)
   fillDraft(lost.state, '未知')
   const identity = lost.state.bridge.identity()
@@ -572,6 +559,7 @@ async function waitEditorLoaded(state) {
   assert.match(lost.state.errorText.value, /新输入仍保留/)
   assert.equal(lost.state.bridge.identity(), lateIdentity)
   assert.equal(posts(lostApi.calls).length, 1)
+  lost.unmount()
   ok('a lost create response reconciles by date and retains later input without auto-resend')
 }
 
@@ -590,8 +578,7 @@ async function waitEditorLoaded(state) {
     },
     patch: async () => planFixture(),
   })
-  const { state } = createEditor({ initialMode: 'create', api })
-  await state.load()
+  const { state, unmount } = createEditor({ initialMode: 'create', api })
   await waitEditorLoaded(state)
   fillDraft(state, '仍未确认')
   assert.equal(await state.saveCurrent(), 'indeterminate')
@@ -610,6 +597,7 @@ async function waitEditorLoaded(state) {
   assert.equal(unknownLeft, false)
   assert.equal(posts(api.calls).length, 1)
   assert.equal(state.bridge.isDirty(), true)
+  unmount()
   ok('a missing by-date query keeps the draft unknown, blocks close and never loses or duplicates input')
 }
 
@@ -629,7 +617,6 @@ async function waitEditorLoaded(state) {
     patch: async () => planFixture(),
   })
   const config = createEditor({ initialMode: 'create', api: configApi })
-  await config.state.load()
   await waitEditorLoaded(config.state)
   fillDraft(config.state, '配置')
   assert.equal(await config.state.saveCurrent(), 'failed')
@@ -660,7 +647,6 @@ async function waitEditorLoaded(state) {
     patch: async () => planFixture(),
   })
   const failed = createEditor({ initialMode: 'create', api: failedApi })
-  await failed.state.load()
   await waitEditorLoaded(failed.state)
   fillDraft(failed.state, '失败')
   assert.equal(await failed.state.saveCurrent(), 'failed')
@@ -668,6 +654,8 @@ async function waitEditorLoaded(state) {
   assert.equal(failed.state.draftActive.value, true)
   assert.equal(failed.state.dirty.value, true)
   assert.equal(failed.state.bridge.isDirty(), true)
+  config.unmount()
+  failed.unmount()
   ok('configuration conflict and storage failure keep the draft and prevent a clean leave')
 }
 
@@ -684,8 +672,7 @@ async function waitEditorLoaded(state) {
     postWithStatus: async () => ({ status: 201, data: planFixture() }),
     patch: async () => planFixture(),
   })
-  const { state } = createEditor({ initialMode: 'open', api })
-  await state.load()
+  const { state, unmount } = createEditor({ initialMode: 'open', api })
   await waitEditorLoaded(state)
   assert.equal(state.phase.value, 'create_confirmation')
   await state.confirmCreate()
@@ -695,6 +682,7 @@ async function waitEditorLoaded(state) {
   assert.equal(legacy[0].body.plan_date, '2026-09-15')
   assert.equal(legacy[0].body.expected_config_version, 3)
   assert.equal('raw_lesson_plan' in legacy[0].body, false)
+  unmount()
   ok('diagnostic open-mode 404 keeps the legacy create_confirmation empty-create path')
 }
 
@@ -718,8 +706,7 @@ async function waitEditorLoaded(state) {
     },
     patch: async () => planFixture(),
   })
-  const { state } = createEditor({ initialMode: 'create', api })
-  await state.load()
+  const { state, unmount } = createEditor({ initialMode: 'create', api })
   await waitEditorLoaded(state)
   state.rawLessonPlan.value = '原提交未知后继续写的原段'
   state.form.value.morning_games = [
@@ -757,6 +744,7 @@ async function waitEditorLoaded(state) {
   assert.equal(state.bridge.identity(), lateIdentity)
   assert.equal(posts(api.calls).length, 1)
   assert.notEqual(identityBefore, lateIdentity, 'the late input advanced the edit identity safely')
+  unmount()
   ok('server-id backfill recognizes the original structured create and keeps later text, structure and temporary positions')
 }
 
@@ -773,8 +761,7 @@ async function waitEditorLoaded(state) {
     postWithStatus: async () => { throw new ApiError(0, '网络请求异常') },
     patch: async () => planFixture(),
   })
-  const { state } = createEditor({ initialMode: 'create', api })
-  await state.load()
+  const { state, unmount } = createEditor({ initialMode: 'create', api })
   await waitEditorLoaded(state)
   state.rawLessonPlan.value = '原提交未知后清空'
   state.touchEpoch()
@@ -793,6 +780,7 @@ async function waitEditorLoaded(state) {
   assert.equal(left, false)
   assert.equal(state.draftCreateUnknown.value !== null, true)
   assert.equal(posts(api.calls).length, 1)
+  unmount()
   ok('unresolved create blocks close even after the live form returns to blank')
 }
 
@@ -818,8 +806,7 @@ async function waitEditorLoaded(state) {
     },
     patch: async () => planFixture(),
   })
-  const { state } = createEditor({ initialMode: 'create', api })
-  await state.load()
+  const { state, unmount } = createEditor({ initialMode: 'create', api })
   await waitEditorLoaded(state)
   state.rawLessonPlan.value = '原提交内容'
   state.form.value.reflection = '原反思'
@@ -841,6 +828,7 @@ async function waitEditorLoaded(state) {
   assert.equal(state.dirty.value, true)
   assert.equal(posts(api.calls).length, 2)
   assert.equal(body.raw_lesson_plan, '原提交内容')
+  unmount()
   ok('persistent 404 recovery is explicit, accepts a matching same-day 200 with the original content and keeps later input')
 }
 
@@ -873,8 +861,7 @@ async function waitEditorLoaded(state) {
     },
     patch: async () => planFixture(),
   })
-  const { state } = createEditor({ initialMode: 'create', api })
-  await state.load()
+  const { state, unmount } = createEditor({ initialMode: 'create', api })
   await waitEditorLoaded(state)
   state.rawLessonPlan.value = '并发待核对'
   state.touchEpoch()
@@ -894,6 +881,7 @@ async function waitEditorLoaded(state) {
   assert.equal(state.conflict.value, null)
   assert.equal(state.rawLessonPlan.value, '核对期间晚输入')
   assert.equal(posts(api.calls).length, 1)
+  unmount()
   ok('concurrent receipt queries apply only the latest pending request and keep input typed during the query')
 }
 
@@ -926,9 +914,8 @@ async function waitEditorLoaded(state) {
     },
     patch: async () => planFixture(),
   })
-  const { state, props, emitted } = createEditor({ initialMode: 'create', api })
+  const { state, props, emitted, unmount } = createEditor({ initialMode: 'create', api })
   props.context.config_version = 1
-  await state.load()
   await waitEditorLoaded(state)
   state.rawLessonPlan.value = '原提交内容'
   state.touchEpoch()
@@ -965,6 +952,7 @@ async function waitEditorLoaded(state) {
   assert.equal(state.rawLessonPlan.value, '未知后当前编辑')
   assert.equal(state.dirty.value, true)
   assert.equal(posts(api.calls).length, 4)
+  unmount()
   ok('stale original config recovers only after the latest config read and repeated conflicts never auto-send')
 }
 
@@ -992,9 +980,8 @@ async function waitEditorLoaded(state) {
     },
     patch: async () => planFixture(),
   })
-  const { state, props } = createEditor({ initialMode: 'create', api })
+  const { state, props, unmount } = createEditor({ initialMode: 'create', api })
   props.context.config_version = 1
-  await state.load()
   await waitEditorLoaded(state)
   state.rawLessonPlan.value = '配置恢复原提交'
   state.touchEpoch()
@@ -1014,6 +1001,7 @@ async function waitEditorLoaded(state) {
   assert.equal(state.plan.value.id, 'created-1')
   assert.equal(state.draftCreateUnknown.value, null)
   assert.equal(state.rawLessonPlan.value, '配置恢复原提交')
+  unmount()
   ok('unknown new-version retry stays pinned until a fresh explicit version conflict')
 }
 

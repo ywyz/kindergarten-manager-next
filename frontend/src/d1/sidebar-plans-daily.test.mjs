@@ -315,6 +315,26 @@ const DomGenericStub = {
   },
 }
 
+const DomSwitchStub = {
+  props: { modelValue: Boolean, disabled: Boolean },
+  emits: ['update:modelValue', 'change'],
+  setup(props, { emit, attrs }) {
+    return () =>
+      vue.h('input', {
+        ...attrs,
+        type: 'checkbox',
+        role: 'switch',
+        checked: !!props.modelValue,
+        disabled: !!props.disabled,
+        onChange: (event) => {
+          const checked = !!event.target.checked
+          emit('update:modelValue', checked)
+          emit('change', checked)
+        },
+      })
+  },
+}
+
 function walkElements(node, out = []) {
   if (node && node.type === 'element') out.push(node)
   for (const child of node?.children ?? []) walkElements(child, out)
@@ -387,6 +407,7 @@ async function mountEditor(navigationTarget = null, options = {}) {
   app.component('el-date-picker', DomGenericStub)
   app.component('el-tag', DomGenericStub)
   app.component('el-alert', DomGenericStub)
+  app.component('el-switch', DomSwitchStub)
   app.component('el-select', DomGenericStub)
   app.component('el-option', DomGenericStub)
   app.mount(appRoot)

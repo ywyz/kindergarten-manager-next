@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url'
 import { compileScript, compileTemplate, parse } from '@vue/compiler-sfc'
 import ts from 'typescript'
 import * as vue from 'vue'
+import { mountSetup } from './test-support/vue-lifecycle.mjs'
 
 const d1Dir = path.dirname(fileURLToPath(import.meta.url))
 const root = path.resolve(d1Dir, '..', '..', '..')
@@ -171,7 +172,7 @@ function renderSfcHost(file, id, component, props) {
   app.component('el-alert', { inheritAttrs: false, setup() { return () => null } })
   const root = makeNode('root')
   app.mount(root)
-  return { template, root }
+  return { template, root, unmount: () => app.unmount() }
 }
 
 function collectHostNodes(node, out = []) {
@@ -280,7 +281,7 @@ function nodeByClass(nodes, className) {
     }
     throw new Error(`unexpected import ${spec}`)
   })
-  const state = component.setup({ items: [] }, { expose() {}, emit() {} })
+  const { state, unmount } = mountSetup(component, { items: [] }, { expose() {}, emit() {} })
   assert.equal(typeof state.reasoningText, 'function', 'reasoning helpers execute')
   assert.equal(state.hasReasoning({ key: 't1', status: 'running' }), false, 'no block without provider fields')
   assert.equal(state.hasReasoning({ key: 't1', status: 'running', reasoning: '' }), true, 'empty provider text still reports a state')
@@ -323,6 +324,7 @@ function nodeByClass(nodes, className) {
   )
   assert.match(state.reasoningNote({ key: 't1', status: 'running', reasoningTruncated: true }), /已截断/)
   assert.equal(state.reasoningNote({ key: 't1', status: 'retry_wait', reasoningTruncated: true }), '')
+  unmount()
   ok('provider reasoning helper: actual text, dispatching stream, stale suppression, absent/expired and truncation')
 }
 
@@ -352,7 +354,7 @@ function nodeByClass(nodes, className) {
     reasoning: streaming,
     reasoningTruncated: true,
   }])
-  const { root, template } = renderSfcHost(inlineFile, 'AiInlineProgressRender', component, { items })
+  const { root, template, unmount } = renderSfcHost(inlineFile, 'AiInlineProgressRender', component, { items })
   const nodes = collectHostNodes(root)
   const reasoning = nodeByClass(nodes, 'ai-inline-reasoning-text')
   assert.ok(reasoning, 'dispatching reasoning block renders without waiting for completion')
@@ -360,6 +362,7 @@ function nodeByClass(nodes, className) {
   assert.match(hostText(nodeByClass(nodes, 'ai-inline-reasoning-note')), /已截断/)
   assert.match(template.code, /_toDisplayString\([^)]*reasoningText/, 'reasoning reaches the DOM through text interpolation')
   assert.equal(nodes.some((node) => node.props && 'innerHTML' in node.props), false, 'no node injects provider HTML')
+  unmount()
   ok('inline card renders live dispatching reasoning and its truncation state')
 }
 
@@ -478,7 +481,7 @@ function nodeByClass(nodes, className) {
     versions: [],
     selectedVersion: null,
   })
-  const { root, template } = renderSfcHost(dialogFile, 'RecordTasksDialogRender', component, props)
+  const { root, template, unmount } = renderSfcHost(dialogFile, 'RecordTasksDialogRender', component, props)
   const nodes = collectHostNodes(root)
   const reasoning = nodeByClass(nodes, 'task-reasoning-text')
   assert.ok(reasoning, 'a dispatching task row renders its reasoning without completion')
@@ -486,6 +489,7 @@ function nodeByClass(nodes, className) {
   assert.match(hostText(nodeByClass(nodes, 'task-reasoning-note')), /已截断/)
   assert.match(template.code, /_toDisplayString\([^)]*reasoningText/, 'task-row reasoning reaches the DOM through text interpolation')
   assert.equal(nodes.some((node) => node.props && 'innerHTML' in node.props), false, 'no task row injects provider HTML')
+  unmount()
   ok('task history renders live dispatching reasoning and its truncation state')
 }
 

@@ -567,6 +567,154 @@ const DomGenericStub = {
   },
 }
 
+const selectKey = Symbol('dom-select')
+const DomSelectStub = {
+  props: {
+    modelValue: { type: [String, Number, Boolean, Array, Object], default: undefined },
+    disabled: Boolean,
+    placeholder: String,
+    clearable: Boolean,
+  },
+  emits: ['update:modelValue', 'change'],
+  setup(props, { slots, emit, attrs }) {
+    const matches = (current, value) => (
+      Array.isArray(current) ? current.includes(value) : Object.is(current, value)
+    )
+    const context = {
+      get modelValue() {
+        return props.modelValue
+      },
+      get disabled() {
+        return !!props.disabled
+      },
+      isSelected(value) {
+        return matches(props.modelValue, value)
+      },
+      select(value, optionDisabled) {
+        if (props.disabled || optionDisabled) return
+        emit('update:modelValue', value)
+        emit('change', value)
+      },
+    }
+    vue.provide(selectKey, context)
+    return () => vue.h('div', {
+      ...attrs,
+      role: 'combobox',
+      'aria-disabled': String(!!props.disabled),
+    }, slots.default?.() ?? [])
+  },
+}
+
+const DomOptionStub = {
+  props: {
+    label: [String, Number],
+    value: { type: [String, Number, Boolean], default: undefined },
+    disabled: Boolean,
+  },
+  emits: ['update:modelValue', 'change'],
+  setup(props, { slots, emit, attrs }) {
+    const select = vue.inject(selectKey, null)
+    return () => {
+      const selected = select ? select.isSelected(props.value) : false
+      const disabled = !!props.disabled || !!select?.disabled
+      const choose = (event) => {
+        event?.stopPropagation?.()
+        if (disabled) return
+        if (select) {
+          select.select(props.value, false)
+          return
+        }
+        emit('update:modelValue', props.value)
+        emit('change', props.value)
+      }
+      return vue.h('div', {
+        ...attrs,
+        role: 'option',
+        'aria-selected': String(selected),
+        'aria-disabled': String(disabled),
+        'data-value': props.value,
+        onClick: choose,
+        onChange: choose,
+      }, slots.default?.() ?? props.label ?? '')
+    }
+  },
+}
+
+const DomPopconfirmStub = {
+  props: {
+    title: String,
+    confirmButtonText: String,
+    cancelButtonText: String,
+    width: [String, Number],
+    disabled: Boolean,
+  },
+  emits: ['confirm', 'cancel'],
+  setup(props, { slots, emit, attrs }) {
+    const open = vue.ref(false)
+    const stop = (event) => event?.stopPropagation?.()
+    const withTrigger = (node) => {
+      if (Array.isArray(node)) return node.map(withTrigger)
+      if (!node || typeof node !== 'object') return node
+      const original = node.props?.onClick
+      const onClick = (event) => {
+        if (Array.isArray(original)) {
+          for (const handler of original) handler?.(event)
+        } else if (typeof original === 'function') {
+          original(event)
+        }
+        if (!props.disabled) open.value = true
+      }
+      return vue.cloneVNode(node, { onClick })
+    }
+    const confirm = (event) => {
+      stop(event)
+      if (props.disabled || !open.value) return
+      open.value = false
+      emit('confirm')
+    }
+    const cancel = (event) => {
+      stop(event)
+      if (!open.value) return
+      open.value = false
+      emit('cancel')
+    }
+    return () => {
+      const reference = slots.reference?.() ?? slots.default?.() ?? []
+      return vue.h('span', {
+        ...attrs,
+        class: ['dom-popconfirm', attrs.class].filter(Boolean).join(' '),
+      }, [
+        withTrigger(reference),
+        open.value && !props.disabled
+          ? vue.h('span', {
+              class: 'dom-popconfirm__popover',
+              role: 'dialog',
+              'data-popconfirm': 'popover',
+            }, [
+              props.title
+                ? vue.h('p', { class: 'dom-popconfirm__title' }, props.title)
+                : null,
+              vue.h('button', {
+                type: 'button',
+                class: 'dom-popconfirm__cancel',
+                'data-popconfirm-action': 'cancel',
+                disabled: !!props.disabled,
+                onClick: cancel,
+              }, props.cancelButtonText ?? '取消'),
+              vue.h('button', {
+                type: 'button',
+                class: 'dom-popconfirm__confirm',
+                'data-popconfirm-action': 'confirm',
+                disabled: !!props.disabled,
+                onClick: confirm,
+              }, props.confirmButtonText ?? '确定'),
+            ])
+          : null,
+      ])
+    }
+  },
+}
+
 function walkElements(node, out = []) {
   if (node && node.type === 'element') out.push(node)
   for (const child of node?.children ?? []) walkElements(child, out)
@@ -646,6 +794,9 @@ async function mountEditorDom({ detail, overrides = {}, navigationTarget = false
   app.component('el-checkbox', DomCheckboxStub)
   app.component('el-checkbox-group', DomCheckboxGroupStub)
   app.component('el-alert', DomAlertStub)
+  app.component('el-select', DomSelectStub)
+  app.component('el-option', DomOptionStub)
+  app.component('el-popconfirm', DomPopconfirmStub)
   app.component('el-form', DomGenericStub)
   app.component('el-form-item', DomGenericStub)
   app.mount(mountEl)
@@ -1520,8 +1671,9 @@ async function main() {
     app.component('el-button', DomButtonStub)
     app.component('el-input', DomInputStub)
     app.component('el-alert', DomAlertStub)
-    app.component('el-select', DomGenericStub)
-    app.component('el-option', DomGenericStub)
+    app.component('el-select', DomSelectStub)
+    app.component('el-option', DomOptionStub)
+    app.component('el-popconfirm', DomPopconfirmStub)
     app.component('el-form', DomGenericStub)
     app.component('el-form-item', DomGenericStub)
     app.component('el-empty', DomGenericStub)
