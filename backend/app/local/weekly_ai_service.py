@@ -495,7 +495,9 @@ def create_weekly_tasks(
                     create_operation_id=operation_id,
                     task_type=spec.task_type,
                     target_grade=None,
-                    input_schema_version=1,
+                    input_schema_version=projection.server_manifest[
+                        "schema_version"
+                    ],
                     payload_json=projection.payload,
                     dependencies_json=deps,
                     dependency_hash=projection.dependency_hash,

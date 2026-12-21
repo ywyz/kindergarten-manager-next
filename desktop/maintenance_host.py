@@ -113,7 +113,11 @@ def _restore_diag_code(code: str) -> str:
 
 
 def _diagnostics_record(
-    event_type: str, result: str, error_code: str | None = None
+    event_type: str,
+    result: str,
+    error_code: str | None = None,
+    *,
+    weekly_diagnostic: dict | None = None,
 ) -> None:
     """Best-effort fixed-shape diagnostic event; never blocks maintenance.
 
@@ -138,7 +142,19 @@ def _diagnostics_record(
     try:
         from app.local import diagnostics
 
-        diagnostics.record(event_type, result, error_code)
+        if (
+            result == "failed"
+            and event_type in ("local_backup", "webdav_backup")
+            and weekly_diagnostic is not None
+        ):
+            diagnostics.record(
+                event_type,
+                result,
+                error_code,
+                weekly_diagnostic=weekly_diagnostic,
+            )
+        else:
+            diagnostics.record(event_type, result, error_code)
     except Exception:  # noqa: BLE001 - diagnostics never hinder business
         pass
 
@@ -170,7 +186,11 @@ _MAX_HANDED_SELECTIONS = 2
 _STAGE_TEXT = {
     "barrier": "准备备份",
     "db": "备份数据库",
+    "db_validate": "校验数据库快照（包含周计划历史）",
+    "package": "生成备份文件",
     "resources": "复制资源",
+    "encrypt": "加密备份",
+    "decrypt": "解密备份",
     "verify": "校验数据",
     "commit": "完成备份",
     "prepare": "准备恢复文件",
@@ -184,7 +204,14 @@ _STAGE_TEXT = {
 _MESSAGE_TEXT = {
     "准备备份": "准备备份",
     "数据库快照完成": "数据库快照完成",
+    "校验数据库快照（包含周计划历史）": "校验数据库快照（包含周计划历史）",
+    "生成备份文件": "生成备份文件",
+    "备份文件生成完成": "备份文件生成完成",
+    "加密备份": "加密备份",
+    "解密备份": "解密备份",
     "校验备份": "校验备份",
+    "上传备份": "上传备份",
+    "本地备份包准备就绪": "本地备份包准备就绪",
     "备份完成": "备份完成",
     "复制数据库": "复制数据库",
     "复制受管资源": "复制受管资源",
@@ -220,6 +247,51 @@ def _message_text(raw: str | None) -> str | None:
     if _has_cjk(raw):
         return raw
     return "正在处理"
+
+
+_WEEKLY_DIAGNOSTIC_TASK_LABELS = {
+    "weekly_environment_setup": "环境创设",
+    "weekly_materials_generate": "材料生成",
+}
+
+
+def _weekly_diagnostic_from_exception(exc: Any, code: str) -> dict | None:
+    if code != "BACKUP_DB_LOGICAL_INVALID":
+        return None
+    try:
+        from app.local.diagnostics import normalize_weekly_diagnostic
+
+        value = getattr(exc, "weekly_diagnostic", None)
+        if value is None:
+            cause = getattr(exc, "__cause__", None)
+            if cause is not None:
+                value = getattr(cause, "weekly_diagnostic", None)
+        return normalize_weekly_diagnostic(value)
+    except Exception:  # noqa: BLE001 - diagnostics never hinders business
+        return None
+
+
+def _backup_db_validation_message(
+    weekly_diagnostic: dict | None, *, remote_name: str | None = None
+) -> str:
+    message = "数据库快照校验失败。当前档案未更改"
+    if isinstance(weekly_diagnostic, dict):
+        task_type = weekly_diagnostic.get("task_type")
+        draft_version = weekly_diagnostic.get("draft_version")
+        label = (
+            _WEEKLY_DIAGNOSTIC_TASK_LABELS.get(task_type)
+            if type(task_type) is str
+            else None
+        )
+        if label is not None and type(draft_version) is int:
+            message = (
+                "数据库快照校验失败，"
+                f"周计划第 {draft_version} 版草稿的{label}任务"
+                "与所选游戏记录不一致。当前档案未更改"
+            )
+    if remote_name is not None:
+        return f"{message}，本次未上传到 {remote_name}。"
+    return f"{message}。"
 
 
 def _public(value: Any) -> Any:
@@ -2337,7 +2409,22 @@ class MaintenanceHost:
             return
         stage = str(raw.get("stage") or "")
         message_key = raw.get("message_key") or raw.get("message")
+        if (
+            stage == "commit"
+            and op.get("kind") == "backup"
+            and op.get("category") in ("webdav", "nextcloud")
+        ):
+            stage = "package"
+            message_key = "本地备份包准备就绪"
+        display_stage = _stage_text(stage)
+        display_message = _message_text(
+            str(message_key) if message_key else None
+        )
+        if display_message == display_stage:
+            display_message = None
         with self._lock:
+            if op["phase"] in _TERMINAL:
+                return
             op["_progress_stage"] = stage
             op["_progress_message_key"] = message_key
             if stage == "protection":
@@ -2349,23 +2436,17 @@ class MaintenanceHost:
                 # "verify" before it must stay cancellable.
                 if op["phase"] in ("waiting", "protection"):
                     op["phase"] = "switching"
-        display_stage = _stage_text(stage)
-        display_message = _message_text(
-            str(message_key) if message_key else None
-        )
-        if display_message == display_stage:
-            display_message = None
-        op["progress"] = {
-            "stage": display_stage,
-            "message": display_message,
-            "done": raw.get("done"),
-            "total": raw.get("total"),
-            "indeterminate": not (
-                isinstance(raw.get("done"), int)
-                and isinstance(raw.get("total"), int)
-                and raw.get("total", 0) > 0
-            ),
-        }
+            op["progress"] = {
+                "stage": display_stage,
+                "message": display_message,
+                "done": raw.get("done"),
+                "total": raw.get("total"),
+                "indeterminate": not (
+                    isinstance(raw.get("done"), int)
+                    and isinstance(raw.get("total"), int)
+                    and raw.get("total", 0) > 0
+                ),
+            }
 
     # -- opt-in portable AI configuration (with key) -------------------------
     def _snapshot_ai_portable(
@@ -2603,6 +2684,7 @@ class MaintenanceHost:
         except Exception as exc:  # noqa: BLE001 - host boundary
             code = str(getattr(exc, "code", ""))
             cancelled = code == "LOCAL_BACKUP_CANCELLED" or type(exc).__name__ == "SnapshotCancelled"
+            weekly_diagnostic = _weekly_diagnostic_from_exception(exc, code)
             outcome: tuple[str, str | None] | None = None
             with self._lock:
                 if op["phase"] in _TERMINAL:
@@ -2620,6 +2702,8 @@ class MaintenanceHost:
                         candidate = getattr(exc, "message", "")
                         if isinstance(candidate, str) and candidate:
                             message = candidate
+                    elif code == "BACKUP_DB_LOGICAL_INVALID":
+                        message = _backup_db_validation_message(weekly_diagnostic)
                     op["error"] = self._error(code or "BACKUP_FAILED", message)
                     outcome = ("failed", code or "BACKUP_FAILED")
             if outcome is not None:
@@ -2627,7 +2711,14 @@ class MaintenanceHost:
                     self._record_scheduled_failure(
                         outcome[1], revision=op.get("_schedule_revision")
                     )
-                _diagnostics_record("local_backup", outcome[0], outcome[1])
+                _diagnostics_record(
+                    "local_backup",
+                    outcome[0],
+                    outcome[1],
+                    weekly_diagnostic=(
+                        weekly_diagnostic if outcome[0] == "failed" else None
+                    ),
+                )
         finally:
             self._resume_weekly(weekly_owner)
             self._sweep_managed_staging()
@@ -2871,6 +2962,10 @@ class MaintenanceHost:
                     snapshot_kwargs["ai_portable"] = ai_portable
                 snapshot = self.backup_service.create(package_path, **snapshot_kwargs)
             # Publish the full package this operation wrote.
+            self._progress(
+                op,
+                {"stage": "upload", "done": 0, "total": 0, "message": "上传备份"},
+            )
             upload = client.upload(
                 package_path,
                 snapshot.snapshot_id,
@@ -2917,7 +3012,22 @@ class MaintenanceHost:
                 "LOCAL_BACKUP_CANCELLED",
                 "WEBDAV_CANCELLED",
             } or type(exc).__name__ in {"SnapshotCancelled", "WebdavCancelled"}
-            message = getattr(exc, "message", "") or "WebDAV 备份失败，当前档案未更改"
+            remote_name = (
+                "Nextcloud"
+                if op.get("category") == "nextcloud"
+                else "WebDAV"
+            )
+            if code == "BACKUP_DB_LOGICAL_INVALID":
+                weekly_diagnostic = _weekly_diagnostic_from_exception(exc, code)
+                message = _backup_db_validation_message(
+                    weekly_diagnostic, remote_name=remote_name
+                )
+            else:
+                weekly_diagnostic = None
+                message = (
+                    getattr(exc, "message", "")
+                    or f"{remote_name} 备份失败，当前档案未更改"
+                )
             outcome: tuple[str, str | None] | None = None
             with self._lock:
                 if op["phase"] in _TERMINAL:
@@ -2934,7 +3044,14 @@ class MaintenanceHost:
                     self._record_scheduled_failure(
                         outcome[1], revision=op.get("_schedule_revision")
                     )
-                _diagnostics_record("webdav_backup", outcome[0], outcome[1])
+                _diagnostics_record(
+                    "webdav_backup",
+                    outcome[0],
+                    outcome[1],
+                    weekly_diagnostic=(
+                        weekly_diagnostic if outcome[0] == "failed" else None
+                    ),
+                )
         finally:
             if work is not None:
                 try:

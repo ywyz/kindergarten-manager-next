@@ -17,10 +17,30 @@ from datetime import date, timedelta
 from typing import Any
 
 from app.local import weekly_ai_contracts as contracts
-from app.local import weekly_materials, weekly_plan_content
+from app.local import weekly_materials, weekly_plan_content, weekly_plan_sources
 
 CONTRACT_VERSION = 1
 AI_INPUT_SCHEMA_VERSION = 1
+WEEKLY_SAVED_INPUT_SCHEMA_VERSION = 2
+WEEKLY_SAVED_TASK_TYPES = frozenset(
+    {"weekly_environment_setup", "weekly_materials_generate"}
+)
+WEEKLY_SAVED_MORNING_KIND = "weekly_morning_game"
+WEEKLY_SAVED_POST_KIND = "weekly_post_group_game"
+_MORNING_EDITABLE_FIELDS = (
+    "name",
+    "shared_objectives",
+    "guidance_points",
+    "focus_guidance",
+)
+_POST_EDITABLE_FIELDS = (
+    "context_kind",
+    "area",
+    "name",
+    "objectives",
+    "guidance",
+    "support_strategy",
+)
 MAX_MANIFEST_BYTES = 1_048_576
 MAX_DEPENDENCIES_BYTES = 2_097_152
 MAX_PAYLOAD_BYTES = 1_048_576
@@ -912,12 +932,9 @@ def _resolved_daily_value(raw: Mapping[str, Any], value: Mapping[str, Any]) -> d
     }
 
 
-def _resolved_selected_basis(
-    raw: Mapping[str, Any], content: Mapping[str, Any]
+def _resolve_selected_daily_values(
+    selected: dict, raw: Mapping[str, Any]
 ) -> dict:
-    selected = weekly_materials.build_selected_basis(
-        grade=raw["header"]["grade"], content=content
-    )
     for item in selected["outdoor_game_slots"].values():
         if item is not None and item["value"].get("source_kind") == "daily_plan":
             item["value"] = _resolved_daily_value(raw, item["value"])
@@ -925,6 +942,302 @@ def _resolved_selected_basis(
     if focus is not None and focus["value"].get("source_kind") == "daily_plan":
         focus["value"] = _resolved_daily_value(raw, focus["value"])
     return selected
+
+
+def _resolved_selected_basis(
+    raw: Mapping[str, Any], content: Mapping[str, Any]
+) -> dict:
+    selected = weekly_materials.build_selected_basis(
+        grade=raw["header"]["grade"], content=content
+    )
+    return _resolve_selected_daily_values(selected, raw)
+
+
+def _same_editable_text(left: Any, right: Any) -> bool:
+    """Treat only NULL/blank canonicalization differences as unchanged."""
+    left_text = "" if left is None else left
+    right_text = "" if right is None else right
+    if not isinstance(left_text, str) or not isinstance(right_text, str):
+        return left_text == right_text
+    if not left_text.strip() and not right_text.strip():
+        return True
+    return left_text == right_text
+
+
+def _original_info_from_raw(
+    raw: Mapping[str, Any],
+    value: Mapping[str, Any],
+    *,
+    slot_key: str | None,
+    focus: bool,
+) -> dict:
+    raw_day, group, game = _find_raw_slot(raw, value)
+    source = raw_day["source"]
+    if source is None:
+        _fail("选中的日来源已不存在", "selected")
+    common = {
+        "date": raw_day["date"],
+        "daily_plan_id": source["daily_plan_id"],
+        "content_id": source["content_id"],
+        "content_version": source["content_version"],
+        "content_hash": source["content_hash"],
+        "group_id": group["group_id"],
+        "game_id": game["game_id"],
+    }
+    if focus:
+        if slot_key is not None:
+            _fail("重点区域槽位不合法", "selected")
+        if group["context_kind"] not in CONTEXT_KINDS:
+            _fail("日来源重点区域类别非法", "selected")
+        return {
+            **common,
+            "section": "post_group_games",
+            "editable": {
+                "context_kind": group["context_kind"],
+                "area": group.get("area"),
+                "name": game["name"],
+                "objectives": group.get("objectives"),
+                "guidance": group.get("guidance"),
+                "support_strategy": group.get("support_strategy"),
+            },
+        }
+    if slot_key in weekly_plan_content.COLLECTIVE_SLOT_KEYS:
+        required_kind = "collective"
+    elif slot_key in weekly_plan_content.FREE_CHOICE_SLOT_KEYS:
+        required_kind = "free_choice"
+    else:
+        _fail("选中户外槽类别不合法", "selected")
+    if group["group_kind"] != required_kind:
+        _fail("日来源 group_kind 与槽位类别不符", "selected")
+    return {
+        **common,
+        "section": "morning_games",
+        "group_kind": group["group_kind"],
+        "editable": {
+            "name": game["name"],
+            "shared_objectives": group.get("shared_objectives"),
+            "guidance_points": group.get("guidance_points"),
+            "focus_guidance": group.get("focus_guidance"),
+        },
+    }
+
+
+def _derive_weekly_selected_item(
+    value: Mapping[str, Any],
+    original: Mapping[str, Any],
+    *,
+    slot_key: str | None,
+    focus: bool,
+) -> tuple[bool, str, dict]:
+    """Derive one selected daily item's schema/handle from trusted original."""
+    if value.get("source_kind") != "daily_plan":
+        _fail("选中项必须是日来源", "selected")
+    for key in (
+        "daily_plan_id",
+        "content_id",
+        "content_version",
+        "content_hash",
+        "section",
+        "group_id",
+        "game_id",
+    ):
+        if value.get(key) != original.get(key):
+            _fail("选中日来源身份不一致", "selected")
+    if value.get("manual_item_id") is not None:
+        _fail("日来源不得携带 manual_item_id", "selected")
+    fields = _POST_EDITABLE_FIELDS if focus else _MORNING_EDITABLE_FIELDS
+    if focus:
+        if value.get("context_kind") not in CONTEXT_KINDS:
+            _fail("重点区域 context_kind 非法", "selected")
+        if original["editable"].get("context_kind") not in CONTEXT_KINDS:
+            _fail("日原文重点区域 context_kind 非法", "selected")
+    original_editable = original["editable"]
+    changed = any(
+        not _same_editable_text(value.get(field), original_editable.get(field))
+        for field in fields
+    )
+    editable = {
+        field: (
+            value.get(field) if changed else original_editable.get(field)
+        )
+        for field in fields
+    }
+    if focus:
+        handle_kind = (
+            WEEKLY_SAVED_POST_KIND if changed else "post_group_game"
+        )
+    else:
+        handle_kind = WEEKLY_SAVED_MORNING_KIND if changed else "morning_game"
+    payload: dict[str, Any] = {
+        "date": original["date"],
+        "daily_plan_id": original["daily_plan_id"],
+        "content_id": original["content_id"],
+        "content_version": original["content_version"],
+        "content_hash": original["content_hash"],
+        "group_id": original["group_id"],
+        "game_id": original["game_id"],
+    }
+    if focus:
+        payload.update(
+            {
+                "context_kind": editable["context_kind"],
+                "area": editable["area"],
+                "name": editable["name"],
+                "objectives": editable["objectives"],
+                "guidance": editable["guidance"],
+                "support_strategy": editable["support_strategy"],
+            }
+        )
+    else:
+        payload.update(
+            {
+                "group_kind": original["group_kind"],
+                "name": editable["name"],
+                "shared_objectives": editable["shared_objectives"],
+                "guidance_points": editable["guidance_points"],
+                "focus_guidance": editable["focus_guidance"],
+            }
+        )
+    return changed, handle_kind, payload
+
+
+def _derive_daily_selections(
+    selected_basis: Mapping[str, Any],
+    resolver,
+) -> dict[str, tuple[bool, str, dict]]:
+    derived: dict[str, tuple[bool, str, dict]] = {}
+    for key in weekly_plan_content.OUTDOOR_SLOT_KEYS:
+        item = selected_basis["outdoor_game_slots"].get(key)
+        if item is None or item["value"].get("source_kind") != "daily_plan":
+            continue
+        value = item["value"]
+        original = resolver(value, key, False)
+        derived[key] = _derive_weekly_selected_item(
+            value, original, slot_key=key, focus=False
+        )
+    focus_item = selected_basis.get("focus_area")
+    if (
+        focus_item is not None
+        and focus_item["value"].get("source_kind") == "daily_plan"
+    ):
+        value = focus_item["value"]
+        original = resolver(value, None, True)
+        derived["focus_area"] = _derive_weekly_selected_item(
+            value, original, slot_key=None, focus=True
+        )
+    return derived
+
+
+def _selected_handles_v2(
+    selected: Mapping[str, Any],
+    derived: Mapping[str, tuple[bool, str, dict]],
+    allocator: _HandleAllocator,
+) -> tuple[dict[str, str], set[str]]:
+    mapping: dict[str, str] = {}
+    weekly_saved_keys: set[str] = set()
+    for key in weekly_plan_content.OUTDOOR_SLOT_KEYS:
+        item = selected["outdoor_game_slots"].get(key)
+        slot = item["value"] if item is not None else None
+        if slot is None:
+            continue
+        kind = slot["source_kind"]
+        if kind == "daily_plan":
+            changed, handle_kind, payload = derived[key]
+            mapping[key] = allocator.add(handle_kind, payload)
+            if changed:
+                weekly_saved_keys.add(key)
+        elif kind == "manual":
+            mapping[key] = allocator.add(
+                "manual_outdoor",
+                {
+                    "manual_item_id": slot["manual_item_id"],
+                    "slot_key": key,
+                    "name": slot["name"],
+                    "shared_objectives": slot.get("shared_objectives"),
+                    "guidance_points": slot.get("guidance_points"),
+                    "focus_guidance": slot.get("focus_guidance"),
+                },
+            )
+        elif kind == "ai_supplement":
+            mapping[key] = allocator.add(
+                "ai_outdoor",
+                {
+                    "ai_item_id": slot["ai_item_id"],
+                    "candidate_id": slot["candidate_id"],
+                    "input_id": slot["input_id"],
+                    "slot_key": key,
+                    "name": slot["name"],
+                    "shared_objectives": slot.get("shared_objectives"),
+                    "guidance_points": slot.get("guidance_points"),
+                    "focus_guidance": slot.get("focus_guidance"),
+                },
+            )
+        else:
+            _fail("选中户外项 source_kind 非法", f"selected.{key}")
+    focus_item = selected["focus_area"]
+    focus = focus_item["value"] if focus_item is not None else None
+    if focus is not None:
+        kind = focus["source_kind"]
+        if kind == "daily_plan":
+            changed, handle_kind, payload = derived["focus_area"]
+            mapping["focus_area"] = allocator.add(handle_kind, payload)
+            if changed:
+                weekly_saved_keys.add("focus_area")
+        elif kind == "ai_supplement":
+            mapping["focus_area"] = allocator.add(
+                "ai_focus",
+                {
+                    "ai_item_id": focus["ai_item_id"],
+                    "candidate_id": focus["candidate_id"],
+                    "input_id": focus["input_id"],
+                    "context_kind": focus["context_kind"],
+                    "area": focus.get("area"),
+                    "name": focus["name"],
+                    "objectives": focus.get("objectives"),
+                    "guidance": focus.get("guidance"),
+                    "support_strategy": focus.get("support_strategy"),
+                },
+            )
+        else:
+            _fail("选中重点区域 source_kind 非法", "selected.focus_area")
+    return mapping, weekly_saved_keys
+
+
+def _select_projection_schema(
+    task_type: str,
+    raw: Mapping[str, Any],
+    saved: Mapping[str, Any],
+    requested: object,
+) -> tuple[int, dict | None, dict[str, tuple[bool, str, dict]] | None]:
+    if requested is not None:
+        if type(requested) is not int or requested not in (1, 2):
+            _fail(
+                "input_schema_version 只能是 null、1 或 2",
+                "input_schema_version",
+            )
+        if requested == 2 and task_type not in WEEKLY_SAVED_TASK_TYPES:
+            _fail(
+                "input_schema_version=2 只适用于周环境/材料任务",
+                "input_schema_version",
+            )
+    if task_type not in WEEKLY_SAVED_TASK_TYPES or requested == 1:
+        return 1, None, None
+    basis = weekly_materials.build_selected_basis(
+        grade=raw["header"]["grade"], content=saved
+    )
+    derived = _derive_daily_selections(
+        basis,
+        lambda value, slot_key, focus: _original_info_from_raw(
+            raw, value, slot_key=slot_key, focus=focus
+        ),
+    )
+    has_changes = any(item[0] for item in derived.values())
+    if requested == 2 and not has_changes:
+        _fail(
+            "周稿相对日原文无实际变化，不得使用 input_schema_version=2",
+            "input_schema_version",
+        )
+    return (2 if has_changes else 1), basis, derived
 
 
 def _selected_handles(
@@ -1046,7 +1359,10 @@ def _filtered_config(
 
 
 def _selected_payload(
-    selected: Mapping[str, Any], handles: Mapping[str, str]
+    selected: Mapping[str, Any],
+    handles: Mapping[str, str],
+    *,
+    weekly_saved_keys: set[str] | frozenset[str] = frozenset(),
 ) -> dict:
     slots: dict[str, Any] = {}
     for key in weekly_plan_content.OUTDOOR_SLOT_KEYS:
@@ -1056,7 +1372,9 @@ def _selected_payload(
             slots[key] = None
             continue
         entry = {
-            "origin": slot["source_kind"],
+            "origin": (
+                "weekly_saved" if key in weekly_saved_keys else slot["source_kind"]
+            ),
             "name": slot["name"],
             "shared_objectives": slot.get("shared_objectives"),
             "guidance_points": slot.get("guidance_points"),
@@ -1071,7 +1389,11 @@ def _selected_payload(
         focus_payload = None
     else:
         focus_payload = {
-            "origin": focus["source_kind"],
+            "origin": (
+                "weekly_saved"
+                if "focus_area" in weekly_saved_keys
+                else focus["source_kind"]
+            ),
             "context_kind": focus["context_kind"],
             "area": focus.get("area"),
             "name": focus["name"],
@@ -1088,8 +1410,12 @@ def _material_selected_payload(
     selected_basis: Mapping[str, Any],
     handles: Mapping[str, str],
     ref_to_handle: Mapping[tuple[str, str, int], str],
+    *,
+    weekly_saved_keys: set[str] | frozenset[str] = frozenset(),
 ) -> dict:
-    selected = _selected_payload(selected_basis, handles)
+    selected = _selected_payload(
+        selected_basis, handles, weekly_saved_keys=weekly_saved_keys
+    )
 
     def refs(item: Mapping[str, Any]) -> list[str]:
         ai_basis = item.get("ai_basis")
@@ -1390,6 +1716,8 @@ def _environment_payload(
     handles: Mapping[str, str],
     config: Mapping[str, Any],
     config_handles: Mapping[int, str],
+    *,
+    weekly_saved_keys: set[str] | frozenset[str] = frozenset(),
 ) -> dict:
     return {
         "schema_version": 1,
@@ -1397,7 +1725,9 @@ def _environment_payload(
         "grade": raw["header"]["grade"],
         "weekly_context": _weekly_context(raw),
         "theme": content["theme"],
-        "selection": _selected_payload(selected, handles),
+        "selection": _selected_payload(
+            selected, handles, weekly_saved_keys=weekly_saved_keys
+        ),
         "config": _config_payload(config, config_handles),
         "teacher_text": content["weekly_columns"]["environment_setup"],
     }
@@ -1495,6 +1825,7 @@ def _materials_payload(
     config_handles: Mapping[int, str],
     *,
     include_week_days: bool = True,
+    weekly_saved_keys: set[str] | frozenset[str] = frozenset(),
 ) -> dict:
     ref_to_handle = {
         (location["kind"], location["name"], location["occurrence"]): config_handles[index]
@@ -1515,7 +1846,10 @@ def _materials_payload(
         # dependency manifest stays internal.
         "week_days": _material_week_days(raw, content) if include_week_days else None,
         "selection": _material_selected_payload(
-            selected_basis, handles, ref_to_handle
+            selected_basis,
+            handles,
+            ref_to_handle,
+            weekly_saved_keys=weekly_saved_keys,
         ),
         "config": _config_payload(config, config_handles),
     }
@@ -1772,10 +2106,12 @@ def _server_manifest(
     task_type: str,
     raw: Mapping[str, Any],
     handles: Mapping[str, dict],
+    *,
+    schema_version: int = 1,
 ) -> dict:
     return contracts.validate_handle_manifest(
         {
-            "schema_version": 1,
+            "schema_version": schema_version,
             "task_type": task_type,
             "plan": {
                 "weekly_plan_id": raw["weekly_plan_id"],
@@ -2206,6 +2542,7 @@ def project_weekly_input(
     base_candidate: object = None,
     revision_instruction: object = None,
     game_scope: object = None,
+    input_schema_version: object = None,
 ) -> ProjectedWeeklyInput:
     """Project one frozen weekly task input from A's raw manifest."""
     if task_type not in contracts.TASK_TARGETS:
@@ -2219,14 +2556,44 @@ def project_weekly_input(
     saved = weekly_plan_content.validate_content(saved_content)
     _check_saved_against_raw(raw, saved)
     target = contracts.TASK_TARGETS[task_type]
-    grade = raw["header"]["grade"]
-    selected: dict | None = None
-    if task_type in ("weekly_environment_setup", "weekly_materials_generate"):
-        selected = _resolved_selected_basis(raw, saved)
-    handles_mapping, handles, filtered_config = _build_handles(
-        task_type, raw, saved, selected
+    input_schema, saved_basis, derived_v2 = _select_projection_schema(
+        task_type, raw, saved, input_schema_version
     )
-    manifest = _server_manifest(task_type, raw, handles)
+    weekly_saved_keys: set[str] = set()
+    selected: dict | None = None
+    if task_type in WEEKLY_SAVED_TASK_TYPES:
+        if input_schema == 2:
+            assert saved_basis is not None and derived_v2 is not None
+            selected = saved_basis
+            allocator = _HandleAllocator()
+            handles_mapping, weekly_saved_keys = _selected_handles_v2(
+                selected, derived_v2, allocator
+            )
+            filtered_config = _filtered_config(
+                raw,
+                selected,
+                relevant_focus=task_type == "weekly_environment_setup",
+            )
+            for location in filtered_config["locations"]:
+                allocator.add(
+                    "config_location",
+                    _config_handle_payload(filtered_config, location),
+                )
+            handles = allocator.sorted_handles()
+            manifest = _server_manifest(
+                task_type, raw, handles, schema_version=2
+            )
+        else:
+            selected = _resolved_selected_basis(raw, saved)
+            handles_mapping, handles, filtered_config = _build_handles(
+                task_type, raw, saved, selected
+            )
+            manifest = _server_manifest(task_type, raw, handles)
+    else:
+        handles_mapping, handles, filtered_config = _build_handles(
+            task_type, raw, saved, selected
+        )
+        manifest = _server_manifest(task_type, raw, handles)
     payload: dict[str, Any]
     if task_type == "weekly_games_select":
         morning_handles: dict[tuple[str, str, str], str] = {}
@@ -2278,7 +2645,13 @@ def project_weekly_input(
             index: f"c{index + 1}" for index in range(len(config.get("locations") or []))
         }
         payload = _environment_payload(
-            raw, saved, selected or {}, handles_mapping, config, config_handles
+            raw,
+            saved,
+            selected or {},
+            handles_mapping,
+            config,
+            config_handles,
+            weekly_saved_keys=weekly_saved_keys,
         )
     elif task_type == "weekly_habit_culture":
         payload = _habit_payload(raw, saved)
@@ -2296,6 +2669,7 @@ def project_weekly_input(
             handles_mapping,
             config,
             config_handles,
+            weekly_saved_keys=weekly_saved_keys,
         )
     dependencies = _dependency_view(
         task_type, target, raw, saved, selected, manifest
@@ -2326,9 +2700,18 @@ def project_weekly_input(
 
 
 def _current_dependencies(
-    task_type: str, raw: Mapping[str, Any], content: Mapping[str, Any]
+    task_type: str,
+    raw: Mapping[str, Any],
+    content: Mapping[str, Any],
+    *,
+    input_schema_version: object = None,
 ) -> dict:
-    projection = project_weekly_input(task_type, raw, content)
+    projection = project_weekly_input(
+        task_type,
+        raw,
+        content,
+        input_schema_version=input_schema_version,
+    )
     return build_business_dependency_view(projection.dependencies)
 
 
@@ -2349,8 +2732,78 @@ def _basis_view(view: Mapping[str, Any]) -> dict:
     return {key: copy.deepcopy(view.get(key)) for key in _BASIS_COMPARE_KEYS}
 
 
+_MATERIALS_WEEKLY_EVIDENCE_KINDS = frozenset(
+    {"weekly_morning_game", "weekly_post_group_game"}
+)
+
+
+def _materials_input_schema_version(
+    materials: Mapping[str, Any], explicit: object
+) -> int:
+    if explicit is not None:
+        if type(explicit) is not int or explicit not in (1, 2):
+            _fail(
+                "materials_input_schema_version 只能是 null、1 或 2",
+                "materials_input_schema_version",
+            )
+        return explicit
+    for item in materials.get("items") or []:
+        for ref in item.get("evidence_refs") or []:
+            source = ref.get("source")
+            if (
+                isinstance(source, Mapping)
+                and source.get("kind") in _MATERIALS_WEEKLY_EVIDENCE_KINDS
+            ):
+                return 2
+    return 1
+
+
+def _materials_current_basis_views(
+    raw: Mapping[str, Any],
+    content: Mapping[str, Any],
+    stored_version: int,
+) -> list[dict]:
+    try:
+        current_schema, _basis, _derived = _select_projection_schema(
+            "weekly_materials_generate", raw, content, None
+        )
+    except contracts.WeeklyAIContractError:
+        current_schema = None
+    if stored_version == 1:
+        views = [
+            _current_dependencies(
+                "weekly_materials_generate",
+                raw,
+                content,
+                input_schema_version=1,
+            )
+        ]
+        if current_schema == 2:
+            views.append(
+                _current_dependencies(
+                    "weekly_materials_generate",
+                    raw,
+                    content,
+                    input_schema_version=2,
+                )
+            )
+        return views
+    explicit = 2 if current_schema == 2 else 1
+    return [
+        _current_dependencies(
+            "weekly_materials_generate",
+            raw,
+            content,
+            input_schema_version=explicit,
+        )
+    ]
+
+
 def build_ai_facts(
-    content: Mapping[str, Any], raw_manifest: Mapping[str, Any]
+    content: Mapping[str, Any],
+    raw_manifest: Mapping[str, Any],
+    *,
+    materials_input_schema_version: object = None,
 ) -> dict:
     """Derive source staleness without treating the adopted target as source."""
     fixed = weekly_plan_content.validate_content(content)
@@ -2491,11 +2944,11 @@ def build_ai_facts(
         mark_game_scope_stale(scope, "ai_basis_changed")
     materials = fixed.get("materials_provenance")
     if materials is not None:
-        current: dict | None
+        stored_version = _materials_input_schema_version(
+            materials, materials_input_schema_version
+        )
         try:
-            current = _current_dependencies(
-                "weekly_materials_generate", raw, fixed
-            )
+            views = _materials_current_basis_views(raw, fixed, stored_version)
         except contracts.WeeklyAIContractError as exc:
             if exc.code == "MATERIAL_CONTEXT_REQUIRED":
                 fact(missing, "materials_context_missing", "materials_provenance.basis")
@@ -2506,18 +2959,23 @@ def build_ai_facts(
                     "materials_provenance.basis",
                     details={"reason": "materials_basis_unresolved"},
                 )
-            current = None
-        if current is not None and _canonical(
-            _comparison_view(_basis_view(materials["basis"]), drop_manual_text=True)
-        ) != _canonical(
-            _comparison_view(_basis_view(current), drop_manual_text=True)
-        ):
-            fact(
-                stale,
-                "stale_source",
-                "materials_provenance.basis",
-                details={"reason": "materials_basis_changed"},
+        else:
+            stored_basis = _canonical(
+                _comparison_view(_basis_view(materials["basis"]), drop_manual_text=True)
             )
+            if any(
+                _canonical(
+                    _comparison_view(_basis_view(view), drop_manual_text=True)
+                )
+                != stored_basis
+                for view in views
+            ):
+                fact(
+                    stale,
+                    "stale_source",
+                    "materials_provenance.basis",
+                    details={"reason": "materials_basis_changed"},
+                )
     return {"missing": missing, "stale_sources": stale, "warnings": warnings}
 
 
@@ -2587,52 +3045,247 @@ def _stored_raw_source(item: Mapping[str, Any]) -> dict | None:
     }
 
 
-def _stored_raw_like(
-    business: Mapping[str, Any], frozen: Mapping[str, Any]
-) -> dict:
-    by_date: dict[str, dict] = {}
-    for row in frozen["deterministic"]:
-        source = row.get("source")
-        by_date[row["date"]] = {
-            "date": row["date"],
-            "day_state": row["day_state"],
-            "source_state": row["source_state"],
-            "source": (
-                {
-                    "daily_plan_id": source["daily_plan_id"],
-                    "content_id": source["content_id"],
-                    "content_version": source["content_version"],
-                    "content_hash": source["content_hash"],
-                    "morning_talk_topic": source.get("morning_talk_topic"),
-                    "group_activity_theme": source.get("group_activity_theme"),
-                    # Keep the frozen values verbatim.  Blanking these to None
-                    # for a task whose dependency has no daily basis (materials)
-                    # changed the rebuilt payload from the stored one, so an
-                    # already-generated candidate or a restored snapshot was
-                    # refused as "projection mismatch".  The frozen row is the
-                    # authority for its own text fields.
-                    "group_activity_objectives": source.get(
-                        "group_activity_objectives"
-                    ),
-                    "group_activity_process": source.get(
-                        "group_activity_process"
-                    ),
-                }
-                if source
-                else None
+def _history_adopted_content(
+    row: Mapping[str, Any], field_path: str
+) -> dict[str, Any]:
+    try:
+        from app.services.daily_plan_content import (
+            ContentValidationError,
+            parse_adopted_content,
+        )
+
+        return parse_adopted_content(dict(row["adopted"])).model_dump(
+            exclude_none=True
+        )
+    except (ContentValidationError, TypeError, ValueError, KeyError):
+        _stored_fail("历史日计划行内容不合法", field_path)
+
+
+def _history_activity_projection(
+    row: Mapping[str, Any], field_path: str
+) -> tuple[dict[str, Any], str | None]:
+    adopted = _history_adopted_content(row, field_path)
+    talk = adopted.get("morning_talk") or {}
+    activity = adopted.get("group_activity") or {}
+    actual_theme = activity.get("theme")
+    return (
+        {
+            "morning_talk_topic": talk.get("topic"),
+            "group_activity_theme": weekly_plan_sources.activity_title_for_week(
+                actual_theme
             ),
+            "group_activity_objectives": activity.get("objectives"),
+            "group_activity_process": activity.get("process"),
+        },
+        actual_theme,
+    )
+
+
+def _trusted_materials_days(
+    frozen: Mapping[str, Any],
+    daily_sources: object,
+    daily_contents: Mapping[Any, Any] | None,
+) -> dict[str, dict]:
+    if not isinstance(daily_contents, Mapping):
+        _stored_fail(
+            "输入 V2 材料需要可信日计划历史行",
+            "dependencies.daily_sources",
+        )
+    if not isinstance(daily_sources, list) or len(daily_sources) > 7:
+        _stored_fail("存储输入日来源不合法", "dependencies.daily_sources")
+    frozen_by_date = {row["date"]: row for row in frozen["deterministic"]}
+    sources_by_date: dict[str, Mapping[str, Any]] = {}
+    for item in daily_sources:
+        if not isinstance(item, Mapping):
+            _stored_fail("存储输入日来源不合法", "dependencies.daily_sources")
+        date_text = item.get("date")
+        if not isinstance(date_text, str) or date_text not in frozen_by_date:
+            _stored_fail(
+                "存储输入日来源不在冻结稿中",
+                "dependencies.daily_sources",
+            )
+        if date_text in sources_by_date:
+            _stored_fail("存储输入日来源重复", "dependencies.daily_sources")
+        sources_by_date[date_text] = item
+    by_date: dict[str, dict] = {}
+    for frozen_row in frozen["deterministic"]:
+        date_text = frozen_row["date"]
+        day_state = frozen_row["day_state"]
+        source_state = (
+            "no_plan" if day_state == "teaching" else "none_required"
+        )
+        trusted_source = None
+        source_row = sources_by_date.get(date_text)
+        if source_row is not None:
+            if source_row.get("day_state") != day_state:
+                _stored_fail(
+                    "存储输入日来源日状态与冻结稿不一致",
+                    "dependencies.daily_sources",
+                )
+            if source_row.get("teacher_entered") != _teacher_entered(
+                frozen, date_text
+            ):
+                _stored_fail(
+                    "存储输入日来源教师补填与冻结稿不一致",
+                    "dependencies.daily_sources",
+                )
+            daily_plan_id = source_row.get("daily_plan_id")
+            content_id = source_row.get("content_id")
+            if (daily_plan_id is None) != (content_id is None):
+                _stored_fail(
+                    "存储输入日来源身份不合法",
+                    "dependencies.daily_sources",
+                )
+            if daily_plan_id is not None:
+                if not isinstance(daily_plan_id, str) or not isinstance(
+                    content_id, str
+                ):
+                    _stored_fail(
+                        "存储输入日来源身份不合法",
+                        "dependencies.daily_sources",
+                    )
+                key = (daily_plan_id, content_id)
+                history_row, plan_date = _validated_history_row(
+                    frozen, daily_contents, key
+                )
+                if plan_date != date_text:
+                    _stored_fail(
+                        "历史日计划行日期与冻结稿不一致",
+                        "dependencies.daily_sources",
+                    )
+                if (
+                    history_row["version"] != source_row.get("content_version")
+                    or history_row["hash"] != source_row.get("content_hash")
+                ):
+                    _stored_fail(
+                        "历史日计划行版本或摘要与冻结稿不一致",
+                        "dependencies.daily_sources",
+                    )
+                if day_state != "teaching":
+                    _stored_fail(
+                        "非教学日不得引用日计划原文",
+                        "dependencies.daily_sources",
+                    )
+                if source_row.get("source_state") != "saved":
+                    _stored_fail(
+                        "存储输入日来源状态与日原文不一致",
+                        "dependencies.daily_sources",
+                    )
+                projected, _actual_theme = _history_activity_projection(
+                    history_row, f"daily_contents[{key}]"
+                )
+                for field, message in (
+                    ("morning_talk_topic", "历史日计划晨谈主题与冻结稿不一致"),
+                    ("group_activity_theme", "历史日计划活动主题与冻结稿不一致"),
+                    ("group_activity_objectives", "历史日计划活动目标与冻结稿不一致"),
+                    ("group_activity_process", "历史日计划活动过程与冻结稿不一致"),
+                ):
+                    if not _stored_same_text(source_row.get(field), projected[field]):
+                        _stored_fail(message, "dependencies.daily_sources")
+                source_state = "saved"
+                trusted_source = {
+                    "daily_plan_id": daily_plan_id,
+                    "content_id": content_id,
+                    "content_version": history_row["version"],
+                    "content_hash": history_row["hash"],
+                    **projected,
+                }
+            elif source_row.get("source_state") != source_state:
+                _stored_fail(
+                    "存储输入日来源状态与日原文不一致",
+                    "dependencies.daily_sources",
+                )
+        by_date[date_text] = {
+            "date": date_text,
+            "day_state": day_state,
+            "source_state": source_state,
+            "source": trusted_source,
             "morning_groups": [],
             "post_group_groups": [],
         }
-    for item in business["daily_sources"]:
-        day = by_date.get(item["date"])
-        if day is None:
-            _stored_fail("存储输入日来源不在冻结稿中", "dependencies.daily_sources")
-        day["day_state"] = item["day_state"]
-        day["source_state"] = item["source_state"]
-        day["source"] = _stored_raw_source(item)
-        day["morning_groups"] = copy.deepcopy(item["morning_groups"])
-        day["post_group_groups"] = copy.deepcopy(item["post_group_groups"])
+    selected_values = list(frozen["outdoor_game_slots"].values())
+    selected_values.append(frozen.get("focus_area"))
+    for value in selected_values:
+        if not isinstance(value, Mapping) or value.get("source_kind") != "daily_plan":
+            continue
+        daily_plan_id = value.get("daily_plan_id")
+        content_id = value.get("content_id")
+        if not isinstance(daily_plan_id, str) or not isinstance(content_id, str):
+            _stored_fail(
+                "已选日来源身份不合法",
+                "dependencies.daily_sources",
+            )
+        _selected_row, plan_date = _validated_history_row(
+            frozen, daily_contents, (daily_plan_id, content_id)
+        )
+        day = by_date.get(plan_date)
+        trusted_source = day.get("source") if day is not None else None
+        if (
+            not isinstance(trusted_source, Mapping)
+            or trusted_source.get("daily_plan_id") != daily_plan_id
+        ):
+            _stored_fail(
+                "已选日来源缺少对应材料日依据",
+                "dependencies.daily_sources",
+            )
+    return by_date
+
+
+def _stored_raw_like(
+    business: Mapping[str, Any],
+    frozen: Mapping[str, Any],
+    *,
+    strict_materials_daily: bool = False,
+    daily_contents: Mapping[Any, Any] | None = None,
+) -> dict:
+    if strict_materials_daily:
+        by_date = _trusted_materials_days(
+            frozen, business["daily_sources"], daily_contents
+        )
+    else:
+        by_date = {}
+        for row in frozen["deterministic"]:
+            source = row.get("source")
+            by_date[row["date"]] = {
+                "date": row["date"],
+                "day_state": row["day_state"],
+                "source_state": row["source_state"],
+                "source": (
+                    {
+                        "daily_plan_id": source["daily_plan_id"],
+                        "content_id": source["content_id"],
+                        "content_version": source["content_version"],
+                        "content_hash": source["content_hash"],
+                        "morning_talk_topic": source.get("morning_talk_topic"),
+                        "group_activity_theme": source.get("group_activity_theme"),
+                        # Keep the frozen values verbatim.  Blanking these to None
+                        # for a task whose dependency has no daily basis (materials)
+                        # changed the rebuilt payload from the stored one, so an
+                        # already-generated candidate or a restored snapshot was
+                        # refused as "projection mismatch".  The frozen row is the
+                        # authority for its own text fields.
+                        "group_activity_objectives": source.get(
+                            "group_activity_objectives"
+                        ),
+                        "group_activity_process": source.get(
+                            "group_activity_process"
+                        ),
+                    }
+                    if source
+                    else None
+                ),
+                "morning_groups": [],
+                "post_group_groups": [],
+            }
+        for item in business["daily_sources"]:
+            day = by_date.get(item["date"])
+            if day is None:
+                _stored_fail("存储输入日来源不在冻结稿中", "dependencies.daily_sources")
+            day["day_state"] = item["day_state"]
+            day["source_state"] = item["source_state"]
+            day["source"] = _stored_raw_source(item)
+            day["morning_groups"] = copy.deepcopy(item["morning_groups"])
+            day["post_group_groups"] = copy.deepcopy(item["post_group_groups"])
     calendar = business.get("calendar")
     if calendar is None:
         calendar_window = {"start": "", "end": "", "days": []}
@@ -2792,11 +3445,29 @@ def _stored_game_handles(
 
 
 def _stored_selected_handles(
-    manifest: Mapping[str, Any], business: Mapping[str, Any]
+    manifest: Mapping[str, Any],
+    business: Mapping[str, Any],
+    *,
+    history_row_dates: Mapping[tuple[str, str], str] | None = None,
 ) -> tuple[dict[str, str], dict[int, str]]:
     used: set[str] = set()
     selected = business["selected"]
     mapping: dict[str, str] = {}
+
+    def check_date(value: Mapping[str, Any], handle: str) -> None:
+        if (
+            history_row_dates is None
+            or value.get("source_kind") != "daily_plan"
+        ):
+            return
+        plan_date = history_row_dates.get(
+            (value["daily_plan_id"], value["content_id"])
+        )
+        if plan_date is None:
+            _stored_fail("存储输入历史日计划行日期缺失", "dependencies")
+        if manifest["handles"][handle].get("date") != plan_date:
+            _stored_fail("存储输入历史日计划来源日期不一致", "dependencies")
+
     for key in weekly_plan_content.OUTDOOR_SLOT_KEYS:
         item = selected["outdoor_game_slots"].get(key)
         if item is None:
@@ -2804,11 +3475,13 @@ def _stored_selected_handles(
         handle = _stored_handle_for_value(manifest, item["value"], key)
         mapping[key] = handle
         used.add(handle)
+        check_date(item["value"], handle)
     focus = selected.get("focus_area")
     if focus is not None:
         handle = _stored_handle_for_value(manifest, focus["value"], None)
         mapping["focus_area"] = handle
         used.add(handle)
+        check_date(focus["value"], handle)
     config = _stored_config_handles(manifest, business.get("config"), used)
     if used != set(manifest["handles"]):
         _stored_fail("存储输入存在未使用或缺失 handle", "dependencies")
@@ -2880,6 +3553,7 @@ def _stored_payload_compare(
     task_type: str,
     payload: object,
     expected: Mapping[str, Any],
+    strict: bool = False,
 ) -> dict:
     if not isinstance(payload, Mapping):
         _stored_fail("存储输入 payload 不合法", "payload")
@@ -2887,6 +3561,13 @@ def _stored_payload_compare(
     if _size(actual) > MAX_PAYLOAD_BYTES:
         _stored_fail("存储输入 payload 超限", "payload")
     expected_copy = copy.deepcopy(dict(expected))
+    if strict:
+        # New V2 inputs are created only by the current projection; no legacy
+        # shape or null/"" compatibility can apply, and every origin/handle
+        # reference must match exactly.
+        if _canonical(actual) != _canonical(expected_copy):
+            _stored_fail("存储输入 payload 与投影不一致", "payload")
+        return copy.deepcopy(actual)
     # Backward compatibility for *materials* snapshots only.  Before the week's
     # own activity text was added, a materials payload carried neither
     # ``week_days`` nor the nested ``suggestion_context.has_week_activities``
@@ -2968,15 +3649,393 @@ def _stored_payload_compare(
     raise AssertionError("unreachable")
 
 
+_HISTORY_ROW_KEYS = frozenset(
+    {
+        "version",
+        "adopted",
+        "hash",
+        "profile_id",
+        "class_id",
+        "term_id",
+        "plan_date",
+    }
+)
+
+
+def _history_groups(
+    adopted: Mapping[str, Any], field_path: str
+) -> tuple[list[dict], list[dict]]:
+    try:
+        from app.services.daily_plan_content import (
+            ContentValidationError,
+            parse_adopted_content,
+        )
+
+        dumped = parse_adopted_content(dict(adopted)).model_dump(exclude_none=True)
+    except (ContentValidationError, TypeError, ValueError):
+        _stored_fail("历史日计划行内容不合法", field_path)
+
+    def games(raw: Any) -> list[dict]:
+        return [
+            {"game_id": item.get("game_id"), "name": item.get("name")}
+            for item in raw or []
+        ]
+
+    mornings = [
+        _morning_group(
+            {
+                "group_id": raw.get("group_id"),
+                "group_kind": raw.get("group_kind"),
+                "games": games(raw.get("games")),
+                "shared_objectives": raw.get("shared_objectives"),
+                "guidance_points": raw.get("guidance_points"),
+                "focus_guidance": raw.get("focus_guidance"),
+            },
+            f"{field_path}.morning_games[{index}]",
+        )
+        for index, raw in enumerate(dumped.get("morning_games") or [])
+    ]
+    posts = [
+        _post_group(
+            {
+                "group_id": raw.get("group_id"),
+                "context_kind": raw.get("context_kind"),
+                "area": raw.get("area"),
+                "games": games(raw.get("games")),
+                "objectives": raw.get("objectives"),
+                "guidance": raw.get("guidance"),
+                "support_strategy": raw.get("support_strategy"),
+            },
+            f"{field_path}.post_group_games[{index}]",
+        )
+        for index, raw in enumerate(dumped.get("post_group_games") or [])
+    ]
+    group_ids: set[str] = set()
+    game_ids: set[str] = set()
+    for group in (*mornings, *posts):
+        if group["group_id"] in group_ids:
+            _stored_fail("历史日计划组标识重复", field_path)
+        group_ids.add(group["group_id"])
+        for game in group["games"]:
+            if game["game_id"] in game_ids:
+                _stored_fail("历史日计划游戏标识重复", field_path)
+            game_ids.add(game["game_id"])
+    return mornings, posts
+
+
+def _validated_history_row(
+    frozen: Mapping[str, Any],
+    daily_contents: Mapping[Any, Any],
+    key: tuple[str, str],
+) -> tuple[Mapping[str, Any], str]:
+    if not isinstance(daily_contents, Mapping):
+        _stored_fail("历史日计划内容必须是映射", "daily_contents")
+    row = daily_contents.get(key)
+    if not isinstance(row, Mapping) or not _HISTORY_ROW_KEYS.issubset(row):
+        _stored_fail("存储输入历史日计划行不合法", "dependencies.selected")
+    version = row.get("version")
+    row_hash = row.get("hash")
+    adopted = row.get("adopted")
+    if (
+        type(version) is not int
+        or version < 1
+        or not isinstance(row_hash, str)
+        or len(row_hash) != 64
+        or any(ch not in "0123456789abcdef" for ch in row_hash)
+        or not isinstance(adopted, Mapping)
+    ):
+        _stored_fail("存储输入历史日计划行字段不合法", "dependencies.selected")
+    manifest = frozen["source_manifest"]
+    if (
+        row.get("profile_id") != manifest["profile_id"]
+        or row.get("class_id") != manifest["class_id"]
+        or row.get("term_id") != manifest["term_id"]
+    ):
+        _stored_fail("历史日计划行归属不一致", "dependencies.selected")
+    plan_date_value = row.get("plan_date")
+    if type(plan_date_value) is date:
+        plan_date_value = plan_date_value.isoformat()
+    plan_date = _iso_date(plan_date_value, "daily_contents.plan_date")
+    anchor = date.fromisoformat(manifest["week_anchor_date"])
+    if plan_date not in {
+        (anchor + timedelta(days=offset)).isoformat() for offset in range(7)
+    }:
+        _stored_fail("历史日计划行日期不在本周", "dependencies.selected")
+    try:
+        actual_hash = hashlib.sha256(
+            _canonical(dict(adopted)).encode("utf-8")
+        ).hexdigest()
+    except contracts.WeeklyAIContractError:
+        _stored_fail("历史日计划行内容无法规范化", "dependencies.selected")
+    if actual_hash != row_hash:
+        _stored_fail("历史日计划行内容摘要不一致", "dependencies.selected")
+    return row, plan_date
+
+
+def _historical_selected_basis(
+    frozen: Mapping[str, Any],
+    grade: str,
+    daily_contents: Mapping[Any, Any],
+) -> tuple[dict[str, Any], dict[tuple[str, str], str]]:
+    if not isinstance(daily_contents, Mapping):
+        _stored_fail("历史日计划内容必须是映射", "daily_contents")
+    selected = weekly_materials.build_selected_basis(grade=grade, content=frozen)
+    cache: dict[
+        tuple[str, str],
+        tuple[Mapping[str, Any], str, list[dict], list[dict]],
+    ] = {}
+    raw_days: dict[tuple[str, str], dict[str, Any]] = {}
+    row_dates: dict[tuple[str, str], str] = {}
+
+    def resolve(
+        value: Mapping[str, Any], *, slot_key: str | None, focus: bool
+    ) -> None:
+        key = (value["daily_plan_id"], value["content_id"])
+        cached = cache.get(key)
+        if cached is None:
+            row, plan_date = _validated_history_row(frozen, daily_contents, key)
+            mornings, posts = _history_groups(
+                row["adopted"], f"daily_contents[{key}]"
+            )
+            cached = (row, plan_date, mornings, posts)
+            cache[key] = cached
+        row, plan_date, mornings, posts = cached
+        if (
+            value.get("content_version") != row["version"]
+            or value.get("content_hash") != row["hash"]
+        ):
+            _stored_fail(
+                "历史日计划行版本或摘要与引用不一致", "dependencies.selected"
+            )
+        row_dates[key] = plan_date
+        group_id = value["group_id"]
+        game_id = value["game_id"]
+        if focus:
+            expected_section = "post_group_games"
+            expected_kind = None
+            candidates = posts
+        else:
+            expected_section = "morning_games"
+            if slot_key in weekly_plan_content.COLLECTIVE_SLOT_KEYS:
+                expected_kind = "collective"
+            elif slot_key in weekly_plan_content.FREE_CHOICE_SLOT_KEYS:
+                expected_kind = "free_choice"
+            else:
+                _stored_fail(
+                    "历史日来源户外槽类别不合法", "dependencies.selected"
+                )
+            candidates = mornings
+        if value.get("section") != expected_section:
+            _stored_fail("历史日来源 section 不合法", "dependencies.selected")
+        groups = [group for group in candidates if group["group_id"] == group_id]
+        if len(groups) != 1:
+            _stored_fail("历史日计划行游戏组不唯一", "dependencies.selected")
+        if expected_kind is not None and groups[0]["group_kind"] != expected_kind:
+            _stored_fail("历史日计划行游戏组类别不一致", "dependencies.selected")
+        if sum(game["game_id"] == game_id for game in groups[0]["games"]) != 1:
+            _stored_fail("历史日计划行游戏不唯一", "dependencies.selected")
+        if key not in raw_days:
+            raw_days[key] = {
+                "source": {
+                    "daily_plan_id": key[0],
+                    "content_id": key[1],
+                    "content_version": row["version"],
+                    "content_hash": row["hash"],
+                },
+                "morning_groups": mornings,
+                "post_group_groups": posts,
+            }
+
+    for slot_key, item in selected["outdoor_game_slots"].items():
+        if item is not None and item["value"].get("source_kind") == "daily_plan":
+            resolve(item["value"], slot_key=slot_key, focus=False)
+    focus_item = selected.get("focus_area")
+    if (
+        focus_item is not None
+        and focus_item["value"].get("source_kind") == "daily_plan"
+    ):
+        resolve(focus_item["value"], slot_key=None, focus=True)
+    if raw_days:
+        selected = _resolve_selected_daily_values(
+            selected, {"days": list(raw_days.values())}
+        )
+    return selected, row_dates
+
+
+def _history_original_resolver(
+    frozen: Mapping[str, Any],
+    daily_contents: Mapping[Any, Any],
+):
+    if not isinstance(daily_contents, Mapping):
+        _stored_fail("历史日计划内容必须是映射", "daily_contents")
+    cache: dict[
+        tuple[str, str],
+        tuple[Mapping[str, Any], str, list[dict], list[dict]],
+    ] = {}
+
+    def resolve(
+        value: Mapping[str, Any], slot_key: str | None, focus: bool
+    ) -> dict:
+        key = (value["daily_plan_id"], value["content_id"])
+        cached = cache.get(key)
+        if cached is None:
+            row, plan_date = _validated_history_row(frozen, daily_contents, key)
+            mornings, posts = _history_groups(
+                row["adopted"], f"daily_contents[{key}]"
+            )
+            cached = (row, plan_date, mornings, posts)
+            cache[key] = cached
+        row, plan_date, mornings, posts = cached
+        if (
+            value.get("content_version") != row["version"]
+            or value.get("content_hash") != row["hash"]
+        ):
+            _stored_fail(
+                "历史日计划行版本或摘要与引用不一致", "dependencies.selected"
+            )
+        if focus:
+            if slot_key is not None:
+                _stored_fail("历史日来源重点区域槽位不合法", "dependencies.selected")
+            expected_section = "post_group_games"
+            required_kind = None
+            candidates = posts
+        else:
+            expected_section = "morning_games"
+            if slot_key in weekly_plan_content.COLLECTIVE_SLOT_KEYS:
+                required_kind = "collective"
+            elif slot_key in weekly_plan_content.FREE_CHOICE_SLOT_KEYS:
+                required_kind = "free_choice"
+            else:
+                _stored_fail(
+                    "历史日来源户外槽类别不合法", "dependencies.selected"
+                )
+            candidates = mornings
+        if value.get("section") != expected_section:
+            _stored_fail("历史日来源 section 不合法", "dependencies.selected")
+        group_id = value["group_id"]
+        game_id = value["game_id"]
+        groups = [group for group in candidates if group["group_id"] == group_id]
+        if len(groups) != 1:
+            _stored_fail("历史日计划行游戏组不唯一", "dependencies.selected")
+        group = groups[0]
+        if required_kind is not None and group["group_kind"] != required_kind:
+            _stored_fail("历史日计划行游戏组类别不一致", "dependencies.selected")
+        games = [game for game in group["games"] if game["game_id"] == game_id]
+        if len(games) != 1:
+            _stored_fail("历史日计划行游戏不唯一", "dependencies.selected")
+        game = games[0]
+        common = {
+            "date": plan_date,
+            "daily_plan_id": key[0],
+            "content_id": key[1],
+            "content_version": row["version"],
+            "content_hash": row["hash"],
+            "section": expected_section,
+            "group_id": group["group_id"],
+            "game_id": game["game_id"],
+        }
+        if focus:
+            if group["context_kind"] not in CONTEXT_KINDS:
+                _stored_fail("历史日计划重点区域类别非法", "dependencies.selected")
+            return {
+                **common,
+                "editable": {
+                    "context_kind": group["context_kind"],
+                    "area": group.get("area"),
+                    "name": game["name"],
+                    "objectives": group.get("objectives"),
+                    "guidance": group.get("guidance"),
+                    "support_strategy": group.get("support_strategy"),
+                },
+            }
+        return {
+            **common,
+            "group_kind": group["group_kind"],
+            "editable": {
+                "name": game["name"],
+                "shared_objectives": group.get("shared_objectives"),
+                "guidance_points": group.get("guidance_points"),
+                "focus_guidance": group.get("focus_guidance"),
+            },
+        }
+
+    return resolve
+
+
+def _v2_selected_and_derivations(
+    frozen: Mapping[str, Any],
+    grade: str,
+    daily_contents: object,
+) -> tuple[dict[str, Any], dict[str, tuple[bool, str, dict]], set[str]]:
+    if not isinstance(daily_contents, Mapping):
+        _stored_fail("输入 V2 需要可信日计划历史行", "daily_contents")
+    selected = weekly_materials.build_selected_basis(grade=grade, content=frozen)
+    resolver = _history_original_resolver(frozen, daily_contents)
+    derived = _derive_daily_selections(selected, resolver)
+    changed_keys = {
+        key for key, value in derived.items() if value[0]
+    }
+    if not changed_keys:
+        _stored_fail("无实际变化不得使用输入 V2", "input_schema_version")
+    return selected, derived, changed_keys
+
+
+def _expected_v2_handles(
+    task_type: str,
+    raw_like: Mapping[str, Any],
+    selected: Mapping[str, Any],
+    derived: Mapping[str, tuple[bool, str, dict]],
+) -> tuple[dict[str, str], set[str], dict, dict[int, str], dict[str, dict]]:
+    allocator = _HandleAllocator()
+    selected_map, weekly_saved_keys = _selected_handles_v2(
+        selected, derived, allocator
+    )
+    config = _filtered_config(
+        raw_like,
+        selected,
+        relevant_focus=task_type == "weekly_environment_setup",
+    )
+    config_handles: dict[int, str] = {}
+    for index, location in enumerate(config.get("locations") or []):
+        config_handles[index] = allocator.add(
+            "config_location", _config_handle_payload(config, location)
+        )
+    return (
+        selected_map,
+        weekly_saved_keys,
+        config,
+        config_handles,
+        allocator.sorted_handles(),
+    )
+
+
 def _validate_stored_weekly_input_impl(
     task_type: object,
     payload: object,
     dependencies: Mapping[str, Any],
     frozen_content: Mapping[str, Any],
     plan_identity: object,
+    *,
+    daily_contents: Mapping[Any, Any] | None = None,
+    input_schema_version: object = 1,
 ) -> ProjectedWeeklyInput:
     if task_type not in contracts.TASK_TARGETS:
         _stored_fail("存储输入 task_type 不合法", "task_type")
+    if (
+        type(input_schema_version) is not int
+        or input_schema_version not in (1, 2)
+    ):
+        _stored_fail(
+            "存储输入 input_schema_version 不合法", "input_schema_version"
+        )
+    if (
+        input_schema_version == 2
+        and task_type not in WEEKLY_SAVED_TASK_TYPES
+    ):
+        _stored_fail(
+            "input_schema_version=2 只适用于周环境/材料任务",
+            "input_schema_version",
+        )
     if not isinstance(dependencies, Mapping):
         _stored_fail("存储输入 dependencies 不合法", "dependencies")
     deps = dict(dependencies)
@@ -3005,6 +4064,11 @@ def _validate_stored_weekly_input_impl(
         _stored_fail("存储输入 server manifest 不合法", "dependencies._server_manifest")
     if manifest["task_type"] != task_type:
         _stored_fail("存储输入 manifest task_type 不一致", "dependencies._server_manifest.task_type")
+    if manifest["schema_version"] != input_schema_version:
+        _stored_fail(
+            "存储输入 manifest schema_version 与输入版本不一致",
+            "dependencies._server_manifest.schema_version",
+        )
     plan = _stored_plan(manifest, plan_identity)
     frozen = weekly_plan_content.validate_content(frozen_content)
     source_manifest = frozen["source_manifest"]
@@ -3033,7 +4097,8 @@ def _validate_stored_weekly_input_impl(
     stored_payload = dict(payload) if isinstance(payload, Mapping) else {}
     stored_context = stored_payload.get("suggestion_context")
     legacy_materials_basis = (
-        task_type == "weekly_materials_generate"
+        input_schema_version == 1
+        and task_type == "weekly_materials_generate"
         and "week_days" not in stored_payload
         and (
             not isinstance(stored_context, Mapping)
@@ -3059,16 +4124,36 @@ def _validate_stored_weekly_input_impl(
     )
     if len(business["config"]) != expected_config_count:
         _stored_fail("存储输入 config basis 数量不一致", "dependencies.config")
-    if task_type in ("weekly_environment_setup", "weekly_materials_generate"):
-        expected_selected = weekly_materials.build_selected_basis(
-            grade=grade, content=frozen
-        )
+    historical_row_dates: dict[tuple[str, str], str] | None = None
+    derived_v2: dict[str, tuple[bool, str, dict]] | None = None
+    v2_changed_keys: set[str] = set()
+    if task_type in WEEKLY_SAVED_TASK_TYPES:
+        if input_schema_version == 2:
+            expected_selected, derived_v2, v2_changed_keys = (
+                _v2_selected_and_derivations(frozen, grade, daily_contents)
+            )
+        elif daily_contents is None:
+            expected_selected = weekly_materials.build_selected_basis(
+                grade=grade, content=frozen
+            )
+        else:
+            expected_selected, historical_row_dates = _historical_selected_basis(
+                frozen, grade, daily_contents
+            )
         if _canonical(expected_selected) != _canonical(business["selected"]):
             _stored_fail("存储输入 selected 与冻结稿不一致", "dependencies.selected")
         selected = business["selected"]
     else:
         selected = None
-    raw_like = _stored_raw_like(business, frozen)
+    raw_like = _stored_raw_like(
+        business,
+        frozen,
+        strict_materials_daily=(
+            input_schema_version == 2
+            and task_type == "weekly_materials_generate"
+        ),
+        daily_contents=daily_contents,
+    )
     legacy_scoped_payload: dict | None = None
     if task_type == "weekly_games_select":
         morning, post, config_handles = _stored_game_handles(manifest, business, game_scope)
@@ -3103,11 +4188,39 @@ def _validate_stored_weekly_input_impl(
             task_type, target, raw_like, frozen, None, manifest
         )
     elif task_type == "weekly_environment_setup":
-        selected_map, config_handles = _stored_selected_handles(manifest, business)
-        config = raw_like["game_config"]
-        expected_payload = _environment_payload(
-            raw_like, frozen, selected, selected_map, config, config_handles
-        )
+        if input_schema_version == 2:
+            assert derived_v2 is not None
+            (
+                selected_map,
+                weekly_saved_keys,
+                config,
+                config_handles,
+                expected_handles,
+            ) = _expected_v2_handles(
+                task_type, raw_like, selected, derived_v2
+            )
+            if _canonical(expected_handles) != _canonical(manifest["handles"]):
+                _stored_fail(
+                    "存储输入 manifest handles 与依据不一致",
+                    "dependencies._server_manifest.handles",
+                )
+            expected_payload = _environment_payload(
+                raw_like,
+                frozen,
+                selected,
+                selected_map,
+                config,
+                config_handles,
+                weekly_saved_keys=weekly_saved_keys,
+            )
+        else:
+            selected_map, config_handles = _stored_selected_handles(
+                manifest, business, history_row_dates=historical_row_dates
+            )
+            config = raw_like["game_config"]
+            expected_payload = _environment_payload(
+                raw_like, frozen, selected, selected_map, config, config_handles
+            )
         expected_dependencies = _dependency_view(
             task_type, target, raw_like, frozen, selected, manifest
         )
@@ -3128,21 +4241,51 @@ def _validate_stored_weekly_input_impl(
             task_type, target, raw_like, frozen, None, manifest
         )
     else:
-        selected_map, config_handles = _stored_selected_handles(manifest, business)
-        config = raw_like["game_config"]
-        expected_payload = _materials_payload(
-            raw_like, frozen, selected, selected_map, config, config_handles
-        )
+        if input_schema_version == 2:
+            assert derived_v2 is not None
+            (
+                selected_map,
+                weekly_saved_keys,
+                config,
+                config_handles,
+                expected_handles,
+            ) = _expected_v2_handles(
+                task_type, raw_like, selected, derived_v2
+            )
+            if _canonical(expected_handles) != _canonical(manifest["handles"]):
+                _stored_fail(
+                    "存储输入 manifest handles 与依据不一致",
+                    "dependencies._server_manifest.handles",
+                )
+            expected_payload = _materials_payload(
+                raw_like,
+                frozen,
+                selected,
+                selected_map,
+                config,
+                config_handles,
+                weekly_saved_keys=weekly_saved_keys,
+            )
+        else:
+            selected_map, config_handles = _stored_selected_handles(
+                manifest, business, history_row_dates=historical_row_dates
+            )
+            config = raw_like["game_config"]
+            expected_payload = _materials_payload(
+                raw_like, frozen, selected, selected_map, config, config_handles
+            )
         expected_dependencies = _dependency_view(
             task_type, target, raw_like, frozen, selected, manifest
         )
-    if legacy_materials_basis:
+    if input_schema_version == 1 and legacy_materials_basis:
         # An old materials snapshot predates the week-activity basis.  Its whole
         # dependency and payload are rebuilt exactly as that *older schema* would
         # have produced them (no week days at all), and the stored value must
         # match that older projection byte-for-byte.  Nothing is copied from the
         # stored payload to weaken the check.
-        selected_map, config_handles = _stored_selected_handles(manifest, business)
+        selected_map, config_handles = _stored_selected_handles(
+            manifest, business, history_row_dates=historical_row_dates
+        )
         config = raw_like["game_config"]
         expected_payload = _materials_payload(
             raw_like,
@@ -3198,6 +4341,7 @@ def _validate_stored_weekly_input_impl(
                 task_type=task_type,
                 payload=payload,
                 expected=shape,
+                strict=input_schema_version == 2,
             )
             break
         except contracts.WeeklyAIContractError:
@@ -3239,8 +4383,17 @@ def validate_stored_weekly_input(
     frozen_content: Mapping[str, Any],
     *,
     plan_identity: Mapping[str, Any],
+    daily_contents: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
+    input_schema_version: object = 1,
 ) -> ProjectedWeeklyInput:
-    """Validate one persisted weekly AI input against its frozen projection."""
+    """Validate one persisted weekly AI input against its frozen projection.
+
+    ``daily_contents`` is an optional trusted historical daily-content map
+    keyed by ``(daily_plan_id, content_id)`` (same shape as backup validation).
+    When absent, validation keeps the original strict frozen-content behavior.
+    ``input_schema_version`` is explicit for persisted rows: V1 rebuilds daily
+    original text, while V2 requires trusted history rows and saved-draft text.
+    """
     try:
         return _validate_stored_weekly_input_impl(
             task_type,
@@ -3248,6 +4401,8 @@ def validate_stored_weekly_input(
             dependencies,
             frozen_content,
             plan_identity,
+            daily_contents=daily_contents,
+            input_schema_version=input_schema_version,
         )
     except contracts.WeeklyAIContractError:
         raise

@@ -21,6 +21,7 @@ const weeklyCore = loadTsModule(path.join(d1Dir, 'weekly.ts'))
 const aiProgress = loadTsModule(path.join(d1Dir, 'ai-progress.ts'))
 const actualEditor = loadTsModule(path.join(d1Dir, 'weekly-editor.ts'))
 const directionalCore = loadTsModule(path.join(d1Dir, 'directional-revision.ts'))
+const weeklyAi = loadTsModule(path.join(d1Dir, 'weekly-ai.ts'))
 const viewFile = path.join(d1Dir, 'views', 'WeeklyAiPanel.vue')
 const source = fs.readFileSync(viewFile, 'utf8')
 const descriptor = parse(source, { filename: viewFile }).descriptor
@@ -99,7 +100,8 @@ const preview = { preview_token: 'pt1', expires_at: '2026-11-03T00:00:00Z', week
 const adopted = { operation_id: 'op1', request_id: 'req-adopt', status: 'committed', weekly_plan_id: 'p1', draft: { id: 'd1', version: 9, content_hash: 'b'.repeat(64) }, selections: [{ candidate_id: 'c1', target: 'games' }], changed: true, replayed: false }
 const aiStub = {
   WEEKLY_AI_COLUMNS: ['key_week_focus', 'environment_setup', 'habit_culture', 'home_cooperation'],
-  candidateLines: (value) => [`候选：${value.data.outdoor_game_slots.collective_1.name}`],
+  candidateLines: (value) => value.target === 'materials' ? weeklyAi.candidateLines(value) : [`候选：${value.data.outdoor_game_slots.collective_1.name}`],
+  savedWeeklySourceDescription: weeklyAi.savedWeeklySourceDescription,
   weeklyEditSignature: (value) => JSON.stringify(value),
   weeklyManualOutdoorIsEmpty: (slot) => Boolean(
     slot
@@ -1015,6 +1017,94 @@ await panelState.refreshBatch()
   const previewCall = calls.filter((item) => item.kind === 'preview').at(-1)
   assert.deepEqual(previewCall.body.selections[0].edit, { items: [{ text: '老师改后的材料' }] })
   ok('material item edit keeps the item slot and sends text only')
+}
+{
+  const candidateFor = (ref) => ({
+    candidate_id: 'candidate-material-weekly-evidence',
+    task_id: 'task-material-weekly-evidence',
+    target: 'materials',
+    candidate_hash: 'hash',
+    eligibility: 'eligible',
+    available_targets: ['materials'],
+    create_operation_id: 'op',
+    data: { items: [{ text: '彩纸', origin: 'extracted', evidence_refs: [ref] }] },
+  })
+  const morningRef = { quote: '周计划晨间引文', field_path: 'name', source: { kind: 'weekly_morning_game', date: '2026-10-12', content_version: 3, name: '周计划晨间游戏' } }
+  const morningCandidate = candidateFor(morningRef)
+  const morningEvidence = panelState.materialEvidence(morningCandidate, 0)
+  assert.equal(morningEvidence.length, 1)
+  assert.equal(morningEvidence[0], '原文：周计划晨间引文 · 已保存周计划 · 2026-10-12 · 关联日计划 v3 · 周计划晨间游戏 · 名称')
+  assert.ok(morningEvidence[0].includes('周计划晨间引文'))
+  assert.ok(morningEvidence[0].includes('2026-10-12'))
+  assert.ok(morningEvidence[0].includes('关联日计划 v3'))
+  assert.ok(morningEvidence[0].includes('已保存周计划'))
+  assert.ok(morningEvidence[0].includes('名称'))
+  assert.equal(morningEvidence[0].includes('日来源'), false)
+  const morningLines = weeklyAi.candidateLines(morningCandidate)
+  assert.equal(morningLines.length, 1)
+  assert.equal(morningLines[0], '1. 提取：彩纸；真实出处：“周计划晨间引文”（已保存周计划 · 2026-10-12 · 关联日计划 v3 · 周计划晨间游戏 · 名称）')
+  assert.equal(morningLines[0].includes('日来源'), false)
+  assert.deepEqual(aiStub.candidateLines(morningCandidate), morningLines)
+  const groupRef = { quote: '周计划集体引文', field_path: 'guidance', source: { kind: 'weekly_post_group_game', date: '2026-10-13', content_version: 4, name: '周计划集体游戏' } }
+  const groupCandidate = candidateFor(groupRef)
+  const groupEvidence = panelState.materialEvidence(groupCandidate, 0)
+  assert.equal(groupEvidence.length, 1)
+  assert.equal(groupEvidence[0], '原文：周计划集体引文 · 已保存周计划 · 2026-10-13 · 关联日计划 v4 · 周计划集体游戏 · 指导')
+  assert.ok(groupEvidence[0].includes('周计划集体引文'))
+  assert.ok(groupEvidence[0].includes('2026-10-13'))
+  assert.ok(groupEvidence[0].includes('关联日计划 v4'))
+  assert.ok(groupEvidence[0].includes('已保存周计划'))
+  assert.ok(groupEvidence[0].includes('指导'))
+  assert.equal(groupEvidence[0].includes('日来源'), false)
+  const groupLines = weeklyAi.candidateLines(groupCandidate)
+  assert.equal(groupLines.length, 1)
+  assert.equal(groupLines[0], '1. 提取：彩纸；真实出处：“周计划集体引文”（已保存周计划 · 2026-10-13 · 关联日计划 v4 · 周计划集体游戏 · 指导）')
+  assert.equal(groupLines[0].includes('日来源'), false)
+  assert.deepEqual(aiStub.candidateLines(groupCandidate), groupLines)
+  const noVersionRef = { quote: '无版本引文', field_path: 'name', source: { kind: 'weekly_morning_game', date: '2026-10-14', content_version: null, name: '无版本周计划游戏' } }
+  const noVersionCandidate = candidateFor(noVersionRef)
+  const noVersionEvidence = panelState.materialEvidence(noVersionCandidate, 0)
+  assert.deepEqual(noVersionEvidence, ['原文：无版本引文 · 已保存周计划 · 2026-10-14 · 无版本周计划游戏 · 名称'])
+  assert.equal(noVersionEvidence[0].includes('关联日计划'), false)
+  assert.equal(noVersionEvidence[0].includes('vnull'), false)
+  assert.equal(noVersionEvidence[0].includes('vundefined'), false)
+  assert.equal(noVersionEvidence[0].includes('日来源'), false)
+  const noVersionLines = weeklyAi.candidateLines(noVersionCandidate)
+  assert.deepEqual(noVersionLines, ['1. 提取：彩纸；真实出处：“无版本引文”（已保存周计划 · 2026-10-14 · 无版本周计划游戏 · 名称）'])
+  assert.equal(noVersionLines[0].includes('vnull'), false)
+  assert.equal(noVersionLines[0].includes('vundefined'), false)
+  const absentVersionRef = { quote: '缺省版本引文', field_path: 'guidance', source: { kind: 'weekly_post_group_game', date: '2026-10-15', name: '缺省版本周计划游戏' } }
+  const absentVersionCandidate = candidateFor(absentVersionRef)
+  const absentVersionEvidence = panelState.materialEvidence(absentVersionCandidate, 0)
+  assert.deepEqual(absentVersionEvidence, ['原文：缺省版本引文 · 已保存周计划 · 2026-10-15 · 缺省版本周计划游戏 · 指导'])
+  assert.equal(absentVersionEvidence[0].includes('关联日计划'), false)
+  assert.equal(absentVersionEvidence[0].includes('vnull'), false)
+  assert.equal(absentVersionEvidence[0].includes('vundefined'), false)
+  assert.equal(absentVersionEvidence[0].includes('日来源'), false)
+  const absentVersionLines = weeklyAi.candidateLines(absentVersionCandidate)
+  assert.deepEqual(absentVersionLines, ['1. 提取：彩纸；真实出处：“缺省版本引文”（已保存周计划 · 2026-10-15 · 缺省版本周计划游戏 · 指导）'])
+  assert.equal(absentVersionLines[0].includes('关联日计划'), false)
+  const oldCases = [
+    { ref: { quote: '日计划晨间引文', field_path: 'name', source: { kind: 'morning_game', date: '2026-10-16', content_version: 1, name: '跳圈圈' } }, panel: '原文：日计划晨间引文 · 2026-10-16 · name', line: '1. 提取：彩纸；真实出处：“日计划晨间引文”（日来源 · 2026-10-16 · 日计划 v1 · 跳圈圈 · 名称）' },
+    { ref: { quote: '日计划集体引文', field_path: 'guidance', source: { kind: 'post_group_game', date: '2026-10-17', content_version: 2, name: '合作游戏' } }, panel: '原文：日计划集体引文 · 2026-10-17 · guidance', line: '1. 提取：彩纸；真实出处：“日计划集体引文”（日来源 · 2026-10-17 · 日计划 v2 · 合作游戏 · 指导）' },
+  ]
+  oldCases.push(
+    { ref: { quote: '手工引文', field_path: 'name', source: { kind: 'manual_outdoor', name: '手工游戏' } }, panel: '原文：手工引文 · 手工游戏 · name', line: '1. 提取：彩纸；真实出处：“手工引文”（手工 · 手工游戏 · 名称）' },
+    { ref: { quote: 'AI 引文', field_path: 'name', source: { kind: 'ai_supplement', name: 'AI 游戏' } }, panel: '原文：AI 引文 · AI 游戏 · name', line: '1. 提取：彩纸；真实出处：“AI 引文”（AI 补充 · AI 游戏 · 名称）' },
+    { ref: { quote: '配置引文', field_path: 'guidance', source: { kind: 'config_location', revision_no: 2, name: '建构区' } }, panel: '原文：配置引文 · 建构区 · guidance', line: '1. 提取：彩纸；真实出处：“配置引文”（配置 · 配置 v2 · 建构区 · 指导）' },
+  )
+  for (const item of oldCases) {
+    const oldCandidate = candidateFor(item.ref)
+    assert.deepEqual(panelState.materialEvidence(oldCandidate, 0), [item.panel])
+    const oldLines = weeklyAi.candidateLines(oldCandidate)
+    assert.equal(oldLines.length, 1)
+    assert.equal(oldLines[0], item.line)
+  }
+  assert.deepEqual(
+    aiStub.candidateLines({ target: 'games', data: { outdoor_game_slots: { collective_1: { name: '爬行' } } } }),
+    ['候选：爬行'],
+  )
+  ok('material evidence and candidate lines show saved weekly sources with linked versions while legacy daily/manual/AI/config formats stay unchanged')
 }
 {
   const c2 = panelState.candidates.value.find((item) => item.candidate_id === 'c2')

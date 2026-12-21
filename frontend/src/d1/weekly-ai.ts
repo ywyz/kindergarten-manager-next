@@ -316,9 +316,23 @@ export function groupStatusLabel(status: string): string {
 function text(value: unknown): string { return typeof value === 'string' ? value : '' }
 function rec(value: unknown): Record<string, unknown> { return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {} }
 const SOURCE_FIELD_LABELS: Record<string, string> = { name: '名称', shared_objectives: '共同目标', guidance_points: '指导', focus_guidance: '重点指导', objectives: '目标', guidance: '指导', support_strategy: '支持策略' }
+export function savedWeeklySourceDescription(sourceValue: unknown, fieldPath: string): string {
+  const source = rec(sourceValue)
+  const kind = text(source.kind)
+  if (kind !== 'weekly_morning_game' && kind !== 'weekly_post_group_game') return ''
+  const parts: string[] = ['已保存周计划']
+  if (text(source.date)) parts.push(text(source.date))
+  const version = source.content_version
+  if (version !== undefined && version !== null && String(version).trim() !== '') parts.push(`关联日计划 v${String(version)}`)
+  if (text(source.name)) parts.push(text(source.name))
+  if (fieldPath) parts.push(SOURCE_FIELD_LABELS[fieldPath] ?? '原文')
+  return parts.join(' · ')
+}
 function sourceDescription(sourceValue: unknown, fieldPath: string): string {
   const source = rec(sourceValue)
   const kind = text(source.kind)
+  const savedWeekly = savedWeeklySourceDescription(sourceValue, fieldPath)
+  if (savedWeekly) return savedWeekly
   const parts: string[] = []
   if (kind === 'manual_outdoor' || text(source.manual_item_id)) parts.push('手工')
   else if (kind.includes('ai')) parts.push('AI 补充')

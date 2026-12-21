@@ -189,6 +189,74 @@ function detail(version = 8, value = content()) {
   assert.equal(frozen.includes('hash'), false)
   ok('frozen confirmation shows full material text, not current draft or technical fields')
 }
+{
+  const evidence = [
+    { quote: '周计划晨间引文', field_path: 'name', source: { kind: 'weekly_morning_game', date: '2026-10-12', content_version: 3, name: '周计划晨间游戏' } },
+    { quote: '周计划集体引文', field_path: 'guidance', source: { kind: 'weekly_post_group_game', date: '2026-10-13', content_version: 4, name: '周计划集体游戏' } },
+    { quote: '日计划晨间引文', field_path: 'name', source: { kind: 'morning_game', date: '2026-10-14', content_version: 1, name: '日计划晨间游戏' } },
+    { quote: '日计划集体引文', field_path: 'guidance', source: { kind: 'post_group_game', date: '2026-10-15', content_version: 2, name: '日计划集体游戏' } },
+    { quote: '无版本引文', field_path: 'guidance', source: { kind: 'weekly_post_group_game', date: '2026-10-16', name: '无版本周游戏' } },
+    { quote: '手工引文', field_path: 'name', source: { kind: 'manual_outdoor', name: '手工游戏' } },
+    { quote: 'AI 引文', field_path: 'name', source: { kind: 'ai_supplement', name: 'AI 游戏' } },
+    { quote: '配置引文', field_path: 'guidance', source: { kind: 'config_location', revision_no: 2, name: '建构区' } },
+    { quote: '近似前缀引文', field_path: 'name', source: { kind: 'weekly_morning_game_legacy', date: '2026-10-17', content_version: 9, name: '近似前缀游戏' } },
+    { quote: '无类型引文', field_path: 'name', source: { date: '2026-10-18', content_version: 5, name: '无类型旧来源' } },
+  ]
+  const weeklyCandidate = {
+    candidate_id: 'candidate-weekly-sources', task_id: 'task-weekly-sources', target: 'materials', candidate_hash: 'hash', eligibility: 'eligible', available_targets: ['materials'], create_operation_id: 'op',
+    data: { items: evidence.map((ref, index) => ({ text: `材料${index + 1}`, origin: 'extracted', evidence_refs: [ref] })) },
+  }
+  const sourceLines = ai.candidateLines(weeklyCandidate)
+  assert.equal(sourceLines.length, evidence.length)
+  assert.equal(sourceLines[0], '1. 提取：材料1；真实出处：“周计划晨间引文”（已保存周计划 · 2026-10-12 · 关联日计划 v3 · 周计划晨间游戏 · 名称）')
+  assert.ok(sourceLines[0].includes('2026-10-12'))
+  assert.ok(sourceLines[0].includes('关联日计划 v3'))
+  assert.ok(sourceLines[0].includes('已保存周计划'))
+  assert.ok(sourceLines[0].includes('名称'))
+  assert.ok(sourceLines[0].includes('“周计划晨间引文”'))
+  assert.equal(sourceLines[0].includes('日来源'), false)
+  assert.equal(sourceLines[1], '2. 提取：材料2；真实出处：“周计划集体引文”（已保存周计划 · 2026-10-13 · 关联日计划 v4 · 周计划集体游戏 · 指导）')
+  assert.ok(sourceLines[1].includes('2026-10-13'))
+  assert.ok(sourceLines[1].includes('关联日计划 v4'))
+  assert.ok(sourceLines[1].includes('已保存周计划'))
+  assert.ok(sourceLines[1].includes('指导'))
+  assert.ok(sourceLines[1].includes('“周计划集体引文”'))
+  assert.equal(sourceLines[1].includes('日来源'), false)
+  assert.equal(sourceLines[2], '3. 提取：材料3；真实出处：“日计划晨间引文”（日来源 · 2026-10-14 · 日计划 v1 · 日计划晨间游戏 · 名称）')
+  assert.ok(sourceLines[2].includes('2026-10-14'))
+  assert.ok(sourceLines[2].includes('日计划 v1'))
+  assert.ok(sourceLines[2].includes('日来源'))
+  assert.ok(sourceLines[2].includes('名称'))
+  assert.ok(sourceLines[2].includes('“日计划晨间引文”'))
+  assert.equal(sourceLines[2].includes('周计划'), false)
+  assert.equal(sourceLines[3], '4. 提取：材料4；真实出处：“日计划集体引文”（日来源 · 2026-10-15 · 日计划 v2 · 日计划集体游戏 · 指导）')
+  assert.ok(sourceLines[3].includes('2026-10-15'))
+  assert.ok(sourceLines[3].includes('日计划 v2'))
+  assert.ok(sourceLines[3].includes('日来源'))
+  assert.ok(sourceLines[3].includes('指导'))
+  assert.ok(sourceLines[3].includes('“日计划集体引文”'))
+  assert.equal(sourceLines[3].includes('周计划'), false)
+  assert.equal(sourceLines[4], '5. 提取：材料5；真实出处：“无版本引文”（已保存周计划 · 2026-10-16 · 无版本周游戏 · 指导）')
+  assert.ok(sourceLines[4].includes('2026-10-16'))
+  assert.ok(sourceLines[4].includes('已保存周计划'))
+  assert.ok(sourceLines[4].includes('指导'))
+  assert.ok(sourceLines[4].includes('“无版本引文”'))
+  assert.equal(sourceLines[4].includes('关联日计划'), false)
+  assert.equal(sourceLines[4].includes('日计划 v'), false)
+  assert.equal(sourceLines[4].includes('日来源'), false)
+  assert.equal(sourceLines[5], '6. 提取：材料6；真实出处：“手工引文”（手工 · 手工游戏 · 名称）')
+  assert.equal(sourceLines[6], '7. 提取：材料7；真实出处：“AI 引文”（AI 补充 · AI 游戏 · 名称）')
+  assert.equal(sourceLines[7], '8. 提取：材料8；真实出处：“配置引文”（配置 · 配置 v2 · 建构区 · 指导）')
+  assert.equal(sourceLines[8], '9. 提取：材料9；真实出处：“近似前缀引文”（日来源 · 2026-10-17 · 日计划 v9 · 近似前缀游戏 · 名称）')
+  assert.ok(sourceLines[8].includes('日来源'))
+  assert.equal(sourceLines[8].includes('已保存周计划'), false)
+  assert.equal(sourceLines[8].includes('关联日计划'), false)
+  assert.equal(sourceLines[9], '10. 提取：材料10；真实出处：“无类型引文”（日来源 · 2026-10-18 · 日计划 v5 · 无类型旧来源 · 名称）')
+  assert.ok(sourceLines[9].includes('日来源'))
+  assert.ok(sourceLines[9].includes('日计划 v5'))
+  assert.equal(sourceLines[9].includes('已保存周计划'), false)
+  ok('weekly saved-plan material sources keep exact kinds, linked versions and labels; legacy daily, manual, AI, config and fallback stay unchanged')
+}
 
 {
   const blank = content()

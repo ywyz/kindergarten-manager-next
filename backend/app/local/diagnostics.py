@@ -18,6 +18,12 @@ Recorded sources:
   validation/conflict/storage failure with a fixed classification and never
   the route's own raw identifiers or exception text.
 
+An eligible complete-backup weekly-plan validation failure may also carry one
+strictly whitelisted detail row in the same JSON container's local-only
+``weekly_backup_details`` list.  That list is bound to the event list by
+index, is never returned by :func:`recent_events` and is never attached to
+feedback.
+
 Never recorded: input content, raw logs, exception text, paths, URLs,
 originals, business ids or credentials.  A failure of this module
 (recording, persisting or reading) must never hinder the business
@@ -51,7 +57,9 @@ from __future__ import annotations
 import functools
 import json
 import os
+import tempfile
 import threading
+import time
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -77,6 +85,7 @@ __all__ = [
     "configure",
     "record",
     "recent_events",
+    "normalize_weekly_diagnostic",
     "records_save_event",
     "save_error_code",
     "DiagnosticsStore",
@@ -94,6 +103,31 @@ MAX_STORE_FILE_BYTES = 512 * 1024
 _STORE_FILENAME = "diagnostics-events.json"
 _STORE_VERSION = 1
 
+# Windows transient os.replace failures: access, sharing and lock violations.
+_REPLACE_RETRY_WINERRORS = frozenset({5, 32, 33})
+_REPLACE_RETRY_DELAYS = (0.005, 0.01, 0.02, 0.04)
+
+_WEEKLY_BACKUP_SUBCODE = "BACKUP_WEEKLY_INPUT_INVALID"
+_WEEKLY_DIAGNOSTIC_KEYS = frozenset(
+    ("task_type", "draft_version", "field_path")
+)
+_WEEKLY_DIAGNOSTIC_TASK_TYPES = (
+    "weekly_environment_setup",
+    "weekly_materials_generate",
+)
+_WEEKLY_DIAGNOSTIC_FIELD_PATH = "dependencies.selected"
+_WEEKLY_DIAGNOSTIC_MAX_DRAFT_VERSION = 2_147_483_647
+_WEEKLY_DETAIL_EVENT_CODES = {
+    "local_backup": "BACKUP_FAILED",
+    "webdav_backup": "WEBDAV_BACKUP_FAILED",
+}
+_WEEKLY_DETAIL_ROW_KEYS = _WEEKLY_DIAGNOSTIC_KEYS | {
+    "event_index",
+    "event_type",
+    "time",
+    "subcode",
+}
+
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
@@ -108,6 +142,96 @@ def _parse_time(value: str) -> datetime:
     return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(
         tzinfo=timezone.utc
     )
+
+
+def normalize_weekly_diagnostic(value: object) -> dict | None:
+    """Return one strict whitelisted weekly detail copy, or None.
+
+    Only a native ``dict`` with exactly three native values survives;
+    extra keys, non-native types, booleans as integers and any value
+    outside the whitelist are dropped.  This function is pure.
+    """
+    if type(value) is not dict or len(value) != 3:
+        return None
+    keys = list(value)
+    if any(type(key) is not str for key in keys):
+        return None
+    if set(keys) != _WEEKLY_DIAGNOSTIC_KEYS:
+        return None
+    task_type = value["task_type"]
+    draft_version = value["draft_version"]
+    field_path = value["field_path"]
+    if (
+        type(task_type) is not str
+        or task_type not in _WEEKLY_DIAGNOSTIC_TASK_TYPES
+    ):
+        return None
+    if (
+        type(field_path) is not str
+        or field_path != _WEEKLY_DIAGNOSTIC_FIELD_PATH
+    ):
+        return None
+    if type(draft_version) is not int:
+        return None
+    if not 1 <= draft_version <= _WEEKLY_DIAGNOSTIC_MAX_DRAFT_VERSION:
+        return None
+    return {
+        "task_type": task_type,
+        "draft_version": draft_version,
+        "field_path": field_path,
+    }
+
+
+def _build_weekly_detail(event: dict, normalized: dict | None) -> dict | None:
+    """Build a filtered local detail copy for one eligible event, if any."""
+    if normalized is None:
+        return None
+    if event.get("result") != "failed":
+        return None
+    if (
+        _WEEKLY_DETAIL_EVENT_CODES.get(event.get("event_type"))
+        != event.get("error_code")
+    ):
+        return None
+    return {
+        "event_type": event["event_type"],
+        "time": event["time"],
+        "subcode": _WEEKLY_BACKUP_SUBCODE,
+        "task_type": normalized["task_type"],
+        "draft_version": normalized["draft_version"],
+        "field_path": normalized["field_path"],
+    }
+
+
+def _restore_weekly_detail(
+    row: object,
+    events_by_index: dict[int, dict],
+) -> tuple[int, dict] | None:
+    """Validate one persisted detail row against the valid event it binds."""
+    if type(row) is not dict:
+        return None
+    keys = list(row)
+    if (
+        len(keys) != len(_WEEKLY_DETAIL_ROW_KEYS)
+        or any(type(key) is not str for key in keys)
+        or set(keys) != _WEEKLY_DETAIL_ROW_KEYS
+    ):
+        return None
+    event_index = row["event_index"]
+    if type(event_index) is not int:
+        return None
+    event = events_by_index.get(event_index)
+    if event is None:
+        return None
+    normalized = normalize_weekly_diagnostic(
+        {key: row[key] for key in _WEEKLY_DIAGNOSTIC_KEYS}
+    )
+    expected = _build_weekly_detail(event, normalized)
+    if expected is None:
+        return None
+    if {key: row[key] for key in expected} != expected:
+        return None
+    return event_index, expected
 
 
 def _valid_event_dict(value: object) -> bool:
@@ -143,6 +267,7 @@ class DiagnosticsStore:
     def __init__(self, data_dir: str | Path | None = None) -> None:
         self._lock = threading.Lock()
         self._events: list[dict] = []
+        self._weekly_details: dict[int, dict] = {}
         self._data_dir: Path | None = (
             Path(data_dir) if data_dir is not None else None
         )
@@ -167,6 +292,7 @@ class DiagnosticsStore:
                 return
             self._data_dir = new_dir
             self._events = []
+            self._weekly_details = {}
             if new_dir is not None:
                 self._load_locked()
 
@@ -203,18 +329,40 @@ class DiagnosticsStore:
             return
         try:
             payload = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except (ValueError, RecursionError):
             return
         if not isinstance(payload, dict):
             return
         if payload.get("version") != _STORE_VERSION:
             return
-        events = payload.get("events")
-        if not isinstance(events, list):
+        raw_events = payload.get("events")
+        if not isinstance(raw_events, list):
             return
-        clean = [e for e in events if _valid_event_dict(e)]
-        clean = self._retention_prune(clean)
-        self._events = clean
+        indexed_clean = [
+            (index, event)
+            for index, event in enumerate(raw_events)
+            if _valid_event_dict(event)
+        ]
+        events_by_index = dict(indexed_clean)
+        restored_details: dict[int, dict] = {}
+        raw_details = payload.get("weekly_backup_details")
+        if isinstance(raw_details, list):
+            for row in raw_details:
+                parsed = _restore_weekly_detail(row, events_by_index)
+                if parsed is None:
+                    continue
+                event_index, detail = parsed
+                if event_index not in restored_details:
+                    restored_details[event_index] = detail
+        clean = [event for _, event in indexed_clean]
+        kept = self._retention_indices(clean)
+        self._events = [clean[index] for index in kept]
+        self._weekly_details = {}
+        for new_index, old_clean_index in enumerate(kept):
+            raw_index = indexed_clean[old_clean_index][0]
+            detail = restored_details.get(raw_index)
+            if detail is not None:
+                self._weekly_details[new_index] = detail
 
     def _persist(self, events: list[dict]) -> None:
         """Write the bounded snapshot atomically; never raises.
@@ -231,17 +379,46 @@ class DiagnosticsStore:
         tmp_path: Path | None = None
         try:
             data_dir.mkdir(parents=True, exist_ok=True)
+            payload: dict[str, Any] = {
+                "version": _STORE_VERSION,
+                "events": events,
+            }
+            detail_rows = [
+                {"event_index": index, **self._weekly_details[index]}
+                for index in sorted(self._weekly_details)
+                if 0 <= index < len(events)
+            ]
+            if detail_rows:
+                payload["weekly_backup_details"] = detail_rows
             body = json.dumps(
-                {"version": _STORE_VERSION, "events": events},
+                payload,
                 ensure_ascii=False,
                 separators=(",", ":"),
             ).encode("utf-8")
-            tmp_path = data_dir / f".{_STORE_FILENAME}.{os.getpid()}.tmp"
-            with open(tmp_path, "wb") as handle:
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                delete=False,
+                dir=data_dir,
+                prefix=f".{_STORE_FILENAME}.",
+                suffix=".tmp",
+            ) as handle:
+                tmp_path = Path(handle.name)
                 handle.write(body)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(tmp_path, path)
+            for attempt in range(len(_REPLACE_RETRY_DELAYS) + 1):
+                try:
+                    os.replace(tmp_path, path)
+                    break
+                except OSError as exc:
+                    if (
+                        getattr(exc, "winerror", None)
+                        not in _REPLACE_RETRY_WINERRORS
+                        or attempt == len(_REPLACE_RETRY_DELAYS)
+                    ):
+                        raise
+                    time.sleep(_REPLACE_RETRY_DELAYS[attempt])
+            tmp_path = None
         except Exception:  # noqa: BLE001 - persistence is best effort
             if tmp_path is not None:
                 try:
@@ -261,15 +438,16 @@ class DiagnosticsStore:
         """
         with self._lock:
             self._events = []
+            self._weekly_details = {}
             self._persist([])
 
     # -- retention ---------------------------------------------------------
-    def _retention_prune(self, events: list[dict]) -> list[dict]:
-        """Drop over-age and over-cap events; the newest events survive."""
+    def _retention_indices(self, events: list[dict]) -> list[int]:
+        """Indices of the events that survive age and count retention."""
         cutoff = _utcnow() - timedelta(days=MAX_AGE_DAYS)
         kept = [
-            event
-            for event in events
+            index
+            for index, event in enumerate(events)
             if _parse_time(event["time"]) >= cutoff
         ]
         if len(kept) > MAX_STORED_EVENTS:
@@ -282,27 +460,48 @@ class DiagnosticsStore:
         event_type: str,
         result: str,
         error_code: str | None = None,
+        *,
+        weekly_diagnostic: object = None,
     ) -> bool:
         """Append one fixed-shape event; bounded and never raises.
 
         Returns True when the event was accepted.  Invalid combinations
-        (unknown event type/result, a code on a non-failure result) are
-        dropped, not guessed; a failure code outside the finite vocabulary
-        is merged to ``UNKNOWN_ERROR`` instead of being stored verbatim.
+        are dropped, not guessed; an out-of-vocabulary failure code merges
+        to ``UNKNOWN_ERROR``.  Eligible backup failures also keep one
+        filtered local-only detail row in the same container.
         """
         if result in ("failed", "unknown") and error_code is not None:
             error_code = normalize_error_code(error_code, UNKNOWN_ERROR)
+        event_time = _format_time(_utcnow())
         event = {
             "event_type": event_type,
-            "time": _format_time(_utcnow()),
+            "time": event_time,
             "result": result,
             "error_code": error_code,
         }
         if not _valid_event_dict(event):
             return False
+        detail: dict | None = None
+        if weekly_diagnostic is not None:
+            try:
+                detail = _build_weekly_detail(
+                    event, normalize_weekly_diagnostic(weekly_diagnostic)
+                )
+            except Exception:  # noqa: BLE001 - detail never blocks the event
+                detail = None
         with self._lock:
             self._events.append(event)
-            self._events = self._retention_prune(self._events)
+            if detail is not None:
+                self._weekly_details[len(self._events) - 1] = detail
+            kept = self._retention_indices(self._events)
+            old_events = self._events
+            old_details = self._weekly_details
+            self._events = [old_events[index] for index in kept]
+            self._weekly_details = {
+                new_index: old_details[old_index]
+                for new_index, old_index in enumerate(kept)
+                if old_index in old_details
+            }
             snapshot = list(self._events)
             self._persist(snapshot)
         return True
@@ -346,10 +545,17 @@ def record(
     event_type: str,
     result: str,
     error_code: str | None = None,
+    *,
+    weekly_diagnostic: object = None,
 ) -> bool:
     """Record one event in the process store; never raises."""
     try:
-        return _store.record(event_type, result, error_code)
+        return _store.record(
+            event_type,
+            result,
+            error_code,
+            weekly_diagnostic=weekly_diagnostic,
+        )
     except Exception:  # noqa: BLE001 - recording never hinders business
         return False
 

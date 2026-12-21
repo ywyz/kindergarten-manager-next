@@ -683,14 +683,24 @@ def test_plaintext_package_uploads_when_acknowledged(tmp_path):
         client = make_client(state, cert, port)
         package = tmp_path / "plain.kgmbackup"
         build_plaintext_package(package)
-        result = client.upload(package, snapshot_id(10))
+        result = client.upload(package, snapshot_id(10), created_at=FIXED_STAMP)
         assert result.name.endswith(".kgmbackup")
+        assert result.name == wb.remote_name_for(
+            snapshot_id(10), now=FIXED_STAMP
+        )
+        assert result.name == (
+            f"kgm-backup-20261119T120000Z-{snapshot_id(10)}.kgmbackup"
+        )
         assert result.verified is True
         versions = client.list_versions()
         assert [item.name for item in versions] == [result.name]
         # A repeat of the same snapshot is recognised, never replaced.
-        repeat = client.upload(package, snapshot_id(10))
+        repeat = client.upload(package, snapshot_id(10), created_at=FIXED_STAMP)
         assert repeat.already_published is True
+        assert repeat.verified is True
+        assert repeat.name == result.name
+        versions = client.list_versions()
+        assert [item.name for item in versions] == [result.name]
 
 
 def test_plaintext_remote_package_downloads_with_clear_mode_flag(tmp_path):

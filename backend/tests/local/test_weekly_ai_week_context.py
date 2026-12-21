@@ -10,7 +10,7 @@ import copy
 import json
 import unittest
 
-from app.local import prompt_bundles
+from app.local import ai_task_service, prompt_bundles
 from app.local import weekly_ai_contracts as contracts
 from app.local import weekly_ai_inputs as inputs
 from tests.local.weekly_ai_fake_transport import (
@@ -137,6 +137,56 @@ class WeeklyAIContextContractTests(unittest.TestCase):
                 validated.dependency_hash, projection.dependency_hash
             )
             self.assertEqual(validated.target_hashes, projection.target_hashes)
+
+    def test_weekly_saved_rules_name_visible_selection_and_sources(self):
+        environment = json.loads(
+            ai_task_service._render_system_text(
+                "weekly_environment_setup", 1, {}, {}
+            )
+        )["instructions"]
+        environment_text = "\n".join(environment)
+        self.assertIn("theme、selection、config", environment_text)
+        self.assertNotIn("theme、selected、config", environment_text)
+        self.assertIn("origin=weekly_saved", environment_text)
+        self.assertIn("本次已保存周计划", environment_text)
+        self.assertIn("不得归作日原文", environment_text)
+
+        materials = json.loads(
+            ai_task_service._render_system_text(
+                "weekly_materials_generate", 2, {}, {}
+            )
+        )["instructions"]
+        materials_text = "\n".join(materials)
+        self.assertIn("origin=weekly_saved", materials_text)
+        self.assertIn("本次已保存周计划", materials_text)
+        self.assertIn("不得归作日原文", materials_text)
+        self.assertIn("extracted", materials_text)
+        self.assertIn("所见文字", materials_text)
+        self.assertIn("source_handle", materials_text)
+
+    def test_materials_no_focus_rule_uses_projected_fields(self):
+        materials = json.loads(
+            ai_task_service._render_system_text(
+                "weekly_materials_generate", 2, {}, {}
+            )
+        )["instructions"]
+        materials_text = "\n".join(materials)
+
+        self.assertIn("当 selection.focus_area 为 null 时", materials_text)
+        self.assertIn(
+            "所有 items 都必须是 origin=suggested 且 evidence_refs=[]",
+            materials_text,
+        )
+        self.assertIn(
+            "grade、weekly_context、suggestion_context", materials_text
+        )
+        self.assertIn("suggestion_context.theme", materials_text)
+        self.assertIn("week_days（旧版输入可无）", materials_text)
+        self.assertIn(
+            "不得输出 source_handle 或声称来自原文", materials_text
+        )
+        self.assertNotIn("weekly_context、theme、suggestion_context", materials_text)
+        self.assertNotIn("grade、weekly_context、theme", materials_text)
 
     def test_forged_context_is_rejected(self):
         _snapshot, content, raw = self._fixture()

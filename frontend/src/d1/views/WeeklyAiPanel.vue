@@ -8,7 +8,7 @@ import { getSessionEpoch } from '../client'
 import { isIndeterminate } from '../operations'
 import { acceptedProgress, isTerminalProgressPhase, progressElapsedSeconds, progressMatchesTask, progressPhaseLabel, progressRetryMessage, type AiProgressView } from '../ai-progress'
 import AiInlineProgress, { type AiInlineItem } from '../ai-inline-progress.vue'
-import { WEEKLY_AI_COLUMNS, candidateLines, createWeeklyAiApi, gameScopeLabel, groupStatus, groupStatusLabel, eligibilityLabel, taskStatusLabel, taskReasonLabel, certaintyLabel, targetLabel, projectWeeklyAiError, weeklyEditSignature, weeklyFreeChoiceNeedsObjective, weeklyManualOutdoorIsEmpty, type WeeklyAiCandidate, type WeeklyAiColumn, type WeeklyAiCreateOut, type WeeklyAiSelection, type WeeklyAiTask, type WeeklyAiAdoptionPreview, type WeeklyAiAdoptionResult } from '../weekly-ai'
+import { WEEKLY_AI_COLUMNS, candidateLines, savedWeeklySourceDescription, createWeeklyAiApi, gameScopeLabel, groupStatus, groupStatusLabel, eligibilityLabel, taskStatusLabel, taskReasonLabel, certaintyLabel, targetLabel, projectWeeklyAiError, weeklyEditSignature, weeklyFreeChoiceNeedsObjective, weeklyManualOutdoorIsEmpty, type WeeklyAiCandidate, type WeeklyAiColumn, type WeeklyAiCreateOut, type WeeklyAiSelection, type WeeklyAiTask, type WeeklyAiAdoptionPreview, type WeeklyAiAdoptionResult } from '../weekly-ai'
 import DirectionalRevisionDialog from '../components/DirectionalRevisionDialog.vue'
 import DirectionalRevisionTrigger from '../components/DirectionalRevisionTrigger.vue'
 import {
@@ -598,6 +598,8 @@ function materialEvidence(
     const quote = String(value.quote ?? '')
     const fieldPath = String(value.field_path ?? '')
     const source = rec(value.source)
+    const savedWeekly = savedWeeklySourceDescription(source, fieldPath)
+    if (savedWeekly) return `原文：${quote || '（空）'} · ${savedWeekly}`
     const origin = String(
       source.date ?? source.name ?? source.kind ?? '',
     )

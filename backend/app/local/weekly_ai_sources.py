@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Iterable
 from datetime import date, timedelta
 from typing import Any, Mapping
 
+from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from app.local import ai_inputs, weekly_plan_content, weekly_plan_sources
@@ -29,7 +31,10 @@ from app.local.models import (
     LocalWeeklyPlanContent,
 )
 from app.local.tx import read_scope
-from app.services.daily_plan_content import parse_adopted_content
+from app.services.daily_plan_content import (
+    ContentValidationError,
+    parse_adopted_content,
+)
 
 
 def _canonical(value: Any) -> str:
@@ -136,6 +141,84 @@ def load_calendar_window(
         )
         day += timedelta(days=1)
     return {"start": start.isoformat(), "end": end.isoformat(), "days": days}
+
+
+def load_daily_contents(
+    session: Session,
+    *,
+    keys: Iterable[tuple[str, str]],
+) -> dict[tuple[str, str], dict[str, Any]]:
+    """Load the selected historical daily rows used by stored input checks."""
+    if keys is None:
+        raise ValueError("keys 必须提供")
+    pairs = sorted(
+        {
+            (daily_plan_id, content_id)
+            for daily_plan_id, content_id in keys
+            if isinstance(daily_plan_id, str) and isinstance(content_id, str)
+        }
+    )
+    if not pairs:
+        return {}
+    statement = (
+        select(
+            LocalDailyPlanContent.daily_plan_id,
+            LocalDailyPlanContent.id,
+            LocalDailyPlanContent.version,
+            LocalDailyPlanContent.adopted_content,
+            LocalDailyPlan.creator_id,
+            LocalDailyPlan.class_id,
+            LocalDailyPlan.term_id,
+            LocalDailyPlan.plan_date,
+        )
+        .join(
+            LocalDailyPlan,
+            LocalDailyPlan.id == LocalDailyPlanContent.daily_plan_id,
+        )
+        .where(
+            or_(
+                *[
+                    and_(
+                        LocalDailyPlanContent.daily_plan_id == daily_plan_id,
+                        LocalDailyPlanContent.id == content_id,
+                    )
+                    for daily_plan_id, content_id in pairs
+                ]
+            )
+        )
+    )
+    result: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in session.execute(statement).all():
+        (
+            daily_plan_id,
+            content_id,
+            version,
+            adopted_content,
+            profile_id,
+            class_id,
+            term_id,
+            plan_date,
+        ) = row
+        try:
+            adopted = parse_adopted_content(adopted_content).model_dump(
+                exclude_none=True
+            )
+        except (ContentValidationError, TypeError, ValueError):
+            raise LocalStorageError("日计划历史内容损坏") from None
+        result[(daily_plan_id, content_id)] = {
+            "version": version,
+            "adopted": adopted,
+            "hash": hashlib.sha256(_canonical(adopted).encode("utf-8")).hexdigest(),
+            "profile_id": profile_id,
+            "class_id": class_id,
+            "term_id": term_id,
+            "plan_date": (
+                plan_date.isoformat()
+                if hasattr(plan_date, "isoformat")
+                else plan_date
+            ),
+        }
+    return result
 
 
 def _full_source(
@@ -313,6 +396,7 @@ __all__ = [
     "load_activity_context",
     "load_calendar_window",
     "load_class_game_config",
+    "load_daily_contents",
     "load_raw_manifest",
     "raw_manifest_hash",
 ]

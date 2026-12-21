@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -21,7 +22,9 @@ import tempfile
 import threading
 import unicodedata
 import urllib.parse
+from collections.abc import Mapping
 from datetime import date, datetime, timedelta
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterator
 
@@ -791,6 +794,285 @@ def _weekly_scoped_edited_value(
         ) from exc
 
 
+def _weekly_full_games_edited_value(
+    candidate_value: Mapping[str, Any],
+    provenance: dict,
+    origin_content: Mapping[str, Any],
+) -> dict | None:
+    """Rebuild only legal full-adoption candidate edits from the origin draft."""
+    from app.local import weekly_ai_adoption
+
+    adopted = provenance.get("adopted_value")
+    _weekly_require(isinstance(adopted, dict), "weekly games adopted value")
+    original_slots = adopted.get("outdoor_game_slots")
+    current_slots = origin_content.get("outdoor_game_slots")
+    _weekly_require(
+        isinstance(original_slots, dict) and isinstance(current_slots, dict),
+        "weekly games adopted value",
+    )
+    edit_slots: dict[str, dict] = {}
+    slot_editable = set(weekly_ai_adoption._GAME_SLOT_EDIT_FIELDS)
+    for slot_key in ("collective_1", "collective_2", "free_choice_1"):
+        original = original_slots.get(slot_key)
+        current = current_slots.get(slot_key)
+        if original is None and current is None:
+            continue
+        _weekly_require(
+            isinstance(original, dict) and isinstance(current, dict),
+            "weekly games adopted value",
+        )
+        _weekly_require(
+            set(original) == set(current),
+            "weekly games adopted value keys",
+        )
+        for field in set(original) - slot_editable:
+            _weekly_require(
+                original[field] == current[field],
+                f"weekly games immutable {slot_key}.{field}",
+            )
+        changed = {
+            field: current[field]
+            for field in slot_editable
+            if current.get(field) != original.get(field)
+        }
+        if changed:
+            edit_slots[slot_key] = changed
+    original_focus = adopted.get("focus_area")
+    current_focus = origin_content.get("focus_area")
+    edit_focus: dict[str, Any] = {}
+    if original_focus is not None or current_focus is not None:
+        _weekly_require(
+            isinstance(original_focus, dict)
+            and isinstance(current_focus, dict),
+            "weekly games adopted focus value",
+        )
+        _weekly_require(
+            set(original_focus) == set(current_focus),
+            "weekly games adopted focus keys",
+        )
+        focus_editable = set(weekly_ai_adoption._FOCUS_EDIT_FIELDS)
+        for field in set(original_focus) - focus_editable:
+            _weekly_require(
+                original_focus[field] == current_focus[field],
+                f"weekly games focus immutable {field}",
+            )
+        edit_focus = {
+            field: current_focus[field]
+            for field in focus_editable
+            if current_focus.get(field) != original_focus.get(field)
+        }
+    if not edit_slots and not edit_focus:
+        return None
+    edit: dict[str, Any] = {}
+    if edit_slots:
+        edit["outdoor_game_slots"] = edit_slots
+    if edit_focus:
+        edit["focus_area"] = edit_focus
+    try:
+        return weekly_ai_adoption._apply_candidate_edit(
+            "games", candidate_value, edit
+        )
+    except Exception as exc:  # noqa: BLE001 - pure field/text refusal
+        raise BackupValidationError(
+            "BACKUP_DB_LOGICAL_INVALID",
+            "备份数据库周计划采用编辑无法重建",
+        ) from exc
+
+
+def _weekly_column_edited_value(
+    target: str,
+    candidate_value: Mapping[str, Any],
+    provenance: Mapping[str, Any],
+    origin_content: Mapping[str, Any],
+) -> dict | None:
+    """Rebuild one legal adoption-time weekly-column edit from the origin draft."""
+    from app.local import weekly_ai_adoption, weekly_plan_content
+
+    _weekly_require(
+        target in weekly_plan_content.WEEKLY_COLUMN_KEYS,
+        "weekly column target",
+    )
+    adopted = provenance.get("adopted_value")
+    _weekly_require(isinstance(adopted, dict), "weekly column adopted value")
+    _weekly_require(set(adopted) == {"text"}, "weekly column adopted value keys")
+    original_text = adopted.get("text")
+    _weekly_require(
+        isinstance(original_text, str) and bool(original_text.strip()),
+        "weekly column adopted value",
+    )
+    _weekly_require(
+        isinstance(candidate_value, Mapping)
+        and set(candidate_value) == {"text"}
+        and candidate_value.get("text") == original_text,
+        "weekly column original candidate",
+    )
+    columns = origin_content.get("weekly_columns")
+    _weekly_require(isinstance(columns, Mapping), "weekly column origin")
+    edited_text = columns.get(target)
+    _weekly_require(
+        isinstance(edited_text, str) and bool(edited_text.strip()),
+        "weekly column origin value",
+    )
+    if edited_text == original_text:
+        return None
+    try:
+        return weekly_ai_adoption._apply_candidate_edit(
+            target, candidate_value, {"text": edited_text}
+        )
+    except Exception as exc:  # noqa: BLE001 - pure field/text refusal
+        raise BackupValidationError(
+            "BACKUP_DB_LOGICAL_INVALID",
+            "备份数据库周计划采用编辑无法重建",
+        ) from exc
+
+
+def _weekly_split_material_item_texts(
+    text: str, count: int
+) -> list[str] | None:
+    """Split joined materials text into at most ``count`` legal edits.
+
+    The edit contract joins the per-item texts with one newline and bounds each
+    item to 1..300 non-blank characters; an item text itself may contain
+    newlines.  Only that bounded state space (at most 100 items / 300 chars each
+    / 20000 chars total) is checked with memoized feasibility; no combination of
+    edits or unbounded search is enumerated.
+    """
+    from app.local import weekly_ai_contracts
+
+    max_len = weekly_ai_contracts.MAX_MATERIAL_ITEM_TEXT
+    total = len(text)
+    if "\x00" in text or count > weekly_ai_contracts.MAX_MATERIAL_ITEMS:
+        return None
+    if total > weekly_ai_contracts.MAX_MATERIAL_SYNTHESIS:
+        return None
+    if count < 1 or total < count + (count - 1):
+        return None
+    if total > max_len * count + (count - 1):
+        return None
+    non_space = [0] * (total + 1)
+    for index, char in enumerate(text):
+        non_space[index + 1] = non_space[index] + (
+            0 if char.isspace() else 1
+        )
+
+    @lru_cache(maxsize=None)
+    def feasible(item_index: int, start: int) -> bool:
+        remaining = count - item_index
+        rest = total - start
+        if remaining == 0:
+            return rest == 0
+        if rest < remaining + (remaining - 1):
+            return False
+        if rest > max_len * remaining + (remaining - 1):
+            return False
+        if remaining == 1:
+            return (
+                1 <= total - start <= max_len
+                and non_space[total] > non_space[start]
+            )
+        following = remaining - 1
+        min_next = 2 * following - 1
+        max_next = max_len * following + (following - 1)
+        first_end = max(start + 1, total - 1 - max_next)
+        last_end = min(start + max_len, total - 1 - min_next)
+        for end in range(first_end, last_end + 1):
+            if (
+                text[end] == "\n"
+                and non_space[end] > non_space[start]
+                and feasible(item_index + 1, end + 1)
+            ):
+                return True
+        return False
+
+    if not feasible(0, 0):
+        return None
+    parts: list[str] = []
+    start = 0
+    for item_index in range(count):
+        remaining = count - item_index
+        if remaining == 1:
+            end = total
+        else:
+            following = remaining - 1
+            min_next = 2 * following - 1
+            max_next = max_len * following + (following - 1)
+            first_end = max(start + 1, total - 1 - max_next)
+            last_end = min(start + max_len, total - 1 - min_next)
+            end = next(
+                candidate_end
+                for candidate_end in range(first_end, last_end + 1)
+                if text[candidate_end] == "\n"
+                and non_space[candidate_end] > non_space[start]
+                and feasible(item_index + 1, candidate_end + 1)
+            )
+        parts.append(text[start:end])
+        start = end + 1
+    return parts
+
+
+def _weekly_materials_edited_value(
+    candidate_value: Mapping[str, Any],
+    provenance: Mapping[str, Any],
+    origin_content: Mapping[str, Any],
+) -> dict | None:
+    """Rebuild one legal adoption-time materials edit from the origin draft."""
+    from app.local import weekly_ai_adoption, weekly_materials
+
+    _weekly_require(
+        isinstance(candidate_value, Mapping)
+        and set(candidate_value) == {"items"},
+        "weekly materials original candidate",
+    )
+    raw_items = candidate_value.get("items")
+    original_items = provenance.get("items")
+    original_text = provenance.get("original_text")
+    _weekly_require(
+        isinstance(raw_items, list)
+        and isinstance(original_items, list)
+        and len(raw_items) == len(original_items),
+        "weekly materials original candidate",
+    )
+    _weekly_require(
+        isinstance(original_text, str),
+        "weekly materials original provenance",
+    )
+    try:
+        expected_original_text = weekly_materials.synthesize_materials_text(
+            original_items
+        )
+    except Exception as exc:  # noqa: BLE001 - pure item/provenance refusal
+        raise BackupValidationError(
+            "BACKUP_DB_LOGICAL_INVALID",
+            "备份数据库材料原始采用内容不合法",
+        ) from exc
+    _weekly_require(
+        expected_original_text == original_text,
+        "weekly materials original text",
+    )
+    materials = origin_content.get("materials")
+    _weekly_require(isinstance(materials, str), "weekly materials origin text")
+    if materials == original_text:
+        return None
+    pieces = _weekly_split_material_item_texts(materials, len(raw_items))
+    _weekly_require(pieces is not None, "weekly materials edited text")
+    edit = {"items": [{"text": piece} for piece in pieces]}
+    try:
+        edited_value = weekly_ai_adoption._apply_candidate_edit(
+            "materials", candidate_value, edit
+        )
+    except Exception as exc:  # noqa: BLE001 - pure field/text refusal
+        raise BackupValidationError(
+            "BACKUP_DB_LOGICAL_INVALID",
+            "备份数据库周计划采用编辑无法重建",
+        ) from exc
+    _weekly_require(
+        isinstance(edited_value, Mapping)
+        and set(edited_value) == {"items"},
+        "weekly materials edited candidate",
+    )
+    return edited_value
+
+
 def _weekly_json(value: Any, label: str) -> Any:
     if isinstance(value, (str, bytes, bytearray)):
         try:
@@ -1037,15 +1319,1465 @@ def _weekly_free_choice_objective_evidence(
     return True
 
 
+_WEEKLY_SLOT_TEXT_FIELDS = (
+    "name",
+    "shared_objectives",
+    "guidance_points",
+    "focus_guidance",
+)
+_WEEKLY_FOCUS_TEXT_FIELDS = (
+    "context_kind",
+    "area",
+    "name",
+    "objectives",
+    "guidance",
+    "support_strategy",
+)
+_WEEKLY_SLOT_OPTIONAL_FIELDS = frozenset(
+    {"shared_objectives", "guidance_points", "focus_guidance"}
+)
+_WEEKLY_FOCUS_OPTIONAL_FIELDS = frozenset(
+    {"area", "objectives", "guidance", "support_strategy"}
+)
+_WEEKLY_SLOT_IDENTITY_FIELDS = (
+    "source_kind",
+    "manual_item_id",
+    "daily_plan_id",
+    "content_id",
+    "content_version",
+    "content_hash",
+    "section",
+    "group_id",
+    "game_id",
+)
+_WEEKLY_FOCUS_IDENTITY_FIELDS = _WEEKLY_SLOT_IDENTITY_FIELDS
+_WEEKLY_AI_IDENTITY_FIELDS = (
+    "source_kind",
+    "ai_item_id",
+    "candidate_id",
+    "input_id",
+    "basis_keys",
+)
+# Explicit bounded search for reverse-reconstructing a save request patch.
+_WEEKLY_SAVE_PATCH_LIMIT = 512
+
+
+def _weekly_week_dates(plan: dict) -> set[str]:
+    anchor = date.fromisoformat(plan["anchor"])
+    return {
+        (anchor + timedelta(days=offset)).isoformat()
+        for offset in range(7)
+    }
+
+
+def _weekly_same_optional_text(left: Any, right: Any) -> bool:
+    return (left or "") == (right or "")
+
+
+def _weekly_diff_daily_item(
+    item: dict, daily_item: dict, *, focus: bool
+) -> set[str]:
+    fields = (
+        _WEEKLY_FOCUS_TEXT_FIELDS if focus else _WEEKLY_SLOT_TEXT_FIELDS
+    )
+    optional = (
+        _WEEKLY_FOCUS_OPTIONAL_FIELDS
+        if focus
+        else _WEEKLY_SLOT_OPTIONAL_FIELDS
+    )
+    changed: set[str] = set()
+    for field in fields:
+        left = item.get(field)
+        right = daily_item.get(field)
+        if field in optional:
+            if not _weekly_same_optional_text(left, right):
+                changed.add(field)
+        elif left != right:
+            changed.add(field)
+    return changed
+
+
+def _weekly_daily_item_from_adopted(
+    adopted: dict,
+    source: Mapping[str, Any],
+    *,
+    slot_key: str | None,
+    label: str,
+) -> tuple[dict, dict, dict]:
+    if slot_key is not None:
+        _weekly_require(
+            source.get("section") == "morning_games",
+            f"{label} section",
+        )
+        groups = adopted.get("morning_games") or []
+        group = next(
+            (
+                item
+                for item in groups
+                if isinstance(item, dict)
+                and item.get("group_id") == source.get("group_id")
+            ),
+            None,
+        )
+        _weekly_require(group is not None, f"{label} group")
+        required_kind = (
+            "collective"
+            if slot_key in ("collective_1", "collective_2")
+            else "free_choice"
+        )
+        _weekly_require(
+            group.get("group_kind") == required_kind,
+            f"{label} group_kind",
+        )
+        game = next(
+            (
+                item
+                for item in group.get("games") or []
+                if isinstance(item, dict)
+                and item.get("game_id") == source.get("game_id")
+            ),
+            None,
+        )
+        _weekly_require(game is not None, f"{label} game")
+        daily_item = {
+            "source_kind": "daily_plan",
+            "manual_item_id": None,
+            "daily_plan_id": source.get("daily_plan_id"),
+            "content_id": source.get("content_id"),
+            "content_version": source.get("content_version"),
+            "content_hash": source.get("content_hash"),
+            "section": "morning_games",
+            "group_id": group.get("group_id"),
+            "game_id": game.get("game_id"),
+            "name": game.get("name"),
+            "shared_objectives": group.get("shared_objectives"),
+            "guidance_points": group.get("guidance_points"),
+            "focus_guidance": group.get("focus_guidance"),
+        }
+        return daily_item, group, game
+    _weekly_require(
+        source.get("section") == "post_group_games",
+        f"{label} section",
+    )
+    groups = adopted.get("post_group_games") or []
+    group = next(
+        (
+            item
+            for item in groups
+            if isinstance(item, dict)
+            and item.get("group_id") == source.get("group_id")
+        ),
+        None,
+    )
+    _weekly_require(group is not None, f"{label} group")
+    game = next(
+        (
+            item
+            for item in group.get("games") or []
+            if isinstance(item, dict)
+            and item.get("game_id") == source.get("game_id")
+        ),
+        None,
+    )
+    _weekly_require(game is not None, f"{label} game")
+    daily_item = {
+        "source_kind": "daily_plan",
+        "manual_item_id": None,
+        "daily_plan_id": source.get("daily_plan_id"),
+        "content_id": source.get("content_id"),
+        "content_version": source.get("content_version"),
+        "content_hash": source.get("content_hash"),
+        "section": "post_group_games",
+        "group_id": group.get("group_id"),
+        "game_id": game.get("game_id"),
+        "context_kind": group.get("context_kind"),
+        "area": group.get("area"),
+        "name": game.get("name"),
+        "objectives": group.get("objectives"),
+        "guidance": group.get("guidance"),
+        "support_strategy": group.get("support_strategy"),
+    }
+    return daily_item, group, game
+
+
+def _weekly_resolve_daily_source(
+    daily_contents: dict[tuple[str, str], dict],
+    source: Mapping[str, Any],
+    *,
+    plan: dict,
+    day_date: str,
+    label: str,
+    slot_key: str | None,
+) -> tuple[dict, dict, dict]:
+    adopted = _weekly_source_row(
+        daily_contents,
+        dict(source),
+        plan=plan,
+        day_date=day_date,
+        label=label,
+        check_text=False,
+    )
+    return _weekly_daily_item_from_adopted(
+        adopted, source, slot_key=slot_key, label=label
+    )
+
+
+def _weekly_candidate_daily_row(
+    daily_contents: dict[tuple[str, str], dict],
+    source: Mapping[str, Any],
+    *,
+    plan: dict,
+    week_dates: set[str],
+    label: str,
+) -> dict:
+    row = daily_contents.get(
+        (source.get("daily_plan_id"), source.get("content_id"))
+    )
+    _weekly_require(row is not None, f"{label} missing daily content")
+    _weekly_require(row["version"] == source.get("content_version"), label)
+    _weekly_require(row["hash"] == source.get("content_hash"), label)
+    _weekly_require(
+        row["profile_id"] == plan["profile_id"]
+        and row["class_id"] == plan["class_id"]
+        and row["term_id"] == plan["term_id"]
+        and row["plan_date"] in week_dates,
+        f"{label} daily ownership/date",
+    )
+    return row
+
+
+def _weekly_verify_candidate_daily_sources(
+    candidate_value: Mapping[str, Any],
+    *,
+    plan: dict,
+    daily_contents: dict[tuple[str, str], dict] | None,
+) -> None:
+    """Reject a stored weekly games candidate whose daily source is forged."""
+    if daily_contents is None:
+        return
+    week_dates = _weekly_week_dates(plan)
+    slots = candidate_value.get("outdoor_game_slots")
+    if isinstance(slots, Mapping):
+        for key in ("collective_1", "collective_2", "free_choice_1"):
+            item = slots.get(key)
+            if (
+                not isinstance(item, Mapping)
+                or item.get("source_kind") != "daily_plan"
+            ):
+                continue
+            label = f"weekly candidate {key}"
+            row = _weekly_candidate_daily_row(
+                daily_contents,
+                item,
+                plan=plan,
+                week_dates=week_dates,
+                label=label,
+            )
+            daily_item, _group, _game = _weekly_daily_item_from_adopted(
+                row["adopted"], item, slot_key=key, label=label
+            )
+            _weekly_require(
+                not _weekly_diff_daily_item(
+                    dict(item), daily_item, focus=False
+                ),
+                f"{label} daily source",
+            )
+    focus = candidate_value.get("focus_area")
+    if (
+        isinstance(focus, Mapping)
+        and focus.get("source_kind") == "daily_plan"
+    ):
+        label = "weekly candidate focus_area"
+        row = _weekly_candidate_daily_row(
+            daily_contents,
+            focus,
+            plan=plan,
+            week_dates=week_dates,
+            label=label,
+        )
+        daily_item, _group, _game = _weekly_daily_item_from_adopted(
+            row["adopted"], focus, slot_key=None, label=label
+        )
+        _weekly_require(
+            not _weekly_diff_daily_item(dict(focus), daily_item, focus=True),
+            f"{label} daily source",
+        )
+
+
+def _weekly_same_daily_identity(previous: Any, current: Any) -> bool:
+    if not isinstance(previous, Mapping) or not isinstance(current, Mapping):
+        return False
+    if (
+        previous.get("source_kind") != "daily_plan"
+        or current.get("source_kind") != "daily_plan"
+    ):
+        return False
+    return all(
+        previous.get(field) == current.get(field)
+        for field in (
+            "source_kind",
+            "daily_plan_id",
+            "content_id",
+            "content_version",
+            "content_hash",
+            "section",
+            "group_id",
+            "game_id",
+        )
+    )
+
+
+def _weekly_same_ai_identity(previous: Any, current: Any) -> bool:
+    if not isinstance(previous, Mapping) or not isinstance(current, Mapping):
+        return False
+    if (
+        previous.get("source_kind") != "ai_supplement"
+        or current.get("source_kind") != "ai_supplement"
+    ):
+        return False
+    return all(
+        previous.get(field) == current.get(field)
+        for field in _WEEKLY_AI_IDENTITY_FIELDS
+    )
+
+
+def _weekly_override_text_variants(
+    previous: Mapping[str, Any],
+    current: Mapping[str, Any],
+    editable_fields: tuple[str, ...],
+) -> list[dict]:
+    changed_fields = tuple(
+        field
+        for field in editable_fields
+        if previous.get(field) != current.get(field)
+    )
+    if not changed_fields:
+        return []
+    full = {
+        "source_kind": "teacher_override",
+        **{field: current.get(field) for field in editable_fields},
+    }
+    minimal = {
+        "source_kind": "teacher_override",
+        **{field: current.get(field) for field in changed_fields},
+    }
+    variants = [full]
+    if minimal != full:
+        variants.append(minimal)
+    unchanged = [
+        field for field in editable_fields if field not in set(changed_fields)
+    ]
+    # Partial API/UI payloads may also repeat unchanged editable fields.  Enumerate
+    # only subsets that include every changed field; never guess stripped/lost
+    # raw whitespace or a discarded client_key.
+    for extra_count in range(1, len(unchanged) + 1):
+        for extra in itertools.combinations(unchanged, extra_count):
+            included = set(changed_fields) | set(extra)
+            body = {
+                "source_kind": "teacher_override",
+                **{
+                    field: current.get(field)
+                    for field in editable_fields
+                    if field in included
+                },
+            }
+            if body not in variants:
+                variants.append(body)
+    return variants
+
+
+def _weekly_selector_patch(current: Mapping[str, Any]) -> dict:
+    return {
+        "source_kind": "daily_plan",
+        "daily_plan_id": current.get("daily_plan_id"),
+        "content_id": current.get("content_id"),
+        "content_version": current.get("content_version"),
+        "content_hash": current.get("content_hash"),
+        "section": current.get("section"),
+        "group_id": current.get("group_id"),
+        "game_id": current.get("game_id"),
+    }
+
+
+def _weekly_slot_patch_variants(previous: Any, current: Any) -> list[Any]:
+    if current is None:
+        return [None]
+    if not isinstance(current, Mapping):
+        return []
+    kind = current.get("source_kind")
+    if kind == "manual":
+        if (
+            current.get("manual_item_id") is None
+            or not isinstance(previous, Mapping)
+            or previous.get("source_kind") != "manual"
+            or previous.get("manual_item_id")
+            != current.get("manual_item_id")
+        ):
+            # A brand-new manual item's client_key is not persisted anywhere, so
+            # its exact request fingerprint cannot be reconstructed.
+            return []
+        return [
+            {
+                "source_kind": "manual",
+                "manual_item_id": current.get("manual_item_id"),
+                "client_key": None,
+                "name": current.get("name"),
+                "shared_objectives": current.get("shared_objectives"),
+                "guidance_points": current.get("guidance_points"),
+                "focus_guidance": current.get("focus_guidance"),
+            }
+        ]
+    if kind == "daily_plan":
+        if _weekly_same_daily_identity(previous, current):
+            return _weekly_override_text_variants(
+                previous, current, _WEEKLY_SLOT_TEXT_FIELDS
+            )
+        return [_weekly_selector_patch(current)]
+    if kind == "ai_supplement":
+        if _weekly_same_ai_identity(previous, current):
+            return _weekly_override_text_variants(
+                previous, current, _WEEKLY_SLOT_TEXT_FIELDS
+            )
+        return []
+    return []
+
+
+def _weekly_focus_patch_variants(previous: Any, current: Any) -> list[Any]:
+    if current is None:
+        return [None]
+    if not isinstance(current, Mapping):
+        return []
+    kind = current.get("source_kind")
+    if kind == "daily_plan":
+        if _weekly_same_daily_identity(previous, current):
+            return _weekly_override_text_variants(
+                previous, current, _WEEKLY_FOCUS_TEXT_FIELDS
+            )
+        return [_weekly_selector_patch(current)]
+    if kind == "ai_supplement":
+        if _weekly_same_ai_identity(previous, current):
+            return _weekly_override_text_variants(
+                previous, current, _WEEKLY_FOCUS_TEXT_FIELDS
+            )
+        return []
+    return []
+
+
+def _weekly_iter_save_patches(
+    previous: Mapping[str, Any],
+    current: Mapping[str, Any],
+    *,
+    limit: int = _WEEKLY_SAVE_PATCH_LIMIT,
+):
+    """Yield bounded exact save patch shapes, full-UI first, then minimal.
+
+    Only patch-controlled fields are reconstructed.  Read-only daily-follow
+    projections in ``deterministic`` source/effective and provenance flags are
+    deliberately ignored because the save service derives them.  Candidates are
+    generated lazily and capped by ``limit``; no Cartesian list of deep copies is
+    materialized.
+    """
+    if limit <= 0:
+        return
+    fixed: dict[str, Any] = {}
+    if previous.get("theme") != current.get("theme"):
+        fixed["theme"] = current.get("theme")
+    columns: dict[str, Any] = {}
+    previous_columns = previous.get("weekly_columns") or {}
+    current_columns = current.get("weekly_columns") or {}
+    for key in (
+        "key_week_focus",
+        "environment_setup",
+        "habit_culture",
+        "home_cooperation",
+    ):
+        if previous_columns.get(key) != current_columns.get(key):
+            columns[key] = current_columns.get(key)
+    if columns:
+        fixed["weekly_columns"] = columns
+    if previous.get("materials") != current.get("materials"):
+        fixed["materials"] = current.get("materials")
+
+    previous_rows = {
+        row["date"]: row for row in previous.get("deterministic") or []
+    }
+    current_rows = {
+        row["date"]: row for row in current.get("deterministic") or []
+    }
+    descriptors: list[tuple[str, str | None]] = []
+    option_lists: list[list[Any]] = []
+    for date_text, current_row in current_rows.items():
+        previous_row = previous_rows.get(date_text)
+        if previous_row is None:
+            continue
+        previous_override = previous_row.get("override") or {}
+        current_override = current_row.get("override") or {}
+        if previous_override == current_override:
+            continue
+        full_override = {
+            field: current_override.get(field)
+            for field in ("morning_talk_topic", "group_activity_theme")
+        }
+        minimal_override = {
+            field: current_override.get(field)
+            for field in ("morning_talk_topic", "group_activity_theme")
+            if previous_override.get(field) != current_override.get(field)
+        }
+        options = [full_override]
+        if minimal_override != full_override:
+            options.append(minimal_override)
+        descriptors.append(("deterministic_overrides", date_text))
+        option_lists.append(options)
+
+    previous_slots = previous.get("outdoor_game_slots") or {}
+    current_slots = current.get("outdoor_game_slots") or {}
+    for key in ("collective_1", "collective_2", "free_choice_1"):
+        previous_slot = previous_slots.get(key)
+        current_slot = current_slots.get(key)
+        if previous_slot == current_slot:
+            continue
+        options = _weekly_slot_patch_variants(previous_slot, current_slot)
+        if not options:
+            return
+        descriptors.append(("outdoor_game_slots", key))
+        option_lists.append(options)
+
+    if previous.get("focus_area") != current.get("focus_area"):
+        options = _weekly_focus_patch_variants(
+            previous.get("focus_area"), current.get("focus_area")
+        )
+        if not options:
+            return
+        descriptors.append(("focus_area", None))
+        option_lists.append(options)
+
+    def build(choice: tuple[Any, ...]) -> dict:
+        patch: dict[str, Any] = copy.deepcopy(fixed)
+        deterministic_overrides: dict[str, Any] = {}
+        slots: dict[str, Any] = {}
+        for (kind, key), value in zip(descriptors, choice):
+            if kind == "deterministic_overrides":
+                deterministic_overrides[key] = value
+            elif kind == "outdoor_game_slots":
+                slots[key] = value
+            else:
+                patch["focus_area"] = value
+        if deterministic_overrides:
+            patch["deterministic_overrides"] = deterministic_overrides
+        if slots:
+            patch["outdoor_game_slots"] = slots
+        return patch
+
+    if not option_lists:
+        yield build(())
+        return
+    full_indices = tuple(0 for _ in option_lists)
+    minimal_indices = tuple(
+        1 if len(options) > 1 else 0 for options in option_lists
+    )
+    yield build(
+        tuple(options[0] for options in option_lists)
+    )
+    yielded = 1
+    if yielded >= limit:
+        return
+    if minimal_indices != full_indices:
+        yield build(
+            tuple(
+                options[index]
+                for options, index in zip(option_lists, minimal_indices)
+            )
+        )
+        yielded += 1
+        if yielded >= limit:
+            return
+    ranges = [range(len(options)) for options in option_lists]
+    for indices in itertools.product(*ranges):
+        if indices == full_indices or indices == minimal_indices:
+            continue
+        choice = tuple(
+            options[index]
+            for options, index in zip(option_lists, indices)
+        )
+        yield build(choice)
+        yielded += 1
+        if yielded >= limit:
+            return
+
+
+def _weekly_source_history(
+    connection: sqlite3.Connection,
+    plans: dict[str, dict],
+    contents: dict[tuple[str, str], dict],
+) -> dict:
+    """Collect every weekly draft version and receipt before source checks."""
+    from app.local import weekly_plan_operations
+
+    by_plan: dict[str, dict[int, dict]] = {}
+    for (plan_id, content_id), item in contents.items():
+        by_plan.setdefault(plan_id, {})[item["version"]] = {
+            "id": content_id,
+            "version": item["version"],
+            "hash": item["hash"],
+            "content": item["content"],
+        }
+    operations: list[dict] = []
+    for row in connection.execute(
+        "SELECT id, profile_id, weekly_plan_id, action, input_fingerprint, "
+        "result_draft_id, result_draft_version, result_confirmed_id, "
+        "result_confirmed_version, result_snapshot_id, result_token_id, "
+        "result_json, request_id FROM local_weekly_plan_operations"
+    ).fetchall():
+        operation_id = row[0]
+        result = _weekly_json(row[11], f"operation {operation_id}")
+        try:
+            metadata = weekly_plan_operations.validate_metadata(
+                result,
+                weekly_plan_id=row[2],
+                draft_id=row[5],
+                draft_version=row[6],
+                confirmation_id=row[7],
+                confirmation_version=row[8],
+                snapshot_id=row[9],
+                token_id=row[10],
+                action=row[3],
+            )
+        except LocalWeeklyInvalid as exc:
+            raise BackupValidationError(
+                "BACKUP_DB_LOGICAL_INVALID",
+                f"备份数据库回执 metadata 不合法：{operation_id}",
+            ) from exc
+        operations.append(
+            {
+                "id": operation_id,
+                "profile_id": row[1],
+                "weekly_plan_id": row[2],
+                "action": row[3],
+                "input_fingerprint": row[4],
+                "result_draft_id": row[5],
+                "result_draft_version": row[6],
+                "request_id": row[12],
+                "schema_version": result.get("schema_version"),
+                "metadata": metadata,
+            }
+        )
+    v2_keys: dict[tuple[str, str, int, str], set[str]] = {}
+    for operation in operations:
+        if operation["schema_version"] != 2:
+            continue
+        operation_id = operation["id"]
+        metadata = operation["metadata"]
+        _weekly_require(
+            operation["action"] == "save",
+            f"operation override proof action {operation_id}",
+        )
+        plan_id = metadata.get("weekly_plan_id")
+        _weekly_require(
+            isinstance(plan_id, str) and plan_id in plans,
+            f"operation override proof plan {operation_id}",
+        )
+        plan = plans[plan_id]
+        _weekly_require(
+            operation["profile_id"] == plan["profile_id"],
+            f"operation override proof profile {operation_id}",
+        )
+        draft_id = metadata.get("draft_id")
+        draft_version = metadata.get("draft_version")
+        _weekly_require(
+            isinstance(draft_id, str) and type(draft_version) is int,
+            f"operation override proof draft {operation_id}",
+        )
+        current = by_plan.get(plan_id, {}).get(draft_version)
+        _weekly_require(
+            current is not None and current["id"] == draft_id,
+            f"operation override proof draft {operation_id}",
+        )
+        _weekly_require(
+            draft_version >= 2,
+            f"operation override proof previous {operation_id}",
+        )
+        previous = by_plan.get(plan_id, {}).get(draft_version - 1)
+        _weekly_require(
+            previous is not None
+            and previous["version"] == draft_version - 1,
+            f"operation override proof previous {operation_id}",
+        )
+        try:
+            changed = weekly_plan_operations.changed_daily_overrides(
+                previous["content"], current["content"]
+            )
+        except LocalWeeklyInvalid as exc:
+            raise BackupValidationError(
+                "BACKUP_DB_LOGICAL_INVALID",
+                f"备份数据库回执 override 键集不合法：{operation_id}",
+            ) from exc
+        _weekly_require(
+            bool(changed),
+            f"operation override changed keys {operation_id}",
+        )
+        try:
+            expected_proof = weekly_plan_operations.override_proof(
+                profile_id=operation["profile_id"],
+                plan_id=plan_id,
+                request_id=operation["request_id"],
+                input_fingerprint=operation["input_fingerprint"],
+                draft_id=draft_id,
+                draft_version=draft_version,
+                previous_hash=previous["hash"],
+                draft_hash=current["hash"],
+                keys=changed,
+            )
+        except LocalWeeklyInvalid as exc:
+            raise BackupValidationError(
+                "BACKUP_DB_LOGICAL_INVALID",
+                f"备份数据库回执 override proof 不合法：{operation_id}",
+            ) from exc
+        _weekly_require(
+            metadata.get("override_proof") == expected_proof,
+            f"operation override proof {operation_id}",
+        )
+        key = (
+            plan_id,
+            draft_id,
+            draft_version,
+            operation["profile_id"],
+        )
+        v2_keys.setdefault(key, set()).update(changed)
+
+    save_receipts: dict[tuple[str, str, int], list[dict]] = {}
+    refresh_receipts: dict[tuple[str, str, int], list[dict]] = {}
+    confirm_receipts: dict[tuple[str, str, int], list[dict]] = {}
+    for operation in operations:
+        draft_id = operation["result_draft_id"]
+        draft_version = operation["result_draft_version"]
+        if draft_id is None or draft_version is None:
+            continue
+        plan_id = operation["weekly_plan_id"]
+        key = (plan_id, draft_id, draft_version)
+        entry: dict[str, Any] = {
+            "profile_id": operation["profile_id"],
+            "fingerprint": operation["input_fingerprint"],
+            "schema_version": operation["schema_version"],
+        }
+        if operation["schema_version"] == 2:
+            entry["v2_keys"] = tuple(
+                sorted(
+                    v2_keys.get(
+                        (
+                            plan_id,
+                            draft_id,
+                            draft_version,
+                            operation["profile_id"],
+                        ),
+                        set(),
+                    )
+                )
+            )
+        if operation["action"] == "save":
+            save_receipts.setdefault(key, []).append(entry)
+        elif operation["action"] == "refresh":
+            refresh_receipts.setdefault(key, []).append(entry)
+        elif operation["action"] == "confirm":
+            confirm_receipts.setdefault(key, []).append(entry)
+    adoption_drafts: dict[
+        tuple[str, str, int, str], set[tuple[str, str]]
+    ] = {}
+    table = connection.execute(
+        "SELECT 1 FROM sqlite_master "
+        "WHERE type='table' AND name='local_weekly_plan_ai_adoption'"
+    ).fetchone()
+    if table is not None:
+        for (
+            profile_id,
+            plan_id,
+            draft_id,
+            draft_version,
+            target_key,
+            candidate_id,
+        ) in connection.execute(
+            "SELECT profile_id, weekly_plan_id, draft_id, draft_version, "
+            "target_key, candidate_id FROM local_weekly_plan_ai_adoption"
+        ).fetchall():
+            key = (plan_id, draft_id, draft_version, profile_id)
+            adoption_drafts.setdefault(key, set()).add(
+                (target_key, candidate_id)
+            )
+    calendar_revisions: dict[str, tuple[str, int]] = {}
+    if connection.execute(
+        "SELECT 1 FROM sqlite_master "
+        "WHERE type='table' AND name='local_calendar_revisions'"
+    ).fetchone() is not None:
+        for revision_id, term_id, revision_no in connection.execute(
+            "SELECT id, term_id, revision_no FROM local_calendar_revisions"
+        ).fetchall():
+            calendar_revisions[str(revision_id)] = (
+                str(term_id), revision_no
+            )
+    return {
+        "plans": by_plan,
+        "operations": operations,
+        "save_receipts": save_receipts,
+        "refresh_receipts": refresh_receipts,
+        "confirm_receipts": confirm_receipts,
+        "adoption_drafts": adoption_drafts,
+        "calendar_revisions": calendar_revisions,
+        "source_state": {},
+        "transition_cache": {},
+    }
+
+
+def _weekly_save_transition_patch(
+    history: dict,
+    plan: dict,
+    record: dict,
+    previous: dict | None,
+) -> dict | None:
+    cache = history["transition_cache"]
+    key = (plan["id"], record["id"], record["version"])
+    if key in cache:
+        return cache[key]
+    result: dict | None = None
+    if (
+        previous is not None
+        and previous["version"] == record["version"] - 1
+    ):
+        receipts = [
+            item
+            for item in history["save_receipts"].get(
+                (plan["id"], record["id"], record["version"]), []
+            )
+            if item.get("profile_id") == plan["profile_id"]
+            and item.get("schema_version", 1) == 1
+        ]
+        fingerprints = {
+            item.get("fingerprint")
+            for item in receipts
+            if isinstance(item.get("fingerprint"), str)
+        }
+        if fingerprints:
+            from app.local import weekly_plan_operations
+
+            for patch in _weekly_iter_save_patches(
+                previous["content"], record["content"]
+            ):
+                expected = weekly_plan_operations.fingerprint(
+                    "save",
+                    {
+                        "plan_id": plan["id"],
+                        "expected_draft_version": previous["version"],
+                        "patch": patch,
+                    },
+                )
+                if expected in fingerprints:
+                    result = patch
+                    break
+    cache[key] = result
+    return result
+
+
+def _weekly_save_receipt_exists(
+    history: dict,
+    plan: dict,
+    record: dict,
+    previous: dict | None,
+) -> bool:
+    if (
+        previous is None
+        or previous["version"] != record["version"] - 1
+    ):
+        return False
+    return any(
+        item.get("profile_id") == plan["profile_id"]
+        for item in history.get("save_receipts", {}).get(
+            (plan["id"], record["id"], record["version"]), []
+        )
+    )
+
+
+def _weekly_v2_override_covers(
+    history: dict,
+    plan: dict,
+    record: dict,
+    item_key: str,
+) -> bool:
+    slot_name = (
+        "focus_area"
+        if item_key == "focus_area"
+        else item_key.split(":", 1)[1]
+    )
+    return any(
+        item.get("profile_id") == plan["profile_id"]
+        and item.get("schema_version") == 2
+        and slot_name in (item.get("v2_keys") or ())
+        for item in history.get("save_receipts", {}).get(
+            (plan["id"], record["id"], record["version"]), []
+        )
+    )
+
+
+def _weekly_transition_is_refresh(
+    history: dict,
+    plan: dict,
+    record: dict,
+    previous: dict | None,
+) -> bool:
+    if (
+        previous is None
+        or previous["version"] != record["version"] - 1
+    ):
+        return False
+    return any(
+        item.get("profile_id") == plan["profile_id"]
+        for item in history.get("refresh_receipts", {}).get(
+            (plan["id"], record["id"], record["version"]), []
+        )
+    )
+
+
+def _weekly_without_edit_flags(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {
+            key: _weekly_without_edit_flags(item)
+            for key, item in value.items()
+            if key not in ("manual_edited", "edited")
+        }
+    if isinstance(value, list):
+        return [_weekly_without_edit_flags(item) for item in value]
+    return value
+
+
+def _weekly_confirm_follow_matches(
+    previous_content: dict, current_content: dict
+) -> bool:
+    if previous_content.get("schema_version") != current_content.get(
+        "schema_version"
+    ):
+        return False
+    for key in (
+        "theme",
+        "outdoor_game_slots",
+        "focus_area",
+        "weekly_columns",
+        "materials",
+        "ai_provenance",
+        "materials_provenance",
+        "calendar_basis",
+    ):
+        if previous_content.get(key) != current_content.get(key):
+            return False
+    previous_rows = {
+        row["date"]: row
+        for row in previous_content.get("deterministic") or []
+    }
+    current_rows = {
+        row["date"]: row
+        for row in current_content.get("deterministic") or []
+    }
+    if set(previous_rows) != set(current_rows):
+        return False
+    for date_text, previous_row in previous_rows.items():
+        current_row = current_rows[date_text]
+        if (
+            previous_row.get("day_state") != current_row.get("day_state")
+            or previous_row.get("override") != current_row.get("override")
+        ):
+            return False
+    previous_manifest = previous_content.get("source_manifest") or {}
+    current_manifest = current_content.get("source_manifest") or {}
+    return {
+        key: value
+        for key, value in previous_manifest.items()
+        if key != "sources"
+    } == {
+        key: value
+        for key, value in current_manifest.items()
+        if key != "sources"
+    }
+
+
+def _weekly_transition_is_confirm(
+    history: dict,
+    plan: dict,
+    record: dict,
+    previous: dict | None,
+) -> bool:
+    if (
+        previous is None
+        or previous["version"] != record["version"] - 1
+    ):
+        return False
+    receipts = [
+        item
+        for item in history.get("confirm_receipts", {}).get(
+            (plan["id"], record["id"], record["version"]), []
+        )
+        if item.get("profile_id") == plan["profile_id"]
+    ]
+    return bool(receipts) and _weekly_confirm_follow_matches(
+        previous["content"], record["content"]
+    )
+
+
+def _weekly_transition_is_adoption(
+    history: dict,
+    plan: dict,
+    record: dict,
+    previous: dict | None,
+) -> bool:
+    if (
+        previous is None
+        or previous["version"] != record["version"] - 1
+    ):
+        return False
+    return (
+        plan["id"],
+        record["id"],
+        record["version"],
+        plan["profile_id"],
+    ) in history.get("adoption_drafts", {})
+
+
+def _weekly_transition_is_calendar_repair(
+    history: dict,
+    plan: dict,
+    previous: dict | None,
+    record: dict,
+) -> bool:
+    if (
+        previous is None
+        or previous["version"] != record["version"] - 1
+    ):
+        return False
+    previous_content = previous["content"]
+    current_content = record["content"]
+    previous_calendar = previous_content.get("calendar_basis") or {}
+    current_calendar = current_content.get("calendar_basis") or {}
+    previous_revision = previous_calendar.get("calendar_revision_id")
+    current_revision = current_calendar.get("calendar_revision_id")
+    if (
+        not isinstance(previous_revision, str)
+        or not isinstance(current_revision, str)
+        or previous_revision == current_revision
+    ):
+        return False
+    revisions = history.get("calendar_revisions") or {}
+    previous_info = revisions.get(previous_revision)
+    current_info = revisions.get(current_revision)
+    if (
+        previous_info is None
+        or current_info is None
+        or previous_info[0] != plan["term_id"]
+        or current_info[0] != plan["term_id"]
+        or current_info[1] <= previous_info[1]
+    ):
+        return False
+    if any(
+        previous_content.get(key) != current_content.get(key)
+        for key in ("theme", "weekly_columns", "materials")
+    ):
+        return False
+    previous_rows = {
+        row["date"]: row
+        for row in previous_content.get("deterministic") or []
+    }
+    current_rows = {
+        row["date"]: row
+        for row in current_content.get("deterministic") or []
+    }
+    if set(previous_rows) != set(current_rows):
+        return False
+    for date_text, previous_row in previous_rows.items():
+        if previous_row.get("override") != current_rows[date_text].get(
+            "override"
+        ):
+            return False
+    previous_manifest = previous_content.get("source_manifest") or {}
+    current_manifest = current_content.get("source_manifest") or {}
+    for key in (
+        "profile_id",
+        "class_id",
+        "term_id",
+        "week_anchor_date",
+        "week_number",
+        "header",
+    ):
+        if previous_manifest.get(key) != current_manifest.get(key):
+            return False
+    if _weekly_without_edit_flags(
+        previous_content.get("ai_provenance")
+    ) != _weekly_without_edit_flags(current_content.get("ai_provenance")):
+        return False
+    if _weekly_without_edit_flags(
+        previous_content.get("materials_provenance")
+    ) != _weekly_without_edit_flags(
+        current_content.get("materials_provenance")
+    ):
+        return False
+    return True
+
+
+def _weekly_transition_recognized_for_inheritance(
+    history: dict,
+    plan: dict,
+    record: dict,
+    previous: dict | None,
+) -> bool:
+    if (
+        previous is None
+        or previous["version"] != record["version"] - 1
+    ):
+        return False
+    if _weekly_save_receipt_exists(history, plan, record, previous):
+        return True
+    if _weekly_transition_is_refresh(history, plan, record, previous):
+        return True
+    if _weekly_transition_is_confirm(history, plan, record, previous):
+        return True
+    if _weekly_transition_is_adoption(history, plan, record, previous):
+        return True
+    return _weekly_transition_is_calendar_repair(
+        history, plan, previous, record
+    )
+
+
+def _weekly_patch_teacher_override_applies(
+    patch: dict,
+    previous_content: dict,
+    current_item: dict,
+    *,
+    item_key: str,
+    focus: bool,
+) -> bool:
+    if focus:
+        body = patch.get("focus_area")
+        previous_item = previous_content.get("focus_area")
+        path = "focus_area"
+        slot_key = None
+    else:
+        slot_key = item_key.split(":", 1)[1]
+        slots = patch.get("outdoor_game_slots")
+        body = slots.get(slot_key) if isinstance(slots, dict) else None
+        previous_item = (
+            (previous_content.get("outdoor_game_slots") or {}).get(slot_key)
+        )
+        path = f"outdoor_game_slots.{slot_key}"
+    if not isinstance(body, dict) or body.get("source_kind") != "teacher_override":
+        return False
+    if (
+        not isinstance(previous_item, dict)
+        or previous_item.get("source_kind") != "daily_plan"
+    ):
+        return False
+    from app.local import weekly_plan_content
+
+    try:
+        result = weekly_plan_content._teacher_override(
+            previous_item,
+            body,
+            path,
+            slot_key=slot_key,
+            focus=focus,
+        )
+    except Exception:  # noqa: BLE001 - invalid override evidence refuses
+        return False
+    return result == current_item
+
+
+def _weekly_refresh_preserves_item(
+    previous_item: dict,
+    current_item: dict,
+    daily_item: dict,
+    *,
+    focus: bool,
+) -> bool:
+    identity_fields = (
+        _WEEKLY_FOCUS_IDENTITY_FIELDS
+        if focus
+        else _WEEKLY_SLOT_IDENTITY_FIELDS
+    )
+    if any(
+        previous_item.get(field) != current_item.get(field)
+        for field in identity_fields
+    ):
+        return False
+    if current_item.get("source_kind") != "daily_plan":
+        return False
+    expected = copy.deepcopy(daily_item)
+    fields = (
+        _WEEKLY_FOCUS_TEXT_FIELDS if focus else _WEEKLY_SLOT_TEXT_FIELDS
+    )
+    for field in fields:
+        raw_value = previous_item.get(field)
+        if raw_value is None:
+            expected[field] = daily_item.get(field)
+        elif isinstance(raw_value, str):
+            if raw_value == "":
+                expected[field] = ""
+            elif raw_value.strip() and raw_value != daily_item.get(field):
+                expected[field] = raw_value
+        else:
+            expected[field] = daily_item.get(field)
+    return current_item == expected
+
+
+def _weekly_item_scope(item_key: str) -> str:
+    return (
+        "focus_area"
+        if item_key == "focus_area"
+        else item_key.split(":", 1)[1]
+    )
+
+
+def _weekly_adoption_provenance_entry(
+    content: dict, scope: str
+) -> dict | None:
+    provenance = content.get("ai_provenance")
+    if not isinstance(provenance, dict):
+        return None
+    if scope == "games":
+        entry = provenance.get("games")
+    else:
+        scoped = provenance.get("game_scopes")
+        entry = scoped.get(scope) if isinstance(scoped, dict) else None
+    return entry if isinstance(entry, dict) else None
+
+
+def _weekly_adoption_binding(scope: str, entry: dict) -> dict:
+    immutable = {
+        key: copy.deepcopy(entry.get(key))
+        for key in _ADOPTION_IMMUTABLE
+    }
+    return {
+        "scope": scope,
+        "adopted_draft_id": entry.get("adopted_draft_id"),
+        "adopted_draft_version": entry.get("adopted_draft_version"),
+        "candidate_id": entry.get("candidate_id"),
+        "immutable_hash": _weekly_hash(immutable),
+    }
+
+
+def _weekly_origin_adoption_binding(
+    history: dict | None,
+    plan: dict,
+    content: dict,
+    content_id: str | None,
+    content_version: int | None,
+    item_key: str,
+) -> dict | None:
+    if (
+        history is None
+        or content_id is None
+        or content_version is None
+    ):
+        return None
+    events = history.get("adoption_drafts", {}).get(
+        (plan["id"], content_id, content_version, plan["profile_id"])
+    )
+    if not events:
+        return None
+    provenance = content.get("ai_provenance")
+    if not isinstance(provenance, dict):
+        return None
+    scope_key = _weekly_item_scope(item_key)
+    matches: list[tuple[str, dict]] = []
+    games = provenance.get("games")
+    if (
+        isinstance(games, dict)
+        and games.get("adopted_draft_id") == content_id
+        and games.get("adopted_draft_version") == content_version
+    ):
+        matches.append(("games", games))
+    scoped = provenance.get("game_scopes")
+    if isinstance(scoped, dict):
+        entry = scoped.get(scope_key)
+        if (
+            isinstance(entry, dict)
+            and entry.get("adopted_draft_id") == content_id
+            and entry.get("adopted_draft_version") == content_version
+        ):
+            matches.append((scope_key, entry))
+    if len(matches) != 1:
+        return None
+    scope, entry = matches[0]
+    candidate_id = entry.get("candidate_id")
+    if not isinstance(candidate_id, str) or (
+        "games", candidate_id
+    ) not in events:
+        return None
+    return _weekly_adoption_binding(scope, entry)
+
+
+def _weekly_adoption_binding_current(
+    content: dict, item_key: str, binding: Any
+) -> bool:
+    if not isinstance(binding, dict):
+        return False
+    scope = binding.get("scope")
+    if scope not in ("games", _weekly_item_scope(item_key)):
+        return False
+    entry = _weekly_adoption_provenance_entry(content, str(scope))
+    if not isinstance(entry, dict):
+        return False
+    if (
+        entry.get("adopted_draft_id") != binding.get("adopted_draft_id")
+        or entry.get("adopted_draft_version")
+        != binding.get("adopted_draft_version")
+        or entry.get("candidate_id") != binding.get("candidate_id")
+    ):
+        return False
+    immutable = {
+        key: copy.deepcopy(entry.get(key))
+        for key in _ADOPTION_IMMUTABLE
+    }
+    return _weekly_hash(immutable) == binding.get("immutable_hash")
+
+
+def _weekly_adoption_entries(content: dict) -> list[tuple[str, dict]]:
+    provenance = content.get("ai_provenance")
+    if not isinstance(provenance, dict):
+        return []
+    entries: list[tuple[str, dict]] = []
+    games = provenance.get("games")
+    if isinstance(games, dict):
+        entries.append(("games", games))
+    scoped = provenance.get("game_scopes")
+    if isinstance(scoped, dict):
+        for scope, entry in scoped.items():
+            if isinstance(entry, dict):
+                entries.append((str(scope), entry))
+    return entries
+
+
+def _weekly_save_preserves_provenance(
+    previous_content: dict, current_content: dict
+) -> bool:
+    previous_entries = dict(_weekly_adoption_entries(previous_content))
+    current_entries = dict(_weekly_adoption_entries(current_content))
+    if set(previous_entries) != set(current_entries):
+        return False
+    for scope, entry in previous_entries.items():
+        current_entry = current_entries[scope]
+        if _weekly_adoption_binding(
+            scope, entry
+        ) != _weekly_adoption_binding(scope, current_entry):
+            return False
+    return True
+
+
+def _weekly_inherited_source_evidence(
+    previous_kind: Any,
+    previous_ref: Any,
+    content: dict,
+    item_key: str,
+) -> dict | None:
+    if previous_kind == "save":
+        return {"kind": "save"}
+    if previous_kind == "adoption" and _weekly_adoption_binding_current(
+        content, item_key, previous_ref
+    ):
+        return {"kind": "adoption", "adoption_ref": previous_ref}
+    return None
+
+
+def _weekly_item_source_evidence(
+    *,
+    content: dict,
+    content_id: str | None,
+    content_version: int | None,
+    record: dict | None,
+    previous: dict | None,
+    history: dict,
+    plan: dict,
+    item_key: str,
+    item: dict,
+    daily_item: dict,
+    focus: bool,
+    origin_binding: dict | None,
+) -> dict | None:
+    """Return evidence anchoring one daily-source difference.
+
+    Only a new difference on this version reconstructs the same-slot old save
+    patch.  An unchanged item inherits adjacent verified evidence without
+    requiring unrelated save fields (for example a new manual client_key) to be
+    reversible.
+    """
+    if content_id is None or content_version is None or record is None:
+        return None
+    if origin_binding is not None:
+        return {"kind": "adoption", "adoption_ref": origin_binding}
+    if (
+        previous is None
+        or previous["version"] != content_version - 1
+    ):
+        return None
+    previous_state = history["source_state"].get(
+        (plan["id"], previous["version"]), {}
+    )
+    previous_entry = previous_state.get(item_key)
+    if isinstance(previous_entry, dict):
+        previous_item = previous_entry.get("item")
+        previous_kind = previous_entry.get("kind")
+        previous_ref = previous_entry.get("adoption_ref")
+        if previous_item == item:
+            if not _weekly_transition_recognized_for_inheritance(
+                history, plan, record, previous
+            ):
+                return None
+            return _weekly_inherited_source_evidence(
+                previous_kind, previous_ref, content, item_key
+            )
+        if (
+            isinstance(previous_item, dict)
+            and (
+                _weekly_transition_is_refresh(
+                    history, plan, record, previous
+                )
+                or _weekly_transition_is_calendar_repair(
+                    history, plan, previous, record
+                )
+            )
+            and _weekly_refresh_preserves_item(
+                previous_item, item, daily_item, focus=focus
+            )
+        ):
+            return _weekly_inherited_source_evidence(
+                previous_kind, previous_ref, content, item_key
+            )
+    if (
+        _weekly_v2_override_covers(history, plan, record, item_key)
+        and _weekly_save_preserves_provenance(previous["content"], content)
+    ):
+        return {"kind": "save"}
+    patch = _weekly_save_transition_patch(
+        history, plan, record, previous
+    )
+    if (
+        patch is not None
+        and _weekly_patch_teacher_override_applies(
+            patch,
+            previous["content"],
+            item,
+            item_key=item_key,
+            focus=focus,
+        )
+        and _weekly_save_preserves_provenance(
+            previous["content"], content
+        )
+    ):
+        return {"kind": "save"}
+    return None
+
+
 def _weekly_validate_sources(
     content: dict,
     plan: dict,
     daily_contents: dict[tuple[str, str], dict],
+    *,
+    content_id: str | None = None,
+    content_version: int | None = None,
+    history: dict | None = None,
 ) -> None:
-    week_dates = {
-        (date.fromisoformat(plan["anchor"]) + timedelta(days=offset)).isoformat()
-        for offset in range(7)
-    }
+    week_dates = _weekly_week_dates(plan)
     manifest = content["source_manifest"]
     for item in manifest.get("sources") or []:
         if not isinstance(item, dict) or item.get("daily_plan_id") is None:
@@ -1069,75 +2801,168 @@ def _weekly_validate_sources(
                 label="deterministic source",
                 check_text=True,
             )
+    record: dict | None = None
+    if (
+        history is not None
+        and content_id is not None
+        and content_version is not None
+    ):
+        record = history["plans"].get(plan["id"], {}).get(content_version)
+        _weekly_require(
+            record is not None and record["id"] == content_id,
+            "weekly source history",
+        )
+    previous = (
+        history["plans"].get(plan["id"], {}).get(content_version - 1)
+        if history is not None and content_version is not None
+        else None
+    )
+    state: dict[str, dict] = {}
+    origin_bindings: dict[str, dict | None] = {}
+
+    def origin_binding_for(item_key: str) -> dict | None:
+        if item_key not in origin_bindings:
+            origin_bindings[item_key] = _weekly_origin_adoption_binding(
+                history,
+                plan,
+                content,
+                content_id,
+                content_version,
+                item_key,
+            )
+        return origin_bindings[item_key]
+
     for key, slot in content["outdoor_game_slots"].items():
         if slot is None or slot.get("source_kind") != "daily_plan":
             continue
-        source_date = _weekly_slot_source_date(slot, daily_contents, week_dates)
-        _weekly_require(source_date is not None, f"outdoor slot {key} source date")
-        adopted = _weekly_source_row(
+        label = f"outdoor slot {key}"
+        item_key = f"slot:{key}"
+        source_date = _weekly_slot_source_date(
+            slot, daily_contents, week_dates
+        )
+        _weekly_require(
+            source_date is not None, f"{label} source date"
+        )
+        daily_item, group, _game = _weekly_resolve_daily_source(
             daily_contents,
             slot,
             plan=plan,
             day_date=source_date,
-            label=f"outdoor slot {key}",
-            check_text=False,
+            label=label,
+            slot_key=key,
         )
-        group = next(
-            (
-                item
-                for item in adopted.get("morning_games") or []
-                if item.get("group_id") == slot.get("group_id")
-            ),
-            None,
-        )
-        _weekly_require(group is not None, f"outdoor slot {key} group")
-        name = _weekly_game_name(group, slot.get("game_id"))
-        _weekly_require(name is not None, f"outdoor slot {key} game")
-        _weekly_require(slot.get("name") == name, f"outdoor slot {key} text")
-        for field in ("shared_objectives", "guidance_points", "focus_guidance"):
-            if (
-                field == "shared_objectives"
-                and key == "free_choice_1"
-                and _weekly_free_choice_objective_evidence(content, slot, group)
-            ):
-                continue
-            _weekly_require(
-                (slot.get(field) or "") == (group.get(field) or ""),
-                f"outdoor slot {key} {field}",
+        changed = _weekly_diff_daily_item(slot, daily_item, focus=False)
+        mismatch = bool(changed)
+        changed = set(changed)
+        origin_binding = origin_binding_for(item_key)
+        objective_origin = False
+        if (
+            key == "free_choice_1"
+            and "shared_objectives" in changed
+            and (
+                history is None
+                or (
+                    origin_binding is not None
+                    and origin_binding.get("scope") == "free_choice_1"
+                )
             )
+            and _weekly_free_choice_objective_evidence(content, slot, group)
+        ):
+            changed.discard("shared_objectives")
+            objective_origin = True
+        evidence: dict | None = None
+        if changed:
+            evidence = (
+                _weekly_item_source_evidence(
+                    content=content,
+                    content_id=content_id,
+                    content_version=content_version,
+                    record=record,
+                    previous=previous,
+                    history=history,
+                    plan=plan,
+                    item_key=item_key,
+                    item=slot,
+                    daily_item=daily_item,
+                    focus=False,
+                    origin_binding=origin_binding,
+                )
+                if history is not None
+                else None
+            )
+            _weekly_require(
+                evidence is not None, f"{label} text"
+            )
+        if history is not None and (mismatch or evidence is not None):
+            if evidence is None and objective_origin:
+                evidence = {
+                    "kind": "adoption",
+                    "adoption_ref": origin_binding,
+                }
+            state[item_key] = {
+                "item": copy.deepcopy(slot),
+                "kind": evidence["kind"] if evidence else "adoption",
+                "adoption_ref": (
+                    evidence.get("adoption_ref") if evidence else None
+                ),
+            }
     focus = content.get("focus_area")
     if focus is not None and focus.get("source_kind") == "daily_plan":
-        source_date = _weekly_slot_source_date(focus, daily_contents, week_dates)
-        _weekly_require(source_date is not None, "focus area source date")
-        adopted = _weekly_source_row(
+        source_date = _weekly_slot_source_date(
+            focus, daily_contents, week_dates
+        )
+        _weekly_require(
+            source_date is not None, "focus area source date"
+        )
+        daily_item, _group, _game = _weekly_resolve_daily_source(
             daily_contents,
             focus,
             plan=plan,
             day_date=source_date,
             label="focus area",
-            check_text=False,
+            slot_key=None,
         )
-        group = next(
-            (
-                item
-                for item in adopted.get("post_group_games") or []
-                if item.get("group_id") == focus.get("group_id")
-            ),
-            None,
-        )
-        _weekly_require(group is not None, "focus area group")
-        name = _weekly_game_name(group, focus.get("game_id"))
-        _weekly_require(name is not None, "focus area game")
-        _weekly_require(focus.get("name") == name, "focus area text")
-        _weekly_require(
-            focus.get("context_kind") == group.get("context_kind"),
-            "focus area context_kind",
-        )
-        for field in ("area", "objectives", "guidance", "support_strategy"):
-            _weekly_require(
-                (focus.get(field) or "") == (group.get(field) or ""),
-                f"focus area {field}",
+        changed = _weekly_diff_daily_item(focus, daily_item, focus=True)
+        mismatch = bool(changed)
+        changed = set(changed)
+        item_key = "focus_area"
+        origin_binding = origin_binding_for(item_key)
+        evidence = None
+        if changed:
+            evidence = (
+                _weekly_item_source_evidence(
+                    content=content,
+                    content_id=content_id,
+                    content_version=content_version,
+                    record=record,
+                    previous=previous,
+                    history=history,
+                    plan=plan,
+                    item_key=item_key,
+                    item=focus,
+                    daily_item=daily_item,
+                    focus=True,
+                    origin_binding=origin_binding,
+                )
+                if history is not None
+                else None
             )
+            _weekly_require(
+                evidence is not None, "focus area text"
+            )
+        if history is not None and (mismatch or evidence is not None):
+            state[item_key] = {
+                "item": copy.deepcopy(focus),
+                "kind": evidence["kind"] if evidence else "adoption",
+                "adoption_ref": (
+                    evidence.get("adoption_ref") if evidence else None
+                ),
+            }
+    if (
+        history is not None
+        and content_version is not None
+    ):
+        history["source_state"][(plan["id"], content_version)] = state
 
 
 def _weekly_validate_export_manifest(
@@ -1197,7 +3022,8 @@ def _weekly_reconstruct_adoption(connection: sqlite3.Connection, plans: dict[str
                                  candidates: dict[str, tuple], provenance: dict,
                                  origin_id: str, origin_version: int,
                                  target: str,
-                                 *, game_scope: str | None = None) -> None:
+                                 *, game_scope: str | None = None,
+                                 daily_contents: dict[tuple[str, str], dict] | None = None) -> None:
     from app.local import weekly_ai_contracts, weekly_ai_inputs
     from app.local import weekly_plan_content
     candidate = candidates.get(provenance.get("candidate_id"))
@@ -1269,6 +3095,12 @@ def _weekly_reconstruct_adoption(connection: sqlite3.Connection, plans: dict[str
         raise BackupValidationError(
             "BACKUP_DB_LOGICAL_INVALID", "备份数据库周计划采用候选原点无法规范化"
         ) from exc
+    if target == "games":
+        _weekly_verify_candidate_daily_sources(
+            candidate_value,
+            plan=plans[candidate[4]],
+            daily_contents=daily_contents,
+        )
     meta = {key: provenance[key] for key in (
         "candidate_id", "candidate_hash", "input_id", "execution_id",
         "contract_version", "dependency_hash", "adopter_profile_id",
@@ -1307,13 +3139,24 @@ def _weekly_reconstruct_adoption(connection: sqlite3.Connection, plans: dict[str
         focus = value.get("focus_area")
         if isinstance(focus, dict) and focus.get("source_kind") == "ai_supplement":
             ai_ids["focus_area"] = focus["ai_item_id"]
-    edited_value = (
-        _weekly_scoped_edited_value(
-            candidate_value, provenance, origin_content, game_scope
+    edited_value = None
+    if target == "games":
+        if game_scope is not None:
+            edited_value = _weekly_scoped_edited_value(
+                candidate_value, provenance, origin_content, game_scope
+            )
+        else:
+            edited_value = _weekly_full_games_edited_value(
+                candidate_value, provenance, origin_content
+            )
+    elif target in weekly_plan_content.WEEKLY_COLUMN_KEYS:
+        edited_value = _weekly_column_edited_value(
+            target, candidate_value, provenance, origin_content
         )
-        if target == "games" and game_scope is not None
-        else None
-    )
+    elif target == "materials":
+        edited_value = _weekly_materials_edited_value(
+            candidate_value, provenance, origin_content
+        )
 
     def _apply_expected(edit_value):
         return weekly_plan_content.apply_weekly_ai_adoption(
@@ -1407,7 +3250,8 @@ def _weekly_reconstruct_adoption(connection: sqlite3.Connection, plans: dict[str
                 and expected["focus_area"] == origin_content["focus_area"]
                 and expected["ai_provenance"]["games"]
                 == origin_content["ai_provenance"]["games"]
-                and expected["ai_provenance"]["games"].get("manual_edited") is False,
+                and expected["ai_provenance"]["games"].get("manual_edited")
+                is (edited_value is not None),
                 "weekly origin games value",
             )
         else:
@@ -1449,7 +3293,8 @@ def _weekly_reconstruct_adoption(connection: sqlite3.Connection, plans: dict[str
             expected["materials"] == origin_content["materials"]
             and expected["materials_provenance"]
             == origin_content["materials_provenance"]
-            and expected["materials_provenance"].get("edited") is False,
+            and expected["materials_provenance"].get("edited")
+            is (edited_value is not None),
             "weekly origin materials value",
         )
     else:
@@ -1458,7 +3303,8 @@ def _weekly_reconstruct_adoption(connection: sqlite3.Connection, plans: dict[str
             == origin_content["weekly_columns"][target]
             and expected["ai_provenance"][target]
             == origin_content["ai_provenance"][target]
-            and expected["ai_provenance"][target].get("manual_edited") is False,
+            and expected["ai_provenance"][target].get("manual_edited")
+            is (edited_value is not None),
             "weekly origin column value",
         )
     expected_hash = _weekly_target_digest(expected, target, game_scope)
@@ -1523,6 +3369,7 @@ def _weekly_validate_adoption_provenance(
     provenance: dict,
     *,
     game_scope: str | None = None,
+    daily_contents: dict[tuple[str, str], dict] | None = None,
 ) -> None:
     from app.local import weekly_plan_content
 
@@ -1559,6 +3406,7 @@ def _weekly_validate_adoption_provenance(
         connection, plans, contents, candidates, origin_value,
         origin_id, provenance.get("adopted_draft_version"), target,
         game_scope=game_scope,
+        daily_contents=daily_contents,
     )
     candidate = candidates.get(provenance.get("candidate_id"))
     _weekly_require(
@@ -1575,7 +3423,9 @@ def _weekly_validate_adoption_provenance(
 
 def _weekly_ai_provenance(connection: sqlite3.Connection, plans: dict[str, dict],
                           contents: dict[tuple[str, str], dict],
-                          candidates: dict[str, tuple]) -> None:
+                          candidates: dict[str, tuple],
+                          *,
+                          daily_contents: dict[tuple[str, str], dict] | None = None) -> None:
     from app.local import weekly_plan_content
     for (plan_id, content_id), item in contents.items():
         body = item["content"]
@@ -1593,6 +3443,7 @@ def _weekly_ai_provenance(connection: sqlite3.Connection, plans: dict[str, dict]
             _weekly_validate_adoption_provenance(
                 connection, plans, contents, candidates, plan_id, target,
                 provenance,
+                daily_contents=daily_contents,
             )
         scoped = (body.get("ai_provenance") or {}).get(
             weekly_plan_content.SCOPED_GAMES_PROVENANCE_KEY
@@ -1608,6 +3459,7 @@ def _weekly_ai_provenance(connection: sqlite3.Connection, plans: dict[str, dict]
                 _weekly_validate_adoption_provenance(
                     connection, plans, contents, candidates, plan_id, "games",
                     provenance, game_scope=scope,
+                    daily_contents=daily_contents,
                 )
         materials = body.get("materials_provenance")
         if materials is not None:
@@ -1660,7 +3512,8 @@ def _weekly_ai_provenance(connection: sqlite3.Connection, plans: dict[str, dict]
                                     materials.get("adopted_draft_version"))
             _weekly_reconstruct_adoption(
                 connection, plans, contents, candidates, origin_materials,
-                origin_id, materials.get("adopted_draft_version"), "materials"
+                origin_id, materials.get("adopted_draft_version"), "materials",
+                daily_contents=daily_contents,
             )
             candidate = candidates.get(materials.get("candidate_id"))
             _weekly_require(
@@ -1697,11 +3550,12 @@ def _weekly_ai_adoptions(connection: sqlite3.Connection, plans: dict[str, dict],
             candidate is not None and candidate[1] == profile_id
             and candidate[4] == plan_id, "weekly adoption candidate",
         )
-        from app.local import weekly_ai_contracts
+        from app.local import weekly_ai_contracts, weekly_plan_content
         _weekly_require(
             weekly_ai_contracts.target_for_task(candidate[8]) == target_key,
             "weekly adoption candidate target",
         )
+        _weekly_require(target_key in _WEEKLY_AI_TARGETS, "weekly adoption target")
         scope = _weekly_input_game_scope(
             connection, candidate[7], label="weekly adoption candidate"
         )
@@ -1710,13 +3564,55 @@ def _weekly_ai_adoptions(connection: sqlite3.Connection, plans: dict[str, dict],
             or (target_key == "games" and candidate[8] == "weekly_games_select"),
             "weekly adoption candidate scope",
         )
+        body = content["content"]
+        ai_provenance = body.get("ai_provenance")
+        if target_key == "games":
+            if scope is None:
+                adoption_provenance = (
+                    ai_provenance.get("games")
+                    if isinstance(ai_provenance, Mapping)
+                    else None
+                )
+                provenance_label = "weekly adoption provenance games"
+            else:
+                scoped = (
+                    ai_provenance.get(
+                        weekly_plan_content.SCOPED_GAMES_PROVENANCE_KEY
+                    )
+                    if isinstance(ai_provenance, Mapping)
+                    else None
+                )
+                adoption_provenance = (
+                    scoped.get(scope) if isinstance(scoped, Mapping) else None
+                )
+                provenance_label = "weekly adoption provenance scoped games"
+        elif target_key in weekly_plan_content.WEEKLY_COLUMN_KEYS:
+            adoption_provenance = (
+                ai_provenance.get(target_key)
+                if isinstance(ai_provenance, Mapping)
+                else None
+            )
+            provenance_label = "weekly adoption provenance column"
+        else:
+            adoption_provenance = body.get("materials_provenance")
+            provenance_label = "weekly adoption provenance materials"
+        _weekly_require(
+            isinstance(adoption_provenance, Mapping)
+            and adoption_provenance.get("candidate_id") == candidate_id
+            and adoption_provenance.get("input_id") == candidate[7]
+            and adoption_provenance.get("execution_id") == candidate[6]
+            and adoption_provenance.get("contract_version") == candidate[12]
+            and adoption_provenance.get("adopter_profile_id") == profile_id
+            and adoption_provenance.get("adopted_draft_id") == draft_id
+            and adoption_provenance.get("adopted_draft_version") == draft_version,
+            provenance_label,
+        )
         operation = connection.execute(
             "SELECT operation_kind, result_json, request_id FROM local_ai_operations "
             "WHERE id=? AND profile_id=?", (operation_id, profile_id)
         ).fetchone()
         _weekly_require(operation is not None and operation[0] == "weekly_ai_adopt",
                         "weekly adoption operation")
-        _weekly_require(target_key in _WEEKLY_AI_TARGETS, "weekly adoption target")
         _weekly_require(
             isinstance(before_hash, str) and len(before_hash) == 64
             and isinstance(after_hash, str) and len(after_hash) == 64,
@@ -1772,6 +3668,21 @@ def _weekly_ai_adoptions(connection: sqlite3.Connection, plans: dict[str, dict],
         )
     return rows
 
+
+_WEEKLY_AI_SAVED_INPUT_TASKS = frozenset(
+    {"weekly_environment_setup", "weekly_materials_generate"}
+)
+
+
+def _weekly_input_schema_allowed(task_type: Any, version: Any) -> bool:
+    """Local AI input/candidate schema versions allowed for one weekly task."""
+    if type(version) is not int or version not in (1, 2):
+        return False
+    if task_type not in _WEEKLY_AI_TASKS:
+        return False
+    return version == 1 or task_type in _WEEKLY_AI_SAVED_INPUT_TASKS
+
+
 def _weekly_ai_candidates(connection: sqlite3.Connection, plans: dict[str, dict],
                           tasks: dict[str, tuple],
                           executions: dict[str, tuple]) -> dict[str, tuple]:
@@ -1797,15 +3708,22 @@ def _weekly_ai_candidates(connection: sqlite3.Connection, plans: dict[str, dict]
             "weekly candidate chain",
         )
         _weekly_require(
-            tasks[task_id][1] == profile_id and tasks[task_id][4] == plan_id
+            executions[execution_id][1] == task_id
             and executions[execution_id][2] == profile_id
+            and executions[execution_id][3] == "weekly_plan"
             and executions[execution_id][4] == plan_id
-            and executions[execution_id][6] == tasks[task_id][5],
+            and executions[execution_id][5] == plan_id
+            and executions[execution_id][6] == input_id
+            and executions[execution_id][7] == task_type
+            and executions[execution_id][8] == contract_version
+            and tasks[task_id][1] == profile_id
+            and tasks[task_id][4] == plan_id
+            and tasks[task_id][5] == input_id
+            and tasks[task_id][6] == task_type,
             "weekly candidate identity",
         )
         _weekly_require(isinstance(candidate_hash, str) and len(candidate_hash) == 64,
                         "weekly candidate hash")
-        _weekly_require(schema_version == 1, "weekly candidate schema")
         try:
             from app.local import weekly_ai_contracts
             contract_ok = weekly_ai_contracts.supports_prompt_contract(
@@ -1813,14 +3731,34 @@ def _weekly_ai_candidates(connection: sqlite3.Connection, plans: dict[str, dict]
         except Exception:  # noqa: BLE001 - unknown/invalid contract is unsafe
             contract_ok = False
         _weekly_require(contract_ok, "weekly candidate contract")
+        input_row = connection.execute(
+            "SELECT profile_id, weekly_plan_id, input_schema_version, task_type, "
+            "dependencies_json FROM local_ai_inputs WHERE id=?",
+            (input_id,),
+        ).fetchone()
+        _weekly_require(input_row is not None, "weekly candidate input")
+        input_profile_id, input_plan_id, input_schema_version, \
+            input_task_type, dependencies_json = input_row
+        _weekly_require(
+            input_profile_id == profile_id
+            and input_plan_id == plan_id
+            and input_task_type == task_type,
+            "weekly candidate input",
+        )
+        _weekly_require(
+            _weekly_input_schema_allowed(task_type, input_schema_version),
+            "weekly candidate input version",
+        )
+        _weekly_require(
+            _weekly_input_schema_allowed(task_type, schema_version)
+            and schema_version == input_schema_version,
+            "weekly candidate schema",
+        )
         try:
             from app.local import weekly_ai_contracts, weekly_ai_inputs
-            input_row = connection.execute(
-                "SELECT dependencies_json FROM local_ai_inputs WHERE id=?",
-                (input_id,),
-            ).fetchone()
-            _weekly_require(input_row is not None, "weekly candidate input")
-            dependencies = _weekly_json(input_row[0], "weekly candidate dependencies")
+            dependencies = _weekly_json(
+                dependencies_json, "weekly candidate dependencies"
+            )
             manifest = weekly_ai_inputs.server_manifest_from_dependencies(
                 dependencies
             )
@@ -1833,6 +3771,12 @@ def _weekly_ai_candidates(connection: sqlite3.Connection, plans: dict[str, dict]
             raise BackupValidationError(
                 "BACKUP_DB_LOGICAL_INVALID", "备份数据库周计划候选无法规范化"
             ) from exc
+        _weekly_require(
+            type(manifest.get("schema_version")) is int
+            and manifest.get("schema_version") == schema_version
+            and manifest.get("task_type") == task_type,
+            "weekly candidate manifest schema",
+        )
         _weekly_require(_weekly_canonical(validated) == _weekly_canonical(raw_value),
                         "weekly candidate normalized value")
         _weekly_require(expected == candidate_hash, "weekly candidate normalized hash")
@@ -1844,12 +3788,12 @@ def _weekly_ai_executions(connection: sqlite3.Connection, plans: dict[str, dict]
         row[0]: row
         for row in connection.execute(
             "SELECT id, task_id, profile_id, source_kind, source_id, weekly_plan_id, "
-            "input_id, task_type FROM local_ai_executions "
+            "input_id, task_type, contract_version FROM local_ai_executions "
             "WHERE source_kind='weekly_plan'"
         ).fetchall()
     }
     for execution_id, task_id, profile_id, source_kind, source_id, plan_id, \
-            input_id, task_type in executions.values():
+            input_id, task_type, contract_version in executions.values():
         _weekly_require(
             source_kind == "weekly_plan" and source_id == plan_id
             and plan_id in plans and plans[plan_id]["profile_id"] == profile_id
@@ -1873,8 +3817,45 @@ def _weekly_ai_executions(connection: sqlite3.Connection, plans: dict[str, dict]
             )
     return executions
 
+def _weekly_inner_contract_field_path(
+    exc: BaseException,
+) -> str | None:
+    try:
+        from app.local import weekly_ai_contracts
+    except Exception:  # noqa: BLE001 - diagnostic helper never masks error
+        return None
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if (
+            isinstance(current, weekly_ai_contracts.WeeklyAIContractError)
+            and current.field_path == "dependencies.selected"
+        ):
+            return current.field_path
+        current = current.__cause__
+    return None
+
+
+def _weekly_input_validation_error(
+    exc: BaseException, *, task_type: str, draft_version: int
+) -> BackupValidationError:
+    error = BackupValidationError(
+        "BACKUP_DB_LOGICAL_INVALID", "备份数据库周计划输入无法规范化"
+    )
+    if _weekly_inner_contract_field_path(exc) == "dependencies.selected":
+        error.weekly_diagnostic = {
+            "task_type": task_type,
+            "draft_version": draft_version,
+            "field_path": "dependencies.selected",
+        }
+    return error
+
+
 def _weekly_ai_inputs(connection: sqlite3.Connection, plans: dict[str, dict],
-                      contents: dict[tuple[str, str], dict]) -> dict[str, tuple]:
+                      contents: dict[tuple[str, str], dict],
+                      *,
+                      daily_contents: dict[tuple[str, str], dict] | None = None) -> dict[str, tuple]:
     tasks = {
         row[0]: row
         for row in connection.execute(
@@ -1905,15 +3886,104 @@ def _weekly_ai_inputs(connection: sqlite3.Connection, plans: dict[str, dict],
         _weekly_require(content is not None and content["version"] == source_revision,
                         "weekly input draft")
         _weekly_require(task_type in _WEEKLY_AI_TASKS, "weekly input task type")
-        _weekly_require(input_schema_version == 1, "weekly input schema")
+        _weekly_require(
+            _weekly_input_schema_allowed(task_type, input_schema_version),
+            "weekly input schema",
+        )
+        linked = [task for task in tasks.values() if task[5] == input_id]
+        _weekly_require(bool(linked), "weekly input task")
+        for task in linked:
+            _weekly_require(
+                task[1] == profile_id and task[2] == "weekly_plan"
+                and task[3] == plan_id and task[4] == plan_id
+                and task[6] == task_type, "weekly task identity",
+            )
         operation = connection.execute(
-            "SELECT operation_kind FROM local_ai_operations "
-            "WHERE id=? AND profile_id=?", (operation_id, profile_id)
+            "SELECT operation_kind, result_json, request_id "
+            "FROM local_ai_operations WHERE id=? AND profile_id=?",
+            (operation_id, profile_id),
         ).fetchone()
-        _weekly_require(operation is not None and operation[0] in _WEEKLY_AI_CREATE_KINDS,
-                        "weekly input operation")
+        _weekly_require(operation is not None, "weekly input operation")
+        operation_kind, operation_result_json, operation_request_id = operation
+        expected_operation_kind = {
+            "weekly_games_select": "weekly_ai_games_create",
+            "weekly_materials_generate": "weekly_ai_materials_create",
+            "weekly_key_week_focus": "weekly_ai_columns_create",
+            "weekly_environment_setup": "weekly_ai_columns_create",
+            "weekly_habit_culture": "weekly_ai_columns_create",
+            "weekly_home_cooperation": "weekly_ai_columns_create",
+        }.get(task_type)
+        _weekly_require(
+            operation_kind in _WEEKLY_AI_CREATE_KINDS
+            and operation_kind == expected_operation_kind,
+            "weekly input operation kind",
+        )
+        operation_result = _weekly_json(
+            operation_result_json, "weekly input operation result"
+        )
+        _weekly_require(
+            isinstance(operation_result, dict)
+            and operation_result.get("request_id") == operation_request_id
+            and operation_result.get("operation_kind") == operation_kind
+            and operation_result.get("weekly_plan_id") == plan_id,
+            "weekly input operation result",
+        )
+        operation_draft = operation_result.get("draft")
+        _weekly_require(
+            isinstance(operation_draft, dict)
+            and operation_draft.get("id") == draft_id
+            and operation_draft.get("version") == source_revision,
+            "weekly input operation draft",
+        )
+        operation_tasks = operation_result.get("tasks")
+        _weekly_require(isinstance(operation_tasks, list),
+                        "weekly input operation tasks")
+        from app.local import weekly_ai_contracts
+        seen_operation_tasks: set[tuple[str, str]] = set()
+        for entry in operation_tasks:
+            _weekly_require(
+                isinstance(entry, Mapping)
+                and isinstance(entry.get("task_id"), str)
+                and isinstance(entry.get("target"), str),
+                "weekly input operation task",
+            )
+            key = (entry["task_id"], entry["target"])
+            _weekly_require(key not in seen_operation_tasks,
+                            "weekly input operation task")
+            seen_operation_tasks.add(key)
+            operation_task = tasks.get(entry["task_id"])
+            _weekly_require(
+                operation_task is not None
+                and operation_task[1] == profile_id
+                and operation_task[2] == "weekly_plan"
+                and operation_task[3] == plan_id
+                and operation_task[4] == plan_id
+                and operation_task[6] in _WEEKLY_AI_TASKS
+                and weekly_ai_contracts.TASK_TARGETS.get(operation_task[6])
+                == entry["target"],
+                "weekly input operation task",
+            )
+            operation_input = inputs.get(operation_task[5])
+            _weekly_require(
+                operation_input is not None
+                and operation_input[1] == profile_id
+                and operation_input[2] == "weekly_plan"
+                and operation_input[3] == plan_id
+                and operation_input[4] == plan_id
+                and operation_input[5] == draft_id
+                and operation_input[6] == source_revision
+                and operation_input[7] == operation_id
+                and operation_input[8] == operation_task[6],
+                "weekly input operation task",
+            )
+        for task in linked:
+            _weekly_require(
+                (task[0], weekly_ai_contracts.TASK_TARGETS.get(task[6]))
+                in seen_operation_tasks,
+                "weekly input operation task",
+            )
         try:
-            from app.local import weekly_ai_contracts, weekly_ai_inputs
+            from app.local import weekly_ai_inputs
             dependencies = _weekly_json(dependencies_json, "weekly input dependencies")
             payload = _weekly_json(payload_json, "weekly input payload")
             target_hashes = _weekly_json(target_hashes_json, "weekly target hashes")
@@ -1921,6 +3991,12 @@ def _weekly_ai_inputs(connection: sqlite3.Connection, plans: dict[str, dict],
             expected_dependency = weekly_ai_inputs.dependency_hash(dependencies)
             expected_manifest = weekly_ai_inputs.server_manifest_from_dependencies(
                 dependencies
+            )
+            _weekly_require(
+                type(expected_manifest.get("schema_version")) is int
+                and expected_manifest.get("schema_version") == input_schema_version
+                and expected_manifest.get("task_type") == task_type,
+                "weekly input manifest schema",
             )
             target = weekly_ai_contracts.target_for_task(task_type)
             plan_identity = {
@@ -1937,12 +4013,15 @@ def _weekly_ai_inputs(connection: sqlite3.Connection, plans: dict[str, dict],
             projected = weekly_ai_inputs.validate_stored_weekly_input(
                 task_type, payload, dependencies, content["content"],
                 plan_identity=plan_identity,
+                daily_contents=daily_contents,
+                input_schema_version=input_schema_version,
             )
             expected_target = projected.target_hashes.get(target)
         except Exception as exc:  # noqa: BLE001 - pure contract refusal
-            raise BackupValidationError(
-                "BACKUP_DB_LOGICAL_INVALID", "备份数据库周计划输入无法规范化"
-            ) from exc
+            error = _weekly_input_validation_error(
+                exc, task_type=task_type, draft_version=source_revision
+            )
+            raise error from exc
         _weekly_require(isinstance(standby, dict), "weekly input dependencies")
         _weekly_require(expected_dependency == dependency_hash, "weekly input hash")
         _weekly_require(isinstance(expected_manifest, dict), "weekly input manifest")
@@ -1959,14 +4038,6 @@ def _weekly_ai_inputs(connection: sqlite3.Connection, plans: dict[str, dict],
                         "weekly input stored target hashes")
         _weekly_require(_weekly_canonical(projected.payload) == _weekly_canonical(payload),
                         "weekly input stored payload")
-        linked = [task for task in tasks.values() if task[5] == input_id]
-        _weekly_require(bool(linked), "weekly input task")
-        for task in linked:
-            _weekly_require(
-                task[1] == profile_id and task[2] == "weekly_plan"
-                and task[3] == plan_id and task[4] == plan_id
-                and task[6] == task_type, "weekly task identity",
-            )
     return tasks
 
 
@@ -2510,7 +4581,8 @@ def _listening_ai_chain(connection: sqlite3.Connection) -> None:
             require(current[9] == previous[10], "倾听采用后向链")
 
 def _weekly_ai_chain(connection: sqlite3.Connection, plans: dict[str, dict],
-                     contents: dict[tuple[str, str], dict]) -> None:
+                     contents: dict[tuple[str, str], dict],
+                     daily_contents: dict[tuple[str, str], dict] | None = None) -> None:
     tables = {
         str(row[0]) for row in connection.execute(
             "SELECT name FROM sqlite_master WHERE type='table'"
@@ -2518,11 +4590,16 @@ def _weekly_ai_chain(connection: sqlite3.Connection, plans: dict[str, dict],
     }
     if "local_weekly_plan_ai_adoption" not in tables:
         return
-    tasks = _weekly_ai_inputs(connection, plans, contents)
+    tasks = _weekly_ai_inputs(
+        connection, plans, contents, daily_contents=daily_contents
+    )
     executions = _weekly_ai_executions(connection, plans, tasks)
     candidates = _weekly_ai_candidates(connection, plans, tasks, executions)
     _weekly_ai_adoptions(connection, plans, contents, candidates)
-    _weekly_ai_provenance(connection, plans, contents, candidates)
+    _weekly_ai_provenance(
+        connection, plans, contents, candidates,
+        daily_contents=daily_contents,
+    )
 
 _ADOPTION_IMMUTABLE = (
     "candidate_id", "candidate_hash", "input_id", "execution_id",
@@ -3581,13 +5658,28 @@ def _weekly_checks(connection: sqlite3.Connection) -> None:
             and manifest.get("header") == plan["header"],
             "source manifest identity",
         )
-        _weekly_validate_sources(content, plan, daily_contents)
         contents[(plan_id, content_id)] = {
             "version": version,
             "hash": row[5],
             "content": content,
         }
-    _weekly_ai_chain(connection, plans, contents)
+    # Collect the complete draft/version and receipt history before any source
+    # evidence check, then validate each plan's already-grouped versions in
+    # ascending order so adjacent-history inheritance is deterministic.
+    source_history = _weekly_source_history(connection, plans, contents)
+    for plan_id, plan in plans.items():
+        versions = source_history["plans"].get(plan_id, {})
+        for version in sorted(versions):
+            record = versions[version]
+            _weekly_validate_sources(
+                record["content"],
+                plan,
+                daily_contents,
+                content_id=record["id"],
+                content_version=version,
+                history=source_history,
+            )
+    _weekly_ai_chain(connection, plans, contents, daily_contents)
     _listening_ai_chain(connection)
     for plan_id, plan in plans.items():
         _weekly_require(
@@ -3687,7 +5779,7 @@ def _weekly_checks(connection: sqlite3.Connection) -> None:
                 != source["snapshot"].get("term_name"),
                 f"confirmation reissue name {confirmation_id}",
             )
-    _weekly_ai_chain(connection, plans, contents)
+    _weekly_ai_chain(connection, plans, contents, daily_contents)
     _listening_ai_chain(connection)
     for plan_id, plan in plans.items():
         if plan["confirmed_id"] is not None:
@@ -3700,47 +5792,30 @@ def _weekly_checks(connection: sqlite3.Connection) -> None:
                 == plan["confirmed_version"],
                 "current confirmed version",
             )
-    from app.local import weekly_plan_operations
-
-    for row in connection.execute(
-        "SELECT id, profile_id, weekly_plan_id, action, result_draft_id, "
-        "result_draft_version, result_confirmed_id, result_confirmed_version, "
-        "result_snapshot_id, result_token_id, result_json FROM "
-        "local_weekly_plan_operations"
-    ).fetchall():
-        operation_id = row[0]
-        result = _weekly_json(row[10], f"operation {operation_id}")
-        try:
-            metadata = weekly_plan_operations.validate_metadata(
-                result,
-                weekly_plan_id=row[2],
-                draft_id=row[4],
-                draft_version=row[5],
-                confirmation_id=row[6],
-                confirmation_version=row[7],
-                snapshot_id=row[8],
-                token_id=row[9],
+    for operation in source_history["operations"]:
+        operation_id = operation["id"]
+        metadata = operation["metadata"]
+        plan_id = metadata["weekly_plan_id"]
+        if plan_id is not None:
+            _weekly_require(plan_id in plans, "operation plan")
+            plan = plans[plan_id]
+            _weekly_require(
+                plan["profile_id"] == operation["profile_id"],
+                "operation profile",
             )
-        except LocalWeeklyInvalid as exc:
-            raise BackupValidationError(
-                "BACKUP_DB_LOGICAL_INVALID",
-                f"备份数据库回执 metadata 不合法：{operation_id}",
-            ) from exc
-        if metadata["weekly_plan_id"] is not None:
-            _weekly_require(row[2] in plans, "operation plan")
-            plan = plans[row[2]]
-            _weekly_require(plan["profile_id"] == row[1], "operation profile")
             if metadata["draft_id"] is not None:
                 _weekly_require(
-                    (row[2], metadata["draft_id"]) in contents
-                    and contents[(row[2], metadata["draft_id"])]["version"]
+                    (plan_id, metadata["draft_id"]) in contents
+                    and contents[(plan_id, metadata["draft_id"])]["version"]
                     == metadata["draft_version"],
                     "operation draft reference",
                 )
             if metadata["confirmation_id"] is not None:
                 _weekly_require(
-                    (row[2], metadata["confirmation_id"]) in confirmations
-                    and confirmations[(row[2], metadata["confirmation_id"])]
+                    (plan_id, metadata["confirmation_id"]) in confirmations
+                    and confirmations[
+                        (plan_id, metadata["confirmation_id"])
+                    ]
                     == metadata["confirmation_version"],
                     "operation confirmation reference",
                 )

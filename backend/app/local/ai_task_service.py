@@ -2461,8 +2461,16 @@ def _revalidate_source(session: Session, task: LocalAITask) -> bool:
         )
         try:
             raw = weekly_ai_sources.load_raw_manifest(session, plan=plan, content=content)
+            historical_v1 = (
+                inp.task_type
+                in ("weekly_environment_setup", "weekly_materials_generate")
+                and inp.input_schema_version == 1
+                and inp.weekly_draft_id == content.id
+                and inp.source_revision == content.version
+            )
+            projection_kwargs = {"input_schema_version": 1} if historical_v1 else {}
             projected = weekly_ai_inputs.project_weekly_input(
-                inp.task_type, raw, content.content_json
+                inp.task_type, raw, content.content_json, **projection_kwargs
             )
         except (
             weekly_ai_contracts.WeeklyAIContractError,
@@ -3253,11 +3261,12 @@ def _render_system_text(
             "同一区域的不同材料写在同一行，不得在 item.text 中人工换行，也不得把多个区域合并成一行；不同区域各占一个 item。",
             "整份输出要么每一项都带区域名称（格式“区域名：材料1、材料2、材料3”），要么全部材料合并为一组不带区域名称；不得在同一输出中混用带区域名称的行和不带区域名称的零散材料。",
             "suggested 项可以按区域归并；extracted 项必须逐字保留原文和证据，不得改写、拆开或把多条证据拼成一条，也不得与未标区材料混用。",
-            "当 selection.focus_area 为 null 时，所有 items 都必须是 origin=suggested 且 evidence_refs=[]；只能依据 grade、weekly_context、theme、suggestion_context 和已保存的可靠已选上下文设计材料，不得输出 source_handle 或声称来自原文。",
+            "当 selection.focus_area 为 null 时，所有 items 都必须是 origin=suggested 且 evidence_refs=[]；只能依据 grade、weekly_context、suggestion_context（含 suggestion_context.theme）、week_days（旧版输入可无）和已保存的可靠已选上下文设计材料，不得输出 source_handle 或声称来自原文。",
             "无重点区域时优先按输入中可辨认的区域各输出一条 suggested item（区域名：3–5种材料），没有区域依据时只输出一组无分区的 3–5 种材料；不要把每种材料单独列成一项，也不要编造多个区域，更不要把带区名和不带区名的行混在一起。",
             "材料只列本周实际必需：从输入中本周已选用的日活动、重点游戏和主题出发，列出这些活动真正要用的具体材料；同一区域同类材料合并成一行，不为每项活动重复罗列相同用品。",
             "不得出现没有根据的通用储备或常备用品（如通用防晒、通用急救包、成箱备用纸杯等）；输入没有支持其必要性的物品不要写。宁可少列也不凑数，不发明教师没给的固定条数。",
             "extracted 项必须逐字来自输入原文；suggested 项不得声称来自原文或配置。区域名称和材料名称使用输入中真实出现的地点与活动依据。",
+            "selection 中 origin=weekly_saved 的文字来自本次已保存周计划，不得归作日原文；extracted 项仍必须精确匹配所见文字及对应 source_handle 的原文与证据。",
             "只建议本周必需材料，每个区域优先一页能放下；确实很多时仍按区域归并为 3–5 种关键材料，不删掉真正必需的类别，也不把一行拆成多行。",
         ],
         "weekly_key_week_focus": [
@@ -3266,7 +3275,8 @@ def _render_system_text(
             "旧个人指导中与上述固定条数冲突的写法（如按实际数量、可多可少、不编号）不适用于本栏目，以本固定条数为准。",
         ],
         "weekly_environment_setup": [
-            "只依据输入中的 theme、selected、config 和班级年级写环境创设建议，涉及区域、专用室或户外场地时使用配置里真实出现的地点，不虚构场地或材料库存。",
+            "只依据输入中的 theme、selection、config 和班级年级写环境创设建议，涉及区域、专用室或户外场地时使用配置里真实出现的地点，不虚构场地或材料库存。",
+            "selection 中 origin=weekly_saved 的文字来自本次已保存周计划，不得归作日原文。",
             _weekly_column_rule("weekly_environment_setup"),
             "旧个人指导中与上述固定条数冲突的写法不适用于本栏目，以本固定条数为准。",
         ],

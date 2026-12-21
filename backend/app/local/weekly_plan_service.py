@@ -256,10 +256,35 @@ def _facts(
         try:
             from app.local import weekly_ai_inputs, weekly_ai_sources
 
+            current = _current_content(session, plan)
             raw = weekly_ai_sources.load_raw_manifest(
-                session, plan=plan, content=_current_content(session, plan)
+                session, plan=plan, content=current
             )
-            ai_facts = weekly_ai_inputs.build_ai_facts(content, raw)
+            ai_content = current.content_json
+            materials = ai_content.get("materials_provenance")
+            materials_version = None
+            if isinstance(materials, dict):
+                from app.local.models import LocalAIInput
+
+                input_id = materials.get("input_id")
+                if isinstance(input_id, str):
+                    input_row = session.get(LocalAIInput, input_id)
+                    if (
+                        input_row is not None
+                        and input_row.source_kind == "weekly_plan"
+                        and input_row.source_id == plan.id
+                        and input_row.weekly_plan_id == plan.id
+                        and input_row.profile_id == plan.profile_id
+                        and input_row.task_type == "weekly_materials_generate"
+                        and type(input_row.input_schema_version) is int
+                        and input_row.input_schema_version in (1, 2)
+                    ):
+                        materials_version = input_row.input_schema_version
+            ai_facts = weekly_ai_inputs.build_ai_facts(
+                ai_content,
+                raw,
+                materials_input_schema_version=materials_version,
+            )
             for key in ("missing", "stale_sources", "warnings"):
                 facts.setdefault(key, [])
                 facts[key].extend(list(ai_facts.get(key) or []))
@@ -465,6 +490,28 @@ def _manual_ids(patch: dict, previous: dict) -> dict[str, str]:
     return mapping
 
 
+def _explicit_teacher_override_keys(patch: dict) -> set[str]:
+    explicit: set[str] = set()
+    slots = patch.get("outdoor_game_slots")
+    if isinstance(slots, dict):
+        for key in operations.OVERRIDE_SLOT_NAMES:
+            if key == "focus_area":
+                continue
+            value = slots.get(key)
+            if (
+                isinstance(value, dict)
+                and value.get("source_kind") == "teacher_override"
+            ):
+                explicit.add(key)
+    focus = patch.get("focus_area")
+    if (
+        isinstance(focus, dict)
+        and focus.get("source_kind") == "teacher_override"
+    ):
+        explicit.add("focus_area")
+    return explicit
+
+
 def _selector_matches(snapshot: dict, selector: dict, *, section: str) -> bool:
     if selector.get("source_kind") != "daily_plan":
         return False
@@ -604,15 +651,21 @@ def _write_result(
     }
 
 
-def _receipt_payload(result: dict) -> dict:
-    """Strict flat §11.6 metadata: identifiers only, no body/header/facts."""
+def _receipt_payload(
+    result: dict, *, override_proof: str | None = None
+) -> dict:
+    """Strict flat §11.6 metadata: identifiers only, no body/header/facts.
+
+    V2 adds only the binding ``override_proof`` digest; every other field and
+    the v1 bytes/keyset stay unchanged.
+    """
     draft = result.get("draft") if isinstance(result.get("draft"), dict) else None
     confirmation = (
         result.get("confirmation")
         if isinstance(result.get("confirmation"), dict)
         else None
     )
-    return {
+    payload = {
         "schema_version": 1,
         "weekly_plan_id": result.get("weekly_plan_id"),
         "draft_id": draft.get("id") if draft else None,
@@ -624,6 +677,10 @@ def _receipt_payload(result: dict) -> dict:
         "snapshot_id": None,
         "token_id": None,
     }
+    if override_proof is not None:
+        payload["schema_version"] = 2
+        payload["override_proof"] = override_proof
+    return payload
 
 
 def _finish_result(session: Session, row, *, replayed: bool) -> dict:
@@ -672,6 +729,7 @@ def _store(
     action: str,
     fingerprint: str,
     result: dict,
+    override_proof: str | None = None,
     **result_fields: Any,
 ):
     return operations.store_receipt(
@@ -680,7 +738,7 @@ def _store(
         request_id=request_id,
         action=action,
         fingerprint=fingerprint,
-        result=_receipt_payload(result),
+        result=_receipt_payload(result, override_proof=override_proof),
         **result_fields,
     )
 
@@ -1214,6 +1272,7 @@ def save_draft(
             _content_module().content_hash, new_content
         )
         now = _utc_now()
+        proof = None
         if new_hash == content.content_hash:
             row = content
         else:
@@ -1225,6 +1284,23 @@ def save_draft(
                 editor_profile_id=profile_id,
                 now=now,
             )
+            explicit = _explicit_teacher_override_keys(patch)
+            if explicit:
+                changed = operations.changed_daily_overrides(
+                    content.content_json, new_content
+                )
+                if explicit.intersection(changed):
+                    proof = operations.override_proof(
+                        profile_id=profile_id,
+                        plan_id=plan.id,
+                        request_id=rid,
+                        input_fingerprint=fingerprint,
+                        draft_id=row.id,
+                        draft_version=row.version,
+                        previous_hash=content.content_hash,
+                        draft_hash=new_hash,
+                        keys=sorted(changed),
+                    )
         result = _write_result(plan, row, None, replayed=False)
         receipt = _store(
             session,
@@ -1233,6 +1309,7 @@ def save_draft(
             action="save",
             fingerprint=fingerprint,
             result=result,
+            override_proof=proof,
             weekly_plan_id=plan.id,
             result_draft_id=row.id,
             result_draft_version=row.version,

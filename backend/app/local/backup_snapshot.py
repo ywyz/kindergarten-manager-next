@@ -419,6 +419,15 @@ class SnapshotService:
             fd = work.create_file(db_path)
             os.close(fd)
             self._copy_database(db_path, cancel, progress)
+            self._check_cancel(cancel)
+            self._progress(
+                progress,
+                "db_validate",
+                0,
+                1,
+                "校验数据库快照（包含周计划历史）",
+            )
+            self._check_cancel(cancel)
             facts = backup_validate.validate_database(
                 db_path,
                 migrate_old=False,
@@ -426,6 +435,7 @@ class SnapshotService:
                 scratch_dir=schema_dir,
             )
             self._progress(progress, "db", 1, 1, "数据库快照完成")
+            self._check_cancel(cancel)
 
             resources_root = work.subdir("resources")
             resource_count, resource_bytes = self._copy_resources(
@@ -436,6 +446,7 @@ class SnapshotService:
                 cancel,
                 progress,
             )
+            self._progress(progress, "package", 0, 1, "生成备份文件")
             manifest_path = work.path / "manifest.json"
             fd = work.create_file(manifest_path)
             os.close(fd)
@@ -470,6 +481,7 @@ class SnapshotService:
             self._write_container(
                 container_path, payload_path, password, cancel, progress
             )
+            self._progress(progress, "package", 1, 1, "备份文件生成完成")
             size, digest = self._size_and_hash(container_path, cancel)
             self._progress(progress, "verify", 0, 1, "校验备份")
             verified = self.verify(

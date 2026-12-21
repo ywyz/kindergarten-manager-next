@@ -1812,7 +1812,7 @@ def _matches_selected_source(
 ) -> bool:
     kind = source["kind"]
     source_kind = value.get("source_kind")
-    if kind == "morning_game":
+    if kind in ("morning_game", "weekly_morning_game"):
         if slot_key not in (*COLLECTIVE_SLOT_KEYS, *FREE_CHOICE_SLOT_KEYS):
             return False
         expected_group_kind = (
@@ -1841,7 +1841,7 @@ def _matches_selected_source(
             and _evidence_text(source["focus_guidance"])
             == _evidence_text(value.get("focus_guidance"))
         )
-    if kind == "post_group_game":
+    if kind in ("post_group_game", "weekly_post_group_game"):
         return (
             slot_key is None
             and source_kind == "daily_plan"
@@ -1956,6 +1956,30 @@ def _matches_basis_config(source: Mapping[str, Any], basis: Mapping[str, Any]) -
     return False
 
 
+def _matches_weekly_saved_source_day(
+    source: Mapping[str, Any], basis: Mapping[str, Any]
+) -> bool:
+    """Bind a saved weekly handle's date to the frozen basis day identity.
+
+    A daily plan's historical content versions all belong to the same day, so
+    only the real ``daily_plan_id`` key and that day's ``date`` are compared.
+    Older V1 source handles keep their original compatibility without requiring
+    any daily_sources record.
+    """
+    if source.get("kind") not in ("weekly_morning_game", "weekly_post_group_game"):
+        return True
+    daily_sources = basis.get("daily_sources")
+    if not isinstance(daily_sources, list):
+        return False
+    dates = {
+        item.get("date")
+        for item in daily_sources
+        if isinstance(item, Mapping)
+        and item.get("daily_plan_id") == source.get("daily_plan_id")
+    }
+    return len(dates) == 1 and source.get("date") in dates
+
+
 def _validate_materials_evidence_basis(
     items: Sequence[Mapping[str, Any]], basis: Mapping[str, Any]
 ) -> None:
@@ -1969,7 +1993,7 @@ def _validate_materials_evidence_basis(
                 matched = any(
                     _matches_selected_source(source, value, slot_key)
                     for slot_key, value in selected_values
-                )
+                ) and _matches_weekly_saved_source_day(source, basis)
             if not matched:
                 _fail(
                     "证据来源不属于冻结材料依据",

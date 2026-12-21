@@ -53,12 +53,24 @@ HANDLE_RE = re.compile(r"^[a-z][0-9]{1,5}$")
 HANDLE_PREFIX = {
     "morning_game": "m",
     "post_group_game": "p",
+    "weekly_morning_game": "w",
+    "weekly_post_group_game": "q",
     "config_location": "c",
     "manual_outdoor": "h",
     "ai_outdoor": "a",
     "ai_focus": "f",
 }
 HANDLE_KINDS = frozenset(HANDLE_PREFIX)
+WEEKLY_SAVED_HANDLE_KINDS = frozenset(
+    {"weekly_morning_game", "weekly_post_group_game"}
+)
+WEEKLY_SAVED_TASK_TYPES = frozenset(
+    {"weekly_environment_setup", "weekly_materials_generate"}
+)
+MORNING_GAME_HANDLE_KINDS = frozenset({"morning_game", "weekly_morning_game"})
+POST_GROUP_GAME_HANDLE_KINDS = frozenset(
+    {"post_group_game", "weekly_post_group_game"}
+)
 SERVER_MANIFEST_KEYS = frozenset(
     {"schema_version", "task_type", "plan", "source_context_hash", "handles"}
 )
@@ -163,6 +175,8 @@ HANDLE_KEYS = {
         }
     ),
 }
+HANDLE_KEYS["weekly_morning_game"] = HANDLE_KEYS["morning_game"]
+HANDLE_KEYS["weekly_post_group_game"] = HANDLE_KEYS["post_group_game"]
 OUTDOOR_KEYS = ("collective_1", "collective_2", "free_choice_1")
 FOCUS_CONTEXT_KINDS = ("area", "outdoor", "special_room")
 EVIDENCE_FIELD_PATHS = {
@@ -185,6 +199,10 @@ EVIDENCE_FIELD_PATHS = {
         {"name", "guidance", "game_scope", "config_guidance"}
     ),
 }
+EVIDENCE_FIELD_PATHS["weekly_morning_game"] = EVIDENCE_FIELD_PATHS["morning_game"]
+EVIDENCE_FIELD_PATHS["weekly_post_group_game"] = EVIDENCE_FIELD_PATHS[
+    "post_group_game"
+]
 
 
 class WeeklyAIContractError(ValueError):
@@ -467,6 +485,7 @@ def _validate_typed_handle(handle: str, value: object) -> dict:
                 # still require a non-empty name.
                 _text(data[key], f"handles.{handle}.{key}", maximum=MAX_NAME_CHARS,
                       nonempty=kind in ("morning_game", "post_group_game",
+                                        "weekly_morning_game", "weekly_post_group_game",
                                         "ai_outdoor", "ai_focus", "config_location"))
             else:
                 _text(data[key], f"handles.{handle}.{key}", allow_none=True)
@@ -475,19 +494,27 @@ def _validate_typed_handle(handle: str, value: object) -> dict:
         for field in ("name", "shared_objectives", "guidance_points", "focus_guidance")
     ):
         _fail("手工户外项不能全为空", f"handles.{handle}.name")
-    if kind == "morning_game" and data["group_kind"] not in ("collective", "free_choice"):
+    if kind in MORNING_GAME_HANDLE_KINDS and data["group_kind"] not in ("collective", "free_choice"):
         _fail("group_kind 非法", f"handles.{handle}.group_kind")
-    if kind == "post_group_game" and data["context_kind"] not in FOCUS_CONTEXT_KINDS:
+    if kind in POST_GROUP_GAME_HANDLE_KINDS and data["context_kind"] not in FOCUS_CONTEXT_KINDS:
         _fail("context_kind 非法", f"handles.{handle}.context_kind")
     if kind == "config_location" and data["location_kind"] not in FOCUS_CONTEXT_KINDS:
         _fail("location_kind 非法", f"handles.{handle}.location_kind")
-    if kind in ("morning_game", "post_group_game") and data.get("date") is not None:
-        try:
-            from datetime import date as _date
-            if _date.fromisoformat(data["date"]).isoformat() != data["date"]:
-                raise ValueError
-        except ValueError:
+    if kind in MORNING_GAME_HANDLE_KINDS or kind in POST_GROUP_GAME_HANDLE_KINDS:
+        if kind in WEEKLY_SAVED_HANDLE_KINDS and data.get("date") is None:
             _fail("date 必须是 ISO 日期", f"handles.{handle}.date")
+        if data.get("date") is not None:
+            try:
+                from datetime import date as _date
+                if _date.fromisoformat(data["date"]).isoformat() != data["date"]:
+                    raise ValueError
+            except ValueError:
+                _fail("date 必须是 ISO 日期", f"handles.{handle}.date")
+    if kind in WEEKLY_SAVED_HANDLE_KINDS:
+        for key in ("daily_plan_id", "content_id", "group_id", "game_id"):
+            _id(data.get(key), f"handles.{handle}.{key}")
+        _positive_int(data.get("content_version"), f"handles.{handle}.content_version")
+        _hash(data.get("content_hash"), f"handles.{handle}.content_hash")
     if kind in ("manual_outdoor", "ai_outdoor") and data.get("slot_key") not in OUTDOOR_KEYS:
         _fail("slot_key 非法", f"handles.{handle}.slot_key")
     if kind in ("ai_outdoor", "ai_focus"):
@@ -506,11 +533,17 @@ def validate_typed_handle(handle: object, value: object) -> dict:
 def validate_handle_manifest(value: object) -> dict:
     data = _map(value, "server_manifest")
     _exact(data, SERVER_MANIFEST_KEYS, "server_manifest")
-    if data.get("schema_version") != 1 or type(data.get("schema_version")) is not int:
-        _fail("server_manifest schema_version 必须为 1", "server_manifest.schema_version")
+    schema_version = data.get("schema_version")
+    if type(schema_version) is not int or schema_version not in (1, 2):
+        _fail("server_manifest schema_version 必须为 1 或 2", "server_manifest.schema_version")
     task_type = data.get("task_type")
     if task_type not in TASK_TARGETS:
         _fail("server_manifest task_type 非法", "server_manifest.task_type")
+    if schema_version == 2 and task_type not in WEEKLY_SAVED_TASK_TYPES:
+        _fail(
+            "server_manifest schema_version=2 只适用于周环境/材料任务",
+            "server_manifest.schema_version",
+        )
     plan = _map(data.get("plan"), "server_manifest.plan")
     _exact(plan, PLAN_KEYS, "server_manifest.plan")
     for key in ("weekly_plan_id", "draft_id", "profile_id", "class_id", "term_id"):
@@ -528,8 +561,23 @@ def validate_handle_manifest(value: object) -> dict:
         if not isinstance(handle, str) or not HANDLE_RE.fullmatch(handle):
             _fail("handle 语法非法", "server_manifest.handles")
         normalized[handle] = _validate_typed_handle(handle, handle_value)
+    weekly_saved_count = sum(
+        1
+        for entry in normalized.values()
+        if entry["kind"] in WEEKLY_SAVED_HANDLE_KINDS
+    )
+    if schema_version == 2 and weekly_saved_count == 0:
+        _fail(
+            "server_manifest schema_version=2 必须包含周稿来源 handle",
+            "server_manifest.handles",
+        )
+    if schema_version == 1 and weekly_saved_count:
+        _fail(
+            "server_manifest schema_version=1 不得包含周稿来源 handle",
+            "server_manifest.handles",
+        )
     result = {
-        "schema_version": 1,
+        "schema_version": schema_version,
         "task_type": task_type,
         "plan": {
             "weekly_plan_id": plan["weekly_plan_id"],
@@ -1034,6 +1082,18 @@ def _stored_game_wire(
     return None
 
 
+_MATERIAL_FOCUS_HANDLE_KINDS = frozenset(
+    {"weekly_post_group_game", "post_group_game", "ai_focus"}
+)
+
+
+def _material_manifest_has_focus(manifest: Mapping[str, Any]) -> bool:
+    return any(
+        entry["kind"] in _MATERIAL_FOCUS_HANDLE_KINDS
+        for entry in manifest["handles"].values()
+    )
+
+
 def validate_stored_candidate(
     task_type: object,
     value: object,
@@ -1120,6 +1180,14 @@ def validate_stored_candidate(
             _rethrow_stored(exc)
         except (TypeError, ValueError):
             _stored_fail("not_json", "materials")
+        if manifest["schema_version"] == 2 and not _material_manifest_has_focus(
+            manifest
+        ):
+            if any(
+                item.get("origin") != "suggested" or item.get("evidence_refs")
+                for item in parsed.get("items") or []
+            ):
+                _stored_fail("v2_no_focus_requires_suggested", "materials.items")
         if parsed != value:
             _stored_fail("candidate_changed", "materials")
         return copy.deepcopy(parsed)
@@ -1442,6 +1510,10 @@ __all__ = [
     "COLUMN_TASK",
     "TARGETS",
     "HANDLE_RE",
+    "HANDLE_PREFIX",
+    "HANDLE_KINDS",
+    "WEEKLY_SAVED_HANDLE_KINDS",
+    "WEEKLY_SAVED_TASK_TYPES",
     "WeeklyAIContractError",
     "value_hash",
     "candidate_hash",

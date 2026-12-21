@@ -53,6 +53,90 @@ def _decode_cursor(value: str) -> tuple[datetime, str]:
         raise LocalValidationError("cursor 不合法") from None
 
 
+_MAX_WEEK_DAYS = 7
+_MAX_OUTDOOR_SLOTS = 3
+_MAX_DAILY_BASIS_KEYS = _MAX_WEEK_DAYS + _MAX_OUTDOOR_SLOTS + 1
+
+
+def _selected_daily_keys(
+    content_json: object,
+    *,
+    dependencies_json: Mapping[str, Any] | None = None,
+) -> set[tuple[str, str]]:
+    """Collect bounded selected-day and V2-material daily-source history keys.
+
+    V2 material tasks also reference non-selected days through their stored
+    dependency ``daily_sources``.  Shape, identifier bounds and row count are
+    checked here before issuing the bounded database read; teacher self-filled
+    rows with both identities empty carry no history key.  Frozen draft
+    deterministic rows are deliberately not used as history identities.
+    """
+    if not isinstance(content_json, Mapping):
+        raise LocalStorageError("AI 输入冻结草稿形状损坏")
+
+    def key_of(value: object) -> tuple[str, str]:
+        if not isinstance(value, Mapping):
+            raise LocalStorageError("AI 输入冻结草稿日来源形状损坏")
+        daily_plan_id = value.get("daily_plan_id")
+        content_id = value.get("content_id")
+        if (
+            not isinstance(daily_plan_id, str)
+            or not isinstance(content_id, str)
+            or not 1 <= len(daily_plan_id) <= 32
+            or not 1 <= len(content_id) <= 32
+            or "\x00" in daily_plan_id
+            or "\x00" in content_id
+        ):
+            raise LocalStorageError("AI 输入冻结草稿日来源形状损坏")
+        return (daily_plan_id, content_id)
+
+    keys: set[tuple[str, str]] = set()
+
+    def add(value: object) -> None:
+        if not isinstance(value, Mapping):
+            raise LocalStorageError("AI 输入冻结草稿形状损坏")
+        if value.get("source_kind") != "daily_plan":
+            return
+        keys.add(key_of(value))
+
+    slots = content_json.get("outdoor_game_slots")
+    if not isinstance(slots, Mapping) or len(slots) != _MAX_OUTDOOR_SLOTS:
+        raise LocalStorageError("AI 输入冻结草稿形状损坏")
+    for slot_key in weekly_plan_content.OUTDOOR_SLOT_KEYS:
+        if slot_key not in slots:
+            raise LocalStorageError("AI 输入冻结草稿形状损坏")
+        value = slots[slot_key]
+        if value is not None:
+            add(value)
+    focus = content_json.get("focus_area")
+    if focus is not None:
+        add(focus)
+    if dependencies_json is not None:
+        if not isinstance(dependencies_json, Mapping):
+            raise LocalStorageError("AI 输入 dependencies 形状损坏")
+        daily_sources = dependencies_json.get("daily_sources")
+        if (
+            not isinstance(daily_sources, list)
+            or len(daily_sources) > _MAX_WEEK_DAYS
+        ):
+            raise LocalStorageError("AI 输入依赖日来源形状损坏")
+        for day in daily_sources:
+            if not isinstance(day, Mapping):
+                raise LocalStorageError("AI 输入依赖日来源形状损坏")
+            if "daily_plan_id" not in day or "content_id" not in day:
+                raise LocalStorageError("AI 输入依赖日来源身份形状损坏")
+            daily_plan_id = day.get("daily_plan_id")
+            content_id = day.get("content_id")
+            if daily_plan_id is None and content_id is None:
+                continue
+            if daily_plan_id is None or content_id is None:
+                raise LocalStorageError("AI 输入依赖日来源身份形状损坏")
+            keys.add(key_of(day))
+    if len(keys) > _MAX_WEEK_DAYS:
+        raise LocalStorageError("AI 输入冻结草稿日来源数量超限")
+    return keys
+
+
 def validate_input_row(
     session: Session,
     *,
@@ -69,8 +153,12 @@ def validate_input_row(
         or input_row.source_revision is None
         or input_row.task_type not in weekly_ai_contracts.TASK_TARGETS
         or type(input_row.input_schema_version) is not int
-        or input_row.input_schema_version
-        != weekly_ai_inputs.AI_INPUT_SCHEMA_VERSION
+        or input_row.input_schema_version not in (1, 2)
+        or (
+            input_row.input_schema_version == 2
+            and input_row.task_type
+            not in weekly_ai_inputs.WEEKLY_SAVED_TASK_TYPES
+        )
     ):
         raise LocalStorageError("AI 输入来源链损坏")
     if not isinstance(input_row.payload_json, Mapping):
@@ -103,6 +191,25 @@ def validate_input_row(
         "week_anchor_date": plan.week_anchor_date.isoformat(),
         "week_number": plan.week_number_snapshot,
     }
+    daily_contents = None
+    if input_row.task_type in (
+        "weekly_environment_setup",
+        "weekly_materials_generate",
+    ):
+        keys = _selected_daily_keys(
+            frozen.content_json,
+            dependencies_json=(
+                input_row.dependencies_json
+                if input_row.task_type == "weekly_materials_generate"
+                and input_row.input_schema_version == 2
+                else None
+            ),
+        )
+        daily_contents = (
+            weekly_ai_sources.load_daily_contents(session, keys=keys)
+            if keys
+            else {}
+        )
     try:
         projected = weekly_ai_inputs.validate_stored_weekly_input(
             input_row.task_type,
@@ -110,6 +217,8 @@ def validate_input_row(
             input_row.dependencies_json,
             frozen.content_json,
             plan_identity=identity,
+            daily_contents=daily_contents,
+            input_schema_version=input_row.input_schema_version,
         )
     except weekly_ai_contracts.WeeklyAIContractError:
         raise LocalStorageError("AI 输入存储结构不一致") from None
@@ -258,8 +367,20 @@ def eligibility(
         return "contract_obsolete"
     try:
         raw = weekly_ai_sources.load_raw_manifest(session, plan=plan, content=content)
+        historical_v1 = (
+            candidate.task_type in weekly_ai_inputs.WEEKLY_SAVED_TASK_TYPES
+            and input_row.input_schema_version == 1
+            and input_row.weekly_draft_id == content.id
+            and input_row.source_revision == content.version
+        )
+        projection_kwargs = (
+            {"input_schema_version": 1} if historical_v1 else {}
+        )
         projected = weekly_ai_inputs.project_weekly_input(
-            candidate.task_type, raw, content.content_json
+            candidate.task_type,
+            raw,
+            content.content_json,
+            **projection_kwargs,
         )
     except weekly_ai_contracts.WeeklyAIContractError:
         return "source_changed"
