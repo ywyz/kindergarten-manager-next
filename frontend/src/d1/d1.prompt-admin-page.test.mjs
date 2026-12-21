@@ -342,6 +342,7 @@ function findButton(root, text) {
 }
 
 const SID = '11111111-111-4111-8111-111111111111'
+const SYNTHETIC_ORIGIN = 'https://admin.synthetic.example.test'
 const fetchCalls = []
 const mockState = { failTeacherPost: false, teachers: [] }
 let uuidCounter = 0
@@ -455,6 +456,7 @@ const pageScript = source.match(/<script>([\s\S]*?)<\/script>/)[1]
 const { byId, document: shimDocument } = buildDocumentFromPage(source)
 const fakeWindow = {
   confirm: () => true,
+  location: { origin: SYNTHETIC_ORIGIN },
   crypto: {
     randomUUID: () => {
       uuidCounter += 1
@@ -483,7 +485,13 @@ assert.equal(
   true,
   'empty teacher list explains the issuing path',
 )
+assert.equal(
+  byId.get('service-origin').textContent,
+  SYNTHETIC_ORIGIN,
+  'service origin displays the isolated synthetic window.location.origin',
+)
 ok('scripted session opens the admin area with empty-list guidance')
+ok('service origin is displayed from window.location.origin')
 
 const panel = byId.get('prompt-release-panel')
 panel.open = true

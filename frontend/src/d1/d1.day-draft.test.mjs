@@ -202,6 +202,7 @@ function evaluateView(client) {
       if (spec === '../library') return loadTs(path.join(d1Dir, 'library.ts'))
       if (spec === '../ai') return loadTs(path.join(d1Dir, 'ai.ts'))
       if (spec === '../process-compare') return loadTs(path.join(d1Dir, 'process-compare.ts'))
+      if (spec === '../daily-process-change') return loadTs(path.join(d1Dir, 'daily-process-change.ts'))
       if (spec === '../desktopPreferences') {
         return {
           desktopPreferences: {
