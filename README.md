@@ -2,11 +2,11 @@
 
 面向幼儿园教师的本地教育工作支持应用，支持每日活动计划、游戏观察记录和周计划。项目由个人维护，原创内容采用 MIT 许可，暂无商业发行计划。
 
-默认 [`main`](https://github.com/ywyz/kindergarten-manager-next/tree/main) 保留已合并的稳定源码线；当前开发集成为 [`dev/0.1`](https://github.com/ywyz/kindergarten-manager-next/tree/dev/0.1)，文档维护使用独立的 [`docs`](https://github.com/ywyz/kindergarten-manager-next/tree/docs) 分支，预览更新修复使用从开发线准备的 [`fix/preview-update`](https://github.com/ywyz/kindergarten-manager-next/tree/fix/preview-update) 分支。`fix/<问题>` 是命名规则，`fix/preview-update` 是本轮测试起点；旧 `codex/*` 分支保留为历史，不作为新克隆入口。
+默认分支 [`main`](https://github.com/ywyz/kindergarten-manager-next/tree/main) 保存已确认的正式版。[`dev`](https://github.com/ywyz/kindergarten-manager-next/tree/dev) 用于开发版集成，[`nightly`](https://github.com/ywyz/kindergarten-manager-next/tree/nightly) 用于在研工作，[`docs`](https://github.com/ywyz/kindergarten-manager-next/tree/docs) 专门维护文档。修复分支按 `fix/<问题>` 命名。见[分支职责与交接记录](docs/bootstrap/branch-review-20261222.md#当前分支布局)。
 
-当前公开的 Windows 签名预览是 [`v0.1.0-listening-test.20261114`](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0-listening-test.20261114)，建立在 `20261112` 签名预览的修复上；`20261113` 是更新测试基线。公开 GitHub 下载、清单签名和 SHA-256 校验已达到 `ready`，实际安装替换与重启仍待用户设备验证。稳定签名的正式发行仍未确定。
+Windows 正式版为 [v1.0.4](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.4)。文档、计划和验收记录请查阅 [docs 任务入口](docs/tasks/current.md)。从源码运行时，请使用对应的代码分支及其依赖锁。
 
-English: A locally run Windows desktop application for kindergarten teachers, covering daily activity plans, game observation records, and weekly plans. Maintained by [ywyz](https://github.com/ywyz). Original project code and documentation are MIT licensed. The default [`main`](https://github.com/ywyz/kindergarten-manager-next/tree/main) branch is the merged stable source line; active development is on [`dev/0.1`](https://github.com/ywyz/kindergarten-manager-next/tree/dev/0.1), documentation work uses the [`docs`](https://github.com/ywyz/kindergarten-manager-next/tree/docs) branch, and preview-update fixes use a [`fix/preview-update`](https://github.com/ywyz/kindergarten-manager-next/tree/fix/preview-update) branch prepared from development; `fix/<issue>` is the naming rule. Historical `codex/*` branches are retained but are not the current clone target. The public Windows signed preview is [`v0.1.0-listening-test.20261114`](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0-listening-test.20261114); public GitHub download, manifest signature and SHA-256 verification reached `ready`, while installation replacement and restart still require the user's device. A stable signed desktop release is not yet available.
+A Windows desktop application for kindergarten teachers, maintained by [ywyz](https://github.com/ywyz). Original code and documentation are MIT licensed. The default branch [`main`](https://github.com/ywyz/kindergarten-manager-next/tree/main) holds approved releases. [`dev`](https://github.com/ywyz/kindergarten-manager-next/tree/dev) is the integration branch, [`nightly`](https://github.com/ywyz/kindergarten-manager-next/tree/nightly) is for work in progress, and [`docs`](https://github.com/ywyz/kindergarten-manager-next/tree/docs) holds the documentation. Use `fix/<issue>` for fixes. The current Windows release is [v1.0.4](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v1.0.4).
 
 ## 当前可以做什么
 
@@ -27,7 +27,7 @@ English: A locally run Windows desktop application for kindergarten teachers, co
 
 一对一倾听记录和课程审议已实现并纳入当前桌面源码；可选同班在线协作已部署到隔离测试范围，桌面仍以本地 SQLite 保存个人资料，在线服务保存同班共享字段。见[倾听产品规格](docs/specs/desktop-one-to-one-listening.md)、[倾听工程设计](docs/specs/desktop-one-to-one-listening-engineering.md)、[课程审议规格](docs/specs/desktop-curriculum-deliberation.md)及[当前任务](docs/tasks/current.md)。
 
-应用更新通过本项目 GitHub Releases 判断版本，普通代码提交不会触发更新提示；源码运行只读检查版本，禁止下载／安装替换仓库程序。当前没有稳定正式 Release，公开的 `20261114` 是签名预览。更新测试使用 `20261113` 基线，工作台步骤为：打开“检查更新”面板 → 切到预览渠道；界面提示重新检查时点面板的“检查更新” → “下载更新”并等待验签完成 → “安装并重启”。公开 GitHub 下载验签已达到 `ready`，实际安装替换和重启尚未在用户设备验收。AI 失败时保留原内容，结果不明的重试须确认可能重复处理／计费。证据见[多设备反馈与签名预览验收](docs/bootstrap/desktop-multi-device-preview-review.md)和[更新核查](docs/bootstrap/desktop-retry-github-review.md)。
+应用更新通过本项目 GitHub Releases 判断版本。普通分支提交不会触发更新提示。源码运行只读检查版本，禁止下载或安装更新以替换仓库程序。旧预览 `20261113 → 20261114` 的下载、验签与未验范围见[多设备反馈与签名预览验收](docs/bootstrap/desktop-multi-device-preview-review.md)。AI 失败时保留原内容，结果不明的重试须确认可能重复处理或计费。见[更新核查](docs/bootstrap/desktop-retry-github-review.md)。
 
 ## 数据和 AI
 
@@ -37,10 +37,10 @@ English: A locally run Windows desktop application for kindergarten teachers, co
 
 ## 从源码运行
 
-以下命令用于 **Windows PowerShell 下的新克隆目录**。本轮经用户确认沿用 **CPython 3.14.10、Windows x64、标准 GIL**，依赖锁保持不变；旧3.14.7结果保留原身份，不代表所有Python版本均已验证。需准备 WebView2 Runtime、满足 [frontend/package.json](frontend/package.json) 引擎要求的 Node.js，以及 uv。已有开发环境应复用原环境，避免覆盖既有验证包或数据目录。
+以下命令用于 **Windows PowerShell 下的新克隆目录**。示例检出 `dev` 运行开发版。参与在研工作时，将克隆命令的 `--branch dev` 改为 `--branch nightly`。默认拉取各分支的远端跟踪引用，便于查阅 `origin/docs`。本轮经用户确认沿用 **CPython 3.14.10、Windows x64、标准 GIL**，依赖锁保持不变；旧3.14.7结果保留原身份，不代表所有Python版本均已验证。需准备 WebView2 Runtime、满足 [开发版 frontend/package.json](https://github.com/ywyz/kindergarten-manager-next/blob/dev/frontend/package.json) 引擎要求的 Node.js，以及 uv。已有开发环境应复用原环境，避免覆盖既有验证包或数据目录。
 
 ```powershell
-git clone --branch dev/0.1 --single-branch https://github.com/ywyz/kindergarten-manager-next.git
+git clone --branch dev https://github.com/ywyz/kindergarten-manager-next.git
 Set-Location kindergarten-manager-next
 
 # 先确认所选解释器为 CPython 3.14.10 x64 标准 GIL，再创建新环境。

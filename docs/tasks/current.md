@@ -6,9 +6,11 @@
 
 本页是 `docs` 分支唯一执行提示词入口。上轮预览的未验事项已归入[历史验收记录](../bootstrap/desktop-multi-device-preview-review.md#2026-11-12-文档入口移交的历史边界)。历史权限不续用。
 
+[开发线交接](../bootstrap/branch-review-20261222.md#开发线更名与在研线启用)已完成。主工作树为 `nightly`，开发版工作树为 `dev`。本轮从 `dev` 冻结原版验证提交，两个会话都使用 `docs` 中的任务和计划。建分支不代表开始执行 P1。
+
 ### 派发顺序
 
-1. Codex 按[详细计划](../specs/unified-desktop-web-p1.md)第三节冻结运行单，同时交给两个原生会话。文档取 `refs/heads/docs` 的完整提交 R，代码取 `refs/heads/dev/0.1` 的开工提交 S。只读参考 `git rev-parse refs/heads/docs` 和 `git rev-parse refs/heads/dev/0.1`。严禁在 docs 目录用其历史源码跑测试。
+1. Codex 按[详细计划](../specs/unified-desktop-web-p1.md)第三节冻结运行单，同时交给两个原生会话。文档取 `refs/heads/docs` 的完整提交 R，代码取 `refs/heads/dev` 的开工提交 S。只读参考 `git rev-parse refs/heads/docs` 和 `git rev-parse refs/heads/dev`。严禁在 docs 目录用其历史源码跑测试。
 2. 下方各复制对应的一整个文本框，分别发送。可并行盘点。OC 向 CC 交接本机重置路径、Windows 输出、SQLite 输入与结果。CC 向 OC 交接调用入口、旧协作状态和 MySQL 结果。只经 Codex 交换脱敏摘要，不共用可写目录或数据库。
 3. 两方提交结果后，由 Codex 独立复验并在 `docs` 维护正式记录。无验证材料时不创建已通过记录。所有测试与探测仅在实际派发后按运行单执行。
 
@@ -23,7 +25,7 @@
 ```text
 你是统一教师端 P1 的 OpenCode 原生执行会话 OC，使用 DeepSeek V4.1 Flash，max。仅执行本阶段只读盘点和已有版本的隔离验证，不 fork、不派子代理、不接管他人任务。
 
-先读 AGENTS.md。按本轮运行单核对文档提交 R 与代码提交 S。文档通过 git show <R>:<路径> 读取，依次读 docs/specs/unified-desktop-web-p1.md 全文、docs/adr/0007-unified-desktop-web-architecture.md、docs/bootstrap/unified-desktop-web-dependency-review.md、docs/specs/unified-desktop-web-acceptance.md 的判定规则和 P1.1–P1.3。对照 B 为 b512c48c29862e89d3bae6ebd0745323f153b0d4。缺运行单先按本地 refs/heads/docs 与 refs/heads/dev/0.1 只读收集候选身份，报告缺项，不自行选库或启动动态测试。
+按本轮运行单核对文档提交 R 与代码提交 S。先读工作区 AGENTS.md，再用 git show <R>:AGENTS.md 核对现行分支职责。文档通过 git show <R>:<路径> 读取，依次读 docs/specs/unified-desktop-web-p1.md 全文、docs/adr/0007-unified-desktop-web-architecture.md、docs/bootstrap/unified-desktop-web-dependency-review.md、docs/specs/unified-desktop-web-acceptance.md 的判定规则和 P1.1–P1.3。对照 B 为 b512c48c29862e89d3bae6ebd0745323f153b0d4。缺运行单先按本地 refs/heads/docs 与 refs/heads/dev 只读收集候选身份，报告缺项，不自行选库或启动动态测试。
 
 仓库修改白名单为空，包括代码、测试、数据库迁移、依赖锁、构建、文档和 Git 引用。只读 S 的 desktop/、backend/app/local/、backend/app/services/、backend/app/assets/、backend/migrations_local/、backend/tests/local/、相关调用者、锁和发行资料。只写核准的仓库外全新 OC 根及其新建的合成 SQLite 文件。不碰 CC 根，不改旧工作树，不切换分支、提交、合并或推送。
 
@@ -42,7 +44,7 @@
 ```text
 你是统一教师端 P1 的 Command Code 原生执行会话 CC，使用 DeepSeek V4.1 Flash，max。只执行本轮互斥分工内的盘点和隔离验证，不 fork、不派子代理、不接管他人任务。
 
-先读 AGENTS.md。按本轮运行单核对文档提交 R 与代码提交 S。文档通过 git show <R>:<路径> 读取，依次读 docs/specs/unified-desktop-web-p1.md 全文、docs/adr/0007-unified-desktop-web-architecture.md、docs/bootstrap/unified-desktop-web-dependency-review.md、docs/specs/unified-desktop-web-acceptance.md 的判定规则和 P1.1–P1.3。对照 B 为 b512c48c29862e89d3bae6ebd0745323f153b0d4。缺运行单先按本地 refs/heads/docs 与 refs/heads/dev/0.1 只读收集候选身份，报告缺项，不自行选库或启动动态测试。
+按本轮运行单核对文档提交 R 与代码提交 S。先读工作区 AGENTS.md，再用 git show <R>:AGENTS.md 核对现行分支职责。文档通过 git show <R>:<路径> 读取，依次读 docs/specs/unified-desktop-web-p1.md 全文、docs/adr/0007-unified-desktop-web-architecture.md、docs/bootstrap/unified-desktop-web-dependency-review.md、docs/specs/unified-desktop-web-acceptance.md 的判定规则和 P1.1–P1.3。对照 B 为 b512c48c29862e89d3bae6ebd0745323f153b0d4。缺运行单先按本地 refs/heads/docs 与 refs/heads/dev 只读收集候选身份，报告缺项，不自行选库或启动动态测试。
 
 仓库修改白名单为空，包括源码、测试、迁移、锁、构建、文档和 Git 引用。只读 S 的 frontend/、backend/app/collaboration/、backend/migrations_collaboration/、backend/tests/collaboration/、相关本地与共用服务、模板、入口和依赖文件。只写仓库外全新 CC 根、对应独立 Linux 临时根和明确分配的隔离合成试验库。不碰 OC 根，不切换分支、提交、合并或推送。
 

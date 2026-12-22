@@ -2,9 +2,14 @@
 
 当前工作只从[任务入口](../tasks/current.md)接续。[项目协作规则](../../AGENTS.md)、[v2 实施状态](architecture-v2-readiness.md)及[系统架构](../../ARCHITECTURE.md)分别说明权限、证据和架构职责。
 
-## 当前状态（2026-11-12）
+## 当前分支与任务（2026-12-22）
 
-- 当前集成为 `dev/0.1`（`d1a4261`），`main` 为稳定线；签名预览为 `v0.1.0-listening-test.20261114`，不是稳定正式发行。入口与待验见[当前任务](../tasks/current.md)。
+- 正式版使用 `main`，开发版集成使用 `dev`，在研工作使用 `nightly`。文档在 `docs` 维护，修复按 `fix/<问题>` 命名。见[分支调整、清理与工作树交接记录](branch-review-20261222.md#开发线更名与在研线启用)。
+- 统一教师端见 [ADR 0007](../adr/0007-unified-desktop-web-architecture.md)、[P1 计划](../specs/unified-desktop-web-p1.md)及[两份执行提示词](../tasks/current.md)。开发线更名不改变 P1 的待派发状态。
+
+## 2026-11-12 预览轮次记录
+
+- 当时集成为 `dev/0.1`（`d1a4261`），`main` 为稳定线；签名预览为 `v0.1.0-listening-test.20261114`，不是稳定正式发行。入口与待验见[当前任务](../tasks/current.md)。
 - 多设备反馈、长文本、备份/提示词兼容和更新验签见[多设备预览验收](desktop-multi-device-preview-review.md)。
 - 在线管理端、学期更名、共享周和提示词发布见[在线协作联调](online-collaboration-integration-review.md#2026-11-12-管理端学期更名部署与联调)，模块合同见[在线协作 Contract](../modules/online-collaboration.md)。
 - 备份恢复、倾听、定向修改和课程审议分别见[备份核查](desktop-backup-restore-release-review.md)、[倾听核查](desktop-one-to-one-listening-review.md)、[定向修改核查](desktop-directional-revision-review.md)和[课程审议核查](desktop-curriculum-deliberation-review.md)。
@@ -47,7 +52,7 @@ Q1–Q6已确认；Q1–Q4首片及明暗已实施，backend1006／desktop553／
 
 ## 文档适用范围与分支
 
-桌面基础工作在 `codex/desktop-v2-foundation` 完成；`main` 承接合并基线，当前开发集成为 `dev/0.1`，旧 `codex/*` 分支保留历史身份。2026-11-01[文档维护核查](documentation-maintenance-review.md)已修正过时入口、历史计划标识及旧环境附件链接；旧实际证据保留，AGENTS中的独有历史边界已归并该记录。日期旧不自动表示可删除；唯一执行提示词仍为current。
+桌面基础工作在 `codex/desktop-v2-foundation` 完成。旧 `codex/*` 分支和历史资料中的 `dev/0.1` 保留原身份。2026-11-01 的[文档维护核查](documentation-maintenance-review.md)记录了当时的入口、计划和环境附件。当前执行以 `docs` 分支的[任务入口](../tasks/current.md)为准。
 
 ## 已完成：源码合并与完整本地备份／恢复
 

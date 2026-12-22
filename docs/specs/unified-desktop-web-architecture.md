@@ -541,7 +541,7 @@ Windows 与 Web 自动备份分别开启、分别停用。建议使用不同目�
 
 ## 十四 版本与发行管理
 
-Windows 与 Linux 共用产品主线。`main` 放已确定的正式版代码，`dev` 放开发版代码，`nightly` 放正在开发的代码，`docs` 只放文档，`fix` 放修复版代码。现有分支名及本轮读写范围见 [P1 详细计划](unified-desktop-web-p1.md)。分支职责不授予合并、推送或发行权限。
+Windows 与 Linux 共用产品主线。`main` 放已确定的正式版代码，`dev` 放开发版代码，`nightly` 放正在开发的代码，`docs` 只放文档，`fix/<问题>` 放对应修复版代码。参见[当前分支布局](../bootstrap/branch-review-20261222.md#当前分支布局)和 [P1 读写范围](unified-desktop-web-p1.md)。分支职责不授予合并、推送或发行权限。
 
 | 发行目标 | 建议交付物 |
 | --- | --- |
