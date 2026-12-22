@@ -53,3 +53,12 @@
 - D2 schema 三项及 prompt seed 摘要断言在 `4d2043e` 同样失败；管理端学期名称隔离 10 项通过、9 项因无本机 MySQL 配置跳过，配置/备份复核 65 项通过。两组数字范围不同，不能合并。
 - 真实无重点区域周材料首轮生成 14 条，复测生成 19 条，均经确认写入并重新读取；所有条目均无原文证据引用。
 - 历史备份、恢复和提示词发布组合曾为 85 项通过、1 项跳过。该轮用一次性合成签名密钥验证草稿的预览清单和完整包，包内冻结 13 项任务快照，其中 7 项任务的 19 个字段有更新。线上待发草稿及客户端信任状态另见 [提示词模块](../modules/prompts.md#2026-11-12-线上发布状态)。
+
+## 2026-11-12 文档入口移交的历史边界
+
+原 `docs` 入口在 `b5a1ea8` 记录的集成点为 `dev/0.1@d1a4261`，父提交依次为签名预览源码 `54bce96` 和当时远端稳定线 `209fee5`。以下限于当时的包和部署，后续版本另按各自记录判定。旧分支、旧包和首失败现场保留。
+
+- `v0.1.0-listening-test.20261114` 是 20261112 的修复预览。20261113 → 20261114 已从公开 GitHub 下载、验签至 ready。教师设备安装替换、重启和第二台 Windows 设备当时未验。见[更新规格](../specs/desktop-application-update.md)。
+- [在线协作合成联调](online-collaboration-integration-review.md#2026-11-12-管理端学期更名部署与联调)覆盖 HTTPS 管理端、学期更名、发码、选班、升班、共享周保存与确认、本地 Word。旧基准返回 409，写操作要求 CSRF。教师常规流程、安装包跨设备和第二台物理设备当时未验。见[模块合同](../modules/online-collaboration.md)。
+- [提示词发布](../modules/prompts.md)的 7 项任务、19 个字段已过线上允许列表校验，草稿当时未发布，测试渠道预览 v9、正式 v11。普通签名 20261114 缺少来源及验签公钥，自动接收前须配置发行信任。
+- 同期核查见[备份恢复](desktop-backup-restore-release-review.md)、[倾听](desktop-one-to-one-listening-review.md)、[定向修改](desktop-directional-revision-review.md)、[课程审议](desktop-curriculum-deliberation-review.md)及[功能设计](../specs/desktop-curriculum-deliberation.md)。这些记录不续授签名、发布、远程操作、真实 AI 或生产迁移权限。

@@ -6,7 +6,7 @@ For structural codebase exploration, use the installed `codebase-memory` skill.
 
 ## 当前阶段与入口
 
-当前开发集成使用 dev 分支加小版本号，本轮为 `dev/0.1`。`main` 为稳定线，`docs` 用于文档维护，修复分支按 `fix/<问题>` 命名。本轮预览更新测试使用 `fix/preview-update`。历史 `codex/*` 分支保留至本轮用户测试结束。唯一执行入口为 [当前任务](docs/tasks/current.md)。在线协作见 [模块合同](docs/modules/online-collaboration.md) 和 [部署联调](docs/bootstrap/online-collaboration-integration-review.md#2026-11-12-管理端学期更名部署与联调)。Windows 教师反馈、长文本和签名预览见 [多设备预览验收](docs/bootstrap/desktop-multi-device-preview-review.md)。倾听、关闭／恢复和旧测试机证据见 [倾听核查](docs/bootstrap/desktop-one-to-one-listening-review.md) 及 [原测试机记录](docs/bootstrap/desktop-windows11-white-concurrency-review.md)。
+`main` 放已确定的正式版代码，`dev` 放开发版代码，`nightly` 放正在开发的代码，`docs` 只放文档，`fix` 放修复版代码。现有 `dev/0.1`、`fix/<问题>` 分别承接开发版、修复版职责。分支职责不自动触发建分支、改名或整合。唯一执行入口为 [当前任务](docs/tasks/current.md)。在线协作见 [模块合同](docs/modules/online-collaboration.md) 和 [部署联调](docs/bootstrap/online-collaboration-integration-review.md#2026-11-12-管理端学期更名部署与联调)。Windows 教师反馈、长文本和签名预览见 [多设备预览验收](docs/bootstrap/desktop-multi-device-preview-review.md)。倾听、关闭／恢复和旧测试机证据见 [倾听核查](docs/bootstrap/desktop-one-to-one-listening-review.md) 及 [原测试机记录](docs/bootstrap/desktop-windows11-white-concurrency-review.md)。
 
 Codex 维护正式规格和审核记录。已结束轮次的写入白名单与原生会话权限归各轮结果，后续工作按当轮责任执行。
 
@@ -14,7 +14,7 @@ Codex 维护正式规格和审核记录。已结束轮次的写入白名单与�
 
 这是clean-slate实现，旧kindergartenManager只作业务、模板、规则和历史经验参考，不因旧代码存在就复制迁移；复用须审查。产品行为由用户决定，不擅加需求、改教师流程、为技术方便扩大范围或重构无关功能。
 
-当前架构以 [ARCHITECTURE.md](ARCHITECTURE.md)、[ADR](docs/adr/)及[模块Contract](docs/modules/)为准：Vue3／TypeScript／Vite／Element Plus；Python／FastAPI；SQLAlchemy2／Alembic＋SQLite；pywebview／WebView2与PyInstaller当前桌面路径。WebDAV保留为后续一致性快照接续方向；数据库业务版本及确认快照为历史权威，Git不作业务存储。
+当前架构以 [ARCHITECTURE.md](ARCHITECTURE.md)、[ADR](docs/adr/)及[模块Contract](docs/modules/)为准：Vue3／TypeScript／Vite／Element Plus；Python／FastAPI；SQLAlchemy2／Alembic＋SQLite；pywebview／WebView2与PyInstaller当前桌面路径。备份与可选待办以被验代码对应的规格和 [ADR 0006](docs/adr/0006-optional-nextcloud-tasks.md) 为准；数据库业务版本及确认快照为历史权威，Git不作业务存储。
 
 本地模式面向教师个人，先 Windows 11、Win10 后验。使用一个本地档案及全新数据。班级维护／同班升班、多学期及旧计划编辑已确认，多班新增／切换后置。可选在线协作按 [ADR 0005](docs/adr/0005-optional-online-class-collaboration.md) 独立管理。教师自主选班，同园同班自动配对，班级游戏配置经预览和确认后带入。在线数据库按当前任务的隔离合成门槛验证。
 
@@ -24,7 +24,7 @@ Codex 维护正式规格和审核记录。已结束轮次的写入白名单与�
 
 OpenCode是实现、测试、迁移及构建脚本写入者；Command Code仅在当轮明确授权和互斥文件责任内参与。Codex负责规划／规格、技术审核、执行验证、文档及Git／发布管理，不另起业务实现者。已有授权内持续推进，不重复索要确认；历史某轮的修复、真AI、部署或签名授权不自动延续。
 
-原生会话的当轮A/B/C/D互斥白名单及G0–G4门槛按相应结果记录保留，固定DeepSeek V4.1 Flash max；不fork／另派子代理，不并行改同一文件，不接管在途任务或还原他方修改。已完成责任归结果记录，不重放旧在途白名单。原OpenCode负责 `dev/0.1` 共享整合和最终Git；按Codex具体文件/blob/parent/tree门禁普通提交推送。`main` 只在用户当轮明确要求且合并条件满足时接收整合；`docs` 分支只写文档，`fix/preview-update` 只承接预览更新修复，不写无关功能。不 add-all、amend、rebase／force 或改默认分支、可见性、tag、Release。
+原生会话的当轮A/B/C/D互斥白名单及G0–G4门槛按相应结果记录保留，固定DeepSeek V4.1 Flash max；不fork／另派子代理，不并行改同一文件，不接管在途任务或还原他方修改。已完成责任归结果记录，不重放旧在途白名单。原OpenCode负责 `dev/0.1` 共享整合和最终Git；按Codex具体文件/blob/parent/tree门禁普通提交推送。`main` 只在用户当轮明确要求且合并条件满足时接收整合；`docs` 分支只写文档，`fix/<问题>` 只承接对应修复。不 add-all、amend、rebase／force 或改默认分支、可见性、tag、Release。
 
 代码与迁移／候选构建、付费AI、远程操作、签名、发行各按当前实际范围，不从架构确认、提示词准备或历史结论推导自动启动。
 
