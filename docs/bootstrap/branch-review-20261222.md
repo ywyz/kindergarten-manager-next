@@ -2,7 +2,7 @@
 
 2026-12-22 · [已确认的分支职责](../specs/unified-desktop-web-architecture.md#十四-版本与发行管理) · [P1 详细计划](../specs/unified-desktop-web-p1.md) · [当前任务](../tasks/current.md)
 
-**第一批清理已完成。** 本地分支 38 → 16，远端分支 21 → 9。继续使用 `fix/<问题>`。见[审核决定](#审核决定)、[第一批清理结果](#第一批清理结果)与[逐项结果及完整提交编号](#逐项结果与恢复依据)。下方原审查保留清理前的数量、名称和当时的建议。
+**第一、二批清理均已完成。** 本地分支 38 → 16 → 14，远端分支 21 → 9 → 9。继续使用 `fix/<问题>`。见[审核决定](#审核决定)、[第一批清理结果](#第一批清理结果)、[第一批恢复依据](#逐项结果与恢复依据)及[第二批清理结果与恢复依据](#第二批清理结果)。下方原审查保留清理前的数量、名称和当时的建议。
 
 ## 现场结论
 
@@ -149,9 +149,9 @@
 
 ## 审核决定
 
-2026-12-22，用户同意五项建议。本次只执行第一批清理并推送结果，其余按各自时点处理。
+2026-12-22，用户同意五项建议。第一批 A、B 组和第二批 C 组已分别按指示执行，其余按各自时点处理。
 
-- [x] A+B 的 22 个本地、12 个远端修复分支已清理。C 组单独复核，D–G 暂留。
+- [x] A+B 的 22 个本地、12 个远端修复分支已清理。C 组的 2 个本地分支经单独复核后已清理，D–G 暂留。
 - [x] 开发线交接后将 `dev/0.1` 统一为 `dev`，实际开发启动时才从确认的开发版建立 `nightly`。
 - [x] 保留 `fix/<问题>` 命名方式，允许不同修复并行，不建立扁平的 `fix` 分支。
 - [x] 文档线先约束新增变更并补齐缺失资料，历史文件树精简另列清单。
@@ -205,3 +205,25 @@
 | A | `fix/desktop-feedback-20261212-v2` | `a638ad82ebf90d17493749b329619d5909ba76e8` | 未设 | 本地、远端已删 |
 | A | `fix/desktop-preview-20261207` | `ca31f81e88114925ee38e26955c88da8501cf789` | 未设 | 本地、远端已删 |
 | A | `fix/windows-10-installer` | `b8ccf0927bc4cdf0d9b7dcc65a4c292648fecfd1` | 未设 | 本地、远端已删 |
+
+## 第二批清理结果
+
+2026-12-22 19:12（UTC+8） · **C 组两条本地分支已清理，远端未删除分支。** 按[第一批完成时的清单](https://github.com/ywyz/kindergarten-manager-next/blob/c625ace4402b09d7cf2105741d4ebefaf47bc704/docs/bootstrap/branch-review-20261222.md)逐项复核后执行。继续采用 `fix/<问题>` 命名方式。D–G 组、`dev/0.1` 和现有工作树保持原状，未创建 `nightly`。
+
+| 范围 | 本批前 | 本批移除 | 本批后 | 两批累计移除 |
+| --- | ---: | ---: | ---: | ---: |
+| 本地分支 | 16 | 2 | 14 | 24 |
+| 远端实际分支 | 9 | 0 | 9 | 12 |
+| 本地远端跟踪引用，排除 `origin/HEAD` | 11 | 0 | 11 | 12 |
+
+### C 组逐项复核与恢复依据
+
+| 已删除的本地分支 | 删除前完整提交编号 | 原轮次留存证据 |
+| --- | --- | --- |
+| `codex/school-activity-library` | `86cc985acbed42f06b1ad3ddaf59433d5fa3ad76` | [园本活动库复验记录](https://github.com/ywyz/kindergarten-manager-next/blob/b512c48c29862e89d3bae6ebd0745323f153b0d4/docs/bootstrap/desktop-school-activity-library-review.md)在该提交和正式版中内容一致。该提交记录验证和发行结果，[11 月 29 日签名预览](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0-listening-test.20261129)对应其父提交 `8d6b6f4` 的源码。后续提交 `5198b0d` 的第一父提交为 `86cc985` |
+| `codex/teaching-documents-design` | `54bce964b7102f6dcadc81434fd7c9a06e831c36` | [课程审议](https://github.com/ywyz/kindergarten-manager-next/blob/b512c48c29862e89d3bae6ebd0745323f153b0d4/docs/bootstrap/desktop-curriculum-deliberation-review.md)、[定向修改](https://github.com/ywyz/kindergarten-manager-next/blob/b512c48c29862e89d3bae6ebd0745323f153b0d4/docs/bootstrap/desktop-directional-revision-review.md)、[备份恢复](https://github.com/ywyz/kindergarten-manager-next/blob/b512c48c29862e89d3bae6ebd0745323f153b0d4/docs/bootstrap/desktop-backup-restore-release-review.md)和[多设备预览](https://github.com/ywyz/kindergarten-manager-next/blob/b512c48c29862e89d3bae6ebd0745323f153b0d4/docs/bootstrap/desktop-multi-device-preview-review.md)均可追溯。[签名预览 20261114](https://github.com/ywyz/kindergarten-manager-next/releases/tag/v0.1.0-listening-test.20261114)指向该提交，它也是合并提交 `d1a4261` 的第一父提交 |
+
+1. **范围核对**　两条分支都没有独有提交，也没有绑定工作树。原同名上游均已失效，远端和本地远端跟踪区均无同名引用。复核时无开放 PR，未发现仍依赖这两个名称的构建、部署或发行任务。旧预览归档工作树以分离 HEAD 停在 `54bce96`，清理前后均保留。
+2. **合并与删除**　删除前后，分别用 `git merge-base --is-ancestor` 核对两条完整提交均可从 `main` 和 `dev/0.1` 到达，两条主线均指向 `b512c48c29862e89d3bae6ebd0745323f153b0d4`。在已检出 `main` 的工作树用 `git branch -d` 精确指定上述两个本地名称，均成功。无强制删除、工作树切换或代码修改。
+3. **状态对账**　与操作前快照比较，只有 C 组的两个本地分支及其失效上游配置消失。默认分支仍为 `main`。25 个工作树的绑定、提交和常规状态列表，1 份 stash、32 条本地标签、44 条远端标签及 44 条 GitHub Release 的核对字段均保持一致。清理记录单独提交到 `docs`。
+4. **恢复方法**　若后续获准恢复，先确认名称空闲、表中原提交可读，再用原名称和完整提交编号重建对应本地分支，核对尖端。活动库按记录提交 `86cc985` 恢复，不能用预览源码标签替代。不要重建已失效的上游或覆盖同名新工作。
