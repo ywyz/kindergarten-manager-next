@@ -2,7 +2,7 @@
 
 2026-12-22 · [已确认的分支职责](../specs/unified-desktop-web-architecture.md#十四-版本与发行管理) · [P1 详细计划](../specs/unified-desktop-web-p1.md) · [当前任务](../tasks/current.md)
 
-**建议先清理没有工作树占用的已合并修复分支，再单独安排分支更名。** 第一批候选是 22 个本地分支，其中 12 个有同名远端。先保留当前工作树、旧 Web 试验、历史验证现场和两条被构建流程引用的分支。本文件供审核，未执行清理、建分支、更名、合并、切换、改配置或改代码。
+**第一批清理已完成。** 本地分支 38 → 16，远端分支 21 → 9。继续使用 `fix/<问题>`。见[审核决定](#审核决定)、[第一批清理结果](#第一批清理结果)与[逐项结果及完整提交编号](#逐项结果与恢复依据)。下方原审查保留清理前的数量、名称和当时的建议。
 
 ## 现场结论
 
@@ -55,6 +55,8 @@
 
 ### 逐分支对照
 
+**清理前快照更正。** 原表按名称相符将 12 条已不存在的同名上游误标为“正确”。本表已按实际远端更正为“上游已无”。其中 B 组 7 条随本地分支清理，其余 5 条仍保留。12 月 10 日分支原误跟踪 12 月 9 日，两者均已按各自真实提交完成清理。
+
 “主线独有 / 本支独有”来自 `git rev-list --left-right --count main...该分支`。右侧为 0 表示尖端可从主线到达。表中短 OID 仅供阅读，操作前按完整 OID 复查。工作树“无”指未检出，“已检出”指常规状态干净，均不代表可以清理相关目录。
 
 | 组 | 本地分支 | 快照提交 | 同名远端 | 主线独有 / 本支独有 | 工作树 | 上游 |
@@ -76,25 +78,25 @@
 | A | `fix/windows-10-installer` | `b8ccf0927bc4` | 同值 | 65 / 0 | 无 | 未设 |
 | B | `fix/daily-lesson-split` | `7ac901a93757` | 无 | 127 / 0 | 无 | 未设 |
 | B | `fix/desktop-feedback-20261122` | `9a43f22eb379` | 无 | 99 / 0 | 无 | 未设 |
-| B | `fix/desktop-feedback-20261126` | `ee10463f48d1` | 无 | 93 / 0 | 无 | 正确 |
-| B | `fix/desktop-feedback-20261128` | `4cd428589db4` | 无 | 91 / 0 | 无 | 正确 |
-| B | `fix/desktop-feedback-20261129` | `7c4b55ce2fdc` | 无 | 84 / 0 | 无 | 正确 |
-| B | `fix/desktop-feedback-20261130` | `e4e3cda98b0d` | 无 | 80 / 0 | 无 | 正确 |
-| B | `fix/feedback-diagnostics` | `79d9fa2e9767` | 无 | 97 / 0 | 无 | 正确 |
-| B | `fix/preview-feedback-20261117` | `54c5887d6458` | 无 | 104 / 0 | 无 | 正确 |
-| B | `fix/preview-update` | `cf65082032b8` | 无 | 131 / 0 | 无 | 正确 |
+| B | `fix/desktop-feedback-20261126` | `ee10463f48d1` | 无 | 93 / 0 | 无 | 上游已无 |
+| B | `fix/desktop-feedback-20261128` | `4cd428589db4` | 无 | 91 / 0 | 无 | 上游已无 |
+| B | `fix/desktop-feedback-20261129` | `7c4b55ce2fdc` | 无 | 84 / 0 | 无 | 上游已无 |
+| B | `fix/desktop-feedback-20261130` | `e4e3cda98b0d` | 无 | 80 / 0 | 无 | 上游已无 |
+| B | `fix/feedback-diagnostics` | `79d9fa2e9767` | 无 | 97 / 0 | 无 | 上游已无 |
+| B | `fix/preview-feedback-20261117` | `54c5887d6458` | 无 | 104 / 0 | 无 | 上游已无 |
+| B | `fix/preview-update` | `cf65082032b8` | 无 | 131 / 0 | 无 | 上游已无 |
 | B | `fix/stable-plans-0.1.0` | `a985bdbe3153` | 无 | 74 / 0 | 无 | 未设 |
-| C | `codex/school-activity-library` | `86cc985acbed` | 无 | 89 / 0 | 无 | 正确 |
-| C | `codex/teaching-documents-design` | `54bce964b710` | 无 | 136 / 0 | 无 | 正确 |
+| C | `codex/school-activity-library` | `86cc985acbed` | 无 | 89 / 0 | 无 | 上游已无 |
+| C | `codex/teaching-documents-design` | `54bce964b710` | 无 | 136 / 0 | 无 | 上游已无 |
 | D | `fix/desktop-feedback-20261213` | `5215d044c610` | 同值 | 24 / 0 | 已检出 | 未设 |
 | D | `fix/desktop-feedback-20261215` | `20735ecac395` | 同值 | 21 / 0 | 已检出 | 未设 |
 | D | `fix/desktop-feedback-20261219` | `1dc7335c5840` | 同值 | 10 / 0 | 已检出 | 未设 |
 | D | `fix/weekly-backup-validation` | `b512c48c2986` | 无 | 0 / 0 | 已检出 | 未设 |
 | E | `fix/stable-modules-1.0.0` | `c30f8f0f0e89` | 同值 | 69 / 0 | 有改动 7 项 | 未设 |
 | E | `codex/web-poc` | `a787e64a481c` | 无 | 8 / 0 | 有改动 3 项 | 未设 |
-| F | `codex/desktop-one-to-one-listening` | `cd2b1a18e694` | 无 | 144 / 0 | 无 | 正确 |
-| F | `codex/desktop-v2-foundation` | `f6c3da923db9` | 无 | 152 / 0 | 无 | 正确 |
-| F | `codex/dependency-security-20261107` | `f588906b7ef3` | 无 | 151 / 0 | 已检出 | 正确 |
+| F | `codex/desktop-one-to-one-listening` | `cd2b1a18e694` | 无 | 144 / 0 | 无 | 上游已无 |
+| F | `codex/desktop-v2-foundation` | `f6c3da923db9` | 无 | 152 / 0 | 无 | 上游已无 |
+| F | `codex/dependency-security-20261107` | `f588906b7ef3` | 无 | 151 / 0 | 已检出 | 上游已无 |
 | G | `codex/web-p1` | `e93ff173a961` | 同值 | 8 / 1 | 已检出 | 未设 |
 | G | `codex/web-p2` | `170a6f479b5c` | 同值 | 6 / 3 | 已检出 | 未设 |
 
@@ -145,12 +147,61 @@
 3. **分批执行。** 先做经确认的纯本地项，再做双端项。双端项先保留本地引用，核对远端未移动后按名称处理，确认远端结果再处理本地。禁止通配符删除、强删、强推、覆盖在途提交、清空工作树或变更标签和发行。常规操作遭拒即停该项，复核实际归属。
 4. **验收与恢复。** 逐项比对操作前后远端与本地完整引用集合，变化只能出现在本批获准名单中。默认分支、保留线尖端、标签、工作树、stash、未提交资料和发布状态保持原状。若需要恢复，从已核验的原 OID 重建缺失引用并核对上游。原名称已被新提交占用时停止，不覆盖新工作。逐项记录结果和未完成原因。
 
-## 待审核的选择
+## 审核决定
 
-- [ ] 同意先处理 A+B 的 22 个本地、12 个远端修复分支，C 组单独复核，D–G 暂留。
-- [ ] 同意在完成开发线交接后把 `dev/0.1` 统一为 `dev`，开始实际开发时再从确认的开发版建立 `nightly`。
-- [ ] 修复线建议继续采用 `fix/<问题>`。如需严格采用五个固定名称，请改选单一 `fix` 并安排全部子分支移交。
-- [ ] 文档线建议先约束新增变更和补齐缺失资料。历史文件树精简另列清单。
-- [ ] 过期跟踪记录、旧 CI、Web 试验、工作树和 stash 分别保留至专项核验，不随首批清理。
+2026-12-22，用户同意五项建议。本次只执行第一批清理并推送结果，其余按各自时点处理。
 
-审核意见只确定方案。实际执行应按届时明确的分支、工作树和远端范围重新核对。
+- [x] A+B 的 22 个本地、12 个远端修复分支已清理。C 组单独复核，D–G 暂留。
+- [x] 开发线交接后将 `dev/0.1` 统一为 `dev`，实际开发启动时才从确认的开发版建立 `nightly`。
+- [x] 保留 `fix/<问题>` 命名方式，允许不同修复并行，不建立扁平的 `fix` 分支。
+- [x] 文档线先约束新增变更并补齐缺失资料，历史文件树精简另列清单。
+- [x] 过期跟踪记录、旧 CI、Web 试验、工作树和 stash 分别保留至专项核验。
+
+## 第一批清理结果
+
+2026-12-22 · **A、B 两组全部完成，无跳过或失败。** 依据 [审核时的分支清单](https://github.com/ywyz/kindergarten-manager-next/blob/79addf9f16defaafea1f546f4dd9b7e09a0085a6/docs/bootstrap/branch-review-20261222.md)执行。保留 `fix/<问题>` 命名方式。本批无代码变更。
+
+| 范围 | 清理前 | 移除 | 清理后 |
+| --- | ---: | ---: | ---: |
+| 本地分支 | 38 | 22 | 16 |
+| 远端实际分支 | 21 | 12 | 9 |
+| 其中本地 `fix/*` | 27 | 22 | 5 |
+| 其中远端 `fix/*` | 16 | 12 | 4 |
+| 本地远端跟踪引用，排除 `origin/HEAD` | 23 | 12 | 11 |
+
+### 执行与验收
+
+1. 以 `docs@79addf9` 的 A、B 明细为准。逐项核对名称、完整提交、上游、工作树和真实远端。所有候选均未被检出。查询时开放 PR 为 0，未发现指向这些修复分支的在途工作流、部署或发行引用。
+2. 删除前和删除后分别对每个原提交执行两次祖先检查，针对 `main` 和 `dev/0.1` 各一次，全部通过。两条主线在两端均为 `b512c48c29862e89d3bae6ebd0745323f153b0d4`，对应正式版 `v1.0.4`。
+3. 先用普通分支删除操作处理 B 组 10 个本地名称。A 组保留本地副本，远端按 12 个完整引用逐项预演、复核并原子删除。确认远端只剩预期的 9 条分支且保留提交未移动，再普通删除 A 组同名本地分支。未强删、强推或批量清退工作树。
+4. 对比完整引用集合，删除项与批准清单完全一致。默认分支仍为 `main`。25 个工作树的绑定、HEAD 与常规状态列表在记录本次文档前一致，1 份 stash、32 条本地标签、44 条远端标签和 44 条 GitHub Release 的核对字段均一致。未修改其他分支的跟踪配置。结果记录单独推进 `docs`。
+5. 保留 C–G 组、旧 Web 原型、旧 CI、归档和两条已过期的 Dependabot 跟踪记录。`dev/0.1` 尚未改名，`nightly` 尚未建立。保留的 4 个双端修复分支为 `fix/desktop-feedback-20261213`、`fix/desktop-feedback-20261215`、`fix/desktop-feedback-20261219`、`fix/stable-modules-1.0.0`。另保留仅本地的 `fix/weekly-backup-validation`。
+
+### 逐项结果与恢复依据
+
+下表列的是清理前的完整提交编号。A 组本地和远端原来同值，B 组原来只有本地。若后续需恢复，先核对原名称空闲、提交可读及目标范围，按原提交重建指定引用并复核结果。不要覆盖新工作、自动发布 B 组或恢复错误的上游绑定。
+
+| 组 | 原分支 | 完整提交编号 | 清理前的上游 | 实际结果 |
+| --- | --- | --- | --- | --- |
+| B | `fix/daily-lesson-split` | `7ac901a93757c636654b66e022723957b58d753e` | 未设 | 本地已删，远端原无 |
+| B | `fix/desktop-feedback-20261122` | `9a43f22eb37992b37efbcd71cbd015e7bd0e5b5b` | 未设 | 本地已删，远端原无 |
+| B | `fix/desktop-feedback-20261126` | `ee10463f48d16e3a5524371cf7d80b16c3b1b781` | 同名上游已无 | 本地已删，远端原无 |
+| B | `fix/desktop-feedback-20261128` | `4cd428589db4f952cbed1ff7870477959fa0b113` | 同名上游已无 | 本地已删，远端原无 |
+| B | `fix/desktop-feedback-20261129` | `7c4b55ce2fdcc65bf854444e0098dd481a348649` | 同名上游已无 | 本地已删，远端原无 |
+| B | `fix/desktop-feedback-20261130` | `e4e3cda98b0d69048f89131956403251a1499143` | 同名上游已无 | 本地已删，远端原无 |
+| B | `fix/feedback-diagnostics` | `79d9fa2e9767c2aff922d6bacb15431cc93d13ba` | 同名上游已无 | 本地已删，远端原无 |
+| B | `fix/preview-feedback-20261117` | `54c5887d64587f22a0af033a8fbd027f4b023903` | 同名上游已无 | 本地已删，远端原无 |
+| B | `fix/preview-update` | `cf65082032b85eec1bef8f9b76651a86cd4a5304` | 同名上游已无 | 本地已删，远端原无 |
+| B | `fix/stable-plans-0.1.0` | `a985bdbe31539b432e3ceb30259c6fe05c8d626e` | 未设 | 本地已删，远端原无 |
+| A | `fix/copyright-notices` | `6772acbc595f36cc23be95dd28e10f4746c7d2c0` | 未设 | 本地、远端已删 |
+| A | `fix/daily-lesson-split-20261207` | `f65142a1be18e2e6b7cfb9e5c1b7aba019293f00` | 未设 | 本地、远端已删 |
+| A | `fix/desktop-feedback-20261201` | `4330555d10634c8b1535e9b8b2421d29e0b8480f` | 未设 | 本地、远端已删 |
+| A | `fix/desktop-feedback-20261202` | `5d429a26fec5699cc56876467889e5c529b32fe5` | 未设 | 本地、远端已删 |
+| A | `fix/desktop-feedback-20261205` | `6a1624829288f94d1f48454d9180fe77879bf39a` | 未设 | 本地、远端已删 |
+| A | `fix/desktop-feedback-20261208` | `d1294be788d69f16852ad1ceed7544144658a6ad` | 未设 | 本地、远端已删 |
+| A | `fix/desktop-feedback-20261209` | `c721c9ceb789ea95490a302ad9f865d029b24227` | 未设 | 本地、远端已删 |
+| A | `fix/desktop-feedback-20261210` | `a0224f245bb5a5c0fe33c8c98df37ebce9f8a0b5` | 误指 12 月 9 日 | 本地、远端已删 |
+| A | `fix/desktop-feedback-20261212` | `69328c571fd6c0126b7e518683c4df137526e0d4` | 未设 | 本地、远端已删 |
+| A | `fix/desktop-feedback-20261212-v2` | `a638ad82ebf90d17493749b329619d5909ba76e8` | 未设 | 本地、远端已删 |
+| A | `fix/desktop-preview-20261207` | `ca31f81e88114925ee38e26955c88da8501cf789` | 未设 | 本地、远端已删 |
+| A | `fix/windows-10-installer` | `b8ccf0927bc4cdf0d9b7dcc65a4c292648fecfd1` | 未设 | 本地、远端已删 |
