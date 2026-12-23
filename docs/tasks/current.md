@@ -1,52 +1,52 @@
 # 当前任务
 
-## 统一教师端 P1 · Windows 长路径备份与恢复
+## 统一教师端 P1 · 恢复前保护副本的验证目录
 
-2026-12-23 · **待派发** · [上轮验收](../bootstrap/unified-desktop-web-p1-review.md#p1-reset-01-修复复验) · [长路径首败](../bootstrap/unified-desktop-web-p1-review.md#t1-失败定位) · [P1 详细计划](../specs/unified-desktop-web-p1.md) · [验收标准](../specs/unified-desktop-web-acceptance.md) · [分支职责](../bootstrap/branch-review-20261222.md#开发线更名与在研线启用)
+2026-12-23 · **待派发** · [上轮验收](../bootstrap/unified-desktop-web-p1-review.md#p1-path-01-windows-长路径备份复验) · [P1 详细计划](../specs/unified-desktop-web-p1.md) · [验收标准](../specs/unified-desktop-web-acceptance.md) · [分支职责](../bootstrap/branch-review-20261222.md#开发线更名与在研线启用)
 
-下一轮建议优先解决 Windows 备份失败。倾听备份暂存图片路径长 259 个字符时，制作、恢复和冷开均成功。路径长 260、261 或 263 个字符时，归档读取和清理都失败。路径长度按完整的普通绝对路径记录。保留原测试、原件和首失败，复验只用合成材料。现有结论只适用于已测的 Windows 条件。
+恢复成功后，目标的 `backup-work` 还留有一份保护包的解压内容，包含数据库。短路径也能复现。下一轮先处理 `RestoreCore.install` 新建的这一份临时材料。保护包本身须完整保留，历史目录不纳入自动清理。
 
-### P1-PATH-01 开工单
+### P1-PROTECT-01 开工单
 
-本页是派发准备。收到本轮实施指令后，由 Codex 把下表的实值和对应的完整提示词分别交给两个原生会话。双方先交开工回报，Codex 对账后放行原版复现。只经 Codex 交换脱敏摘要。
+收到本轮实施指令后，Codex 将下表实值、当前运行单和相应的完整提示词分别交给两个原生会话。先核双方开工回报，再放行原版复现。只经 Codex 交换脱敏摘要。
 
 | 字段 | 冻结值与方法 |
 | --- | --- |
-| 来源 | R 取开工时 `git rev-parse refs/heads/docs`，用 `git show <R>:docs/tasks/current.md` 读取规则。S 取 `git rev-parse refs/heads/dev`，B 为 `b512c48c29862e89d3bae6ebd0745323f153b0d4`。逐项核 S 相对 B 的差量、版本锁、工作树和初态。若有差量，重放受影响的 B 对照。严禁使用 docs 旧源码 |
-| 分支与候选 | 从实际 S 独立建立 `fix/backup-long-path`。同名分支已存在时先核对，不覆盖。另核上轮重置修复工作树 kgfxr1 和 16 文件清单（摘要前 16 位 `7813f3bd5332560d`），不携入未提交差量，不将本轮结果外推给尚未验证的组合版本。两方停写后，Codex 冻结源码、测试、完整路径与各文件摘要，向三方分发同一候选的独立副本 |
-| 环境 | Windows 11 x64，CPython 3.14.10 标准 GIL，按 S 核锁。各分配全新 OC、CC、V 三个绝对根，核父目录、链接、目标和旧根边界。各次重放使用不存在的子根，合成凭据与配置、缓存、暂存、包、目标分开。清继承配置，设 APP_DISABLE_DOTENV=1、PYTHONDONTWRITEBYTECODE=1。先验证 Python 和继承或重设 PYTHONPATH 的子进程守卫。禁外联，仅放行测试所需本机回环。只在专属域内验证目录联接及权限防护 |
-| 合成输入 | 取 S 的 `backend/tests/local/test_listening_backup.py::test_full_listening_backup_restore_and_cold_open` 和 P1 的 A5 合成样本。三方固定图片生成参数、档案与历史顺序。按实际生成的衍生图片路径调节新临时根，做普通短根及 259、260、261、263 四档。以真实长度和输入摘要为准。记录工作目录、暂存、资源、包与恢复路径各自长度。验收文档只输出相对别名、长度和摘要 |
-| 角色与能力 | 两方均用 DeepSeek V4.1 Flash max。OpenCode（OC）用 `opencode-go/deepseek-v4.1-flash#max`，Command Code（CC）用 `deepseek/deepseek-v4.1-flash --effort max`。回报会话身份、R/S/B、差量、工作树、本人临时根、依赖、守卫、样本和未提供项。按 AGENTS 使用 codebase-memory，先核覆盖，图谱落后或缺边时用实际源码补证。本单不接协作实库，不用真实 AI、WebDAV、业务库、用户密钥或安装包 |
+| 来源 | R 取开工时 `git rev-parse refs/heads/docs`，按 `git show <R>:docs/tasks/current.md` 读规则。S 取 `git rev-parse refs/heads/dev`，对照 B `b512c48c29862e89d3bae6ebd0745323f153b0d4`。记录分支、工作树、版本锁、已有差量和受影响的重放。禁用 docs 旧源码 |
+| 分支 | 从实际 S 新建 `fix/restore-protection-cleanup`，同名先核，不覆盖。核 `fix/reset-anonymous-shares` 的 kgfxr1 清单 `7813f3bd5332560d` 和 `fix/backup-long-path` 的 kgfxp1 清单 `6d51a917106f084a`，不携入未提交差量。明确 S 已包含哪些修复。双方停写后由 Codex 冻结路径、文件摘要及完整树内容，分发三份独立副本 |
+| 环境 | Windows 11 x64、CPython 3.14.10 标准 GIL，按 S 核锁。各分 OC、CC、V 仓外绝对新根，核祖先、链接、边界及旧根。每次用不存在的子根，合成配置、凭据、档案、缓存、包、目标、哨兵分开。清继承配置，设 APP_DISABLE_DOTENV=1、PYTHONDONTWRITEBYTECODE=1。预验主进程以及继承和重设 PYTHONPATH 的子进程守卫，禁外联，仅放行测试必需的回环和专属域内的权限及联接测试 |
+| 样本 | 取 S 的倾听完整包原节点、`test_restore_core.py`、`test_restore_crash_recovery.py` 及 A5 合成定义。固定建档顺序、图像参数和输入摘要。各自新建短根，目标分别为空和已有不同档案。保留既有合法保护包、其他操作的验证目录与域外合成哨兵。记录真实路径长度，文档只写相对代号和摘要 |
+| 会话 | 固定 DeepSeek V4.1 Flash max。OpenCode 使用 `opencode-go/deepseek-v4.1-flash#max`，Command Code 使用 `deepseek/deepseek-v4.1-flash --effort max`。各报原生会话身份、R/S/B、差量、新根、工具与锁、守卫和未提供项。按 AGENTS 使用 codebase-memory，核覆盖，缺边或过期处以实际源码和运行补证 |
 
 ### 写入范围
 
 | 责任人 | 允许写入及交付 |
 | --- | --- |
-| OC | 只改 `backend/app/local/backup_snapshot.py`、`backend/app/local/backup_fs.py` 中经复现必需的部分，以及本方仓外临时根。负责调用链、最小修复、故障注入、整体回归和保护复核 |
-| CC | 只改 `backend/tests/local/test_listening_backup.py`、`backend/tests/local/test_backup_snapshot.py` 中必要的回归测试和本方仓外临时根。负责先红后绿的长路径测试与失败保护。不得改实现、弱化断言、扩大跳过条件或硬编码机器目录 |
-| Codex | 核定来源、交接、审核和独立恢复，更新 docs 验收与唯一入口。若首次实测还指向其他文件，先记录路径、调用链及必要性，停该处写入并交 Codex 按当轮授权核定，不擅改其他模块 |
+| OpenCode（OC） | 只写 `backend/app/local/restore_service.py` 的必要改动和本人仓外新根。核实保护包的核验结果由谁持有，最小修复，负责故障注入、A5 与整体回归 |
+| Command Code（CC） | 只写 `backend/tests/local/test_restore_core.py`，崩溃边界确需新增断言时可写 `backend/tests/local/test_restore_crash_recovery.py`，以及本人仓外新根。负责先红后绿与失败保护 |
+| Codex | 核定来源，监督交接，审核差量，在 V 独立复验，维护 docs 结果和唯一入口。若实际阻塞落在其他文件，先交首败、调用链和理由，停该处写入，按当轮授权核定 |
 
 ### 验收次序
 
-1. **重放原版。** 从真实临时图片路径量长，核对 `SnapshotService._capture_container → _write_payload_zip → _zip_add`，分别捕获 stat、读取、归档、清理和重开结果。在 S 上独立复现，保留第一条异常及附加异常。确认失败时目标是否存在、旧包和原件的摘要是否变化。用短根作为正常对照。
-2. **先交回归。** CC 在自己的原版副本证明新增断言能捕获长路径失败，并检查短路径通过。Codex 核对可重现证据后，OC 再写修复。核实 `backup_fs.extended` 的现有适用范围，检查 `PrivateWorkArea.cleanup → remove_tree → _unlink_file` 以及验证、释放、恢复过程。扩展形式若适用只用于经核定的内部文件访问。包条目、清单、可见路径及恢复格式保持兼容。
-3. **保护。** 检查取消、缺件、截断、输出已存在、目录身份变化、联接和祖先替换。合成外部哨兵、原件、旧目标与可恢复副本必须完整。保留私有权限、逐级句柄、对象身份、校验和不覆盖发布。不得用改系统策略、缩短正式路径、忽略清理错误或跟随重解析点来消除失败。任何越界或未知数据变化立即停该项，保护现场。
-4. **组合与独立重开。** 每档创建、验证及释放完整包，恢复至空目标，释放运行时后冷开。比对库头、历史、图片原件和衍生件、版本指针及 SQLite 完整性和外键。A5 另验完整包、旧增量链和故障切换。CC 重放新增节点、同文件原测试及保护反例。OC 执行 T1、可合法隔离的 T2 和 A5，特别覆盖快照、旧链、恢复核心、崩溃恢复及桌面周备份往返。保留原有跳过与未验。Codex 在新根独立重放四种长度、失败反例与冷开。
-5. **分开跟踪 T2。** 核对上一轮缺少的历史包、安装工具链、指定运行库与子进程隔离条件，保留未验。使用私有 Git 索引和经核实的 Pillow 文件。重放 `test_backup_chain.py::test_manual_full_and_scheduled_points_are_all_full`、`test_update_u1.py::test_download_body_cancel_interrupts_barrier` 和同文件的 `test_junction_staging_root_rejected_without_write`。分别记录定时成功点、线程退出与子进程解码警告。如复发另开调查，不能因单次重跑成功关闭。本轮不动调度和更新代码。
-6. **收口。** 每项交原版与候选的精确命令、节点、时间、退出值、标准输出与错误、首次失败、资源清单、保护摘要和重开数据。若临时资源仍残留，说明所处阶段和保护状态。所有长度的正常路径、失败保护和相关回归均满足才验收本修复。P1 全部出口另判，Linux 锁版本、条件未验及上一轮修复整合继续跟踪。两项修复须由后续有明确 Git 授权的指定原会话按文件、blob、parent 和 tree 门槛提交，整合版本另验。无授权不提交源码、不合并、不推送、不部署、不发布。
+1. **区分持有者。** 从原版独立复现。对目标的创建前、preview、prepare、install 保护阶段、切换、reopen 和全新进程冷开分段记身份与增量。独立调用 verify 的测试必须释放自身结果。核对新残留与保护包载荷、数据库、访问权限及创建调用。严禁用全目录为空代替所有权判断。
+2. **先交失败证据。** CC 证明成功恢复也有新残留，另设不执行 install 的正常对照。覆盖核验后取消、宿主拒绝、清理异常和已有目录不变。Codex 确认测试在原实现因预期缺陷失败后才放行 OC。不得改断言、扩跳过、依赖随机目录名或依靠进程退出清场。
+3. **释放边界。** 核清 `capture_maintenance_protection → verify → protection_ready` 的所有权。保留日志需要的版本、摘要和快照信息。调用既有按身份释放接口，确保切换前处理完本次核验产生的临时材料。释放失败须可见，拒绝不安全切换，保留首错、现场、旧档案和可用保护包。验证取消、忙、核验失败、日志失败、清理失败和重入。禁止通配删除、扫旧目录、跟随联接或放松 DACL、租约、目录身份和重解析点检查。
+4. **重开及故障。** 在三份同一候选上核对完整恢复、核验并释放、原包与保护包各自恢复到空目标、冷开后版本指针、历史、图片、库头、完整性和外键。验证旧档案可恢复、外部哨兵与无关目录不变。强制退出与正常异常分开，逐个记录崩溃点的现场、重启选择和可恢复性。不可将进程被终止后的遗留自动纳入本轮删除。
+5. **组合与独立复验。** OC 跑 T1、可隔离的 T2、A5 完整包和旧增量链，重点核恢复核心、崩溃恢复和周备份。CC 跑新增节点及两文件原有用例。Codex 独立跑短根、非空目标、异常拒绝、保护包反向恢复和新进程冷开。若 S 未含长路径修复，单列同源 T1 的历史长路径失败，保留原始长根和短根对照。若已含，须重放短根及 259、260、261、263 四档。T2 仍用私有索引与核锁 Pillow，未提供包、安装工具链或无法隔离的节点单列。保留定时成功点、取消线程和联接解码三项跟踪。观察导出与更新测试的联接警告另开调查，分别核对原始输出和解码环境，不改调度与更新逻辑。
+6. **收口。** E1–E4 包含来源、精确命令与节点、起止、退出值、双流、首败、差量、各阶段身份与摘要、故障证据、残余和未验。确认只释放本次拥有的核验材料且没有错误切换或数据损失后才验收。任一越界、未知变化立即停该项并保护现场。P1 总出口、Linux 锁、前轮修复整合和桌面时序另判。无当轮授权不提交源码、合并、推送、部署或发布。后续源码 Git 由指定原会话按路径、blob、parent、tree 门槛执行，整合后另验。
 
 ## OpenCode 执行提示词
 
 ```text
-你是 P1-PATH-01 唯一 OpenCode 原生会话 OC，固定 DeepSeek V4.1 Flash max。不 fork、不派子代理。收到用户本轮实施授权和 Codex 运行单后，先读工作树 AGENTS.md，再用 git show <R>:AGENTS.md 和 git show <R>:docs/tasks/current.md 核规则，读取本页链接的原始首败、上轮复验、P1 计划与验收标准。核对 R/S/B、fix/backup-long-path、工作树、环境、独立新根、守卫和输入并交开工回报。结构查询按 codebase-memory 核覆盖，以实际源码补证。
-按本页顺序先在 S 独立复现。核实暂存长度、ZIP 添加、失败清理和冷开，记录第一条异常和清理错误。等 Codex 核完 CC 原版失败证据后再动实现。只写 backend/app/local/backup_snapshot.py、backend/app/local/backup_fs.py 必需部分和本人专属仓外根。保留内部路径边界、现有目录句柄与身份检查、原件和目标保护、清单相对路径及兼容性。禁止改测试或系统策略，禁止隐藏错误。若需要额外文件先交证据停该项。
-停写后等统一冻结，在本人组合副本执行 T1、可隔离的 T2、A5 和短根加四档路径，复查故障切换、损坏保护和重开。按运行单单列 T2 的定时成功点、取消与联接测试，不改其源码。按 E1–E4 交差异、日志索引、退出值、失败和未验。禁止真实数据、真实凭据、外联、真 AI、安装、打包发行、签名、运行受阻程序、提交和推送。
+你是 P1-PROTECT-01 唯一 OpenCode 原生会话 OC，固定 DeepSeek V4.1 Flash max，不 fork、不派子代理。收到本轮实施授权及冻结单后，先读工作树 AGENTS.md 和 git show <R>:AGENTS.md、git show <R>:docs/tasks/current.md，阅读本页链接的长路径复验、P1 详细计划及验收标准。按本页开工单报身份、R/S/B、分支和工作树、差量、根、版本锁、输入、守卫与未验。按 codebase-memory 核覆盖并读实际源码。
+只在本人仓外新根重放 S。区分测试自身、preview、prepare、install 和保护包各次核验的持有者。核对保护包与临时解压内容，记录成功和各类拒绝、崩溃、重开路径。等 Codex 核完 CC 原版失败证据再改 backend/app/local/restore_service.py。仅处理本次保护核验结果的所有权和安全释放，保留日志元数据、保护包、旧档案和现有失败语义。禁止盲删、扫旧目录、放宽权限或隐藏清理失败。需要额外文件先交证据并停该处。
+停写后等 Codex 冻结，在独立候选副本完成本页故障注入、双向恢复与冷开、T1、可隔离的 T2、A5，按 E1–E4 交差量、命令、首败、退出、双流、证据索引和未验。不得改测试、用真实档案或凭据、连接外部服务、真 AI、WebDAV、安装、构建、签名、运行受阻程序、提交或推送。
 ```
 
 ## Command Code 执行提示词
 
 ```text
-你是 P1-PATH-01 唯一 Command Code 原生会话 CC，固定 DeepSeek V4.1 Flash max。不 fork、不派子代理。收到用户本轮实施授权和 Codex 运行单后，先读工作树 AGENTS.md，再用 git show <R>:AGENTS.md 和 git show <R>:docs/tasks/current.md 核规则，读取本页链接的首败、上轮复验、P1 计划与验收标准。交齐开工单。结构查询按 codebase-memory 核覆盖，以实际源码补证。
-只写 backend/tests/local/test_listening_backup.py、backend/tests/local/test_backup_snapshot.py 必要测试和本人专属仓外根。先在 S 复现，再证明新增用例在原版捕获失败。用受控新根产生普通短路径和 259、260、261、263 个字符的真实图片路径，测量并核对实际长度。验证完整包生成、释放、空目标恢复、冷开、资源与历史一致。覆盖失败时的目标、联接、父级、哨兵和清理保护。不得修改产品、硬编码本机目录、缩短用例、跳过失败或更改系统策略。向 Codex 交首失败和正常对照。
-停止源码写入，待 Codex 冻结组合副本后重放同一组新增和原有用例，提交 E1–E4 脱敏证据与未验。禁真实档案、凭据、外联、真 AI、构建、发行、签名和受阻程序。不提交或推送。
+你是 P1-PROTECT-01 唯一 Command Code 原生会话 CC，固定 DeepSeek V4.1 Flash max，不 fork、不派子代理。收到本轮实施授权及冻结单后，先读工作树 AGENTS.md 和 git show <R>:AGENTS.md、git show <R>:docs/tasks/current.md，阅读本页链接的长路径复验、P1 详细计划及验收标准。按开工单核来源、候选、独立新根和子进程守卫并回报。按 codebase-memory 核覆盖并读实际源码。
+先在本人 S 实测。只写 backend/tests/local/test_restore_core.py，崩溃边界确需新增断言时可写同目录 test_restore_crash_recovery.py，另可写本人仓外新根。用短根在原版证明 install 后新增保护核验残留，排除测试自身持有与 preview 的影响，提供正常对照。分别检查成功、取消、拒绝、清理异常及恢复后的历史、保护包、其他操作目录和域外哨兵。测行为和身份，保持原断言，不改实现、不扩跳过、不硬编码机器目录。交首败及证据并停写。
+等 Codex 冻结后在本人候选副本跑新增节点和两文件原用例，保留每次独立现场、执行命令、双流和退出值，按 E1–E4 汇总差量、重开、保护证据和未验。禁真实档案、凭据、外联、真 AI、WebDAV、安装、构建、签名、受阻程序、提交和推送。
 ```

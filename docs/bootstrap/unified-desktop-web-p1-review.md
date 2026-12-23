@@ -1,8 +1,8 @@
 # 统一教师端 P1 复验记录
 
-2026-12-23 · [P1-RESET-01 修复复验](unified-desktop-web-p1-review.md#p1-reset-01-修复复验) · [当前运行单](../tasks/current.md)
+2026-12-23 · [P1-PATH-01 长路径备份复验](unified-desktop-web-p1-review.md#p1-path-01-windows-长路径备份复验) · [P1-RESET-01 修复复验](unified-desktop-web-p1-review.md#p1-reset-01-修复复验) · [当前运行单](../tasks/current.md)
 
-**最新结论**　重置后的三项修复通过组合候选验收。P1 仍受 Windows 长路径备份失败和未验项阻塞。下文先保留 12 月 22 日原版结果，修复证据见文末。
+**最新结论**　Windows 长路径备份专项通过，恢复时仍会留下保护包核验材料。P1 暂不进入 P2 或 P3。重置修复和长路径修复各自在独立候选上复验，尚未整合。下文按时间保留原版、首败和两轮验收。
 
 ## 2026-12-22 原版 P1 核查
 
@@ -193,7 +193,7 @@ CC 以默认 REPEATABLE READ 另核 Q3–Q5。旧基准更新用 20 日重建行
 
 ## P1-RESET-01 修复复验
 
-2026-12-23 · [本轮详细计划](../specs/unified-desktop-web-p1.md) · [后续运行单与两份提示词](../tasks/current.md)
+2026-12-23 · [本轮详细计划](../specs/unified-desktop-web-p1.md) · [下一轮长路径复验](unified-desktop-web-p1-review.md#p1-path-01-windows-长路径备份复验)
 
 **三项缺陷在组合候选 C 上通过修复验收。P1 尚未通过，暂不进入 P2。** A 重置后，B 可以读共享周计划、导出本人补充的 Word、读同园匿名活动。B 的确认和保存操作不再返回 A 的 ID。新重置已在同一事务清除两类回执里的引用。既有库中已残留的 JSON 仅在读取和重放时遮蔽，本轮未批量清理。备份长路径失败、环境缺口与两项间歇失败另列。结果只属于下表组合副本，未上线。
 
@@ -282,4 +282,111 @@ CC 以默认 REPEATABLE READ 另核 Q3–Q5。旧基准更新用 20 日重建行
 - Linux 资料在 V 的 LX、LX3、Linux 和 CC 的 linux、evidence 下。关闭实库回环后，WSL 临时根被回收。重新从 C 复制，两方 Linux 后端文件清单摘要均为 `6a4df3d0d087ba3c7be5ad12abe5e22fe689cc1beb0dfbb3181aa818622d8543`。新根重放并即时保留 Windows 副本。CC 用网络命名空间隔离，V 另加审计钩子，两者分列。
 - Windows 守卫激活行含准备和复验。OC 458、CC 167、V 619。三方的网络与解析拒绝各一次，均在预检。子进程拒绝 OC 12 次、V 15 次，守卫仅记类别，不能据此断言每次被拒的具体程序。两套合成实例及回环转发均已停，退出 0。保留合成现场，未接触真实资料。
 
-建议下一轮按 P1-PATH-01 先解决能稳定复现的倾听备份失败，另追踪两项桌面时序现象。P1.1 保留原版定位，本文补充署名兼容和事务锁序。P1.2 的全量回归仍有失败和未验，P1.3 的 Linux 锁和平台限制保持。旧重置删除教师仍为 P3 独立阻塞。后续如获源码提交授权，指定原会话先核 C 的清单与暂存内容，按路径、blob、parent、tree 门槛处理，整合后另验。
+当时建议下一轮按 P1-PATH-01 先解决能稳定复现的倾听备份失败，另追踪两项桌面时序现象。P1.1 保留原版定位，本文补充署名兼容和事务锁序。P1.2 的全量回归仍有失败和未验，P1.3 的 Linux 锁和平台限制保持。旧重置删除教师仍为 P3 独立阻塞。后续如获源码提交授权，指定原会话先核 C 的清单与暂存内容，按路径、blob、parent、tree 门槛处理，整合后另验。
+
+## P1-PATH-01 Windows 长路径备份复验
+
+2026-12-23 · [当轮计划](../specs/unified-desktop-web-p1.md) · [上轮路径证据](unified-desktop-web-p1-review.md#p1-reset-01-修复复验) · [下一轮运行单与提示词](../tasks/current.md)
+
+**Windows 长路径备份专项通过，P1 整体仍未通过。** 最终候选在本机五档真实图片路径上均可备份、释放源端暂存、恢复并冷开。另发现恢复前保护包的核验目录残留，包含旧档案数据库和图片，短路径也会出现。建议下一轮优先处理该残留。
+
+### 开工与候选
+
+| 项目 | 核定事实 |
+| --- | --- |
+| 身份 | R 为 `docs` 的 `449e797bc825263e9e05b62bc8af2f0b92a38e39`，可用 `git show 449e797:docs/tasks/current.md` 读取原单。S 为 `dev` 的 `b512c48c29862e89d3bae6ebd0745323f153b0d4`，与 B 相同。开工时两个分支工作树干净。Codex 从 S 单独建立 `fix/backup-long-path`，工作树代号 kgfxp1，初始无差量 |
+| 上轮隔离 | kgfxr1 中 16 文件与上轮清单 `7813f3bd5332560d` 逐项匹配，未带入。没有验证两项修复的组合版本。保留 nightly 原有资料 |
+| 分工 | 两个原生会话均为 DeepSeek V4.1 Flash max。OpenCode 的 `ses_d5e6d4b96ffenPkz1FCubtEHBv` 用 `opencode-go/deepseek-v4.1-flash#max`，实现与 T1、T2、A5 归 OC。Command Code 的 `0bd7e604-5170-4e02-986f-76f635adeacc` 用 `deepseek/deepseek-v4.1-flash --effort max`，测试归 CC。核双方开工回报、原生命令、OC 的 139 条助手模型记录与 CC 的 155 条请求结束事件，均为指定模型及 max，未另派实现者。Codex 在 V 独立复验 |
+| 冻结 | 本机证据根代号 `kgpt01`。三方 RUN.txt 的 SHA-256 均为 `f09558ae14c9992ac94e1770cd7ca423291482eac8fa5f1f79d8c5eeccf28044`。S.zip 为 `bad3358a84fc1472809890f947a3b96d6550b0514249afafd7d13d20f3301220`，1,233 文件。每人各有独立 S 和候选副本。本轮只复用已核的 F1 定义和无数据探针，全部库、包、凭据和恢复目标均为新建合成材料 |
+| 环境 | Windows 11 x64 26300，CPython 3.14.10 标准 GIL。首次预检误把桌面清单单独按 50 项计，实际 48 项。新根分开核对这 48 项及协作附加两条，版本无差异。没有连接协作库。守卫摘要前缀 `7ac3fe00bb532ca3`，主进程、继承或重设 PYTHONPATH 的子进程均拦截域名解析与非回环连接。禁 dotenv 和字节码，分离 HOME、临时目录、配置和缓存 |
+| 定位 | 初始图谱连接中断，默认 CLI 版本冲突。通过本机已运行的 0.12.1 核图，代次 `2026-12-22T11:40:05Z`，两组共 15 路径元数据匹配。核对归档和清理 7 个符号及核验与恢复 4 个符号。图未分辨 install 内动态取服务的边，另读源码和实测。修改后按文件差量和运行取证 |
+
+组合候选 C 在双方停写后冻结。4 文件清单 SHA-256 为 `5fe74db44d9d961d5bf945fdc11623e29b88a362f1b4eaa6a012cd408fe1be08`。按相对路径排序，逐文件原始 SHA-256、两个空格、相对路径、LF 拼接后取 SHA-256。1,233 文件全树从 S 的 `02b273ed606df334c7b449bea771d15ffe520bd900063abc3533a89d0f0a797c` 变为 `5d27f08ccd21823364f707ecf5663858f2c47d9a6c6d31e535aa27435395157e`。清单外的 T2 依赖单独核对。
+
+| 文件 | 责任人 | SHA-256 前 16 位 | 差量 |
+| --- | --- | --- | --- |
+| `backend/app/local/backup_fs.py` | OC | `81127c026b533492` | +5 / −5 |
+| `backend/app/local/backup_snapshot.py` | OC | `30c7ac8a5c32e740` | +13 / −13 |
+| `backend/tests/local/test_backup_snapshot.py` | CC | `70c1be167a154917` | 仅追加 35 行 |
+| `backend/tests/local/test_listening_backup.py` | CC | `c53ce6092f171e92` | 仅追加 297 行 |
+
+### 首败与代码审核
+
+CC 首次用文件工具从本人根读修复工作树被 CLI 拒绝，进程退出 0，事件为 permission_denied。续用同一会话，在 CC/redcopy 交付。OC 在 OC/stageimpl 以 S 和首版有效测试交付。Codex 核对各方停写、允许路径、源文件身份及原始字节后将两方文件原样同步到 kgfxp1。没有放宽工具权限。
+
+- CC 首两次新增用例因拼接与缩进错误在收集时失败，保留 r9439be9 和 rd60d372，不作产品首败。r38bdd88 核 577 个后端文件，仅两个测试有差量。短根与 259 通过，260、261、263 均在 `_zip_add` 的 stat 和后续清理失败。268 字符私有目录在 `backup_fs.py:506` 的 lstat 失败，合计 4 失败、2 通过，退出 1。Codex 核证后放行 OC。
+- V 用 Trace260 记录 260 字符的清理首错，落在 `remove_tree:525` 的 `entry.inode()`，尚未执行 unlink。Sdeep 用普通路径检查探针自身的边界先失败。换新根以扩展形式核实同一边界，Sdeep2 中 276 字符目录及 283 字符文件通过私有权限、文件读取与错误身份拒绝，重命名两级目录均被拒绝，清理仍在读取子目录 inode 时失败。
+- Codex 要求 CC 去掉负例末尾吞掉清理错误的处理，在成功释放后断言目录和嵌套文件确已消失，并用 pytest 独立前缀控制实际长度。首次修改漏设变量，在 rb115c35 出现 NameError。又发现改动波及原节点的包路径，校正后两个测试文件均逐字节保留原有全部内容。最终 r323b69e 在 S 上重放 6 项仍为 4 失败、2 通过，退出 1。OC 在首版测试和两文件修复的独立副本上 6 项通过，另验原节点短根及 263 均通过。随后冻结首版候选 C 进行整组回归。
+- OC 的 `_zip_add` 在同一 FileLease 上取长度及分块读，保留取消检查、ZIP 相对名称、时间、权限位及存储方式。清理对 lstat、scandir、rmdir、unlink 使用现有扩展路径，子项仍从逻辑父路径与条目名组合。逐级目录句柄、身份比对、不跟随重解析点及错误传播均保留。未改系统长路径策略，也未改外部目标、格式、密钥或调度和更新模块。
+
+### 首版候选的两项保护回归与退修
+
+首版 C 未通过。CC 两文件 47 通过、2 失败，V 五文件 103 通过、2 失败。OC 清理保护组 8 通过、2 失败。三方均在 `test_backup_snapshot.py` 的 `test_detached_cleanup_swap_keeps_outside_marker`、`test_canonical_schema_cleanup_swap_keeps_outside_marker` 遇到 `attempted` 为假。V 另在 S 单跑 2 通过，C 单跑 2 失败。TraceSwapC 证实 remove_tree 调用了扩展路径的 lstat，两处注入按普通路径比较，没能触发改名。单看外部哨兵尚在无法证明保护生效。
+
+CC 在 recheck 中只改这两处测试路径匹配，使用现有 `backup_fs._normalized` 对齐普通及扩展表示。保留目标等值或所属根检查、实际改名、联接路径和全部断言。首次调用把参数合并，退出 4，未执行。分开传参后在 S 和 C 的独立副本各 2 通过。Codex 核对差量后同步该测试文件并重新冻结。V 的 TraceSwapC2 记录到 verify 目录和临时结构库目录各发生一次真实改名，均在清理期间被 Windows 以共享冲突 WinError 32 拒绝。两项测试均通过且外部哨兵完好。
+
+**正式候选 C2** 的两个实现文件与 C 字节相同，倾听测试亦相同。快照测试相对 S 为 +44 / −3，摘要前缀 `5e205deea494a8be`。最终 4 文件清单 SHA-256 为 `6d51a917106f084a69f55355bc79885b60b4686d656aca49f930af14ba913a92`，完整树为 `54af36dbb0b39ca1ff9d4b8e96107d374f176c51c33ca0e0c979fdb71c1134f7`。以下专项结论以 C2 为准。
+
+### 原版和候选的路径对照
+
+S 的 `test_listening_backup.py` 摘要前缀 `739fe68da90c53bd`，`backup_fixture_support.py` 为 `31d9feae36f13f42`。使用原测试的档案构造顺序、观察原图及衍生件、两个同名幼儿和四张 80×60 的倾听照片。每次重新建档。V 对 16 个资源逐个计算 SHA-256，把排序后的十六进制串数组按 JSON 默认分隔符编码为 UTF-8，再算 SHA-256，输入为 `9ea6ef0b1224c30800b8ba286d566c4af692c14de83a8c9ab508f4ba723df1e5`。不同档案的随机 ID 和数据库摘要各按当次对账。
+
+S 在 `backup_snapshot.py:1057` 由 `_capture_container → _write_payload_zip → _zip_add` 读取暂存图片大小。普通绝对路径到 260 个字符时，`source.stat()` 报 WinError 3，未到读正文和发布。异常附注保留清理同错。V 在隔离现场用扩展形式只读 stat 证实文件仍在。260、261、263 三档均未生成目标包，保留首个暂存目录，原数据、既有目标和哨兵未变。
+
+OC 的短根对应 245 字符，CC 原节点对应 236 字符，V 对应 234 字符。三方短根和 259 均成功，三方 260、261、263 的首错和附加清理错误一致。以下为 V 对普通绝对路径的实测值。V 的 C2/backend 工作目录长 34，工作子目录是测试节点的独立目录。表中“核验”指显式 verify 解压后的衍生图，“恢复”列出空目标下数据库和最长图片路径。
+
+| 暂存衍生图 | 临时根 / 工作子目录 | 原图及衍生件最长 / 包路径 | S 制作 | C2 制作至冷开 | C2 核验 | C2 恢复 | C2 包内数据库 SHA-256 前 16 位 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 234 | 34 / 66 | 183 / 81 | 成功 | 通过 | 232 | 94 / 183 | `6da7efeec35f26f2` |
+| 259 | 59 / 91 | 208 / 106 | 成功 | 通过 | 257 | 119 / 208 | `f407a32008a2d97b` |
+| 260 | 60 / 92 | 209 / 107 | 失败 | 通过 | 258 | 120 / 209 | `ffe6d0b5fc31bb9a` |
+| 261 | 61 / 93 | 210 / 108 | 失败 | 通过 | 259 | 121 / 210 | `ec4c395a5cff896d` |
+| 263 | 63 / 95 | 212 / 110 | 失败 | 通过 | 261 | 123 / 212 | `ca4f2b3ad3bcf88b` |
+
+- 每档用调用跟踪记录 8 个实际衍生图路径、确认 8 个文件全部读入并清理。源端 snapshot 和显式释放后的 verify 均无残留。包长 2,280,210 字节，SHA-256 与返回值一致。18 个 ZIP 成员依序为清单、数据库及 16 个资源，CRC、相对名和资源内容逐个核对。无绝对路径、反斜杠或扩展前缀。
+- 恢复至空目标，核 installed_retired、reopened、断开运行时和新进程冷开。库头 `20261201_0030_local_weekly_domain`，日内容 4、周内容 2、确认 1、观察原件 4、衍生件 8、倾听记录 2、倾听附件 4。对账数据库及资源指纹、日与周版本和确认指针、两条倾听详情。完整性 ok，外键开启且无违规。冷进程再核档案、记录、10 个领域、30 个照片组和 4 张照片摘要。
+- **双向读包。** V 的 FinalSC 用 C2 读 S 在 259 生成的包，摘要前缀 `60082338a1bc74a3`。FinalCS 用 S 读 C2 在 263 生成的包，摘要前缀 `312695ef7b96bd75`。两组均在新短根校验并释放、恢复、重开和冷开，16 个资源及库指纹相符，包未变。
+- **故障保护。** V 在 263 档进入衍生图归档时取消，报 SnapshotCancelled，未发布。发布前并发创建同名目标，报 BACKUP_TARGET_EXISTS，保留并发写入的字节。去掉一个衍生件并更新头长度报 BACKUP_PAYLOAD_INVALID，截断报 BACKUP_SIZE_INVALID。有效包仍可核验和释放。三组均核源端清理，原件、库和版本、既有目标及域外合成哨兵不变。
+- **清理防护。** V 的 FinalDeep 重放 276 / 283 组合，包含中文路径。当前用户权限、文件读和两级改名拒绝（WinError 32）均有效。错误目录或文件身份和目录联接均报 BACKUP_CLEANUP_UNSAFE，正确身份的深目录清理成功。联接目标哨兵摘要前缀 `e70ff5c8c3499f36` 未变。
+
+
+### 恢复前保护包的核验残留
+
+V 在 S 的短根首次把“目标冷开后不再有 verify 目录”作为额外断言，失败前归档、还原和冷开都已完成。随后逐阶段量测，没有把这个失败改记为通过。
+
+| 持有者 | 独立证据 |
+| --- | --- |
+| 源档案核验 | 原倾听节点在 `test_listening_backup.py:268` 自行 verify，未显式释放。该节点执行后的源端目录有明确持有者。V 与新增测试在独立调用后显式 discard，另核源端清理 |
+| 目标预览 | 空目标先无核验目录，preview 后 1 个，prepare 完成后为 0。install 开始前没有该预览的残留 |
+| 目标保护副本 | `restore_service.py:994–1034` 的 `RestoreCore.install` 制作保护包后，另调 verify，使用结果的两个版本号写日志，未见释放这个结果。install 及冷开后新留 1 个 `verify-*`。经 PrivateDirectoryGuard 校验，目录受当前用户私有权限限制。空档案的 payload.zip 与本次保护包去掉 128 字节头部的内容相同，长 1,413,257 字节，另有两份数据库 |
+| 非空目标 | V 的 ProtectS 以另一份有内容的档案为目标。保护包 2,280,196 字节，摘要前缀 `944fc2d48edda1d0`。冷开后的残留有同一份 2,280,068 字节明文载荷。两个数据库文件的摘要前缀都是 `e602fe8b7f03bd01`，副本业务指纹均与切换前相同，解压的 16 个资源也逐项匹配。用保护包反向恢复到另一新空目标，旧档案、历史、资源与冷开均匹配，输入和保护包字节未变。V 的 FinalProtect 在 C2 的 263 档包与非空短根目标上重放，保护包摘要前缀 `9b6e8561bbfc9b49`，两份旧库均为 `f53530fb1b9c87a7`，16 个资源与反向恢复结论相同。 |
+
+本轮保留隔离现场。该现象在短路径也出现，涉及恢复安装时的所有权，超出本轮两个实现文件的权限。目录权限检查通过仍有磁盘占用和旧档案明文额外留存的风险。建议 P1-PROTECT-01 在切换前释放本次核验结果，复核取消、清理拒绝及崩溃重入。保留正式保护包，禁止扫删未知目录。
+
+### 组合回归和独立重放
+
+2026-12-23，时间均为 UTC+8。各次单独使用新根。下列测试入口共同使用 `python -B -m pytest -p no:cacheprovider`。T1 在各副本 backend 中接 `tests/local -q -rs`，使用默认临时目录。T2 在副本根接 `desktop/tests -q -rs` 和五个保护性未选参数。V 的 A5 及路径探针另用 `python -B -` 从本地保存的脚本输入。
+
+| 组合 | 结果 | 复核 |
+| --- | --- | --- |
+| T1 首版 C | OC 15:40–17:17，2,488 通过、2 失败、1 跳过、1,005 个子测试通过、185 条警告，退出 1。失败仅为两处清理注入未触发 | 首版未验收 |
+| T1 最终 C2 | OC 16:11–17:45，2,490 通过、0 失败、1 跳过、1,005 个子测试通过、185 条警告，退出 0 | 两轮缺 KGM_PROMPT_V13_ORIGINALS。两轮原倾听节点的默认临时根均为 61 字符，按已校准规则对应 261 字符，均生成完整包。两轮同有观察导出联接线程警告 |
+| 长路径及保护 | OC 原倾听节点短根、263 各 1 通过，新增 5 档、取消与损坏 11 项、清理身份及联接 10 项、兼容与维护 6 项均通过。CC 16:11–16:18 两文件 49 通过、10 条警告。V 16:09–16:26 五文件 105 通过、37 条警告。均退出 0 | CC 用 `-v -rs`，V 用 `-q -rs`。两方在 `tests/local/` 跑 test_listening_backup.py、test_backup_snapshot.py。V 另含 test_backup_incremental.py、test_restore_core.py、test_restore_crash_recovery.py。各组有重叠，不相加 |
+| T2 最终 C2 | OC 16:11–16:21 和 V 16:09–16:18 各 1,416 通过、9 跳过、5 未选、3 个子测试，退出 0。OC 9 条警告，V 8 条。C 的两方数字分别相同 | 锁定 Pillow 13.0.0 的 PIL 与发行元数据 133 + 8 个文件逐字节核对，使用各自私有 Git 索引。原验证包 1、Inno 5、NSIS 2、指定 WebView2 1 未提供。另排除须实际构建的 PE 节点和 4 个不能隔离的安装脚本节点。OC 的 C2 标准错误只有 40 个短横线 |
+| A5 最终 C2 | OC 首个 checks2 脚本仍导入 checks，留在 a5_attempt1_checks，排除。改正测试工具包导入后，确认 checks2 与 C2/backend。16:19–16:20 新根重放，完整包、旧增量链、错父包、截断、切换故障与重开通过，退出 0。两次切换故障均 failed_keep_old | V 16:23 独立核 full-1、full-2、delta-1-to-2 摘要前缀 `72bda739631a7ab3`、`a5ab09647d3e15a1`、`3b94b6e853273e9c`。只读核原包，再在 V 新根用副本分别恢复 full-2 和重建包。验证的库 SHA-256 均为 `b9c528a489fea22b6342ba8f1671722183a9acdc19991d893881dc652f65bad7`，6 个资源。重开及销毁运行时后再开，日计划 1 条、日内容 2、周内容 3、确认 1 对应草稿 3、合成任务和候选各 1、观察原件 2。缺件拒绝 RESTORE_PACKAGE_INVALID，已有档案不变，退出 0 |
+
+两轮 T1 的 `test_observation_export.py::ObservationExportCase::test_junction_swap_is_refused_and_outside_files_survive` 均出现子进程读线程 UTF-8 解码失败，位置 177、字节 0xb4。V 在 C2 的 FinalJunction 将未处理线程异常升为错误后独跑，1 通过。与下列联接警告一并跟踪。
+
+### 桌面三个指定节点
+
+- `test_backup_chain.py::test_manual_full_and_scheduled_points_are_all_full` 通过。首个定时成功名非空，补跑后名称改变，当前头是完整包，未调用增量实现。保留上轮 5 秒内名称未变的失败。
+- `test_update_u1.py::test_download_body_cancel_interrupts_barrier` 通过。取消调用返回，状态为 cancelled，工作线程退出，服务端尚未放行且下载目录未保留。上轮先见取消但线程仍存活的现象未关闭。
+- `test_update_u1.py::test_junction_staging_root_rejected_without_write` 拒绝联接并保住外部目录。OC 在 C 和 C2 的整组及单跑均出现子进程读线程 UnicodeDecodeError，UTF-8 解码在字节 0xb4 失败。V 在 C 三个新根、C2 一个新根以 `-W error::pytest.PytestUnhandledThreadExceptionWarning` 重放三节点，每次 3 通过。**另列桌面测试环境调查**，复核 cmd 子进程原始输出、代码页、解码方式与完整的线程退出证据。不能因断言通过消除已发生的警告。本轮未修改更新和定时逻辑。
+
+### 本轮证据和交接
+
+- `kgpt01/G` 保留运行单、原生调用及退出记录、C 和 C2 清单。OC 的 baseline、phase2、combined、combined2、T1-final 与 CC 的 red、red2、combined、repair、combined2 报告提供命令、运行目录、时间、退出值与双流索引。OC 的 combined_runs 和 combined2 分别对应首版和最终候选，T2 完整排除参数见各自 t2/command.txt。最终 A5 采用 checks2 下 A5-20261223-162002-650fe6。CC 最终整组在 r93a6c72/ev-c2-suite。
+- V 的 Sshort、Oshort、O259、S260、O261、O263、Trace260、Sdeep 和 Sdeep2 留原版与探针首败。SwapS、SwapC、TraceSwapC 和 TraceSwapC2 核对保护注入。Finalshort、Final259、Final260、Final261、Final263 是正式独立重放。FinalDeep、FinalNegcancel、FinalNegrace、FinalNegcorrupt、FinalSC、FinalCS、FinalProtect 和 FinalA5 留反例、交叉恢复与反向恢复。FinalV1、FinalV2、FinalV2nodes 为 pytest 双流与退出记录。各探针同名 .command.txt、.begin、.out、.err 和 .receipt 保留脚本及结果，pytest 用 .end 记录退出值。
+- Windows 守卫激活行计入准备与全部复验，OC 903、CC 52、V 602。各自 3 次解析和 3 次连接拒绝均在预检。子进程拒绝按日志上一条程序名归类，OC 81、CC 9、V 36，均为 cmd.exe。日志不含完整参数，不能断言每次调用的具体用途。仅在测试根内开放受限的联接及权限用例。
+- 最终本地恢复补丁 `G/C2.patch` 的 SHA-256 为 `05cd2173e1dc3b5295d92f10e7fa578d336e12e6967596c6920ed9b81c8630a9`，在 V 的 S 副本通过 `git apply --check`。末次逐项核对 OC、CC、V 的 S 和 C2 各 1,233 个源码文件，与清单一致，排除单独配给的 Pillow 后没有额外文件。另核 kgfxp1 四文件和 kgfxr1 十六文件均与各自冻结值相符，未暂存。
+- 未提交源码、合并、推送、部署、安装、签名或发布。没有真 AI、WebDAV、真实档案或受阻程序操作。两处修复工作树独立保留。待用户授权后由指定原会话核文件、blob、parent、tree 再处理源码 Git，整合后另验。Linux 锁定组合、桌面条件缺口和时序问题照旧跟踪。本轮不重签 P1 其余项目，未进入 P2 或 P3。
