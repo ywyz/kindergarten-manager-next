@@ -520,3 +520,300 @@ def test_bad_path_is_refused_without_publishing(tmp_path) -> None:
         assert _file_hash(runtime.db_path) == db_before
     finally:
         runtime.dispose()
+
+_PADDED_ID_WIDTH = 22
+_SNAPSHOT_WORK_HEX = 24
+
+
+def _long_path_roots(tmp_path: Path, staged_length: int | None) -> tuple[Path, Path]:
+    if staged_length is None:
+        return tmp_path, tmp_path / "t"
+    template = (
+        tmp_path
+        / "backup-work"
+        / ("snapshot-" + "0" * _SNAPSHOT_WORK_HEX)
+        / "resources"
+        / "observations"
+        / "assets"
+        / ("o" * _PADDED_ID_WIDTH)
+        / ("a" * _PADDED_ID_WIDTH)
+        / "derivatives"
+        / ("d" * _PADDED_ID_WIDTH + ".jpg")
+    )
+    delta = len(str(template)) - len(str(tmp_path))
+    extra = staged_length - delta - len(str(tmp_path))
+    if extra < 2:
+        raise AssertionError(
+            f"temporary root is too long for {staged_length}: {len(str(tmp_path))}"
+        )
+    width = extra - 1
+    return tmp_path / ("s" * width), tmp_path / ("t" * width)
+
+
+def _observation_derivative_dirs(assets: Path):
+    for observation in assets.iterdir():
+        if not observation.is_dir() or observation.name == "listening":
+            continue
+        for asset in observation.iterdir():
+            derivatives = asset / "derivatives"
+            if derivatives.is_dir():
+                yield derivatives
+
+
+def _derivative_files(data_dir: Path) -> list[Path]:
+    files: list[Path] = []
+    for derivatives in _observation_derivative_dirs(
+        data_dir / "observations" / "assets"
+    ):
+        for entry in os.scandir(derivatives):
+            if entry.name.lower().endswith(".jpg"):
+                files.append(derivatives / entry.name)
+    return sorted(files)
+
+
+def _staged_derivative_lengths(root: Path) -> list[int]:
+    lengths: list[int] = []
+    work_root = root / "backup-work"
+    if not work_root.is_dir():
+        return lengths
+    for work in work_root.iterdir():
+        if not work.name.startswith("snapshot-"):
+            continue
+        assets = work / "resources" / "observations" / "assets"
+        if not assets.is_dir():
+            continue
+        for derivatives in _observation_derivative_dirs(assets):
+            base = str(derivatives)
+            for entry in os.scandir(derivatives):
+                if entry.name.lower().endswith(".jpg"):
+                    lengths.append(len(os.path.join(base, entry.name)))
+    return sorted(lengths)
+
+
+def _expected_staged_length(root: Path, derivative: Path) -> int:
+    relative = derivative.relative_to(root / "data")
+    staged = (
+        root
+        / "backup-work"
+        / ("snapshot-" + "0" * _SNAPSHOT_WORK_HEX)
+        / "resources"
+        / relative
+    )
+    return len(str(staged))
+
+
+def _work_area_entries(root: Path) -> list[str]:
+    work_root = root / "backup-work"
+    if not work_root.is_dir():
+        return []
+    return sorted(entry.name for entry in work_root.iterdir())
+
+
+@pytest.mark.parametrize(
+    "staged_length",
+    [None, 259, 260, 261, 263],
+    ids=["short", "len259", "len260", "len261", "len263"],
+)
+def test_listening_backup_long_derivative_paths(tmp_path_factory, staged_length) -> None:
+    import io
+    import zipfile
+
+    from app.local import backup_barrier, backup_fs
+
+    base = tmp_path_factory.mktemp("lp")
+    source_root, target_root = _long_path_roots(base, staged_length)
+    source, profile_id, _term_id, first, second = _make_source(source_root)
+    try:
+        first_snapshot = _listen(source, profile_id, first["record_id"])
+        second_snapshot = _listen(source, profile_id, second["record_id"])
+        source_db = fixture.database_fingerprint(source.db_path)
+        source_resources = fixture.resource_fingerprint(source_root / "data")
+        derivatives = _derivative_files(source_root / "data")
+        assert derivatives
+        expected = {
+            _expected_staged_length(source_root, item) for item in derivatives
+        }
+        assert len(expected) == 1
+        expected_length = expected.pop()
+        if staged_length is None:
+            assert expected_length < 259
+        else:
+            assert expected_length == staged_length
+        sentinel = base / "outside-sentinel.txt"
+        sentinel.write_bytes(b"outside-sentinel")
+        package = base / "full.kgmbackup"
+        service = SnapshotService(
+            source,
+            app_version="listening-test",
+            source_identity={"fixture": "p1path"},
+        )
+        measured: list[int] = []
+
+        def record_staged_progress(item):
+            if item.stage == "package" and not measured:
+                measured.extend(_staged_derivative_lengths(source_root))
+
+        result = service.create(
+            package,
+            password=None,
+            cancel=threading.Event(),
+            progress=record_staged_progress,
+        )
+        assert result.verified is True
+        assert result.path == package and package.is_file()
+        assert measured and set(measured) == {expected_length}
+        assert fixture.database_fingerprint(source.db_path) == source_db
+        assert fixture.resource_fingerprint(source_root / "data") == source_resources
+        assert _work_area_entries(source_root) == []
+        assert sentinel.read_bytes() == b"outside-sentinel"
+        verified = service.verify(package, password=None, cancel=threading.Event())
+        staging_root = Path(verified.staging_root)
+        try:
+            assert verified.source_revision == verified.target_revision == head_revision()
+            manifest = verified.manifest
+            registered = {
+                item["path"]: item
+                for item in backup_validate.iter_registered_resources(source.db_path)
+            }
+            manifest_entries = manifest["resources"]
+            assert {entry["path"] for entry in manifest_entries} == set(registered)
+            for entry in manifest_entries:
+                assert entry["sha256"] == registered[entry["path"]]["sha256"]
+                source_file = source_root / "data" / Path(*entry["path"].split("/"))
+                content = source_file.read_bytes()
+                assert entry["bytes"] == len(content)
+                assert hashlib.sha256(content).hexdigest() == entry["sha256"]
+            listening_entries = [
+                entry
+                for entry in manifest_entries
+                if entry.get("owner_kind") == "listening"
+            ]
+            assert len(listening_entries) == 4
+            assert all(
+                entry["path"].startswith("observations/assets/listening/")
+                for entry in listening_entries
+            )
+            observation_entries = [
+                entry
+                for entry in manifest_entries
+                if entry.get("owner_kind") is None
+            ]
+            assert observation_entries
+            assert all(
+                "observation_id" in entry and "listening_record_id" not in entry
+                for entry in observation_entries
+            )
+            raw = package.read_bytes()
+            header = backup_format.parse_header(
+                raw[: backup_format.HEADER_LEN], file_size=len(raw)
+            )
+            payload = raw[
+                backup_format.HEADER_LEN : backup_format.HEADER_LEN
+                + header.payload_len
+            ]
+            with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+                names = archive.namelist()
+                assert len(names) == len(set(names))
+                assert set(names) == {
+                    "manifest.json",
+                    "db/kindergarten.db",
+                } | set(registered)
+                for name in names:
+                    assert "\\" not in name and ":" not in name
+                    assert not name.startswith("/")
+                    assert ".." not in name.split("/")
+                for entry in manifest_entries:
+                    data = archive.read(entry["path"])
+                    assert len(data) == entry["bytes"]
+                    assert hashlib.sha256(data).hexdigest() == entry["sha256"]
+            assert staging_root.is_dir()
+        finally:
+            service.discard_verified(verified)
+        assert not staging_root.exists()
+        assert _work_area_entries(source_root) == []
+        assert fixture.database_fingerprint(source.db_path) == source_db
+        assert fixture.resource_fingerprint(source_root / "data") == source_resources
+        cancelled = base / "cancelled.kgmbackup"
+        cancel = threading.Event()
+
+        def cancel_after_resources(item):
+            if item.stage == "package":
+                cancel.set()
+
+        with pytest.raises(backup_barrier.SnapshotCancelled):
+            service.create(
+                cancelled,
+                password=None,
+                cancel=cancel,
+                progress=cancel_after_resources,
+            )
+        assert not cancelled.exists()
+        assert _work_area_entries(source_root) == []
+        assert fixture.database_fingerprint(source.db_path) == source_db
+        assert fixture.resource_fingerprint(source_root / "data") == source_resources
+        assert sentinel.read_bytes() == b"outside-sentinel"
+        if staged_length == 263:
+            blocked = base / "existing.kgmbackup"
+            blocked_bytes = b"existing-target-bytes"
+            blocked.write_bytes(blocked_bytes)
+            with pytest.raises(backup_fs.BackupPathError) as caught:
+                service.create(blocked, password=None, cancel=threading.Event())
+            assert caught.value.code == "BACKUP_TARGET_EXISTS"
+            assert blocked.read_bytes() == blocked_bytes
+            assert _work_area_entries(source_root) == []
+            assert fixture.database_fingerprint(source.db_path) == source_db
+            assert fixture.resource_fingerprint(source_root / "data") == source_resources
+            assert sentinel.read_bytes() == b"outside-sentinel"
+        target = _runtime(target_root)
+        try:
+            core = RestoreCore(target, app_version="listening-test")
+            preview = core.preview(
+                package, None, operation_id=uuid.uuid4().hex, cancel=threading.Event()
+            )
+            assert preview.counts["listening_records"] == 2
+            assert preview.counts["listening_assets"] == 4
+            prepared = core.prepare(preview, cancel=threading.Event())
+            installed = core.install(prepared, hooks=_Hooks(), cancel=threading.Event())
+            assert installed.state == "installed_retired", installed
+            assert core.reopen().state == "reopened"
+            assert fixture.database_fingerprint(target.db_path) == source_db
+            assert fixture.resource_fingerprint(target_root / "data") == source_resources
+            assert _listen(target, profile_id, first["record_id"]) == first_snapshot
+            assert _listen(target, profile_id, second["record_id"]) == second_snapshot
+            assert len(_derivative_files(target_root / "data")) == len(derivatives)
+            connection = sqlite3.connect(str(target.db_path))
+            try:
+                connection.execute("PRAGMA foreign_keys=ON")
+                assert connection.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+                assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+                assert connection.execute(
+                    "SELECT version_num FROM local_alembic_version"
+                ).fetchone() == (head_revision(),)
+            finally:
+                connection.close()
+        finally:
+            target.dispose()
+        cold = _cold_open(target_root)
+        assert cold["revision"] == head_revision()
+        assert cold["profile_id"] == profile_id
+        records = {record["record_id"]: record for record in cold["records"]}
+        assert records[first["record_id"]] == first_snapshot["record"]
+        assert records[second["record_id"]] == second_snapshot["record"]
+        cold_assets = {asset["asset_id"]: asset for asset in cold["assets"]}
+        for snapshot in (first_snapshot, second_snapshot):
+            for asset in snapshot["assets"]:
+                assert (
+                    cold_assets[asset["asset_id"]]["content_hash"]
+                    == asset["content_hash"]
+                )
+                assert (
+                    cold_assets[asset["asset_id"]]["payload_sha256"]
+                    == asset["payload_sha256"]
+                )
+        assert cold["counts"]["local_listening_records"] == 2
+        assert cold["counts"]["local_listening_domains"] == 10
+        assert cold["counts"]["local_listening_photo_groups"] == 30
+        assert cold["counts"]["local_listening_assets"] == 4
+        assert sentinel.read_bytes() == b"outside-sentinel"
+    finally:
+        source.dispose()

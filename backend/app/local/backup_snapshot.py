@@ -1054,19 +1054,19 @@ class SnapshotService:
         source: Path,
         cancel: threading.Event,
     ) -> None:
-        size = source.stat().st_size
-        info = zipfile.ZipInfo(name, date_time=_ZIP_DATE)
-        info.compress_type = zipfile.ZIP_STORED
-        info.external_attr = 0o600 << 16
-        info.file_size = size
-        with source.open("rb") as handle, archive.open(info, "w") as target:
-            while True:
-                if cancel.is_set():
-                    raise backup_barrier.SnapshotCancelled("备份已取消")
-                chunk = handle.read(_CHUNK)
-                if not chunk:
-                    break
-                target.write(chunk)
+        with backup_fs.FileLease(source) as lease:
+            info = zipfile.ZipInfo(name, date_time=_ZIP_DATE)
+            info.compress_type = zipfile.ZIP_STORED
+            info.external_attr = 0o600 << 16
+            info.file_size = lease.size
+            with archive.open(info, "w") as target:
+                while True:
+                    if cancel.is_set():
+                        raise backup_barrier.SnapshotCancelled("备份已取消")
+                    chunk = lease.read(_CHUNK)
+                    if not chunk:
+                        break
+                    target.write(chunk)
 
     def _write_container(
         self,

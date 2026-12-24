@@ -503,7 +503,7 @@ def remove_tree(
     guard = DirectoryGuard(path)
     guard.__enter__()
     try:
-        info = os.lstat(path)
+        info = os.lstat(extended(path))
         if getattr(info, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT:
             raise BackupPathError("BACKUP_CLEANUP_UNSAFE", "清理路径包含重解析点")
         if not stat.S_ISDIR(info.st_mode):
@@ -511,9 +511,9 @@ def remove_tree(
         current_identity = identity(info)
         if expected_identity is not None and current_identity != expected_identity:
             raise BackupPathError("BACKUP_CLEANUP_UNSAFE", "清理目录身份已变化")
-        with os.scandir(path) as entries:
+        with os.scandir(extended(path)) as entries:
             for entry in entries:
-                child = Path(entry.path)
+                child = path / entry.name
                 child_info = entry.stat(follow_symlinks=False)
                 if (
                     getattr(child_info, "st_file_attributes", 0)
@@ -542,7 +542,7 @@ def remove_tree(
     finally:
         guard.close()
     try:
-        os.rmdir(path)
+        os.rmdir(extended(path))
     except OSError as exc:
         raise BackupPathError("BACKUP_CLEANUP_FAILED", "备份目录清理失败") from exc
 
@@ -557,7 +557,7 @@ def _unlink_file(path: Path, expected_identity: tuple[int, int]) -> None:
     except LocalError as exc:
         raise BackupPathError("BACKUP_CLEANUP_UNSAFE", "清理文件无法核验") from exc
     try:
-        os.unlink(path)
+        os.unlink(extended(path))
     except OSError as exc:
         raise BackupPathError("BACKUP_CLEANUP_FAILED", "备份文件清理失败") from exc
 
