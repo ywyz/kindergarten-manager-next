@@ -421,6 +421,82 @@ class LibraryProxyRelayTests(unittest.TestCase):
                 section_code="morning_talk", content=[group()]
             )
 
+    def test_explicit_null_author_accepted_for_mixed_page_and_detail_but_bad_shape_rejected(self):
+        proxy = self.proxy()
+        normal = summary()
+        anonymous = {
+            **summary(),
+            "id": str(uuid4()),
+            "author_teacher_id": None,
+            "author_name": "已重置的教师",
+        }
+        proxy._send = lambda *args, **kwargs: {  # type: ignore[method-assign]
+            "items": [normal, anonymous],
+            "total": 2,
+        }
+        listed = proxy.library_query(_query())
+        self.assertEqual(listed.total, 2)
+        self.assertEqual(
+            listed.items[0].author_teacher_id,
+            UUID(normal["author_teacher_id"]),
+        )
+        self.assertIsNone(listed.items[1].author_teacher_id)
+        self.assertEqual(listed.items[1].author_name, "已重置的教师")
+        self.assertEqual(
+            listed.items[1].section_codes, normal["section_codes"]
+        )
+
+        anonymous_detail = {
+            **detail(),
+            "author_teacher_id": None,
+            "author_name": "已重置的教师",
+        }
+        proxy._send = lambda *args, **kwargs: anonymous_detail  # type: ignore[method-assign]
+        opened = proxy.library_activity(ACTIVITY_ID)
+        self.assertIsNone(opened.author_teacher_id)
+        self.assertEqual(opened.author_name, "已重置的教师")
+        self.assertEqual(
+            opened.sections[0].section_code, "morning_games"
+        )
+        self.assertEqual(opened.sections[0].content[0]["games"][0]["name"], "建构游戏")
+
+        missing = dict(summary())
+        missing.pop("author_teacher_id")
+        proxy._send = lambda *args, **kwargs: {  # type: ignore[method-assign]
+            "items": [missing],
+            "total": 1,
+        }
+        with self.assertRaises(Exception) as caught:
+            proxy.library_query(_query())
+        self.assertEqual(
+            getattr(caught.exception, "code", None),
+            "COLLABORATION_UPSTREAM_INVALID",
+        )
+        self.assertEqual(
+            getattr(caught.exception, "status_code", None), 502
+        )
+        missing_detail = dict(detail())
+        missing_detail.pop("author_teacher_id")
+        proxy._send = lambda *args, **kwargs: missing_detail  # type: ignore[method-assign]
+        with self.assertRaises(Exception) as caught_detail:
+            proxy.library_activity(ACTIVITY_ID)
+        self.assertEqual(
+            getattr(caught_detail.exception, "code", None),
+            "COLLABORATION_UPSTREAM_INVALID",
+        )
+        for bad in (123, "", "not-a-uuid", [], {}):
+            bad_summary = {**summary(), "author_teacher_id": bad}
+            proxy._send = lambda *args, _bad=bad_summary, **kwargs: {  # type: ignore[method-assign]
+                "items": [_bad],
+                "total": 1,
+            }
+            with self.assertRaises(Exception) as caught_bad:
+                proxy.library_query(_query())
+            self.assertEqual(
+                getattr(caught_bad.exception, "code", None),
+                "COLLABORATION_UPSTREAM_INVALID",
+            )
+
 
 def _query(**overrides):
     from app.local.library_proxy import LibraryQueryIn

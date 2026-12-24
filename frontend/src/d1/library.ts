@@ -112,7 +112,7 @@ export interface LibraryActivitySummary {
   age_band: LibraryAgeBand
   summary: string | null
   tags: string[]
-  author_teacher_id: string
+  author_teacher_id: string | null
   author_name: string
   section_codes: LibrarySectionCode[]
   updated_at: string

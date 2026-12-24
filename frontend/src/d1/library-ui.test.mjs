@@ -1834,6 +1834,225 @@ async function testSplitAutofillAndAdaptComparison() {
   ok('split: auto-fills group and focuses immediately; stale edits protected; accept/modify/cancel; save/reopen')
 }
 
+
+const ANON_DETAIL = {
+  ...DETAIL,
+  id: 'act-anon',
+  version_no: 1,
+  title: '匿名活动',
+  author_teacher_id: null,
+  author_name: '已重置的教师',
+  section_codes: ['morning_games', 'group_activity'],
+  sections: [
+    {
+      section_code: 'morning_games',
+      section_title: '晨间活动',
+      content_schema_version: 1,
+      content: [
+        { group_kind: 'collective', games: [{ name: '匿名游戏' }], focus_guidance: '', shared_objectives: '', guidance_points: '' },
+      ],
+    },
+    {
+      section_code: 'group_activity',
+      section_title: '集体活动',
+      content_schema_version: 1,
+      content: { ...GROUP, theme: '匿名集体活动' },
+    },
+  ],
+}
+const OTHER_DETAIL = {
+  ...DETAIL,
+  id: 'act-other',
+  version_no: 1,
+  title: '他人活动',
+  author_teacher_id: 't2',
+  author_name: '李老师',
+}
+function browserSummary(detail) {
+  return {
+    id: detail.id, version_no: detail.version_no, title: detail.title, age_band: detail.age_band,
+    summary: detail.summary, tags: detail.tags, author_teacher_id: detail.author_teacher_id,
+    author_name: detail.author_name, section_codes: detail.section_codes,
+    updated_at: detail.updated_at, snippet: detail.snippet,
+  }
+}
+function deferred() {
+  let resolve
+  let reject
+  const promise = new Promise((yes, no) => { resolve = yes; reject = no })
+  return { promise, resolve, reject }
+}
+
+async function testBrowserAnonymousMixedOwnershipAndCarryIn() {
+  const routes = browserRoutes({
+    'GET /api/local/collaboration/library/activities': () =>
+      jsonResponse(200, { items: [browserSummary(DETAIL), browserSummary(ANON_DETAIL), browserSummary(OTHER_DETAIL)], total: 3 }),
+    'GET /api/local/collaboration/library/activities/act-anon': () =>
+      jsonResponse(200, { ...ANON_DETAIL, version_no: 1 }),
+    'GET /api/local/collaboration/library/activities/act-other': () =>
+      jsonResponse(200, { ...OTHER_DETAIL, version_no: 1 }),
+    'POST /api/local/collaboration/library/activities/act-anon/withdraw': () =>
+      jsonResponse(403, { error: { code: 'LIBRARY_FORBIDDEN', message: '非本人活动不能撤回' } }),
+  })
+  const { state, emitted } = setupBrowser({ routes, initialSection: 'morning_games' })
+  await waitUntil(() => state.results.value.length === 3, 'mixed library list')
+  assert.equal(state.results.value[0].author_teacher_id, 't1')
+  assert.equal(Object.hasOwn(state.results.value[1], 'author_teacher_id'), true)
+  assert.equal(state.results.value[1].author_teacher_id, null)
+  assert.equal(state.results.value[1].author_name, '已重置的教师')
+  assert.equal(state.results.value[2].author_teacher_id, 't2')
+  const existingBefore = state.currentPlain('group_activity')
+  assert.match(existingBefore, /科学：会吸的铁/)
+
+  await state.openDetail(state.results.value[1])
+  await settle()
+  assert.equal(state.detail.value.id, 'act-anon')
+  assert.equal(Object.hasOwn(state.detail.value, 'author_teacher_id'), true)
+  assert.equal(state.detail.value.author_teacher_id, null)
+  assert.equal(state.isOwnActivity.value, false, 'anonymous activity grants no self-management')
+  state.withdrawConfirm.value = true
+  await state.withdraw()
+  await settle()
+  assert.equal(state.actionError.value, '非本人活动不能撤回')
+  assert.equal(state.detail.value.id, 'act-anon')
+  assert.equal(state.detail.value.author_teacher_id, null)
+  assert.equal(state.currentHas('group_activity'), true)
+  assert.deepEqual([...state.selectedSections.value], ['morning_games'])
+  assert.equal(state.canApply.value, true)
+  state.applyToDraft()
+  const applied = emitted.find((event) => event[0] === 'apply')
+  assert.ok(applied)
+  assert.equal(applied[1].activity_id, 'act-anon')
+  assert.deepEqual(applied[1].sections.map((item) => item.section_code), ['morning_games'])
+  assert.equal(Object.keys(applied[1].replace).length, 0)
+  assert.equal(state.currentPlain('group_activity'), existingBefore, 'existing local text stays untouched')
+
+  state.toggleSelected('morning_games', false)
+  state.toggleSelected('group_activity', true)
+  await settle()
+  assert.equal(state.canApply.value, false, 'existing content requires an explicit replace')
+  assert.match(state.blockedReason.value, /默认保留/)
+  state.setReplace('group_activity', true)
+  await settle()
+  assert.equal(state.canApply.value, true)
+
+  await state.openDetail(state.results.value[0])
+  await settle()
+  assert.equal(state.isOwnActivity.value, true)
+  state.requestUpdate()
+  assert.equal(emitted.filter((event) => event[0] === 'request-update').length, 1)
+  await state.openDetail(state.results.value[2])
+  await settle()
+  assert.equal(state.isOwnActivity.value, false, 'another teacher activity is not self-managed')
+  ok('browser: normal and anonymous mixed list/detail; anonymous has no self-management and carry-in preserves existing text')
+}
+
+async function testBrowserAnonymousCarryInThroughRealEditor() {
+  const patches = []
+  let patchVersion = 1
+  const fetchImpl = router({
+    'PATCH /api/daily-plans/p1': ({ body }) => {
+      patches.push(body)
+      patchVersion += 1
+      const next = planFixture(patchVersion, body.adopted_content)
+      next.content.raw_lesson_plan = body.raw_lesson_plan
+      return jsonResponse(200, next)
+    },
+  })
+  const editor = await setupEditor(fetchImpl)
+  const { state } = editor
+  state.applyPlan(planFixture(1, SAVED))
+  await settle()
+  const existingTheme = state.form.value.group_activity.theme
+  const existingTalk = state.form.value.morning_talk.topic
+  state.applyLibraryToDraft({
+    activity_id: 'act-anon',
+    version_no: 1,
+    title: '匿名活动',
+    sections: [
+      { section_code: 'morning_games', content: ANON_DETAIL.sections[0].content },
+    ],
+    replace: {},
+    warnings: [],
+  })
+  await settle()
+  assert.equal(state.form.value.morning_games.length, 1)
+  assert.equal(state.form.value.morning_games[0].games[0].name, '匿名游戏')
+  assert.equal(state.form.value.group_activity.theme, existingTheme)
+  assert.equal(state.form.value.morning_talk.topic, existingTalk)
+  assert.equal(await state.saveCurrent(), 'saved')
+  assert.equal(patches.length, 1)
+  assert.deepEqual(patches[0].activity_sources, {
+    morning_games: { activity_id: 'act-anon', version_no: 1 },
+  })
+  assert.equal(JSON.stringify(patches[0]).includes('author_teacher_id'), false)
+  assert.equal(patches[0].adopted_content.group_activity.theme, existingTheme)
+  editor.unmount()
+  ok('editor: anonymous library activity carry-in keeps existing text and carries only the imported section source')
+}
+
+async function testBrowserMissingTeacherIdHasNoSelfManagement() {
+  const routes = browserRoutes({
+    'GET /api/local/collaboration/status': () =>
+      jsonResponse(200, { configured: true, connected: true, teacher: null, message: null }),
+  })
+  const { state } = setupBrowser({ routes })
+  await waitUntil(() => state.results.value.length === 1, 'search without teacher id')
+  await state.openDetail(state.results.value[0])
+  await settle()
+  assert.equal(state.teacherId.value, null)
+  assert.equal(state.detail.value.author_teacher_id, 't1')
+  assert.equal(state.isOwnActivity.value, false, 'empty current teacher id never grants self-management')
+  ok('browser: no current teacher id means no self-management even for an authored detail')
+}
+
+async function testBrowserLateResponsesAcrossReopen() {
+  const firstSearch = deferred()
+  const firstDetail = deferred()
+  let searchCalls = 0
+  let detailCalls = 0
+  const routes = browserRoutes({
+    'GET /api/local/collaboration/library/activities': () => {
+      searchCalls += 1
+      if (searchCalls === 1) return firstSearch.promise
+      return jsonResponse(200, { items: [browserSummary(DETAIL)], total: 1 })
+    },
+    'GET /api/local/collaboration/library/activities/act-1': () => {
+      detailCalls += 1
+      if (detailCalls === 1) return firstDetail.promise
+      return jsonResponse(200, { ...DETAIL, version_no: 2 })
+    },
+  })
+  const browser = setupBrowser({ routes })
+  await waitUntil(() => searchCalls === 1, 'first search request')
+  browser.props.open = false
+  await vue.nextTick()
+  await settle()
+  browser.props.open = true
+  await vue.nextTick()
+  await waitUntil(() => browser.state.results.value.length === 1, 'reopened search')
+  assert.equal(browser.state.results.value[0].id, 'act-1')
+  firstSearch.resolve(jsonResponse(200, { items: [{ ...browserSummary(ANON_DETAIL), id: 'act-old' }], total: 1 }))
+  await settle()
+  assert.equal(browser.state.results.value.length, 1)
+  assert.equal(browser.state.results.value[0].id, 'act-1', 'late old search ignored after reopen')
+  const pendingDetail = browser.state.openDetail(browser.state.results.value[0])
+  await waitUntil(() => detailCalls === 1, 'first detail request')
+  browser.props.open = false
+  await vue.nextTick()
+  await settle()
+  browser.props.open = true
+  await vue.nextTick()
+  await waitUntil(() => browser.state.results.value.length === 1, 'reopened search after detail')
+  firstDetail.resolve(jsonResponse(200, { ...ANON_DETAIL, version_no: 2 }))
+  await pendingDetail
+  await settle()
+  assert.equal(browser.state.detail.value, null, 'late old detail ignored after close/reopen')
+  assert.equal(browser.state.detailError.value, '')
+  ok('browser: late search/detail responses are ignored after dialog close and reopen')
+}
+
+
 await testShareCreate()
 await testShareDirtyAndUpdate()
 await testBrowserSearchDetailApply()
@@ -1848,4 +2067,8 @@ await testPredatedEditsAndClearsSurviveLibrarySave()
 await testShareTitlePrivacy()
 await testSplitAutofillAndAdaptComparison()
 await testSplitModifyRevision()
+await testBrowserAnonymousMixedOwnershipAndCarryIn()
+await testBrowserAnonymousCarryInThroughRealEditor()
+await testBrowserMissingTeacherIdHasNoSelfManagement()
+await testBrowserLateResponsesAcrossReopen()
 console.log(`school-activity-library-ui: ${passed} checks passed`)

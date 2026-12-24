@@ -39,6 +39,7 @@ from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from .errors import CollaborationError
 from .models import (
+    Classroom,
     CollaborationBase,
     Teacher,
     TeacherClassMembership,
@@ -106,6 +107,34 @@ def start_over(
         if teacher.school_id != principal.school_id:
             raise CollaborationError(404, "TEACHER_NOT_FOUND", "没有找到该教师")
 
+        from .weekly_plan_models import WeeklyPlanConfirmation
+
+        # Lock every affected class before any delete/flush.  This follows the
+        # shared write order teacher -> class -> weekly rows/receipts and makes
+        # two concurrent resets serialize on the class lock instead of holding
+        # uncommitted deletes while waiting for each other's class/receipt rows.
+        affected_classes = sorted(
+            set(
+                session.scalars(
+                    select(WeeklyPlanConfirmation.class_id).where(
+                        WeeklyPlanConfirmation.school_id == principal.school_id,
+                        WeeklyPlanConfirmation.confirmed_by
+                        == principal.teacher_id,
+                    )
+                ).all()
+            )
+        )
+        if affected_classes:
+            session.scalars(
+                select(Classroom)
+                .where(
+                    Classroom.school_id == principal.school_id,
+                    Classroom.id.in_(affected_classes),
+                )
+                .order_by(Classroom.id)
+                .with_for_update()
+            ).all()
+
         revoked = session.execute(
             update(TeacherToken)
             .where(
@@ -142,7 +171,6 @@ def start_over(
         # teacher id resolves from it.  Renaming the teacher row alone would leave
         # the same id attached, which is why the column is now nullable.
         from .library_models import LibraryActivity
-        from .weekly_plan_models import WeeklyPlanConfirmation
 
         # The retained label is the anonymous one, not the teacher's real name:
         # the snapshot is what other teachers keep seeing, so it must carry no
@@ -209,14 +237,51 @@ def start_over(
 
         # Shared weekly confirmations keep their content for every teacher; only
         # this teacher's attribution is detached (also NULL, not a stale id).
+        # The class lock was taken before any delete/flush; these current reads
+        # still see rows committed while this reset was waiting.
         weekly_rows = session.scalars(
-            select(WeeklyPlanConfirmation).where(
-                WeeklyPlanConfirmation.confirmed_by == principal.teacher_id
+            select(WeeklyPlanConfirmation)
+            .where(
+                WeeklyPlanConfirmation.school_id == principal.school_id,
+                WeeklyPlanConfirmation.confirmed_by == principal.teacher_id,
             )
+            .order_by(WeeklyPlanConfirmation.id)
+            .with_for_update()
         ).all()
         detached_weekly = len(weekly_rows)
+        affected: dict[tuple, set[UUID]] = {}
         for row in weekly_rows:
             row.confirmed_by = None
+            affected.setdefault(
+                (row.class_id, row.term_id, row.week_start), set()
+            ).add(row.id)
+        if affected:
+            from .weekly_plan_service import strip_reset_author_from_result
+
+            for (class_id, term_id, week_start), confirmation_ids in sorted(
+                affected.items()
+            ):
+                operations = session.scalars(
+                    select(WeeklyPlanOperation)
+                    .where(
+                        WeeklyPlanOperation.school_id == principal.school_id,
+                        WeeklyPlanOperation.class_id == class_id,
+                        WeeklyPlanOperation.term_id == term_id,
+                        WeeklyPlanOperation.week_start == week_start,
+                    )
+                    .order_by(
+                        WeeklyPlanOperation.actor_teacher_id,
+                        WeeklyPlanOperation.request_id,
+                    )
+                    .with_for_update()
+                ).all()
+                for operation in operations:
+                    original = operation.result_json
+                    updated = strip_reset_author_from_result(
+                        original, confirmation_ids, principal.teacher_id
+                    )
+                    if updated is not original:
+                        operation.result_json = updated
 
         # Finally delete the teacher row itself.  Everything private (tokens,
         # memberships, own config, own codes, own private operation receipts) is

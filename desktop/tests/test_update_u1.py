@@ -999,7 +999,6 @@ def test_junction_staging_root_rejected_without_write(tmp_path):
     created = subprocess.run(
         ["cmd", "/c", "mklink", "/J", str(junction), str(outside)],
         capture_output=True,
-        text=True,
     )
     assert created.returncode == 0, created.stderr
     package, build_id, package_sha, package_size = _make_package(tmp_path / "pkg")
@@ -1487,9 +1486,16 @@ def test_download_body_cancel_interrupts_barrier(tmp_path):
         action.start()
         action.join(1.0)
         assert not action.is_alive(), "cancel did not interrupt the blocked download body"
-        final = _wait(manager, {"cancelled"})
+        deadline = time.monotonic() + 8.0
+        final = _wait(
+            manager,
+            {"cancelled"},
+            timeout=max(0.0, deadline - time.monotonic()),
+        )
         assert final["state"] == "cancelled"
         assert final["state"] not in ("ready", "failed")
+        assert manager._thread is not None
+        manager._thread.join(timeout=max(0.0, deadline - time.monotonic()))
         assert manager._thread.is_alive() is False
         assert server.release.is_set() is False
         assert not (tmp_path / "updates" / final["download_id"]).exists()

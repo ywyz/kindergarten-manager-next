@@ -1816,3 +1816,606 @@ def test_schedule_worker_thread_stops_on_retire(tmp_path):
     assert not thread.is_alive()
     # A retired host starts nothing further.
     assert host._run_schedule_tick(now=STAMP) is None
+
+
+def test_real_schedule_load_reader_holds_schedule_lock_during_success_save(tmp_path):
+    """A real ScheduleStore.load reader holding the file must exclude the
+    success save (no WinError 5); the reader sees the old value and the
+    second completed package records its own success point afterwards."""
+    folder = tmp_path / "target"
+    folder.mkdir()
+    host = build_host(tmp_path, incremental=FakeIncremental())
+    folder_id = host.register_schedule_folder(folder, folder.name)["folder_id"]
+    host.set_backup_schedule(
+        {
+            "enabled": True,
+            "destination": "local",
+            "folder_id": folder_id,
+            "local_time": "14:00",
+            "interval_days": 1,
+            "encrypted": False,
+            "explicit_plaintext": True,
+        }
+    )
+    first_plan = host._run_schedule_tick(now=_slot(0))
+    assert first_plan == {"mode": "full", "reason": "first"}
+    with host._lock:
+        first_ops = [op for op in host._ops.values() if op.get("_scheduled")]
+    assert len(first_ops) == 1, first_ops
+    first_request_id = first_ops[0]["request_id"]
+    first_status = wait_phase(
+        host, first_request_id, {"completed", "error"}, timeout=5.0
+    )
+    assert first_status["phase"] == "completed", first_status
+    store = host.schedule_store
+    assert store is not None
+    first_schedule = store.load()
+    first_name = first_schedule.last_success_name
+    assert first_name is not None
+    first_packages = {item.name for item in folder.iterdir() if item.is_file()}
+    assert first_packages == {first_name}, first_packages
+    reader_local = threading.local()
+    reader_entered = threading.Event()
+    release_reader = threading.Event()
+    replace_attempted = threading.Event()
+    second_entry = threading.Event()
+    record_done = threading.Event()
+    reader_state = {}
+    reader_result = {}
+    reader_errors = []
+    replace_failures = []
+    replace_attempts = []
+    record_errors = []
+    original_read_bytes = Path.read_bytes
+    original_replace = os.replace
+    original_record = host._record_scheduled_success
+    record_calls = []
+
+    def held_read_bytes(self):
+        if (
+            getattr(reader_local, "hold_schedule_read", False)
+            and Path(self) == store.config_path
+        ):
+            handle = open(self, "rb")
+            try:
+                data = handle.read()
+                reader_state["raw"] = data
+                reader_entered.set()
+                if not release_reader.wait(5.0):
+                    raise AssertionError("test did not release the schedule reader")
+                return data
+            finally:
+                handle.close()
+        return original_read_bytes(self)
+    def observed_replace(src, dst):
+        if Path(dst) == store.config_path:
+            replace_attempts.append(Path(src).name)
+            try:
+                result = original_replace(src, dst)
+            except OSError as exc:
+                replace_failures.append(exc)
+                replace_attempted.set()
+                raise
+            replace_attempted.set()
+            return result
+        return original_replace(src, dst)
+
+    def observed_record_success(name, **kwargs):
+        record_calls.append(name)
+        if len(record_calls) == 1:
+            second_entry.set()
+            if not reader_entered.wait(5.0):
+                record_errors.append(
+                    AssertionError("reader did not enter ScheduleStore.load")
+                )
+                return
+        try:
+            return original_record(name, **kwargs)
+        finally:
+            if len(record_calls) == 1:
+                record_done.set()
+
+    def reader():
+        reader_local.hold_schedule_read = True
+        try:
+            loaded = bc.ScheduleStore(tmp_path / "cred").load()
+            reader_result["last_success_name"] = loaded.last_success_name
+            reader_result["revision"] = loaded.revision
+        except Exception as exc:  # pragma: no cover - test evidence
+            reader_errors.append(exc)
+
+    reader_thread = threading.Thread(target=reader, daemon=True)
+    Path.read_bytes = held_read_bytes
+    os.replace = observed_replace
+    host._record_scheduled_success = observed_record_success
+    attempted_before_release = None
+    status = None
+    try:
+        second_plan = host._run_schedule_tick(now=_slot(1))
+        assert second_plan is not None and second_plan["mode"] == "full"
+        with host._lock:
+            scheduled_ops = [
+                op for op in host._ops.values()
+                if op.get("_scheduled") and op["kind"] == "backup"
+            ]
+        second_ops = [op for op in scheduled_ops if op["request_id"] != first_request_id]
+        assert len(second_ops) == 1, second_ops
+        second_request_id = second_ops[0]["request_id"]
+        assert second_entry.wait(5.0), "second success writeback entry not reached"
+        reader_thread.start()
+        assert reader_entered.wait(5.0), "reader did not enter ScheduleStore.load"
+        attempted_before_release = replace_attempted.wait(timeout=2.0)
+        release_reader.set()
+        reader_thread.join(timeout=3.0)
+        status = wait_phase(
+            host, second_request_id, {"completed", "error"}, timeout=5.0
+        )
+        assert record_done.wait(5.0), "second success writeback did not finish"
+    finally:
+        release_reader.set()
+        if reader_thread.is_alive():
+            reader_thread.join(timeout=2.0)
+        os.replace = original_replace
+        Path.read_bytes = original_read_bytes
+        host._record_scheduled_success = original_record
+    assert not record_errors, record_errors
+    assert not reader_errors, reader_errors
+    assert not reader_thread.is_alive(), "schedule reader thread did not finish"
+    assert status is not None and status["phase"] == "completed", status
+    assert record_done.is_set(), "second success writeback never completed"
+    assert replace_attempted.is_set(), "success save never attempted atomic replace"
+    assert not replace_failures, [
+        f"{getattr(exc, 'winerror', None)}:{exc}" for exc in replace_failures
+    ]
+    assert attempted_before_release is False, (
+        "a schedule replace was attempted while the real ScheduleStore.load "
+        "reader held the file",
+        replace_attempts,
+    )
+    assert reader_result.get("last_success_name") == first_name, reader_result
+    assert reader_result.get("revision") == first_schedule.revision
+    after_packages = {item.name for item in folder.iterdir() if item.is_file()}
+    new_packages = sorted(after_packages - first_packages)
+    assert len(new_packages) == 1, (first_packages, after_packages)
+    final = store.load()
+    assert final.last_success_name == new_packages[0], (
+        final.last_success_name,
+        new_packages,
+    )
+    assert final.last_success_at is not None
+    assert final.revision == first_schedule.revision
+    assert not list(store.store_dir.glob(".tmp-*.json"))
+
+def test_paused_old_success_writer_serializes_with_new_disabled_revision(tmp_path, caplog):
+    """A settings update racing an in-flight success save must not be
+    overwritten by the old revision: fixed order is old success first, then
+    rev2 disabled, with no BACKUP_SCHEDULE_WRITE_FAILED."""
+    import logging
+
+    caplog.set_level(logging.WARNING)
+    folder = tmp_path / "target"
+    folder.mkdir()
+    host = build_host(tmp_path)
+    folder_id = host.register_schedule_folder(folder, folder.name)["folder_id"]
+    host.set_backup_schedule(
+        {
+            "enabled": True,
+            "destination": "local",
+            "folder_id": folder_id,
+            "local_time": "14:00",
+            "interval_days": 1,
+            "encrypted": False,
+            "explicit_plaintext": True,
+        }
+    )
+    store = host.schedule_store
+    assert store is not None
+    initial = store.load()
+    assert initial.enabled is True and initial.revision == 1
+    old_name = bc.stamp_name(bc.SCHEDULE_PREFIX, snapshot_id(77), now=STAMP)
+    old_at_save = threading.Event()
+    release_worker = threading.Event()
+    editor_done = threading.Event()
+    real_save = store.save
+    calls = []
+    saved = []
+    def gated_save(schedule):
+        calls.append(
+            (int(schedule.revision), bool(schedule.enabled), schedule.last_success_name)
+        )
+        if (
+            schedule.enabled
+            and int(schedule.revision) == 1
+            and schedule.last_success_name == old_name
+        ):
+            if not old_at_save.is_set():
+                old_at_save.set()
+                if not release_worker.wait(5.0):
+                    raise AssertionError("test did not release the old success writer")
+        result = real_save(schedule)
+        saved.append(
+            (int(schedule.revision), bool(schedule.enabled), schedule.last_success_name)
+        )
+        return result
+
+    store.save = gated_save
+    worker_errors = []
+    editor_errors = []
+
+    def old_writeback():
+        try:
+            host._record_scheduled_success(
+                old_name, destination="local", full=True, revision=1
+            )
+        except Exception as exc:  # pragma: no cover - test evidence
+            worker_errors.append(exc)
+
+    def editor():
+        try:
+            host.set_backup_schedule(
+                {
+                    "enabled": False,
+                    "destination": "local",
+                    "folder_id": folder_id,
+                    "local_time": "14:00",
+                    "interval_days": 1,
+                    "encrypted": False,
+                    "explicit_plaintext": True,
+                }
+            )
+        except Exception as exc:  # pragma: no cover - test evidence
+            editor_errors.append(exc)
+        finally:
+            editor_done.set()
+
+    worker = threading.Thread(target=old_writeback, daemon=True)
+    editor_thread = threading.Thread(target=editor, daemon=True)
+    editor_completed_before_release = None
+    try:
+        worker.start()
+        assert old_at_save.wait(5.0), "old success writer did not reach the save gate"
+        editor_thread.start()
+        editor_completed_before_release = editor_done.wait(timeout=2.0)
+        release_worker.set()
+        worker.join(timeout=5.0)
+        editor_thread.join(timeout=5.0)
+    finally:
+        release_worker.set()
+        for thread in (worker, editor_thread):
+            if thread.is_alive():
+                thread.join(timeout=2.0)
+        store.save = real_save
+    assert not worker.is_alive(), "old success writer did not finish"
+    assert not editor_thread.is_alive(), "settings editor did not finish"
+    assert not worker_errors, worker_errors
+    assert not editor_errors, editor_errors
+    assert "BACKUP_SCHEDULE_WRITE_FAILED" not in caplog.text, caplog.text
+    assert len(saved) >= 2, saved
+    assert saved[-1][0] == 2 and saved[-1][1] is False, saved
+    final = store.load()
+    assert final.enabled is False, "old revision overwrote disabled rev2"
+    assert final.revision == 2, final.revision
+    late_name = bc.stamp_name(bc.SCHEDULE_PREFIX, snapshot_id(78), now=STAMP)
+    before_late = store.load()
+    host._record_scheduled_success(
+        late_name, destination="local", full=True, revision=1
+    )
+    after_late = store.load()
+    assert after_late.enabled is False
+    assert after_late.revision == 2
+    assert after_late.last_success_name == before_late.last_success_name
+    assert after_late.last_success_name != late_name
+    assert editor_completed_before_release is False, (
+        "settings update completed while the old success writer was paused"
+    )
+
+# ---------------------------------------------------------------------------
+# G2 schedule atomic publication regressions (scheduletwo)
+# ---------------------------------------------------------------------------
+
+
+def _schedtwo_schedule_payload(folder_id, *, local_time="14:00"):
+    return {
+        "enabled": True,
+        "destination": "local",
+        "folder_id": folder_id,
+        "local_time": local_time,
+        "interval_days": 1,
+        "encrypted": False,
+        "explicit_plaintext": True,
+    }
+
+
+def _schedtwo_folder_files(folder):
+    return {p.name: p.read_bytes() for p in folder.iterdir() if p.is_file()}
+
+
+def _schedtwo_start_tick(host, now):
+    with host._lock:
+        before = {op["request_id"] for op in host._ops.values()}
+    plan = host._run_schedule_tick(now=now)
+    assert plan is not None and plan["mode"] == "full", plan
+    with host._lock:
+        started = [
+            op for op in host._ops.values()
+            if op.get("_scheduled") and op["kind"] == "backup"
+            and op["request_id"] not in before
+        ]
+    assert len(started) == 1, started
+    request_id = started[0]["request_id"]
+    status = wait_phase(host, request_id, {"completed", "error"}, timeout=5.0)
+    assert status["phase"] == "completed", status
+    return request_id
+def _schedtwo_setup_with_success(tmp_path):
+    folder = tmp_path / "target"
+    folder.mkdir()
+    host = build_host(tmp_path, incremental=FakeIncremental())
+    folder_id = host.register_schedule_folder(folder, folder.name)["folder_id"]
+    host.set_backup_schedule(_schedtwo_schedule_payload(folder_id))
+    first_request_id = _schedtwo_start_tick(host, _slot(0))
+    store = host.schedule_store
+    assert store is not None
+    first = store.load()
+    assert first.enabled is True and first.revision == 1, first
+    assert first.last_success_name is not None and first.last_success_at is not None
+    packages = _schedtwo_folder_files(folder)
+    assert sorted(packages) == [first.last_success_name], (
+        packages, first.last_success_name)
+    assert packages[first.last_success_name] == b"full-package"
+    return folder, folder_id, host, store, first, packages, first_request_id
+class _SchedtwoReplaceProbe:
+    def __init__(self, store, *, winerror, fail_mode):
+        assert fail_mode in ("once", "always")
+        self.store = store
+        self.winerror = winerror
+        self.fail_mode = fail_mode
+        self.attempts = []
+        self.snapshots = []
+        self.other_destinations = []
+        self.first_refusal = threading.Event()
+        self.original = None
+
+    def __enter__(self):
+        self.original = os.replace
+        os.replace = self._replace
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if self.original is not None:
+            os.replace = self.original
+        return False
+
+    def _failure(self, src, dst):
+        if self.winerror == 5:
+            return OSError(13, "Access is denied", src, 5, dst)
+        if self.winerror == 32:
+            return OSError(
+                13,
+                "The process cannot access the file because it is being used by another process",
+                src,
+                32,
+                dst,
+            )
+        return OSError(22, "The parameter is incorrect", src, self.winerror, dst)
+    def _replace(self, src, dst):
+        src_path = Path(src)
+        dst_path = Path(dst)
+        if dst_path != self.store.config_path:
+            self.other_destinations.append(str(dst_path))
+            return self.original(src, dst)
+        attempt = len(self.attempts) + 1
+        self.attempts.append(attempt)
+        src_exists = src_path.is_file()
+        dst_exists = dst_path.is_file()
+        self.snapshots.append({
+            "attempt": attempt,
+            "src_name": src_path.name,
+            "src_same_parent": src_path.parent == dst_path.parent,
+            "src_inside_store": src_path.parent == self.store.store_dir,
+            "src_exists": src_exists,
+            "dst_exists": dst_exists,
+            "src_bytes": src_path.read_bytes() if src_exists else None,
+            "dst_bytes": dst_path.read_bytes() if dst_exists else None,
+        })
+        should_fail = self.fail_mode == "always" or attempt == 1
+        if should_fail:
+            self.first_refusal.set()
+            raise self._failure(str(src_path), str(dst_path))
+        return self.original(src, dst)
+
+
+def _schedtwo_assert_refused_publication(probe, old_raw):
+    assert probe.snapshots, "schedule atomic publication was never attempted"
+    for snap in probe.snapshots:
+        assert snap["src_same_parent"] and snap["src_inside_store"], snap
+        assert snap["src_exists"] and snap["dst_exists"], snap
+        assert snap["dst_bytes"] == old_raw, (
+            "refused publication changed the destination", snap)
+        assert snap["src_bytes"] is not None and snap["src_bytes"] != old_raw, snap
+        record = json.loads(snap["src_bytes"].decode("utf-8"))
+        assert isinstance(record, dict), record
+
+@pytest.mark.parametrize("winerror", [5, 32])
+def test_schedule_atomic_publish_transient_rejection_once_recovers_editor_revision_and_success_point(
+    tmp_path, caplog, winerror
+):
+    import logging
+
+    caplog.set_level(logging.WARNING)
+    folder, folder_id, host, store, first, packages, _rid = (
+        _schedtwo_setup_with_success(tmp_path)
+    )
+    old_raw = store.config_path.read_bytes()
+    foreign = folder / "unrelated-sentinel.bin"
+    foreign.write_bytes(b"keep")
+    outside = tmp_path / "outside-sentinel.bin"
+    outside.write_bytes(b"keep-outside")
+    caplog.clear()
+    with _SchedtwoReplaceProbe(store, winerror=winerror, fail_mode="once") as probe:
+        failure = None
+        try:
+            host.set_backup_schedule(
+                _schedtwo_schedule_payload(folder_id, local_time="15:00")
+            )
+        except Exception as exc:  # noqa: BLE001 - first failure evidence
+            failure = exc
+    assert probe.first_refusal.is_set(), "atomic replace was never attempted"
+    assert failure is None, (failure, probe.snapshots)
+    assert len(probe.snapshots) >= 2, probe.snapshots
+    _schedtwo_assert_refused_publication(probe, old_raw)
+    assert not probe.other_destinations, probe.other_destinations
+    source_record = json.loads(probe.snapshots[0]["src_bytes"].decode("utf-8"))
+    assert source_record["revision"] == 2, source_record
+    assert source_record["local_time"] == "15:00", source_record
+    assert source_record["enabled"] is True, source_record
+    assert source_record["last_success_name"] == first.last_success_name, source_record
+    assert source_record["last_success_at"] == first.last_success_at, source_record
+    final = store.load()
+    assert final.revision == 2 and final.local_time == "15:00", final
+    assert final.enabled is True, final
+    assert final.last_success_name == first.last_success_name, final
+    assert final.last_success_at == first.last_success_at, final
+    assert store.config_path.read_bytes() == probe.snapshots[0]["src_bytes"]
+    assert not list(store.store_dir.glob(".tmp-*.json"))
+    assert _schedtwo_folder_files(folder) == {
+        **packages, foreign.name: b"keep"}
+    assert outside.read_bytes() == b"keep-outside"
+    assert "BACKUP_SCHEDULE_WRITE_FAILED" not in caplog.text, caplog.text
+
+@pytest.mark.parametrize("winerror", [5, 32])
+def test_schedule_atomic_publish_transient_rejection_once_recovers_success_writer_point(
+    tmp_path, caplog, winerror
+):
+    import logging
+
+    caplog.set_level(logging.WARNING)
+    folder = tmp_path / "target"
+    folder.mkdir()
+    host = build_host(tmp_path, incremental=FakeIncremental())
+    folder_id = host.register_schedule_folder(folder, folder.name)["folder_id"]
+    host.set_backup_schedule(_schedtwo_schedule_payload(folder_id))
+    store = host.schedule_store
+    assert store is not None
+    old_raw = store.config_path.read_bytes()
+    outside = tmp_path / "outside-sentinel.bin"
+    outside.write_bytes(b"keep-outside")
+    caplog.clear()
+    with _SchedtwoReplaceProbe(store, winerror=winerror, fail_mode="once") as probe:
+        _schedtwo_start_tick(host, _slot(0))
+    assert probe.first_refusal.wait(5.0), (
+        "success writer did not attempt schedule atomic publish")
+    assert len(probe.snapshots) >= 2, (probe.snapshots, caplog.text)
+    _schedtwo_assert_refused_publication(probe, old_raw)
+    source_record = json.loads(probe.snapshots[0]["src_bytes"].decode("utf-8"))
+    packages = _schedtwo_folder_files(folder)
+    assert len(packages) == 1, packages
+    package_name = next(iter(packages))
+    assert packages[package_name] == b"full-package"
+    assert source_record["revision"] == 1 and source_record["enabled"] is True, source_record
+    assert source_record["last_success_name"] == package_name, (
+        source_record, package_name)
+    assert source_record["last_success_at"] is not None, source_record
+    final = store.load()
+    assert final.revision == 1 and final.enabled is True, final
+    assert final.last_success_name == package_name, (final, package_name)
+    assert final.last_success_at == source_record["last_success_at"], final
+    assert store.config_path.read_bytes() == probe.snapshots[0]["src_bytes"]
+    assert not list(store.store_dir.glob(".tmp-*.json"))
+    assert outside.read_bytes() == b"keep-outside"
+    assert "BACKUP_SCHEDULE_WRITE_FAILED" not in caplog.text, caplog.text
+
+@pytest.mark.parametrize("winerror", [5, 32])
+def test_schedule_atomic_publish_persistent_refusal_is_visible_and_keeps_old_success_and_packages(
+    tmp_path, caplog, winerror
+):
+    import logging
+
+    caplog.set_level(logging.WARNING)
+    folder, folder_id, host, store, first, packages, _rid = (
+        _schedtwo_setup_with_success(tmp_path)
+    )
+    foreign = folder / "unrelated-sentinel.bin"
+    foreign.write_bytes(b"keep")
+    before_packages = {**packages, foreign.name: b"keep"}
+    old_raw = store.config_path.read_bytes()
+    outside = tmp_path / "outside-sentinel.bin"
+    outside.write_bytes(b"keep-outside")
+    caplog.clear()
+    with _SchedtwoReplaceProbe(store, winerror=winerror, fail_mode="always") as probe:
+        _schedtwo_start_tick(host, _slot(1))
+    assert probe.first_refusal.wait(5.0), (
+        "success writer did not attempt schedule atomic publish")
+    assert len(probe.snapshots) >= 1, probe.snapshots
+    _schedtwo_assert_refused_publication(probe, old_raw)
+    for snap in probe.snapshots:
+        record = json.loads(snap["src_bytes"].decode("utf-8"))
+        assert record["revision"] == 1 and record["last_success_name"] is not None
+    assert store.config_path.read_bytes() == old_raw
+    final = store.load()
+    assert final.revision == 1 and final.enabled is True, final
+    assert final.last_success_name == first.last_success_name, final
+    assert final.last_success_at == first.last_success_at, final
+    assert "BACKUP_SCHEDULE_WRITE_FAILED" in caplog.text, caplog.text
+    after_packages = _schedtwo_folder_files(folder)
+    for name, data in before_packages.items():
+        assert after_packages.get(name) == data, (name, after_packages.get(name))
+    new_names = sorted(set(after_packages) - set(before_packages))
+    assert len(new_names) == 1, (before_packages, after_packages)
+    assert after_packages[new_names[0]] == b"full-package"
+    assert json.loads(probe.snapshots[0]["src_bytes"].decode("utf-8"))[
+        "last_success_name"] == new_names[0]
+    assert not list(store.store_dir.glob(".tmp-*.json"))
+    assert outside.read_bytes() == b"keep-outside"
+    assert all(
+        Path(dest) != outside and folder not in Path(dest).parents
+        for dest in probe.other_destinations
+    ), probe.other_destinations
+
+def test_schedule_atomic_publish_non_transient_failure_is_visible_and_preserves_state(
+    tmp_path, caplog
+):
+    import logging
+
+    caplog.set_level(logging.WARNING)
+    folder, folder_id, host, store, first, packages, _rid = (
+        _schedtwo_setup_with_success(tmp_path)
+    )
+    foreign = folder / "unrelated-sentinel.bin"
+    foreign.write_bytes(b"keep")
+    before_packages = {**packages, foreign.name: b"keep"}
+    old_raw = store.config_path.read_bytes()
+    outside = tmp_path / "outside-sentinel.bin"
+    outside.write_bytes(b"keep-outside")
+    caplog.clear()
+    with _SchedtwoReplaceProbe(store, winerror=87, fail_mode="always") as probe:
+        failure = None
+        try:
+            host.set_backup_schedule(
+                _schedtwo_schedule_payload(folder_id, local_time="16:00")
+            )
+        except Exception as exc:  # noqa: BLE001 - expected surfaced failure
+            failure = exc
+    assert probe.first_refusal.is_set(), "atomic replace was never attempted"
+    assert failure is not None, "non-transient failure was hidden"
+    assert isinstance(failure, mh.MaintenanceHostError), type(failure)
+    assert getattr(failure, "code", None) == "BACKUP_SCHEDULE_WRITE_FAILED", failure
+    winerrors = []
+    current = failure
+    while current is not None:
+        value = getattr(current, "winerror", None)
+        if value is not None:
+            winerrors.append(value)
+        current = current.__cause__
+    assert 87 in winerrors, (winerrors, repr(failure))
+    _schedtwo_assert_refused_publication(probe, old_raw)
+    assert not probe.other_destinations, probe.other_destinations
+    assert store.config_path.read_bytes() == old_raw
+    final = store.load()
+    assert final.revision == first.revision, final
+    assert final.local_time == first.local_time, final
+    assert final.last_success_name == first.last_success_name, final
+    assert final.last_success_at == first.last_success_at, final
+    assert not list(store.store_dir.glob(".tmp-*.json"))
+    assert _schedtwo_folder_files(folder) == before_packages
+    assert outside.read_bytes() == b"keep-outside"
+    assert "BACKUP_SCHEDULE_WRITE_FAILED" not in caplog.text, caplog.text

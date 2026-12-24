@@ -27,9 +27,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
+import stat as stat_m
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime, time, timedelta, timezone
@@ -698,6 +700,30 @@ class BackupSchedule:
             self.retry_after_at = _utc_text(moment + timedelta(minutes=delay))
 
 
+# One re-entrant lock shared by every ScheduleStore instance in this process.
+# All reads (load) and atomic publishes (save) of the schedule record are
+# serialized through it, so a reader's open handle never overlaps a writer's
+# os.replace: within one process the timer tick, the settings page and the
+# scheduled success/failure writers take turns instead of refusing each other
+# with WinError 5.  It is re-entrant so maintenance_host can hold it across a
+# whole read-modify-write (load -> guards -> record -> save) while the store
+# methods acquire it again inside.  Lock order is one-directional: a host
+# operation lock MAY be held on the outside while this lock is acquired on
+# the inside (MaintenanceHost.retire takes self._lock first and then this
+# lock to flip the retire flag), and taking THIS lock while the schedule
+# lock is already held on the way back to a host lock is FORBIDDEN - never
+# acquire any host operation lock while holding this one.  Joins, service
+# shutdown and staging sweeps are never run inside this lock (retire keeps
+# stop_schedule_worker and its cleanup outside the serialized flip).  Never
+# wait on another thread's event while holding it.  Cross-process readers
+# (an external scanner, for example) can still make one os.replace fail;
+# the schedule save then attempts exactly one immediately guarded atomic
+# re-issue of the very same publish (identity- and content-verified), and
+# anything that cannot be proven keeps the original failure and stays
+# visible to the caller.
+SCHEDULE_STORE_LOCK = threading.RLock()
+
+
 class ScheduleStore:
     """Persist the schedule record under a restricted local directory."""
 
@@ -715,7 +741,9 @@ class ScheduleStore:
         """Read the record; a missing one is simply the disabled default.
 
         Writes use a temp file plus an atomic replace, so a reader either sees
-        the old record or the new one.  A transient sharing refusal on Windows
+        the old record or the new one.  The read runs under the shared
+        schedule lock, so in this process it never holds the file open while
+        a writer's atomic replace runs.  A transient sharing refusal on Windows
         is retried briefly instead of surfacing as an unreadable schedule,
         because the timer polls this file while the page may be saving it.
         """
@@ -723,9 +751,10 @@ class ScheduleStore:
         last_error: OSError | None = None
         for _attempt in range(20):
             try:
-                if not path.is_file():
-                    return BackupSchedule()
-                raw = path.read_bytes()
+                with SCHEDULE_STORE_LOCK:
+                    if not path.is_file():
+                        return BackupSchedule()
+                    raw = path.read_bytes()
                 last_error = None
                 break
             except FileNotFoundError:
@@ -762,9 +791,14 @@ class ScheduleStore:
                 "BACKUP_SCHEDULE_INVALID", "备份计划记录超过上限"
             )
         try:
-            write_private_json(
-                self.config_path, self.store_dir, self.credential_root, payload
-            )
+            with SCHEDULE_STORE_LOCK:
+                write_private_json(
+                    self.config_path,
+                    self.store_dir,
+                    self.credential_root,
+                    payload,
+                    reissue=True,
+                )
         except BackupChainError:
             raise
         except Exception as exc:  # noqa: BLE001 - store boundary
@@ -773,8 +807,211 @@ class ScheduleStore:
             ) from exc
 
 
-def write_private_json(path: Path, store_dir: Path, root: Path, payload: bytes) -> None:
-    """Create one restricted file through a verified directory handle."""
+_LOGGER = logging.getLogger(__name__)
+
+
+def _classify_regular(path: Path) -> tuple[str, os.stat_result | None]:
+    """lstat a path WITHOUT following any reparse point.
+
+    Returns ("absent", None) / ("unverifiable", None) / ("reparse", st) /
+    ("not-regular", st) / ("present", st).  Never follows a junction or
+    symlink, not even to read it.
+    """
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return "absent", None
+    except OSError:
+        return "unverifiable", None
+    attrs = getattr(st, "st_file_attributes", 0)
+    if attrs & stat_m.FILE_ATTRIBUTE_REPARSE_POINT:
+        return "reparse", st
+    if not stat_m.S_ISREG(st.st_mode):
+        return "not-regular", st
+    return "present", st
+
+
+def _verified_read(
+    path: Path, owner_sid: str, label: str, limit: int
+) -> bytes | None:
+    """Read a file through the existing credentials protection.
+
+    Uses ``credentials._open_verified_file`` (opened without following
+    reparse points, sharing read-only) plus its handle verification
+    (single-link regular file, restricted owner/DACL) and
+    ``_read_file_bounded`` (hard size cap).  Returns None when anything
+    cannot be proven - the caller must then keep the original failure and
+    must not delete or re-issue anything.
+    """
+    from app.local import credentials
+
+    try:
+        handle = credentials._open_verified_file(path, owner_sid, label)
+    except Exception:  # noqa: BLE001 - unverifiable, not a publish failure
+        return None
+    try:
+        try:
+            data = credentials._read_file_bounded(handle, label)
+        except Exception:  # noqa: BLE001 - unverifiable
+            return None
+        if len(data) > limit:
+            return None
+        return data
+    finally:
+        credentials._kernel32.CloseHandle(handle)
+
+
+# (st_ino, st_dev, st_size, st_nlink) of our own freshly written temp.
+_TempKey = tuple[int, int, int, int]
+# ("absent", None, None) / ("present", key5, sha256) / ("unverifiable", ...).
+_TargetSnapshot = tuple[str, tuple[int, int, int, int, int] | None, str | None]
+
+
+def _verify_temp_owned(
+    temp_path: Path,
+    temp_key: _TempKey,
+    payload: bytes,
+    owner_sid: str,
+) -> bool:
+    """True only when the temp path still holds our own private file.
+
+    The same identity (inode, device, size, hard-link count, no reparse
+    point) and the same payload byte-for-byte, read through the verified
+    credentials handle (single link, restricted DACL).  Anything else -
+    a swapped, mutated or unverifiable same-name file - is not ours and
+    must never be deleted or published.
+    """
+    kind, st = _classify_regular(temp_path)
+    if kind != "present":
+        return False
+    if (st.st_ino, st.st_dev, st.st_size, st.st_nlink) != temp_key:
+        return False
+    return (
+        _verified_read(
+            temp_path, owner_sid, "备份计划临时文件", len(payload)
+        )
+        == payload
+    )
+
+
+def _snapshot_for_reissue(
+    temp_path: Path,
+    path: Path,
+    payload: bytes,
+    owner_sid: str,
+) -> tuple[_TempKey | None, _TargetSnapshot]:
+    """Pre-publish snapshots taken after our temp file is written.
+
+    A None temp key or an "unverifiable" target snapshot disables the
+    re-issue (and the failure cleanup) entirely: without a proven baseline
+    nothing may be deleted or re-published.  The bounded content read goes
+    through the verified handle and never exceeds MAX_SCHEDULE_BYTES.
+    """
+    kind, st = _classify_regular(temp_path)
+    if kind != "present" or st.st_size != len(payload):
+        return None, ("unverifiable", None, None)
+    temp_key: _TempKey = (st.st_ino, st.st_dev, st.st_size, st.st_nlink)
+    tkind, tst = _classify_regular(path)
+    if tkind == "absent":
+        return temp_key, ("absent", None, None)
+    if tkind != "present" or tst.st_size > MAX_SCHEDULE_BYTES:
+        return temp_key, ("unverifiable", None, None)
+    data = _verified_read(path, owner_sid, "备份计划记录", tst.st_size)
+    if data is None:
+        return temp_key, ("unverifiable", None, None)
+    import hashlib as _hashlib
+
+    snapshot: _TargetSnapshot = (
+        "present",
+        (tst.st_ino, tst.st_dev, tst.st_mtime_ns, tst.st_size, tst.st_nlink),
+        _hashlib.sha256(data).hexdigest(),
+    )
+    return temp_key, snapshot
+
+
+def _reissue_transient_replace(
+    temp_path: Path,
+    path: Path,
+    payload: bytes,
+    exc: OSError,
+    temp_key: _TempKey,
+    target_snapshot: _TargetSnapshot,
+    owner_sid: str,
+) -> bool:
+    """One immediate, guarded re-issue of the same atomic replace.
+
+    Windows can transiently refuse ``os.replace`` with winerror 5/32 right
+    after a previous replace on the same path, even with no concurrent
+    reader in this process.  Allowed only when every guard still holds:
+    our temp is the very same private single-link regular file carrying
+    the very same payload (verified handle), and the target is exactly the
+    pre-publish snapshot - still absent (only if it was absent), or the
+    same old file with the same identity and bounded-content digest.  A
+    newcomer, a swapped or mutated temp, a replaced / rewritten / deleted /
+    reparse / grown / unverifiable target, or a second refusal keeps the
+    original error.  Exactly one fixed code is logged on success; no
+    waiting, no loop, no rewrite, no ReplaceFileW, no ACL change.
+    """
+    if os.name != "nt":
+        return False
+    if getattr(exc, "winerror", None) not in (5, 32):
+        return False
+    if not _verify_temp_owned(temp_path, temp_key, payload, owner_sid):
+        return False
+    tkind, tst = _classify_regular(path)
+    if target_snapshot[0] == "absent":
+        if tkind != "absent":
+            return False
+    elif target_snapshot[0] == "present":
+        if tkind != "present":
+            return False
+        current = (
+            tst.st_ino,
+            tst.st_dev,
+            tst.st_mtime_ns,
+            tst.st_size,
+            tst.st_nlink,
+        )
+        if current != target_snapshot[1]:
+            return False
+        data = _verified_read(path, owner_sid, "备份计划记录", tst.st_size)
+        if data is None:
+            return False
+        import hashlib as _hashlib
+
+        if _hashlib.sha256(data).hexdigest() != target_snapshot[2]:
+            return False
+    else:
+        return False
+    try:
+        os.replace(temp_path, path)
+    except OSError:
+        return False
+    _LOGGER.warning("BACKUP_SCHEDULE_PUBLISH_REISSUED")
+    return True
+
+
+def write_private_json(
+    path: Path,
+    store_dir: Path,
+    root: Path,
+    payload: bytes,
+    *,
+    reissue: bool = False,
+) -> None:
+    """Create one restricted file through a verified directory handle.
+
+    ``reissue`` (schedule store only) snapshots the temp and target
+    identity and bounded content before the first atomic replace, allows
+    exactly one immediately guarded re-issue of the same replace on a
+    transient Windows refusal (winerror 5/32), and on failure removes the
+    temp only when its ownership is still proven (our write succeeded, the
+    identity baseline exists, and the same private file still carries our
+    payload).  A write that never started (a same-name stranger occupied
+    the CREATE_NEW slot) or a lost baseline leaves the same-name file
+    untouched.  Other callers keep the plain behaviour with no extra
+    stat or read.
+    """
     from app.local import credentials
 
     owner_sid = credentials._validate_raw_aliases(path)
@@ -787,16 +1024,60 @@ def write_private_json(path: Path, store_dir: Path, root: Path, payload: bytes) 
         raise
     temp_path = store_dir / f".tmp-{secrets.token_hex(8)}.json"
     moved = False
+    written = False
+    temp_key: _TempKey | None = None
+    target_snapshot: _TargetSnapshot = ("unverifiable", None, None)
     try:
         _write_private_bytes(temp_path, payload, owner_sid, credentials)
-        os.replace(temp_path, path)
+        written = True
+        if reissue:
+            temp_key, target_snapshot = _snapshot_for_reissue(
+                temp_path, path, payload, owner_sid
+            )
+        try:
+            os.replace(temp_path, path)
+        except OSError as exc:
+            if not (
+                reissue
+                and temp_key is not None
+                and _reissue_transient_replace(
+                    temp_path,
+                    path,
+                    payload,
+                    exc,
+                    temp_key,
+                    target_snapshot,
+                    owner_sid,
+                )
+            ):
+                raise
         moved = True
     finally:
         if not moved:
-            try:
-                temp_path.unlink()
-            except OSError:
-                pass
+            if reissue:
+                # Delete only what is provably ours: our write succeeded,
+                # the identity baseline exists, and the same private file
+                # still carries our payload.  A same-name stranger (the
+                # CREATE_NEW slot was occupied, the baseline was lost, or
+                # ownership is unproven) is never removed.
+                if (
+                    written
+                    and temp_key is not None
+                    and _verify_temp_owned(
+                        temp_path, temp_key, payload, owner_sid
+                    )
+                ):
+                    try:
+                        temp_path.unlink()
+                    except OSError:
+                        # The system refused the removal: leave the file in
+                        # place and keep the original error untouched.
+                        pass
+            else:
+                try:
+                    temp_path.unlink()
+                except OSError:
+                    pass
         credentials._kernel32.CloseHandle(dir_handle)
         credentials._kernel32.CloseHandle(root_handle)
 

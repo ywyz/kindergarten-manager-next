@@ -21,6 +21,11 @@ import {
   redactLibrarySectionNames,
 } from './library.ts'
 import { emptyContentForm, serverToForm } from '../daily-plan-content.ts'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import ts from 'typescript'
+
+const d1Dir = path.dirname(fileURLToPath(import.meta.url))
 
 let passed = 0
 function ok(name) {
@@ -335,6 +340,129 @@ const ADOPTED = {
     globalThis.fetch = originalFetch
   }
   ok('library REST: documented collection/detail/update/auto-share/withdraw paths and bodies')
+}
+
+
+// --- F1-RESET online nullable author_teacher_id ------------------------------
+function typeDiagnostics(probeName, source) {
+  const virtualFile = path.join(d1Dir, probeName)
+  const options = {
+    target: ts.ScriptTarget.ES2022,
+    module: ts.ModuleKind.ESNext,
+    moduleResolution: ts.ModuleResolutionKind.Bundler,
+    allowImportingTsExtensions: true,
+    lib: ['lib.es2022.d.ts', 'lib.dom.d.ts', 'lib.dom.iterable.d.ts'],
+    strict: true,
+    skipLibCheck: true,
+    isolatedModules: true,
+    verbatimModuleSyntax: true,
+    noEmit: true,
+    types: [],
+  }
+  const host = ts.createCompilerHost(options)
+  const virtual = path.resolve(virtualFile)
+  const isVirtual = (file) => path.resolve(file).toLowerCase() === virtual.toLowerCase()
+  const getSourceFile = host.getSourceFile.bind(host)
+  const fileExists = host.fileExists.bind(host)
+  const readFile = host.readFile.bind(host)
+  host.getSourceFile = (file, languageVersion, onError, shouldCreate) => {
+    if (isVirtual(file)) return ts.createSourceFile(file, source, languageVersion, true, ts.ScriptKind.TS)
+    return getSourceFile(file, languageVersion, onError, shouldCreate)
+  }
+  host.fileExists = (file) => (isVirtual(file) ? true : fileExists(file))
+  host.readFile = (file) => (isVirtual(file) ? source : readFile(file))
+  const program = ts.createProgram([virtualFile], options, host)
+  return ts.getPreEmitDiagnostics(program).map((diagnostic) => {
+    const line = diagnostic.file && diagnostic.start !== undefined
+      ? diagnostic.file.getLineAndCharacterOfPosition(diagnostic.start).line + 1
+      : 0
+    return { line, message: ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n') }
+  })
+}
+
+{
+  const online = `import type { LibraryActivitySummary, LibraryActivityDetail } from './library'
+const summary: LibraryActivitySummary = {
+  id: 'act-1', version_no: 2, title: '匿名活动', age_band: 'middle', summary: null, tags: [],
+  author_teacher_id: null, author_name: '已重置的教师', section_codes: ['group_activity'],
+  updated_at: '2026-12-22T00:00:00', snippet: '',
+}
+const detail: LibraryActivityDetail = { ...summary, teaching_tip: null, sections: [] }
+const own: LibraryActivitySummary = { ...summary, author_teacher_id: 'teacher-1', author_name: '王老师' }
+void detail; void own
+`
+  assert.deepEqual(typeDiagnostics('__cc_library_online_probe__.ts', online), [])
+  const missing = `import type { LibraryActivitySummary } from './library'
+const missingField: LibraryActivitySummary = {
+  id: 'act-1', version_no: 2, title: '匿名活动', age_band: 'middle', summary: null, tags: [],
+  author_name: '已重置的教师', section_codes: ['group_activity'],
+  updated_at: '2026-12-22T00:00:00', snippet: '',
+}
+void missingField
+`
+  const missingDiagnostics = typeDiagnostics('__cc_library_missing_probe__.ts', missing)
+  assert.equal(missingDiagnostics.length, 1)
+  assert.match(missingDiagnostics[0].message, /Property 'author_teacher_id' is missing/)
+  const wrongAuthorName = `import type { LibraryActivitySummary } from './library'
+const bad: LibraryActivitySummary = {
+  id: 'act-1', version_no: 2, title: '匿名活动', age_band: 'middle', summary: null, tags: [],
+  author_teacher_id: null, author_name: null, section_codes: ['group_activity'],
+  updated_at: '2026-12-22T00:00:00', snippet: '',
+}
+void bad
+`
+  const wrongDiagnostics = typeDiagnostics('__cc_library_name_probe__.ts', wrongAuthorName)
+  assert.equal(wrongDiagnostics.length, 1)
+  assert.match(wrongDiagnostics[0].message, /null/)
+  ok('online LibraryActivitySummary/Detail accept explicit null author_teacher_id without widening author_name or dropping the field')
+}
+
+// --- mixed normal and anonymous online list/detail --------------------------
+{
+  const calls = []
+  const originalFetch = globalThis.fetch
+  const normal = {
+    id: 'act-normal', version_no: 2, title: '正常活动', age_band: 'middle', summary: null, tags: [],
+    author_teacher_id: 't1', author_name: '王老师', section_codes: ['group_activity'],
+    updated_at: '2026-12-22T01:00:00', snippet: '',
+  }
+  const anonymous = {
+    id: 'act-anon', version_no: 1, title: '匿名活动', age_band: 'middle', summary: null, tags: [],
+    author_teacher_id: null, author_name: '已重置的教师', section_codes: ['group_activity'],
+    updated_at: '2026-12-22T01:00:00', snippet: '',
+  }
+  const reply = (body) => new Response(JSON.stringify(body), {
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+  })
+  globalThis.fetch = async (url, init = {}) => {
+    const method = (init.method || 'GET').toUpperCase()
+    const text = String(url)
+    const pathOnly = text.split('?')[0]
+    calls.push({ method, url: text, path: pathOnly })
+    if (pathOnly === LIBRARY_BASE) return reply({ items: [normal, anonymous], total: 2 })
+    if (pathOnly === `${LIBRARY_BASE}/act-anon`) return reply({ ...anonymous, teaching_tip: null, sections: [] })
+    return new Response(JSON.stringify({ error: { code: 'NOT_FOUND', message: 'no route' } }), { status: 404, headers: { 'content-type': 'application/json' } })
+  }
+  try {
+    const api = createLibraryApi()
+    const listed = await api.list({ age_band: 'middle' })
+    assert.equal(listed.items.length, 2)
+    assert.equal(listed.items[0].author_teacher_id, 't1')
+    assert.equal(listed.items[0].author_name, '王老师')
+    assert.equal('author_teacher_id' in listed.items[1], true)
+    assert.equal(listed.items[1].author_teacher_id, null)
+    assert.equal(listed.items[1].author_name, '已重置的教师')
+    const detail = await api.detail('act-anon', 1)
+    assert.equal('author_teacher_id' in detail, true)
+    assert.equal(detail.author_teacher_id, null)
+    assert.equal(detail.author_name, '已重置的教师')
+    assert.equal(calls[0].path, LIBRARY_BASE)
+    assert.equal(calls[1].url, `${LIBRARY_BASE}/act-anon?version_no=1`)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+  ok('library REST: mixed normal/anonymous list page and anonymous detail preserve explicit null author_teacher_id')
 }
 
 console.log(`school-activity-library: ${passed} checks passed`)

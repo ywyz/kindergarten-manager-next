@@ -1421,10 +1421,14 @@ def test_detached_cleanup_swap_keeps_outside_marker():
         )
         target = Path(verified.staging_root).absolute()
         moved = target.with_name(target.name + "-audit-original")
+        target_normalized = backup_fs._normalized(target)
 
         def swap_after_lstat(path, *args, **kwargs):
             value = original_lstat(path, *args, **kwargs)
-            if Path(path).absolute() == target and not state["attempted"]:
+            if (
+                backup_fs._normalized(path) == target_normalized
+                and not state["attempted"]
+            ):
                 state["attempted"] = True
                 try:
                     os.rename(target, moved)
@@ -1543,12 +1547,14 @@ def test_canonical_schema_cleanup_swap_keeps_outside_marker():
         case.import_photo(case.create_observation())
         backup_validate._SCHEMA_CACHE.clear()
 
+        schema_root = Path(backup_fs._normalized(case.tmp_root))
+
         def swap_after_lstat(path, *args, **kwargs):
             value = original_lstat(path, *args, **kwargs)
-            candidate = Path(path).absolute()
+            candidate = Path(backup_fs._normalized(path))
             if (
                 candidate.name.startswith("kgm-schema-")
-                and candidate.is_relative_to(case.tmp_root.absolute())
+                and candidate.is_relative_to(schema_root)
                 and not state["attempted"]
             ):
                 state["attempted"] = True
@@ -2038,3 +2044,38 @@ def test_capture_maintenance_requires_frozen_idle_executor():
             lease.release()
     finally:
         case.tearDown()
+
+
+def test_long_private_work_area_identity_change_refuses_cleanup(tmp_path):
+    base = tmp_path
+    root_length = 230
+    width = root_length - len(str(base)) - 1
+    assert width > 0
+    root = base / ("w" * width)
+    assert len(str(root)) == root_length
+    outside = tmp_path / "outside-long-cleanup"
+    outside.mkdir()
+    marker = outside / "keep.txt"
+    marker.write_bytes(b"LONG-CONTROL-MUST-STAY")
+    work = backup_fs.PrivateWorkArea(root, "cleanup-long")
+    work.__enter__()
+    try:
+        nested = work.path / "nested.bin"
+        fd = work.create_file(nested)
+        try:
+            os.write(fd, b"long-path-private-data")
+        finally:
+            os.close(fd)
+        assert len(str(nested)) > 260
+        with pytest.raises(backup_fs.BackupPathError) as error:
+            backup_fs.remove_tree(work.path, expected_identity=(0, 0))
+        assert error.value.code == "BACKUP_CLEANUP_UNSAFE"
+        assert backup_fs.source_exists(nested)
+        assert marker.read_bytes() == b"LONG-CONTROL-MUST-STAY"
+        work.cleanup()
+        assert not backup_fs.source_exists(work.path)
+        assert not backup_fs.source_exists(nested)
+        assert marker.read_bytes() == b"LONG-CONTROL-MUST-STAY"
+    except BaseException:
+        work.detach()
+        raise

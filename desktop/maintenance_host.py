@@ -12,11 +12,14 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import logging
 import secrets
 import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class MaintenanceHostError(RuntimeError):
@@ -491,8 +494,20 @@ class MaintenanceHost:
             self.stop_schedule_worker(timeout=5.0)
         except Exception:  # noqa: BLE001 - retirement must still complete
             pass
+        import backup_chain
+
+        # The retire flag takes effect inside the shared schedule-store lock,
+        # the same mutual-exclusion domain as the scheduled success/failure
+        # writers and the settings-update tail.  A writer that already owns
+        # the lock finishes its whole read-modify-write first (retire blocks
+        # here and only then flips the flag), and every writer that starts
+        # afterwards observes the retired state and drops its record: the
+        # write and the retirement never interleave across the flag.  Only
+        # the flag flip and the op snapshot are serialized - joins, transport
+        # teardown and staging sweeps stay outside the lock.
         with self._lock:
-            self._retired = True
+            with backup_chain.SCHEDULE_STORE_LOCK:
+                self._retired = True
             staged_ops = list(self._ops.values())
         # A retired host must not leave rebuilt packages behind, even for an
         # operation that never reached a terminal phase.
@@ -1002,10 +1017,10 @@ class MaintenanceHost:
         updated.retry_after_at = None
         updated.last_error = None
         # Every accepted change invalidates results of workers that started
-        # under the previous choice (they must not write into the new one).
-        updated.revision = int(current.revision) + 1
+        # under the previous choice (they must not write into the new one);
+        # the revision itself is advanced inside the locked tail below.
         try:
-            self.schedule_store.save(updated)
+            self._save_schedule_update(updated)
         except Exception as exc:  # noqa: BLE001 - store boundary
             raise MaintenanceHostError(
                 getattr(exc, "code", "BACKUP_SCHEDULE_WRITE_FAILED"),
@@ -1013,6 +1028,37 @@ class MaintenanceHost:
             ) from exc
         self._schedule_wake.set()
         return self.get_backup_schedule()
+
+    def _save_schedule_update(self, updated) -> None:
+        """Atomically commit one settings update under the schedule lock.
+
+        A success point written by a scheduled worker while this settings
+        update was validating is merged from the newest committed record -
+        a settings update must never erase it - and the revision advances
+        from that newest state so any stale worker is refused afterwards.
+        Clearing the failure notice stays this caller's explicit decision.
+        A host that retires while the update is validating keeps its last
+        word: the locked tail refuses instead of writing into a retired
+        host's store.
+        """
+        import backup_chain
+
+        with backup_chain.SCHEDULE_STORE_LOCK:
+            if self._retired:
+                raise MaintenanceHostError(
+                    "HOST_RETIRED", "宿主已退休，请重新打开应用"
+                )
+            newest = self.schedule_store.load()
+            for field in (
+                "last_success_at",
+                "last_success_name",
+                "last_success_destination",
+                "last_full_at",
+                "last_success_policy",
+            ):
+                setattr(updated, field, getattr(newest, field))
+            updated.revision = int(newest.revision) + 1
+            self.schedule_store.save(updated)
 
     def register_schedule_folder(
         self, path: str | Path, display_name: str
@@ -2056,46 +2102,80 @@ class MaintenanceHost:
         ``revision`` guards the disable/change/retire race: when the teacher
         changed (or disabled) the schedule while this worker ran, the old
         result is dropped instead of being written into the new choice.
+        The whole read-modify-write runs under the shared schedule-store lock
+        (re-entrant through the store methods), so a concurrent settings
+        update, success or failure writer is serialized with this one: the
+        guards always see the newest committed record and a stale success can
+        never overwrite a newer revision, disable or retire - the retire flag
+        itself flips inside the same lock.  A persistence failure never
+        retracts the published package, never retries and never merges into
+        the terminal ``local_backup`` diagnostics event (one terminal event
+        per operation stays the contract, and a schedule-record write failure
+        is not a backup failure): it surfaces only as one fixed-code local
+        warning log, carrying no path, argument, exception text or teacher
+        data.
         """
         store = self.schedule_store
         if store is None or self._retired:
             return
         try:
-            schedule = store.load()
-            if (
-                isinstance(revision, int)
-                and revision >= 0
-                and int(schedule.revision) != revision
-            ):
-                return
-            if not schedule.enabled:
-                return
-            schedule.record_success(
-                name=name, destination=destination, full=full
-            )
-            store.save(schedule)
+            import backup_chain
+
+            with backup_chain.SCHEDULE_STORE_LOCK:
+                if self._retired:
+                    # Retire flip and this write share the lock: reaching
+                    # here after the flip means the host is retired - drop.
+                    return
+                schedule = store.load()
+                if (
+                    isinstance(revision, int)
+                    and revision >= 0
+                    and int(schedule.revision) != revision
+                ):
+                    return
+                if not schedule.enabled:
+                    return
+                schedule.record_success(
+                    name=name, destination=destination, full=full
+                )
+                store.save(schedule)
         except Exception:  # noqa: BLE001 - the package itself is the fact
-            pass
+            # Single fixed code, no dynamic content, no retry: the published
+            # package and the terminal ok event stay untouched.
+            _LOGGER.warning("BACKUP_SCHEDULE_WRITE_FAILED")
 
     def _record_scheduled_failure(
         self, code: str | None, *, revision: int | None = None
     ) -> None:
-        """Record one failed automatic attempt; never advance the head."""
+        """Record one failed automatic attempt; never advance the head.
+
+        The whole read-modify-write runs under the shared schedule-store
+        lock like the success writer, so guard decisions and the final
+        record are committed atomically against every other writer and
+        against the retire flag.  A persistence failure of the failure
+        record itself surfaces as the same single fixed-code local warning
+        (never a second diagnostics event, never a retry).
+        """
         store = self.schedule_store
         if store is None or self._retired:
             return
         try:
-            schedule = store.load()
-            if (
-                isinstance(revision, int)
-                and revision >= 0
-                and int(schedule.revision) != revision
-            ):
-                return
-            schedule.record_failure(code or "BACKUP_FAILED")
-            store.save(schedule)
+            import backup_chain
+
+            with backup_chain.SCHEDULE_STORE_LOCK:
+                if self._retired:
+                    return
+                schedule = store.load()
+                if (
+                    isinstance(revision, int)
+                    and revision >= 0
+                    and int(schedule.revision) != revision
+                ):
+                    return
+                schedule.record_failure(code or "BACKUP_FAILED")
+                store.save(schedule)
         except Exception:  # noqa: BLE001 - record is advisory
-            pass
+            _LOGGER.warning("BACKUP_SCHEDULE_WRITE_FAILED")
 
     def _record_local_series(self, target: Path, *, kind: str) -> None:
         """Advance this folder's recorded head after a *successful* write.

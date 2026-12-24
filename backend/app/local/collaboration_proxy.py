@@ -206,7 +206,7 @@ class WeeklyConfirmationOut(_StrictModel):
     grade: Literal["small", "middle", "large"]
     term_name: str
     content: SharedContent
-    confirmed_by: str
+    confirmed_by: str | None
     confirmed_at: datetime
 
 

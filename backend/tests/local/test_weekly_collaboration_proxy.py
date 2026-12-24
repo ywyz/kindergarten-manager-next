@@ -8,15 +8,22 @@ from uuid import UUID, uuid4
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from app.local.collaboration_proxy import (
     ClassmateOut,
     CollaborationProxy,
     WeeklyConfirmIn,
+    WeeklyConfirmOut,
+    WeeklyConfirmationOut,
+    WeeklyOperationOut,
     WeeklySaveIn,
+    WeeklySaveOut,
+    WeeklySharedOut,
     _endpoint_allowed,
     collaboration_router,
 )
+from app.local.errors import LocalError
 
 CLASS_ID = UUID("11111111-1111-1111-1111-111111111111")
 TERM_ID = UUID("22222222-2222-2222-2222-222222222222")
@@ -247,6 +254,133 @@ class WeeklyProxyTests(unittest.TestCase):
             SharedContent.model_validate(
                 {**content(), "weekly_plan_id": "local-plan"}
             )
+
+    def test_explicit_null_confirmed_by_accepted_but_missing_or_bad_type_rejected(self):
+        null_confirmation = {**confirmation(), "confirmed_by": None}
+        direct = WeeklyConfirmationOut.model_validate(null_confirmation)
+        self.assertIsNone(direct.confirmed_by)
+        shared_null = WeeklySharedOut.model_validate(
+            {**shared(), "confirmation": null_confirmation}
+        )
+        self.assertIsNone(shared_null.confirmation.confirmed_by)
+        save_null = WeeklySaveOut.model_validate(
+            {
+                **shared(),
+                "confirmation": null_confirmation,
+                "request_id": str(uuid4()),
+                "replayed": False,
+            }
+        )
+        self.assertIsNone(save_null.confirmation.confirmed_by)
+        confirm_null_payload = {
+            **null_confirmation,
+            "request_id": str(uuid4()),
+            "replayed": False,
+        }
+        confirm_null = WeeklyConfirmOut.model_validate(confirm_null_payload)
+        self.assertIsNone(confirm_null.confirmed_by)
+        for kind, result in (
+            (
+                "save",
+                {
+                    **shared(),
+                    "confirmation": null_confirmation,
+                    "request_id": str(uuid4()),
+                    "replayed": False,
+                },
+            ),
+            ("confirm", confirm_null_payload),
+        ):
+            operation = WeeklyOperationOut.model_validate(
+                {
+                    "request_id": str(uuid4()),
+                    "kind": kind,
+                    "result": result,
+                }
+            )
+            if kind == "save":
+                self.assertIsNone(operation.result.confirmation.confirmed_by)
+            else:
+                self.assertIsNone(operation.result.confirmed_by)
+
+        proxy = self.proxy()
+
+        def send_null(generation, bearer, method, path, payload):
+            if path.endswith("/confirm"):
+                return confirm_null_payload
+            if "/operations/" in path:
+                return {
+                    "request_id": str(uuid4()),
+                    "kind": "confirm",
+                    "result": confirm_null_payload,
+                }
+            if "/confirmations/" in path:
+                return null_confirmation
+            return {**shared(), "confirmation": null_confirmation}
+
+        proxy._send = send_null  # type: ignore[method-assign]
+        self.assertIsNone(
+            proxy.weekly(CLASS_ID, TERM_ID, WEEK).confirmation.confirmed_by
+        )
+        self.assertIsNone(
+            proxy.weekly_confirmation(
+                CLASS_ID, TERM_ID, WEEK, CONFIRM_ID
+            )["confirmed_by"]
+        )
+        self.assertIsNone(
+            proxy.confirm_weekly(
+                CLASS_ID,
+                TERM_ID,
+                WEEK,
+                WeeklyConfirmIn(request_id=uuid4(), expected_version=2),
+            ).confirmed_by
+        )
+        self.assertIsNone(
+            proxy.weekly_operation(
+                CLASS_ID, TERM_ID, WEEK, uuid4()
+            ).result.confirmed_by
+        )
+
+        missing = dict(confirmation())
+        missing.pop("confirmed_by")
+        with self.assertRaises(ValidationError):
+            WeeklyConfirmationOut.model_validate(missing)
+        with self.assertRaises(ValidationError):
+            WeeklySharedOut.model_validate(
+                {**shared(), "confirmation": missing}
+            )
+        for bad in (123, True, [], {"id": "x"}):
+            bad_confirmation = {**confirmation(), "confirmed_by": bad}
+            with self.assertRaises(ValidationError):
+                WeeklyConfirmationOut.model_validate(bad_confirmation)
+            with self.assertRaises(ValidationError):
+                WeeklyConfirmOut.model_validate(
+                    {
+                        **bad_confirmation,
+                        "request_id": str(uuid4()),
+                        "replayed": False,
+                    }
+                )
+        proxy._send = (  # type: ignore[method-assign]
+            lambda *args, **kwargs: {**shared(), "confirmation": missing}
+        )
+        with self.assertRaises(LocalError) as caught:
+            proxy.weekly(CLASS_ID, TERM_ID, WEEK)
+        self.assertEqual(
+            caught.exception.code, "COLLABORATION_UPSTREAM_INVALID"
+        )
+        self.assertEqual(caught.exception.status_code, 502)
+        proxy._send = (  # type: ignore[method-assign]
+            lambda *args, **kwargs: {
+                **shared(),
+                "confirmation": {**confirmation(), "confirmed_by": 123},
+            }
+        )
+        with self.assertRaises(LocalError) as caught_bad:
+            proxy.weekly(CLASS_ID, TERM_ID, WEEK)
+        self.assertEqual(
+            caught_bad.exception.code, "COLLABORATION_UPSTREAM_INVALID"
+        )
 
 
 if __name__ == "__main__":
