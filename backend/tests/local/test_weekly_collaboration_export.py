@@ -19,6 +19,7 @@ from sqlalchemy import select
 from app.local import daily_plan_service, profile_service, weekly_plan_service
 from app.local import weekly_collaboration_export as export
 from app.local.api import get_session
+from app.local.collaboration_proxy import CollaborationProxy
 from app.local.errors import LocalError, LocalValidationError
 from app.local.models import (
     LocalProfile,
@@ -609,3 +610,64 @@ class WeeklyCollaborationExportTests(unittest.TestCase):
                 confirmation_id=confirmation_id,
                 plan_id="missing-only",
             )
+
+    def test_null_confirmed_by_accepts_through_proxy_and_second_validation(self) -> None:
+        plan_id, version = self._local_plan(
+            theme="空署名本地主题", materials="空署名本地材料"
+        )
+        class_id = uuid.uuid4()
+        term_id = uuid.uuid4()
+        confirmation_id = uuid.uuid4()
+        null_confirmation = self._confirmation(
+            class_id=class_id,
+            term_id=term_id,
+            week_start=ANCHOR,
+            confirmation_id=confirmation_id,
+        )
+        null_confirmation["confirmed_by"] = None
+        proxy = CollaborationProxy("https://collab.example")
+        proxy._token = "synthetic-bearer"
+        proxy._send = lambda *args, **kwargs: null_confirmation  # type: ignore[method-assign]
+        response = self._call(
+            proxy,
+            class_id=class_id,
+            term_id=term_id,
+            week_start=ANCHOR,
+            confirmation_id=confirmation_id,
+            plan_id=plan_id,
+            version=version,
+        )
+        self.assertEqual(response.status_code, 200)
+        text = _document_text(response.body)
+        self.assertIn("共享晨谈1", text)
+        self.assertIn("空署名本地主题", text)
+        self.assertIn("空署名本地材料", text)
+        self.assertNotIn("None", text)
+
+        for mutate in (
+            lambda item: item.pop("confirmed_by"),
+            lambda item: item.__setitem__("confirmed_by", 123),
+            lambda item: item.__setitem__("confirmed_by", ["bad"]),
+        ):
+            invalid = self._confirmation(
+                class_id=class_id,
+                term_id=term_id,
+                week_start=ANCHOR,
+                confirmation_id=confirmation_id,
+            )
+            mutate(invalid)
+            with self.assertRaises(
+                export.WeeklyCollaborationExportInvalid
+            ) as caught:
+                self._call(
+                    FakeProxy(invalid),
+                    class_id=class_id,
+                    term_id=term_id,
+                    week_start=ANCHOR,
+                    confirmation_id=confirmation_id,
+                )
+            self.assertEqual(
+                caught.exception.code,
+                "WEEKLY_COLLABORATION_EXPORT_INVALID",
+            )
+            self.assertEqual(caught.exception.status_code, 422)

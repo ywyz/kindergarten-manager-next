@@ -12,7 +12,7 @@ import hashlib
 import json
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 from uuid import UUID, uuid4
 
 from sqlalchemy import select
@@ -346,6 +346,101 @@ def _confirmation(row: WeeklyPlanConfirmation) -> dict:
     }
 
 
+def _known_uuid(value: Any) -> UUID | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        return UUID(value)
+    except (ValueError, TypeError):
+        return None
+
+
+def _rewrite_confirmation_author(
+    result: Any,
+    confirmation_ids: set[UUID],
+    should_clear: Callable[[Any], bool],
+) -> Any:
+    if not isinstance(result, Mapping) or not confirmation_ids:
+        return result
+    updated: dict[str, Any] | None = None
+    nested = result.get("confirmation")
+    if isinstance(nested, Mapping):
+        cid = _known_uuid(nested.get("confirmation_id"))
+        if cid in confirmation_ids and should_clear(nested.get("confirmed_by")):
+            new_nested = dict(nested)
+            new_nested["confirmed_by"] = None
+            updated = dict(result)
+            updated["confirmation"] = new_nested
+    current = updated if updated is not None else result
+    cid = _known_uuid(current.get("confirmation_id"))
+    if cid in confirmation_ids and should_clear(current.get("confirmed_by")):
+        updated = dict(current)
+        updated["confirmed_by"] = None
+    return updated if updated is not None else result
+
+
+def _mask_anonymous_snapshot(
+    session: Session,
+    context: WeekContext,
+    result: Any,
+) -> Any:
+    """Mask a stale valid author UUID only when the effective confirmation is
+    already anonymous.
+
+    Missing fields, malformed types and invalid ids are deliberately left
+    untouched so they are never converted into null. Stored legacy rows are
+    not rewritten by this read/replay helper.
+    """
+    if not isinstance(result, Mapping):
+        return result
+    candidate_ids: set[UUID] = set()
+    for snapshot in (result.get("confirmation"), result):
+        if isinstance(snapshot, Mapping):
+            cid = _known_uuid(snapshot.get("confirmation_id"))
+            if (
+                cid is not None
+                and _known_uuid(snapshot.get("confirmed_by")) is not None
+            ):
+                candidate_ids.add(cid)
+    if not candidate_ids:
+        return result
+    anonymous_ids: set[UUID] = set()
+    for cid in candidate_ids:
+        row = session.get(WeeklyPlanConfirmation, cid)
+        if (
+            row is not None
+            and row.school_id == context.school_id
+            and row.class_id == context.class_id
+            and row.term_id == context.term_id
+            and row.week_start == context.week_start
+            and row.confirmed_by is None
+        ):
+            anonymous_ids.add(cid)
+    return _rewrite_confirmation_author(
+        result,
+        anonymous_ids,
+        lambda value: _known_uuid(value) is not None,
+    )
+
+
+def strip_reset_author_from_result(
+    result: Any,
+    confirmation_ids: set[UUID],
+    teacher_id: UUID,
+) -> Any:
+    """Remove only the reset teacher's exact confirmation attribution.
+
+    Preserves fingerprints, versions, bodies and every other field; only a
+    valid UUID matching both an exact affected confirmation id and the old
+    teacher is rewritten.
+    """
+    return _rewrite_confirmation_author(
+        result,
+        confirmation_ids,
+        lambda value: _known_uuid(value) == teacher_id,
+    )
+
+
 def _read_payload(
     context: WeekContext,
     week: WeeklyPlanWeek | None,
@@ -471,7 +566,9 @@ def save_weekly_plan(
                 or existing.school_id != context.school_id
             ):
                 raise request_conflict()
-            result = dict(existing.result_json)
+            result = dict(
+                _mask_anonymous_snapshot(session, context, existing.result_json)
+            )
             result["replayed"] = True
             return result
 
@@ -552,7 +649,11 @@ def confirm_weekly_plan(
                 or existing_operation.school_id != context.school_id
             ):
                 raise request_conflict()
-            result = dict(existing_operation.result_json)
+            result = dict(
+                _mask_anonymous_snapshot(
+                    session, context, existing_operation.result_json
+                )
+            )
             result["replayed"] = True
             return result
 
@@ -695,5 +796,5 @@ def get_operation(
     return {
         "request_id": str(row.request_id),
         "kind": row.kind,
-        "result": row.result_json,
+        "result": _mask_anonymous_snapshot(session, context, row.result_json),
     }

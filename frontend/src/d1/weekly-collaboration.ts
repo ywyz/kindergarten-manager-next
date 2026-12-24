@@ -49,7 +49,7 @@ export interface WeeklySharedConfirmation {
   grade: 'small' | 'middle' | 'large'
   term_name: string
   content: WeeklySharedContent
-  confirmed_by: string
+  confirmed_by: string | null
   confirmed_at: string
 }
 

@@ -1500,3 +1500,179 @@ assert.equal(weekly.weeklyTitleDomain("美好的礼貌用语"), null)
 assert.equal(weekly.weeklyTitleWithDomain("美好的礼貌用语", "社会"), "社会：美好的礼貌用语")
 assert.equal(weekly.weeklyTitleWithDomain("语言：牵牛花", "社会"), "语言：牵牛花")
 ok("weekly activity titles keep an existing domain and never keyword-guess one")
+
+
+// --- F1-RESET online nullable confirmed_by vs local history ------------------
+function typeDiagnostics(probeName, source) {
+  const virtualFile = path.join(d1Dir, probeName)
+  const options = {
+    target: ts.ScriptTarget.ES2022,
+    module: ts.ModuleKind.ESNext,
+    moduleResolution: ts.ModuleResolutionKind.Bundler,
+    allowImportingTsExtensions: true,
+    lib: ['lib.es2022.d.ts', 'lib.dom.d.ts', 'lib.dom.iterable.d.ts'],
+    strict: true,
+    skipLibCheck: true,
+    isolatedModules: true,
+    verbatimModuleSyntax: true,
+    noEmit: true,
+    types: [],
+  }
+  const host = ts.createCompilerHost(options)
+  const virtual = path.resolve(virtualFile)
+  const isVirtual = (file) => path.resolve(file).toLowerCase() === virtual.toLowerCase()
+  const getSourceFile = host.getSourceFile.bind(host)
+  const fileExists = host.fileExists.bind(host)
+  const readFile = host.readFile.bind(host)
+  host.getSourceFile = (file, languageVersion, onError, shouldCreate) => {
+    if (isVirtual(file)) return ts.createSourceFile(file, source, languageVersion, true, ts.ScriptKind.TS)
+    return getSourceFile(file, languageVersion, onError, shouldCreate)
+  }
+  host.fileExists = (file) => (isVirtual(file) ? true : fileExists(file))
+  host.readFile = (file) => (isVirtual(file) ? source : readFile(file))
+  const program = ts.createProgram([virtualFile], options, host)
+  return ts.getPreEmitDiagnostics(program).map((diagnostic) => {
+    const line = diagnostic.file && diagnostic.start !== undefined
+      ? diagnostic.file.getLineAndCharacterOfPosition(diagnostic.start).line + 1
+      : 0
+    return { line, message: ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n') }
+  })
+}
+
+{
+  const online = `import type { WeeklySharedConfirmation, WeeklySharedConfirmResult, WeeklySharedSaveResult } from './weekly-collaboration'
+const content = { days: [], games: { collective_1: null, collective_2: null, free_choice_1: null, focus_area: null } }
+const confirmation: WeeklySharedConfirmation = {
+  confirmation_id: 'conf-1', confirmation_version: 2, version: 2,
+  class_id: 'class-1', term_id: 'term-1', week_start: '2026-11-02',
+  class_name: '一班', grade: 'middle', term_name: '秋季学期',
+  content, confirmed_by: null, confirmed_at: '2026-12-22T00:00:00',
+}
+const confirmResult: WeeklySharedConfirmResult = { ...confirmation, request_id: 'req-confirm', replayed: true }
+const saveResult: WeeklySharedSaveResult = {
+  class_id: confirmation.class_id, term_id: confirmation.term_id, week_start: confirmation.week_start,
+  class_name: confirmation.class_name, term_name: confirmation.term_name, version: 2,
+  content: confirmation.content, confirmation, request_id: 'req-save', replayed: false,
+}
+void confirmResult; void saveResult
+`
+  assert.deepEqual(typeDiagnostics('__cc_weekly_online_probe__.ts', online), [])
+  const missing = `import type { WeeklySharedConfirmation } from './weekly-collaboration'
+const missingField: WeeklySharedConfirmation = {
+  confirmation_id: 'conf-1', confirmation_version: 2, version: 2,
+  class_id: 'class-1', term_id: 'term-1', week_start: '2026-11-02',
+  class_name: '一班', grade: 'middle', term_name: '秋季学期',
+  content: { days: [], games: { collective_1: null, collective_2: null, free_choice_1: null, focus_area: null } },
+  confirmed_at: '2026-12-22T00:00:00',
+}
+void missingField
+`
+  const missingDiagnostics = typeDiagnostics('__cc_weekly_missing_probe__.ts', missing)
+  assert.equal(missingDiagnostics.length, 1)
+  assert.match(missingDiagnostics[0].message, /Property 'confirmed_by' is missing/)
+  const local = `import type { WeeklyConfirmationHistory } from './weekly'
+const history = {} as WeeklyConfirmationHistory
+const localConfirmedBy: string = history.confirmed_by
+const localNull: WeeklyConfirmationHistory = { ...history, confirmed_by: null }
+void localConfirmedBy; void localNull
+`
+  const localDiagnostics = typeDiagnostics('__cc_weekly_local_probe__.ts', local)
+  assert.equal(localDiagnostics.length, 1)
+  assert.match(localDiagnostics[0].message, /null/)
+  assert.match(localDiagnostics[0].message, /string/)
+  ok('online WeeklySharedConfirmation.confirmed_by accepts explicit null while local WeeklyConfirmationHistory stays non-null')
+}
+
+function loadRealWeeklyCollaboration(fetchImpl) {
+  const cache = new Map()
+  const load = (file) => {
+    if (cache.has(file)) return cache.get(file)
+    const js = ts.transpileModule(fs.readFileSync(file, 'utf8'), {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+      fileName: file,
+    }).outputText
+    const mod = { exports: {} }
+    cache.set(file, mod.exports)
+    vm.runInNewContext(js, {
+      module: mod, exports: mod.exports, console, fetch: fetchImpl,
+      setTimeout, clearTimeout, URLSearchParams,
+      encodeURIComponent, decodeURIComponent,
+      crypto: { randomUUID: testUuid },
+      require: (spec) => {
+        if (spec === './client') return load(path.join(d1Dir, 'client.ts'))
+        throw new Error(`unexpected import ${spec}`)
+      },
+    }, { filename: file })
+    return mod.exports
+  }
+  return load(path.join(d1Dir, 'weekly-collaboration.ts'))
+}
+
+{
+  const calls = []
+  const content = { days: [{ date: '2026-11-02', morning_talk_topic: '晨谈', group_activity_theme: '活动' }], games: { collective_1: null, collective_2: null, free_choice_1: null, focus_area: null } }
+  const confirmation = {
+    confirmation_id: 'conf-1', confirmation_version: 2, version: 2,
+    class_id: 'class-1', term_id: 'term-1', week_start: '2026-11-02',
+    class_name: '一班', grade: 'middle', term_name: '秋季学期',
+    content, confirmed_by: null, confirmed_at: '2026-12-22T00:00:00',
+  }
+  const normal = { ...confirmation, confirmation_id: 'conf-normal', confirmed_by: 'teacher-1' }
+  const reply = (body) => ({ ok: true, status: 200, json: async () => body })
+  const fetchImpl = async (url, init = {}) => {
+    const method = (init.method || 'GET').toUpperCase()
+    const pathOnly = String(url).split('?')[0]
+    calls.push({ method, url: String(url), path: pathOnly, body: init.body ? JSON.parse(init.body) : undefined })
+    if (method === 'GET' && pathOnly.endsWith('/weekly/term-1/2026-11-02')) {
+      return reply({ class_id: 'class-1', term_id: 'term-1', week_start: '2026-11-02', class_name: '一班', term_name: '秋季学期', version: 2, content, confirmation })
+    }
+    if (method === 'GET' && pathOnly.endsWith('/confirmations/conf-1')) return reply(confirmation)
+    if (method === 'GET' && pathOnly.endsWith('/confirmations/conf-normal')) return reply(normal)
+    if (method === 'POST' && pathOnly.endsWith('/confirm')) {
+      return reply({ ...confirmation, request_id: init.body ? JSON.parse(init.body).request_id : 'req-confirm', replayed: false })
+    }
+    if (method === 'GET' && pathOnly.endsWith('/operations/req-save')) {
+      return reply({
+        request_id: 'req-save', kind: 'save',
+        result: { class_id: 'class-1', term_id: 'term-1', week_start: '2026-11-02', class_name: '一班', term_name: '秋季学期', version: 3, content, confirmation, request_id: 'req-save', replayed: true },
+      })
+    }
+    if (method === 'GET' && pathOnly.endsWith('/operations/req-confirm')) {
+      return reply({ request_id: 'req-confirm', kind: 'confirm', result: { ...confirmation, request_id: 'req-confirm', replayed: true } })
+    }
+    return { ok: false, status: 404, json: async () => ({ error: { code: 'NOT_FOUND', message: 'no route' } }) }
+  }
+  const wc = loadRealWeeklyCollaboration(fetchImpl)
+  const api = wc.createWeeklyCollaborationApi()
+  const shared = await api.get('class-1', 'term-1', '2026-11-02')
+  assert.equal(Object.hasOwn(shared.confirmation, 'confirmed_by'), true)
+  assert.equal(shared.confirmation.confirmed_by, null)
+  const detail = await api.getConfirmation('class-1', 'term-1', '2026-11-02', 'conf-1')
+  assert.equal(Object.hasOwn(detail, 'confirmed_by'), true)
+  assert.equal(detail.confirmed_by, null)
+  const normalDetail = await api.getConfirmation('class-1', 'term-1', '2026-11-02', 'conf-normal')
+  assert.equal(normalDetail.confirmed_by, 'teacher-1')
+  const confirmed = await api.confirm('class-1', 'term-1', '2026-11-02', { request_id: 'req-confirm', expected_version: 2 })
+  assert.equal(Object.hasOwn(confirmed, 'confirmed_by'), true)
+  assert.equal(confirmed.confirmed_by, null)
+  const saveReceipt = await api.getOperation('class-1', 'term-1', '2026-11-02', 'req-save')
+  assert.equal(saveReceipt.kind, 'save')
+  assert.equal(saveReceipt.request_id, 'req-save')
+  assert.equal(Object.hasOwn(saveReceipt.result.confirmation, 'confirmed_by'), true)
+  assert.equal(saveReceipt.result.confirmation.confirmed_by, null)
+  const confirmReceipt = await api.getOperation('class-1', 'term-1', '2026-11-02', 'req-confirm')
+  assert.equal(confirmReceipt.kind, 'confirm')
+  assert.equal(confirmReceipt.result.confirmed_by, null)
+  assert.equal(Object.hasOwn(confirmReceipt.result, 'confirmed_by'), true)
+  const confirmCall = calls.find((call) => call.method === 'POST' && call.path.endsWith('/confirm'))
+  assert.deepEqual(confirmCall.body, { request_id: 'req-confirm', expected_version: 2 })
+  assert.equal(
+    wc.weeklySharedWordPath('class-1', 'term-1', '2026-11-02', 'conf-1'),
+    '/api/local/collaboration/classes/class-1/weekly/term-1/2026-11-02/confirmations/conf-1/word',
+  )
+  assert.equal(
+    wc.weeklySharedWordPath('class-1', 'term-1', '2026-11-02', 'conf-1', { weeklyPlanId: 'plan-1', draftVersion: 2 }),
+    '/api/local/collaboration/classes/class-1/weekly/term-1/2026-11-02/confirmations/conf-1/word?weekly_plan_id=plan-1&local_draft_version=2',
+  )
+  ok('weekly collaboration read/detail/confirm/receipt keep explicit null confirmed_by and export path unchanged')
+}

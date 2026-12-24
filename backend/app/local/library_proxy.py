@@ -145,7 +145,7 @@ class LibraryActivitySummary(_StrictModel):
     age_band: Grade
     summary: str | None = None
     tags: list[str] = Field(default_factory=list)
-    author_teacher_id: UUID
+    author_teacher_id: UUID | None
     author_name: str
     section_codes: list[SectionCode]
     updated_at: str

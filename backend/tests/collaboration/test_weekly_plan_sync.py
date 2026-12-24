@@ -1670,3 +1670,212 @@ class WeeklyPlanMySQLIntegrationTests(unittest.TestCase):
                 session, principal_a, class_id, term_id, first_week
             )
         self.assertEqual(first_current["version"], 1)
+
+    def test_legacy_anonymous_read_and_replay_masks_old_author_without_coercion(self):
+        (
+            school_id,
+            class_id,
+            term_id,
+            week,
+            principal_a,
+            principal_b,
+        ) = self._fixture()
+
+        def save(principal, text_value, expected, request_id):
+            with self.Session() as session:
+                return save_weekly_plan(
+                    session,
+                    principal,
+                    class_id,
+                    term_id,
+                    week,
+                    request_id=request_id,
+                    expected_version=expected,
+                    content=_content(days=[_day(week, text_value)]),
+                )
+
+        def confirm(principal, expected, request_id):
+            with self.Session() as session:
+                return confirm_weekly_plan(
+                    session,
+                    principal,
+                    class_id,
+                    term_id,
+                    week,
+                    request_id=request_id,
+                    expected_version=expected,
+                )
+
+        save(principal_a, "一", 0, uuid4())
+        save(principal_b, "二", 1, uuid4())
+        confirmed = confirm(principal_a, 2, uuid4())
+        b_confirm_req = uuid4()
+        confirm(principal_b, 2, b_confirm_req)
+        b_save_req = uuid4()
+        v3_content = _content(days=[_day(week, "三")])
+        with self.Session() as session:
+            save_weekly_plan(
+                session,
+                principal_b,
+                class_id,
+                term_id,
+                week,
+                request_id=b_save_req,
+                expected_version=2,
+                content=v3_content,
+            )
+        # Simulate legacy dirty data: effective confirmation anonymous while
+        # the colleague's stored operation snapshots still carry A's old id.
+        with self.Session() as session:
+            with session.begin():
+                row = session.get(
+                    WeeklyPlanConfirmation, UUID(confirmed["confirmation_id"])
+                )
+                row.confirmed_by = None
+        with self.Session() as session:
+            confirm_row = session.get(
+                WeeklyPlanOperation, (principal_b.teacher_id, b_confirm_req)
+            )
+            save_row = session.get(
+                WeeklyPlanOperation, (principal_b.teacher_id, b_save_req)
+            )
+            confirm_before = dict(confirm_row.result_json)
+            save_before = dict(save_row.result_json)
+            self.assertEqual(
+                confirm_before["confirmed_by"], str(principal_a.teacher_id)
+            )
+            self.assertEqual(
+                save_before["confirmation"]["confirmed_by"],
+                str(principal_a.teacher_id),
+            )
+            confirm_op = get_operation(
+                session,
+                principal_b,
+                class_id,
+                term_id,
+                week,
+                b_confirm_req,
+            )
+            save_op = get_operation(
+                session,
+                principal_b,
+                class_id,
+                term_id,
+                week,
+                b_save_req,
+            )
+            self.assertIsNone(confirm_op["result"]["confirmed_by"])
+            self.assertIsNone(
+                save_op["result"]["confirmation"]["confirmed_by"]
+            )
+        with self.Session() as session:
+            replay_confirm = confirm_weekly_plan(
+                session,
+                principal_b,
+                class_id,
+                term_id,
+                week,
+                request_id=b_confirm_req,
+                expected_version=2,
+            )
+            replay_save = save_weekly_plan(
+                session,
+                principal_b,
+                class_id,
+                term_id,
+                week,
+                request_id=b_save_req,
+                expected_version=2,
+                content=v3_content,
+            )
+        self.assertTrue(replay_confirm["replayed"])
+        self.assertIsNone(replay_confirm["confirmed_by"])
+        self.assertTrue(replay_save["replayed"])
+        self.assertIsNone(replay_save["confirmation"]["confirmed_by"])
+        with self.Session() as session:
+            self.assertEqual(
+                session.get(
+                    WeeklyPlanOperation,
+                    (principal_b.teacher_id, b_confirm_req),
+                ).result_json,
+                confirm_before,
+            )
+            self.assertEqual(
+                session.get(
+                    WeeklyPlanOperation,
+                    (principal_b.teacher_id, b_save_req),
+                ).result_json,
+                save_before,
+            )
+        # Missing field, bad type and invalid id remain untouched, never null.
+        with self.Session() as session:
+            with session.begin():
+                save_row = session.get(
+                    WeeklyPlanOperation,
+                    (principal_b.teacher_id, b_save_req),
+                )
+                bad = dict(save_row.result_json)
+                bad["confirmation"] = dict(bad["confirmation"])
+                bad["confirmation"]["confirmed_by"] = {"bad": "type"}
+                save_row.result_json = bad
+                confirm_row = session.get(
+                    WeeklyPlanOperation,
+                    (principal_b.teacher_id, b_confirm_req),
+                )
+                missing = dict(confirm_row.result_json)
+                missing.pop("confirmed_by")
+                confirm_row.result_json = missing
+        with self.Session() as session:
+            replay_confirm = confirm_weekly_plan(
+                session,
+                principal_b,
+                class_id,
+                term_id,
+                week,
+                request_id=b_confirm_req,
+                expected_version=2,
+            )
+            replay_save = save_weekly_plan(
+                session,
+                principal_b,
+                class_id,
+                term_id,
+                week,
+                request_id=b_save_req,
+                expected_version=2,
+                content=v3_content,
+            )
+            self.assertNotIn("confirmed_by", replay_confirm)
+            self.assertEqual(
+                replay_save["confirmation"]["confirmed_by"], {"bad": "type"}
+            )
+            self.assertNotIn(
+                "confirmed_by",
+                get_operation(
+                    session, principal_b, class_id, term_id, week, b_confirm_req
+                )["result"],
+            )
+        with self.Session() as session:
+            with session.begin():
+                save_row = session.get(
+                    WeeklyPlanOperation,
+                    (principal_b.teacher_id, b_save_req),
+                )
+                invalid = dict(save_row.result_json)
+                invalid["confirmation"] = dict(invalid["confirmation"])
+                invalid["confirmation"]["confirmed_by"] = "not-a-uuid"
+                save_row.result_json = invalid
+        with self.Session() as session:
+            replay_save = save_weekly_plan(
+                session,
+                principal_b,
+                class_id,
+                term_id,
+                week,
+                request_id=b_save_req,
+                expected_version=2,
+                content=v3_content,
+            )
+            self.assertEqual(
+                replay_save["confirmation"]["confirmed_by"], "not-a-uuid"
+            )

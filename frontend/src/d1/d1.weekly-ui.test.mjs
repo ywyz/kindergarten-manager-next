@@ -225,6 +225,22 @@ function resetMessageBox() {
   messageBoxCalls = []
   messageBoxPromptImpl = async () => ({ value: '' })
 }
+class TestFileReader {
+  constructor() {
+    this.result = ''
+    this.onload = null
+    this.onerror = null
+  }
+  readAsDataURL(blob) {
+    try {
+      const base64 = blob && typeof blob.base64 === 'string' ? blob.base64 : ''
+      this.result = 'data:application/octet-stream;base64,' + base64
+      if (typeof this.onload === 'function') this.onload()
+    } catch (error) {
+      if (typeof this.onerror === 'function') this.onerror(error)
+    }
+  }
+}
 class SfcHarness {
   constructor(overrides = {}) { this.overrides = overrides; this.cache = new Map(); this.mounted = []; this.unmounts = [] }
   _require(spec, fromFile) {
@@ -257,14 +273,14 @@ class SfcHarness {
     const source = fs.readFileSync(file, 'utf8')
     const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }, fileName: file }).outputText
     const mod = { exports: {} }
-    vm.runInNewContext(js, { module: mod, exports: mod.exports, require: (s) => this._require(s, file), console, Date, JSON, Math, Promise, setTimeout, clearTimeout, URLSearchParams, TextEncoder, TextDecoder, structuredClone, crypto: { randomUUID: testUuid } }, { filename: file })
+    vm.runInNewContext(js, { module: mod, exports: mod.exports, require: (s) => this._require(s, file), console, fetch: (...args) => globalThis.fetch(...args), FileReader: TestFileReader, Date, JSON, Math, Promise, setTimeout, clearTimeout, URLSearchParams, TextEncoder, TextDecoder, structuredClone, crypto: { randomUUID: testUuid } }, { filename: file })
     this.cache.set(file, mod.exports)
     return mod.exports
   }
   _evaluate(source, file) {
     const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }, fileName: file }).outputText
     const mod = { exports: {} }
-    vm.runInNewContext(js, { module: mod, exports: mod.exports, require: (s) => this._require(s, file), console, Date, JSON, Math, Promise, setTimeout, clearTimeout, URLSearchParams, TextEncoder, TextDecoder, structuredClone, crypto: { randomUUID: testUuid } }, { filename: file })
+    vm.runInNewContext(js, { module: mod, exports: mod.exports, require: (s) => this._require(s, file), console, fetch: (...args) => globalThis.fetch(...args), FileReader: TestFileReader, Date, JSON, Math, Promise, setTimeout, clearTimeout, URLSearchParams, TextEncoder, TextDecoder, structuredClone, crypto: { randomUUID: testUuid } }, { filename: file })
     return mod.exports
   }
 
@@ -278,7 +294,7 @@ class SfcHarness {
     assert.equal(template.errors.length, 0)
     const mod = { exports: {} }
     const js = ts.transpileModule(compiled, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }, fileName: file }).outputText
-    vm.runInNewContext(js, { module: mod, exports: mod.exports, require: (s) => this._require(s, file), console, Date, JSON, Math, Promise, setTimeout, clearTimeout, URLSearchParams, TextEncoder, TextDecoder, structuredClone, crypto: { randomUUID: testUuid } }, { filename: file })
+    vm.runInNewContext(js, { module: mod, exports: mod.exports, require: (s) => this._require(s, file), console, fetch: (...args) => globalThis.fetch(...args), FileReader: TestFileReader, Date, JSON, Math, Promise, setTimeout, clearTimeout, URLSearchParams, TextEncoder, TextDecoder, structuredClone, crypto: { randomUUID: testUuid } }, { filename: file })
     const emitted = []
     const state = mod.exports.default.setup(vue.reactive(props), { expose() {}, emit: (...args) => emitted.push(args) })
     return { state, emitted, template: template.code }
@@ -2740,3 +2756,275 @@ assert.match(editor.source, /projectedGroupTitle\(day, dailyCellValue\(day, 'gro
 assert.doesNotMatch(editor.source, /weekly-day-group-edit-/)
 assert.match(editor.source, /day\.override\.group_activity_theme !== null\) continue/)
 ok('the group cell is a direct input whose typed text never keeps the automatic prefix')
+
+
+function panelJson(status, body) {
+  return { ok: status >= 200 && status < 300, status, json: async () => body }
+}
+async function panelWait(condition, label) {
+  for (let i = 0; i < 500; i += 1) {
+    if (condition()) return
+    await new Promise((resolve) => setTimeout(resolve, 1))
+  }
+  throw new Error('timed out waiting for ' + label)
+}
+async function panelSettle(times = 8) {
+  for (let i = 0; i < times; i += 1) await Promise.resolve()
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  await vue.nextTick()
+}
+function sharedConfirmation(overrides = {}) {
+  return {
+    confirmation_id: 'conf-1',
+    confirmation_version: 2,
+    version: 2,
+    class_id: 'c1',
+    term_id: 'term-1',
+    week_start: '2026-11-02',
+    class_name: '一班',
+    grade: 'middle',
+    term_name: '2026秋季',
+    content: {
+      days: [{ date: '2026-11-02', morning_talk_topic: '共享晨谈', group_activity_theme: '共享活动' }],
+      games: {
+        collective_1: { name: '共享游戏', date: '2026-11-02' },
+        collective_2: null,
+        free_choice_1: null,
+        focus_area: null,
+      },
+    },
+    confirmed_by: null,
+    confirmed_at: '2026-12-22T00:00:00',
+    ...overrides,
+  }
+}
+
+async function testWeeklyCollaborationAnonymousConfirmationAndExport() {
+  const calls = []
+  let failSave = false
+  let lastSaveBody = null
+  const confirmation = sharedConfirmation()
+  const shared = {
+    class_id: 'c1', term_id: 'term-1', week_start: '2026-11-02',
+    class_name: '一班', term_name: '2026秋季', version: 2,
+    content: confirmation.content, confirmation,
+  }
+  const hostCalls = []
+  const host = {
+    save_docx: async (payload) => {
+      hostCalls.push(payload)
+      return { status: 'saved', filename: payload.filename }
+    },
+  }
+  const fetchImpl = async (url, init = {}) => {
+    const method = (init.method || 'GET').toUpperCase()
+    const text = String(url)
+    const pathOnly = text.split('?')[0]
+    const body = init.body ? JSON.parse(init.body) : undefined
+    calls.push({ method, url: text, path: pathOnly, body })
+    if (method === 'GET' && pathOnly.endsWith('/collaboration/status')) {
+      return panelJson(200, { configured: true, connected: true, teacher: { teacher_id: 't-b', display_name: '乙老师', school_id: 's1', school_name: '示范园' }, message: null })
+    }
+    if (method === 'GET' && pathOnly.endsWith('/collaboration/class')) {
+      return panelJson(200, { membership: { teacher_id: 't-b', school_id: 's1', class_id: 'c1', class_name: '一班', selected_at: '2026-12-22T00:00:00' } })
+    }
+    if (method === 'GET' && pathOnly.endsWith('/collaboration/promotion')) {
+      return panelJson(200, { class_id: 'c1', class_name: '一班', grade: 'middle', version: 1, terms: [{ term_id: 'term-1', name: '2026秋季', start_date: '2026-09-01', end_date: '2027-01-31' }] })
+    }
+    if (method === 'GET' && pathOnly.endsWith('/weekly/term-1/2026-11-02')) return panelJson(200, shared)
+    if (method === 'GET' && pathOnly.endsWith('/confirmations/conf-1')) return panelJson(200, confirmation)
+    if (method === 'GET' && pathOnly.endsWith('/confirmations/conf-1/word')) {
+      return { ok: true, status: 200, blob: async () => ({ base64: 'RE9DWA==' }) }
+    }
+    if (method === 'POST' && pathOnly.endsWith('/confirm')) {
+      return panelJson(200, { ...confirmation, confirmation_version: 3, version: 3, request_id: body.request_id, replayed: false })
+    }
+    if (method === 'POST' && pathOnly.endsWith('/save')) {
+      lastSaveBody = body
+      if (failSave) throw new Error('lost save')
+      return panelJson(200, { ...shared, version: 4, request_id: body.request_id, replayed: false })
+    }
+    if (method === 'GET' && pathOnly.includes('/operations/')) {
+      const requestId = pathOnly.split('/').pop()
+      const result = {
+        class_id: 'c1', term_id: 'term-1', week_start: '2026-11-02',
+        class_name: '一班', term_name: '2026秋季', version: 4,
+        content: lastSaveBody.content,
+        confirmation: { ...confirmation, confirmation_version: 4, version: 4 },
+        request_id: requestId, replayed: true,
+      }
+      return panelJson(200, { request_id: requestId, kind: 'save', result })
+    }
+    return panelJson(404, { error: { code: 'NOT_FOUND', message: 'no route' } })
+  }
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = fetchImpl
+  try {
+    const harness = new SfcHarness()
+    const localDetail = detailFixture()
+    const { state } = harness.setup('WeeklyCollaborationPanel.vue', { open: true, localDetail, host, disabled: false })
+    await panelWait(() => !!state.shared.value && !!state.draft.value, 'shared week load')
+    await panelSettle()
+    assert.equal(state.onlineError.value, '')
+    assert.equal(state.errorText.value, '')
+    assert.equal(state.shared.value.version, 2)
+    assert.equal(state.confirmationView.value.confirmation_id, 'conf-1')
+    assert.equal(Object.hasOwn(state.confirmationView.value, 'confirmed_by'), true)
+    assert.equal(state.confirmationView.value.confirmed_by, null)
+    assert.equal(Object.hasOwn(state.shared.value.confirmation, 'confirmed_by'), true)
+    assert.equal(state.shared.value.confirmation.confirmed_by, null)
+    assert.equal(state.draft.value.days.length, 7)
+    assert.equal(state.draft.value.days[0].morning_talk_topic, '共享晨谈')
+    await state.readConfirmation()
+    await panelSettle()
+    assert.equal(state.noticeText.value, '已读取当前确认版快照')
+    assert.equal(state.confirmationView.value.confirmed_by, null)
+    assert.ok(calls.some((call) => call.method === 'GET' && call.path.endsWith('/confirmations/conf-1')))
+    await state.exportWord()
+    await panelSettle()
+    assert.equal(state.exportText.value, '确认版已保存：共享周计划-2026-11-02.docx')
+    assert.equal(hostCalls.length, 1)
+    assert.equal(hostCalls[0].filename, '共享周计划-2026-11-02.docx')
+    assert.equal(hostCalls[0].payload_base64, 'RE9DWA==')
+    assert.ok(isUuid(hostCalls[0].request_id))
+    const wordCalls = () => calls.filter((call) => call.method === 'GET' && call.path.endsWith('/confirmations/conf-1/word'))
+    assert.equal(wordCalls().length, 1)
+    assert.equal(wordCalls()[0].url, wordCalls()[0].path)
+    state.useLocalForWord.value = true
+    await state.exportWord()
+    await panelSettle()
+    assert.equal(wordCalls().length, 2)
+    assert.equal(wordCalls()[1].url, `${wordCalls()[1].path}?weekly_plan_id=p1&local_draft_version=1`)
+    assert.equal(hostCalls.length, 2)
+    await state.confirm()
+    await panelSettle()
+    assert.equal(state.confirmationView.value.confirmation_version, 3)
+    assert.equal(state.confirmationView.value.confirmed_by, null)
+    assert.equal(state.shared.value.confirmation.confirmed_by, null)
+    const confirmCall = calls.find((call) => call.method === 'POST' && call.path.endsWith('/confirm'))
+    assert.equal(confirmCall.body.expected_version, 2)
+    assert.ok(isUuid(confirmCall.body.request_id))
+
+    state.setDayField(0, 'morning_talk_topic', '本页新晨谈')
+    failSave = true
+    await state.save()
+    await panelSettle()
+    assert.ok(state.pending.value)
+    assert.match(state.errorText.value, /共享保存结果未确认/)
+    failSave = false
+    await state.queryPending()
+    await panelSettle()
+    assert.equal(state.pending.value, null)
+    assert.equal(state.shared.value.version, 4)
+    assert.equal(state.confirmationView.value.confirmation_version, 4)
+    assert.equal(Object.hasOwn(state.confirmationView.value, 'confirmed_by'), true)
+    assert.equal(state.confirmationView.value.confirmed_by, null)
+    assert.equal(lastSaveBody.expected_version, 3)
+    assert.equal(lastSaveBody.content.days[0].morning_talk_topic, '本页新晨谈')
+    assert.equal(state.draft.value.days[0].morning_talk_topic, '本页新晨谈')
+    assert.match(state.noticeText.value, /已读取原保存回执/)
+    harness.unmount()
+    ok('panel: weekly read/detail/export/confirm/receipt preserve explicit null confirmed_by and keep bound request ids')
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+}
+
+async function testWeeklyCollaborationErrorAndLateResponses() {
+  const originalFetch = globalThis.fetch
+  try {
+    let sharedReads = 0
+    globalThis.fetch = async (url, init = {}) => {
+      const method = (init.method || 'GET').toUpperCase()
+      const pathOnly = String(url).split('?')[0]
+      if (method === 'GET' && pathOnly.endsWith('/collaboration/status')) {
+        return panelJson(200, { configured: true, connected: true, teacher: { teacher_id: 't-c', display_name: '丙老师', school_id: 's2', school_name: '另一园' }, message: null })
+      }
+      if (method === 'GET' && pathOnly.endsWith('/collaboration/class')) {
+        return panelJson(200, { membership: null })
+      }
+      if (pathOnly.includes('/weekly/')) sharedReads += 1
+      return panelJson(200, {})
+    }
+    const first = new SfcHarness()
+    const firstSetup = first.setup('WeeklyCollaborationPanel.vue', { open: true, localDetail: detailFixture(), host: null, disabled: false })
+    await panelWait(() => firstSetup.state.onlineError.value !== '', 'membership rejected')
+    assert.match(firstSetup.state.onlineError.value, /尚未选择在线班级/)
+    assert.equal(sharedReads, 0, 'same-garden teacher without class membership cannot read a class week')
+    assert.equal(firstSetup.state.shared.value, null)
+    first.unmount()
+    globalThis.fetch = async (url, init = {}) => {
+      const method = (init.method || 'GET').toUpperCase()
+      const pathOnly = String(url).split('?')[0]
+      if (method === 'GET' && pathOnly.endsWith('/collaboration/status')) return panelJson(200, { configured: true, connected: true, teacher: { teacher_id: 't-b', display_name: '乙老师', school_id: 's1', school_name: '示范园' }, message: null })
+      if (method === 'GET' && pathOnly.endsWith('/collaboration/class')) return panelJson(200, { membership: { teacher_id: 't-b', school_id: 's1', class_id: 'c1', class_name: '一班', selected_at: '2026-12-22T00:00:00' } })
+      if (method === 'GET' && pathOnly.endsWith('/collaboration/promotion')) return panelJson(200, { class_id: 'c1', class_name: '一班', grade: 'middle', version: 1, terms: [{ term_id: 'term-1', name: '2026秋季', start_date: '2026-09-01', end_date: '2027-01-31' }] })
+      if (method === 'GET' && pathOnly.endsWith('/weekly/term-1/2026-11-02')) return panelJson(403, { error: { code: 'COLLABORATION_MEMBERSHIP_CHANGED', message: '班级成员关系已变化，请重新选择' } })
+      return panelJson(404, { error: { code: 'NOT_FOUND', message: 'no route' } })
+    }
+    const second = new SfcHarness()
+    const secondSetup = second.setup('WeeklyCollaborationPanel.vue', { open: true, localDetail: detailFixture(), host: null, disabled: false })
+    await panelWait(() => secondSetup.state.errorText.value !== '', 'weekly read rejected')
+    assert.equal(secondSetup.state.errorText.value, '班级成员关系已变化，请重新选择')
+    assert.equal(secondSetup.state.shared.value, null)
+    assert.equal(secondSetup.state.draft.value, null)
+    second.unmount()
+    const firstWeekly = deferred()
+    let weeklyReads = 0
+    globalThis.fetch = async (url, init = {}) => {
+      const method = (init.method || 'GET').toUpperCase()
+      const pathOnly = String(url).split('?')[0]
+      if (method === 'GET' && pathOnly.endsWith('/collaboration/status')) return panelJson(200, { configured: true, connected: true, teacher: { teacher_id: 't-b', display_name: '乙老师', school_id: 's1', school_name: '示范园' }, message: null })
+      if (method === 'GET' && pathOnly.endsWith('/collaboration/class')) return panelJson(200, { membership: { teacher_id: 't-b', school_id: 's1', class_id: 'c1', class_name: '一班', selected_at: '2026-12-22T00:00:00' } })
+      if (method === 'GET' && pathOnly.endsWith('/collaboration/promotion')) return panelJson(200, { class_id: 'c1', class_name: '一班', grade: 'middle', version: 1, terms: [{ term_id: 'term-1', name: '2026秋季', start_date: '2026-09-01', end_date: '2027-01-31' }] })
+      if (method === 'GET' && pathOnly.endsWith('/weekly/term-1/2026-11-02')) {
+        weeklyReads += 1
+        if (weeklyReads === 1) return firstWeekly.promise
+        const confirmation = sharedConfirmation({ confirmation_id: 'conf-2', confirmed_by: 't-c', confirmation_version: 3, version: 3 })
+        return panelJson(200, { class_id: 'c1', term_id: 'term-1', week_start: '2026-11-02', class_name: '一班', term_name: '2026秋季', version: 3, content: confirmation.content, confirmation })
+      }
+      return panelJson(404, { error: { code: 'NOT_FOUND', message: 'no route' } })
+    }
+    const third = new SfcHarness()
+    const thirdSetup = third.setup('WeeklyCollaborationPanel.vue', { open: true, localDetail: detailFixture(), host: null, disabled: false })
+    await panelWait(() => weeklyReads === 1, 'first weekly read')
+    await thirdSetup.state.loadOnline()
+    await panelSettle()
+    assert.equal(thirdSetup.state.shared.value.version, 3)
+    assert.equal(thirdSetup.state.confirmationView.value.confirmation_id, 'conf-2')
+    assert.equal(thirdSetup.state.confirmationView.value.confirmed_by, 't-c')
+    const oldConfirmation = sharedConfirmation({ confirmation_id: 'conf-old', confirmed_by: null, confirmed_at: '2026-01-01T00:00:00' })
+    firstWeekly.resolve(panelJson(200, { class_id: 'c1', term_id: 'term-1', week_start: '2026-11-02', class_name: '一班', term_name: '2026秋季', version: 9, content: oldConfirmation.content, confirmation: oldConfirmation }))
+    await panelSettle()
+    assert.equal(thirdSetup.state.shared.value.version, 3)
+    assert.equal(thirdSetup.state.confirmationView.value.confirmation_id, 'conf-2')
+    assert.equal(thirdSetup.state.confirmationView.value.confirmed_by, 't-c')
+    third.unmount()
+    const lateAfterUnmount = deferred()
+    let lateCalled = false
+    globalThis.fetch = async (url, init = {}) => {
+      const method = (init.method || 'GET').toUpperCase()
+      const pathOnly = String(url).split('?')[0]
+      if (method === 'GET' && pathOnly.endsWith('/collaboration/status')) return panelJson(200, { configured: true, connected: true, teacher: { teacher_id: 't-b', display_name: '乙老师', school_id: 's1', school_name: '示范园' }, message: null })
+      if (method === 'GET' && pathOnly.endsWith('/collaboration/class')) return panelJson(200, { membership: { teacher_id: 't-b', school_id: 's1', class_id: 'c1', class_name: '一班', selected_at: '2026-12-22T00:00:00' } })
+      if (method === 'GET' && pathOnly.endsWith('/collaboration/promotion')) return panelJson(200, { class_id: 'c1', class_name: '一班', grade: 'middle', version: 1, terms: [{ term_id: 'term-1', name: '2026秋季', start_date: '2026-09-01', end_date: '2027-01-31' }] })
+      if (method === 'GET' && pathOnly.endsWith('/weekly/term-1/2026-11-02')) { lateCalled = true; return lateAfterUnmount.promise }
+      return panelJson(404, { error: { code: 'NOT_FOUND', message: 'no route' } })
+    }
+    const fourth = new SfcHarness()
+    const fourthSetup = fourth.setup('WeeklyCollaborationPanel.vue', { open: true, localDetail: detailFixture(), host: null, disabled: false })
+    await panelWait(() => lateCalled, 'late weekly read started')
+    fourth.unmount()
+    const lateConfirmation = sharedConfirmation({ confirmation_id: 'conf-late', confirmed_by: null })
+    lateAfterUnmount.resolve(panelJson(200, { class_id: 'c1', term_id: 'term-1', week_start: '2026-11-02', class_name: '一班', term_name: '2026秋季', version: 8, content: lateConfirmation.content, confirmation: lateConfirmation }))
+    await panelSettle()
+    assert.equal(fourthSetup.state.shared.value, null)
+    assert.equal(fourthSetup.state.errorText.value, '')
+    ok('panel: same-garden no-membership rejection, proxy error message, and late read responses after reopen/unmount are ignored')
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+}
+
+await testWeeklyCollaborationAnonymousConfirmationAndExport()
+await testWeeklyCollaborationErrorAndLateResponses()
