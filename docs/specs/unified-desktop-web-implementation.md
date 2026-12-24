@@ -1,10 +1,10 @@
 # 统一教师端分阶段实施方案
 
-2026-12-23 · [ADR 0007](../adr/0007-unified-desktop-web-architecture.md) · [依赖审查 D01–D18](../bootstrap/unified-desktop-web-dependency-review.md) · [验收用例](unified-desktop-web-acceptance.md) · [产品方案](unified-desktop-web-architecture.md)
+2026-12-24 · [ADR 0007](../adr/0007-unified-desktop-web-architecture.md) · [依赖审查 D01–D18](../bootstrap/unified-desktop-web-dependency-review.md) · [验收用例](unified-desktop-web-acceptance.md) · [产品方案](unified-desktop-web-architecture.md)
 
 ## 实施边界
 
-三轮 50 项意见已归并。P0 的产品方向与文档已经形成，P1 已有[原版核查及两轮修复验收](../bootstrap/unified-desktop-web-p1-review.md)，尚未整体通过。下一轮按 [P1-CLOSE-01](../tasks/current.md) 完成三个出口的组合复验。P2 起仍为计划。正式实施前按项目规则确认架构决定与当轮实施范围。本文件不启动开发、部署或 Git 操作。
+三轮 50 项意见已归并。P0 的产品方向与文档已经形成，P1 已在组合候选 F2 上[完成阶段验收](../bootstrap/unified-desktop-web-p1-review.md#p1-close-01-阶段总验收)。下一轮按 [P1-INTEGRATE-01](../tasks/current.md) 整合到开发线并复验。P2 起仍为计划。正式实施前按项目规则确认架构决定与当轮实施范围。本文件不启动开发、部署或 Git 操作。
 
 **第一条可交付路径是日计划。** 在同一候选版本证明 Windows 本地、Windows 在线、浏览器接续、双向同步、故障恢复、AI 与 Word，再把已验证的做法推广到周计划、观察、倾听和审议。每个模块都带自己的回归和恢复证据。原 Windows 反馈、协作及提示词维护持续进行。
 
@@ -63,7 +63,7 @@ P0 决定与合同 → P1 依赖基线与风险样例
 
 ### P1　固定基线与最小风险验证
 
-[P1 详细计划](unified-desktop-web-p1.md) 规定分支职责、验收样本和证据格式。下轮分工、修复文件范围、组合验收顺序和两份执行提示词见[当前任务](../tasks/current.md)。
+[P1 详细计划](unified-desktop-web-p1.md) 规定分支职责、验收样本和证据格式。下轮整合范围、提交条件和两份执行提示词见[当前任务](../tasks/current.md)。
 
 依赖 D01–D18。以实际开工提交重算差量，优先检查 D05、D07、D08、D10。
 

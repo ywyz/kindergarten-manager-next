@@ -1,8 +1,8 @@
 # 统一教师端 P1 复验记录
 
-2026-12-23 · [P1-PATH-01 长路径备份复验](unified-desktop-web-p1-review.md#p1-path-01-windows-长路径备份复验) · [P1-RESET-01 修复复验](unified-desktop-web-p1-review.md#p1-reset-01-修复复验) · [当前运行单](../tasks/current.md)
+2026-12-24 · [P1-CLOSE-01 阶段总验收](#p1-close-01-阶段总验收) · [P1-PATH-01 长路径备份复验](unified-desktop-web-p1-review.md#p1-path-01-windows-长路径备份复验) · [P1-RESET-01 修复复验](unified-desktop-web-p1-review.md#p1-reset-01-修复复验) · [当前运行单](../tasks/current.md)
 
-**最新结论**　Windows 长路径备份专项通过，恢复时仍会留下保护包核验材料。P1 暂不进入 P2 或 P3。重置修复和长路径修复各自在独立候选上复验，尚未整合。下文按时间保留原版、首败和两轮验收。
+**最新结论**　P1 三项出口在组合候选 F2 上通过。开发线仍为原版，六组差量尚未提交。见[阶段总验收](#p1-close-01-阶段总验收)和[下一步运行单](../tasks/current.md)。各历史章节保留当时判定，首版失败和未验项目不跨候选改判。
 
 ## 2026-12-22 原版 P1 核查
 
@@ -390,3 +390,211 @@ V 在 S 的短根首次把“目标冷开后不再有 verify 目录”作为额�
 - Windows 守卫激活行计入准备与全部复验，OC 903、CC 52、V 602。各自 3 次解析和 3 次连接拒绝均在预检。子进程拒绝按日志上一条程序名归类，OC 81、CC 9、V 36，均为 cmd.exe。日志不含完整参数，不能断言每次调用的具体用途。仅在测试根内开放受限的联接及权限用例。
 - 最终本地恢复补丁 `G/C2.patch` 的 SHA-256 为 `05cd2173e1dc3b5295d92f10e7fa578d336e12e6967596c6920ed9b81c8630a9`，在 V 的 S 副本通过 `git apply --check`。末次逐项核对 OC、CC、V 的 S 和 C2 各 1,233 个源码文件，与清单一致，排除单独配给的 Pillow 后没有额外文件。另核 kgfxp1 四文件和 kgfxr1 十六文件均与各自冻结值相符，未暂存。
 - 未提交源码、合并、推送、部署、安装、签名或发布。没有真 AI、WebDAV、真实档案或受阻程序操作。两处修复工作树独立保留。待用户授权后由指定原会话核文件、blob、parent、tree 再处理源码 Git，整合后另验。Linux 锁定组合、桌面条件缺口和时序问题照旧跟踪。本轮不重签 P1 其余项目，未进入 P2 或 P3。
+
+## P1-CLOSE-01 阶段总验收
+
+**2026-12-24，Codex 独立复验通过。** 本结论绑定 F2 的 1,233 个文件。六组修复尚未提交到开发线。开发线整合、发行、实机与教师体验另验。
+
+| 出口 | 判定 | 签收依据与边界 |
+| --- | --- | --- |
+| P1.1 | 通过 | D01–D18 及全部 27 项差量已核，分组与整体补丁都能重建，候选没有迁移或锁变化 |
+| P1.2 | 通过 | T1–T4、A1–A6 与受影响回归通过。正常恢复只释放本次保护包核验材料。时序与拒绝分支已对账。11 项发行条件测试未验，具体影响与补验方式见下文 |
+| P1.3 | 通过 | 适用 Linux 锁一致，L1–L3、SQLite 和 MySQL 8.4 的 Q1–Q5 已实跑。负对照说明 Windows 宿主和旧配置仍需隔离。试验表仅用于验证约束与事务 |
+
+### 冻结与执行责任
+
+2026-12-23 冻结，12 月 24 日按原 ID 续验，本地时间 UTC+8。原始运行单和两份角色提示词可用 `git show 6ca409787999e52765522acd3b855eca01415c1c:docs/tasks/current.md` 复核。历史记录保留各自候选身份。
+
+| 项目 | 本轮实测 |
+| --- | --- |
+| 文档 R 与代码 S | R 为上述 docs 提交。S 取 dev 的 `b512c48c29862e89d3bae6ebd0745323f153b0d4`，等于 B。两分支起始干净。未取 nightly 的工作区或 docs 的旧源码 |
+| 运行单 | 仓外根代号 `kgcl01`。`G/RUN.txt`、OC 和 CC 的 `RUN.txt` 摘要均为 `09096626095abcd125a131078f76f9d0eedf812b9117a8c61c4e4ee1aa452b7d`。F1.txt 为 `5d7eaf0edbdb1d9f…`。按 [P1-F1](../specs/unified-desktop-web-p1.md#五p12-原版本回归和恢复) 分别新建档案、库、图片、任务、备份和恢复目标 |
+| 原版和未修组合 | 复核 kgpt01/S.zip `bad3358a84fc1472…`，展开 1,233 文件，清单 `02b273ed606df334…`。kgfxr1 的 16 文件、kgfxp1 的 C2 四文件与原清单逐项一致。两补丁联合 git apply --check 通过。按工作树原始字节覆盖，差量 `ef7c847f9e2e2da5125ed484d664dc14233950e189f83f2788924fc18e5af125`，三方 C 全树 `c240236102aaeb8850d5b5ff733add4a26819519d73236453da1102d992812e4` |
+| 实施与签收 | OpenCode `ses_d5d6f4118ffeB9gW7B7XZ6jLpR`，`opencode-go/glm-5.3`，负责产品修复、Windows、SQLite。Command Code `b360dae9-d00e-427d-b91c-e346f415d037`，`deepseek/deepseek-v4.1-flash --effort max`，负责回归用例、前端、Linux 和 MySQL。`G/id24.identity` 核得 OC 504 条助手消息、CC 609 条模型请求结束事件，模型与 CC 推理档位无偏差。Codex 负责冻结、审核、独立重放与文档 |
+| Windows | Windows 11 x64 26300，CPython 3.14.10 标准 GIL，桌面及协作锁 50 项匹配，Node 26.12.1。uv.lock、桌面、协作、前端锁和日模板摘要依次为 `cc2ead5a7e01dcc6`、`60b49440ef8cbfcf`、`2485289b5bc33cab`、`d8077089e7132707`、`6066515516209824`。CC、V 各 68 个已装前端包版本匹配，无非可选缺件。HKO 两份来源均核 1901–2100 年共 200 个文件，清单 `bab90dedb91ce5c3` |
+| 进程 | 三方各有独立运行根、临时目录、HOME、缓存和凭据根。禁 dotenv 和字节码。Python 父进程及继承、重设 PYTHONPATH 的子进程、Node 各核拒绝外联。按用例限制回环、联接和权限操作。原生 CLI 的开发模型与业务模拟发送分开 |
+| Linux | Ubuntu x86_64 CPython 3.14.4，两个独立 venv。uv 按原锁预判缺 8 件，冻结同步禁构建和下载解释器，按复制方式配给。含平台标记适用的 28 个直接和间接依赖与实际分发清单完全相同，uv pip check 均通过。pydantic/core 2.14.3/2.50.4、SQLAlchemy 2.0.57、FastAPI 0.162.0、Starlette 1.10.0、pydantic-settings 2.16.2、Pillow 13.0.0、lxml 6.1.3、chinesecalendar 1.11.0。两方各三进程在独立网络命名空间只见 lo，外联拒绝 errno 101 |
+| 数据库 | 本机镜像 `6ea90827b1100f8f…`，MySQL 8.4.11，CC、V 分容器，禁容器网络与服务器 TCP。仅本机回环分别转专用套接字。建库后锁管理账号，逐库核单库授权、外键、唯一检查、InnoDB 和表列。空库、现行库、A 业务库和 Q 的 RC、RR 库分别分配。续验再启同镜像的独立 Q 实例，只开放同类本机转发。凭据不进入仓库 |
+
+### 首败和退修依据
+
+- **保护包。** OC 对 S、C 做无 install、空目标、已有档案三种对照。V 在两版短根实测衍生图路径 234 字符，准备后清零，切换、重开和冷开后各留本次 verify 目录。非空目标核到库文件指纹与旧档案相等、16 个资源一致，payload.zip 等于正式保护包去头后的载荷。原包和正式保护包均可反向恢复。V 拦截专属释放接口时旧版直接进入宿主静止与停传，返回 installed_retired。旧流程没有调用该接口。
+- **有效红测。** CC 首两轮遇到夹具根未就绪、权限保护位和合成凭据不匹配，单列为夹具失败。修正隔离输入后，`redcopy-gates-3`、`redcombo-gates-1` 各 8 失败、1 通过。空与非空目标、取消、宿主拒绝、忙、写日志失败、静止后崩溃均能发现本次残留，释放异常用例证实遗漏调用。核验本身失败的对照原已能拒绝切换。按该结果放行 OC。
+- **定时成功点。** V 用事件让另一 ScheduleStore 的正常 rb 读句柄覆盖补跑的原子替换。S、C 都出现 WinError 5，两个包都发布且两个操作均为 completed，成功名仍停在首次。单改共享读参数仍失败。OC 的 ReplaceFileW 试稿能推进，但 V 的 `permissionTrial` 表明遇继承权限的已有文件，替换后仍缺 DACL 保护位，同输入原版能恢复保护。另在成功写入前让另一实例落盘 revision 2、禁用，原版与双读试稿都会回写 revision 1、启用。证据 `revisionS`、`revisionTrial`。两种试稿均不签收。
+- **下载取消。** V 在两个版本的 cancelled 发布后暂停工作线程，已收 999 字节，响应已关闭、暂存已移除，原断言仍在工作线程退出前读取 is_alive 而失败。OC 的二次关闭交错给出相同次序。取消请求、终态和线程退出须分别观察。
+- **联接。** V 在 S、C 单独运行两节点并把未处理线程警告升为错误，四次都在读线程以 UTF-8 解码 cmd 输出时遇 `0xb4`。必须继续验证实际联接、退出码、越界拒绝和外部文件。
+
+### 组合 F 首次总测与再次退修
+
+原版 S 与两项历史修复组合 C 的证据只用于对照。首版 F 全树 `bcd619bab7cf72d34d9d4a3f6f2bccb7cba0efdebf7a71e360785052686ad9b3`，未签收。V 已逐文件复核三方的 S、C、F 共九份副本，均与各自冻结清单一致。原始证据见 `G/F-mid-verify.log`、`OC/g3.md`、`CC/runs/g3`、`V/ev/F*`。初报中宣称一次 A5 综合脚本完成全部长路径、反向与独立冷开，集成导入证明无旧配置，这两项经查脚本不成立。退回按实际操作分别补测。以下均按原始计时与最终输出记录，失败未并入后续候选。
+
+- **T1、T2 启动。** V 在整组前完成 F 四个单节点。OC 的观察联接单跑实际在其 T1 启动后。T2 在 20:10 和 20:12 的启动器分别未留下有效运行根、仅有 `rf344ecd` 的 guard-active 与空双流，两次都没有退出记录。保留原生轨迹，部分同名启动器、PID 与临时根指针被重写。第三次 20:18:04 由独立脚本启动，Codex 在 Python 进程仍运行时绑定句柄，核参数、双流和退出。
+- **T1 首败。** OC 的 `r8814ece` 退出 1，2,501 通过、1 失败、1 跳过。模拟任务 `test_late_response_after_deadline_rejected` 等待已发送后超时，实际为 paused、executor_unavailable、not_sent。首轮日志未保存启动及管道的具体中断点。下文按发送标记复核。
+- **T2 首败。** OC 的 `r0226651` 20:18–20:32，1,421 通过、1 失败、9 跳过、1 未选，退出 1。V 的 `Fdeskfull` 20:14–20:26，1,422 通过、9 跳过、1 未选，退出 0。各有 3 个子测试、8 条弃用警告。两份 XML 与收集清单各 1,431 项一一相符。`test_update_u2.py::test_new_process_migration_failure_is_unknown_and_not_rolled_back` 失败于等候合成旧进程的 old-ready 满 20 秒。此时还没有授权或启动更新助手。原夹具将子进程双流送往 DEVNULL，无法从首败确定子进程内原因。V 在 `Sready`、`Fready` 留存旧进程输出，分别约 4.06、4.03 秒就绪，助手均在就绪后启动，结果 unknown、INSTALL_READY_TIMEOUT，未知库头保留且完整性 ok。保留首败，未改更新代码、夹具和期限。
+- **设置落盘。** CC 同一节点单跑通过，`g3-full-test_backup_chain` 全文件 53 通过、1 失败。暂停成功点写者后提交禁用设置，后者抛“无法保存备份计划”。`rce92c0e` 的计划仍为启用的 revision 1，前一笔成功名已经保存。原测试只展示外层异常。V `Fwhy` 的 40 对真实并发无异常，`FrealDeny` 额外持不共享删除的真实读句柄，设置发布被拒，保留原状态，释放后显式保存成功。另在两个新根各预定上限 320 对、遇首错即停，均无拒绝注入。`Fburst` 在第 59 对的设置写入、`Fwinprobe` 在第 119 对的成功点写入实测 `backup_chain.py:821 os.replace` 抛 Windows 错误 5。后者返回错误后检查两文件均能再打开。由此证实，即使进程内互斥，原子替换本身仍可能失败。没有证据把首败归因于特定外部程序。按该缺口退回同一 OC 与 CC。
+- **其它对照。** V `Fkey1` 14 文件 262 通过，`Fkey2` 10 文件 299 通过，另 4 个 PowerShell 节点通过。T3 三命令退出 0，34/79 文件、73,049 天、两时区和零 Vue 警告核准。T4 无库 202 通过、36 跳过，专库 238 通过，均 75 个子测试。CC 的恢复文件首次只有部分输出，独立根 `g3-full-test_restore_core-2` 39 通过。以上仅作诊断与前后对照。
+- **首轮专库处置不合规。** 首版 F 的 CC4 达到 180 轮上限，退出 8，按原 ID 续验。CC 在 F 的 Q2 夹具遇意外 1062，初次进程虽退出 0，结果含 fatal。`g3-q-reset` 在两个专属 Q 库核表后移除试验表再建。A 探针先后遇初始化种子行、事务状态以及局部变量遮蔽 SQL 函数，`g3-a-cleanup`、`g3-a-cleanup-2` 删除本轮合成行后复用 A 库。均违反每次重放另起库的要求。首败双流和摘要保留，原行状态不全。排除 CC 该版的 Q、A 结论。范围只涉及隔离合成数据。另有 D1 首次只有运行参数，后次另存，不补作完整证据。最终另配 CC、V 共 10 个新库，先核只读事务中的全表行数、授权及列结构，禁用上述清理脚本，按新运行记录重判。
+
+### Windows 计划文件替换的二次审核
+
+- OC 用独立的 320 对计划保存无注入复现 3 次错误 5，第一次在第 23 对。V 在 `Fthrow` 额外用精确拒绝核实，只有一次瞬时失败也会失去成功点，临时文件在失败前被移走时，原有按名称清理还会误删同名的新文件。
+- OC 的 `schedio` 中间稿 `51b1e88a3789e8dd…` 只在 Windows 上遇 5、32 时检查后原子补发一次。V 的 `F07burst` 实测 320 对到 revision 640，记录 6 个固定码。`F07held` 真实占用不放行，`F07perm` 的新建与已有文件 DACL 检查通过。该稿仍退回。`F07throw` 和 `F07ident` 证明原来缺失的目标后来出现、不同临时文件字节相同、目标原地改动并还原时间戳时会误发布。失败清理也会删除已更换的临时文件。原稿、拒绝证据及样本均保留。
+
+### 最终候选 F2 与可复原材料
+
+首版 F 退修后只再改计划发布与对应测试。双方停写，重新冻结 F2。G2 只同步核准的原始文件。四棵新工作树均从 S 建立。所有修复仍是各自工作树的未提交差量。下表路径均相对各自项目根。分组补丁取 Git 完整 blob 差异，表列补丁 SHA-256 前 16 位。
+
+| 来源 | 文件与分工 | 补丁 |
+| --- | --- | --- |
+| kgfxr1 · `fix/reset-anonymous-shares` | 16 路径，沿用[重置复验](#p1-reset-01-修复复验) | `kgrs01/G/C.patch` · `1810b1933df83936` |
+| kgfxp1 · `fix/backup-long-path` | 4 路径，沿用[长路径 C2](#p1-path-01-windows-长路径备份复验) | `kgpt01/G/C2.patch` · `05cd2173e1dc3b52` |
+| kgfxc1 · `fix/restore-protection-cleanup` | OC 的 backend/app/local/restore_service.py，CC 的 backend/tests/local/test_restore_core.py | `kgfxc1.patch` · `5e5db6713c078956` |
+| kgfxs1 · `fix/scheduled-backup-success` | OC 的 desktop/backup_chain.py、maintenance_host.py，CC 的 desktop/tests/test_backup_chain.py | `kgfxs1.patch` · `1ab3821eaa1aa8f8` |
+| kgfxu1 · `fix/update-cancel-wait` | CC 的 desktop/tests/test_update_u1.py，取消节点 | `kgfxu1.patch` · `267bb6ada26f37e3` |
+| kgfxj1 · `fix/junction-output-capture` | CC 的同一更新文件联接节点、backend/tests/local/test_observation_export.py | `kgfxj1.patch` · `8ea1d049a7203de7` |
+
+- `kgcl01/G/F2` 保存后四份补丁、下列清单和整包。两处更新测试修改按原始行逐段重建，与 CC 的组合稿一致，SHA-256 为 `1adeac8eee0d1723583ba7f6914a2f943b058aa4f8eea97d86ef0dafcc7ca2ce`。`G/F2-approval.txt` 列出两项替换，最终交接见 `G/syncF2.json`、`G/F2.json`、`G/F2-transfer.log`。
+- `new.manifest` 新增差量 7 个不同路径，`b121d6c7ba8fdfc44c15e4e90aee76a2357fe5af24a87644377cde6f24e4be48`。`delta.manifest` 共 27 路径，`547410e10af4f28a74eeeff339139e189445f20d1f9ece71a77bfe679f0d7dab`。`all.manifest` 共 1,233 文件，`8af101e878979f72774dce203913f119ac74a5e39eab301aa08b7caac6002fc0`。按仓库相对路径排序，以原始文件 SHA-256、两个空格、路径和 LF 逐行计算。依赖与隔离材料不入源码清单。
+- `F2.patch` 为 `3bb840daaf5f3a98bb9393dce18b33608bfac113eff8833b624f349b6b79544e`。V 用私有索引从 S 生成，独立在原版路径副本分别对整包和六组补丁执行 `git apply --check --no-index --whitespace=error-all` 并实际应用。两者各 27 项逐项比对通过。唯一行尾差异为 test_restore_core.py 保留原前缀 CRLF，新增测试使用 LF，Git 重放时规范化。`G/F2-patch.log` 保留结果。精确复现原始字节须用上述工作树或核准副本。V 用 `G/verify24.py` 再次核对六棵工作树、七份补丁和两次应用结果。
+
+### P1.1 入口、写入和回退复核
+
+沿用[原版逐项台账](#p11入口写入与回退)的目录简写、对象和提交边界。下表给出 F2 的增量和复核点。两方先交 `handoff.md`，再交 `ledger.md`。V 复核实际源码、路由、装配、迁移、构建清单与回归。`kgm-dev1212` 图谱基于 12 月 19 日 12:53 UTC 的 dev 工作树，对未提交差量没有覆盖。首次分六组核 52 个路径，SQL 有部分解析、资源有缺项，`capture_maintenance_protection` 等反向边不全。`G/C-source` 和 `G/F2-source` 的 routes、effects、frontend、backend、desktop 清单用于定位，路由、动态装配和写入另读源码。续验再核 43 个目标路径和 4 个执行器相关文件。图谱只覆盖 dev，F2 实际扫描得到 347 处路由装饰器和 2,817 处候选调用，沿各 D 项调用链核查读写。
+
+| 编号与主责 | 在 F2 核对的路径、边界和回归 |
+| --- | --- |
+| D01、D02 CC | 逐项核 build:d1、D1 和旧页面入口、bridge 注册、get_bootstrap、切页自动保存和关闭。无新装配或存储。T3、A1。P2 保留离开前保存和代次校验 |
+| D03 CC | 除 client 外核 App、weekly、collaboration、curriculum、图片、下载和导出。library.ts 与 weekly-collaboration.ts 仅把作者类型扩到 null。令牌、JSON、二进制和错误处理仍有多处直连。T3、A6 |
+| D04 OC、D05 CC | d1_main、d1_server、d1_host_api 到维护宿主，L/app 中间件仍查 Host、Origin、会话与模块，L/api 取本次运行时。新退役互斥见 D17。T2、L3。旧云端和 Windows 入口都不能直接作新服务引导 |
+| D06、D07 OC | 单档案、班级、学期、历史班名和配置提交未改。L/models 的有效班日索引、延迟复合引用、SQLite 外键、屏障与写事务未改，库头 0030。A1、A5、Q1–Q5 |
+| D08 OC | L/api.py:895 的 PATCH 直接调 daily_plan_service.save:740。774 起写，832、843 加记录，833、855 flush，857 更新，883 提交，885 回滚。另核 create_or_open、历史恢复及采用的请求号、旧基准、头与版本。A1、A3 |
+| D09、D10 CC | 协作装配、令牌与园班成员检查保持。L/reset_service.py:314 先提交待决证明，409 在线回调，528 本地提交。C/start_over.py:103 起同一事务，先锁教师，再按 ID 锁相关班级，再核本人数据、确认及同事操作。248–280 按序锁定确认和回执，292 删除教师，309 写无身份完成回执。故障回滚。T4、A4 |
+| D11 CC | C/weekly_plan_service.py:546、630 事务核班级、版本和参数指纹。新重置同步清理同事操作快照。570、653 重放与 799 查询均核当前园、班、学期、周次和确认已匿名，仅屏蔽合法历史 UUID，原行不改写。L/collaboration_proxy、weekly_collaboration_export 的确认署名可空。A4→A6 |
+| D12、D13 OC | 周稿、来源刷新、确认、采用以及模拟任务从创建、发送标记到候选落盘与重启恢复无新写入。核 V1/V2 解释、旧确认、失败恢复和禁止重发。A2、A3、A5 |
+| D14、D15 OC | 核观察、倾听和批量照片的原件、衍生件、身份与版本引用，核日、周、审议映射及导出。观察联接测试保留真实目录和域外哨兵。匿名共享仅在指定确认与本机个人稿组合。A5、A6、L2 |
+| D16 CC | L/library_proxy 的活动作者允许 null，列表与详情、前端所有权及正常作者同测。待办同步、反馈和本地历史无新入口，失败仍按原回执恢复。T1、T3、T4、A6 |
+| D17 OC | L/backup_snapshot._zip_add 及 backup_fs.remove_tree、_unlink_file 按长路径、租约、祖先和身份核读写。恢复先发布正式保护包，核验后留日志标量，按 staging_identity 释放本次副本，再写 protection_ready 和切换。定时读写和退休顺序见下。T1、T2、A5、Q5 |
+| D18 OC | 核 build_d1、build_d2、build_e14、build_update_helper、资源及 release_profile。版本、渠道、签名、路径、就绪与应答拒绝仍在原入口。更新产品和脚本未改，取消及联接只改测试。T2 条件项另列 |
+
+回退按原因分组。匿名共享须整组保留写入端、读取端和测试，既有匿名记录不能经由旧读端还原身份。长路径修复和保护核验清理分别核包与目标，不用旧程序清理新现场。定时记录保护不改变文件格式。两个更新测试涉及同一文件的不同段，合并按片段保留。没有数据库迁移、版本锁、模板、打包或教师操作变化。
+
+### P1.2 同一候选回归
+
+以下各组独立计数。子测试、单跑和双方重复执行均不累加。V 逐节点比对 OC 的收集清单与实际 JUnit，T1、T2 都没有漏项、额外节点、失败或错误。线程未处理异常统一升为错误。保留原弃用警告。
+
+| 组 | F2 原生会话结果 | V 复核与独立重放 |
+| --- | --- | --- |
+| T1 本地 | OC 12 月 23 日 `r50201cf`，2,503 项，2,502 通过、1 跳过，另有 1,005 个子测试通过，194 条警告。5,885.85 秒，退出 0 | JUnit SHA-256 前缀 `5ecfb429967639c4`。24 日 `F2key1` 独立覆盖保护清理、崩溃、导出、快照、倾听、旧链、匿名共享、重置、周来源和任务恢复共 14 文件，262 通过、40 个子测试通过、48 条弃用警告，1,049.37 秒，退出 0 |
+| T2 桌面 | OC `ra1b2b10`，发现 1,439 项，1,429 通过、9 跳过、1 未选，另有 3 个子测试通过，8 条警告。379.67 秒，退出 0 | JUnit 前缀 `089262f00de38b77`。V `F2key2` 10 个文件 306 通过，`F2powershell` 4 项通过。两方均先独跑定时、取消及两处联接。CC 的恢复核心、崩溃、观察导出、备份链和更新 U1 分别为 39、16、31、61、35 通过 |
+| T3 前端 | CC 的 typecheck、test:d1、test:baseline 均退出 0。34 个 D1 文件是 79 个完整基线文件的子集 | V 独立运行同三命令，实际 PASS 清单与磁盘发现的 79 文件相同。HKO 73,049 行、日历 7 项、跨时区对照通过，三组标准错误为空，无 Vue 警告 |
+| T4 协作 | CC 与 V 各自无库 202 通过、36 跳过，绑定真实库后各 238 通过，每次另有 75 子测试 | 两个变量先移除，再分别显式绑定两个专库。V `F2nodb`、`F2realdb` 均退出 0。空库测试到 0014，teacher_start_over_receipts 六列、复合主键。现行库 0015，start_over_receipts 四列、request_id 主键。两库均 25 表，回执结构不同。A、Q 不共用它们 |
+
+OC 的 T1 与 T2 运行根分别留下 186、43 份 Python 守卫激活记录。T1 的 `py-26424.log` 在同一秒阻止三次 cmd.exe 子进程创建，日志没有保留参数，无法反推具体命令。实际受控联接创建与拒绝另有独立节点证据。两组均没有未处理线程异常或对外连接放行记录。
+
+**两项首版失败的补证。** V 确认 F、F2 和 S 的执行器、任务服务、相应超时测试、更新服务与 U2 用例字节一致。以下分别核预期状态与原始失败边界。
+
+- `late24exact` 在 F2 以原 600 ms 预算执行延迟 1.5 秒的模拟响应，原节点通过。V 的独立读取脚本初次误把任务键当成尝试表的列，报错保留。改由执行表关联，另起四个根，`aicheck-F-*`、`aicheck-F2-*` 在引导管道发送前延迟 850 ms，两版都重现 paused、executor_unavailable、not_sent，无发送标记、无候选。取消注入后，两版都先写发送标记，模拟发送一次，迟到结果为 outcome_unknown，零候选。首败只能定位到未发送类别，无法推定具体系统调用。A3 另验重启、未重发与落盘失败。
+- 更新首败发生在模拟旧进程就绪前，当时没有进入更新切换。F2 的相同节点在整组通过。V 的 `R24ready` 记录旧进程约 1.02 秒就绪，之后才启动测试助手，结果 unknown、INSTALL_PROCESS_EXITED。未知库头仍是原值，完整性 ok。与 S、F 的超时码分列。首版旧进程内部迟滞的成因未明，未改等待上限，保留为环境跟踪项。
+
+上述两次首败未涉及本轮改动的执行链。依据持久状态、受控反例、实际触发位置和 F2 全组结果判定相应 P1 路径，未声称消除所有环境时序波动。
+
+### 发行条件节点逐项处置
+
+以下为本轮**未验**的 11 项。按 F2 实际发现清单、测试体和输入文件核对。未改提示词信任链、发布标识、打包入口、安装器脚本、渠道图标、升级助手或更新服务。下列依赖只验证既有发布材料或生成物，不控制本轮恢复、自动备份、模拟未决任务、真实旧链、更新取消与越界、匿名协作、平台规则或事务路径。受影响的源码节点另跑并核终值。按[签收口径](../specs/unified-desktop-web-p1.md#最终组合的签收口径)列为发行前限制，不计入通过数。补验由对应发布材料保管方提供输入，OC 在另获准的发行验证根执行，Codex 复验。
+
+| 入口，节点名省略 test_ | 条件、本轮影响和补验动作 |
+| --- | --- |
+| T1 test_prompt_package.py · `public_v13_package_applies_weekly_and_ignores_daily` | 未提供 `KGM_PROMPT_V13_ORIGINALS` 下序号 13 的正式 manifest 与 package。只限制该签名包周生效、日忽略的结论。提供两份原件后离线核签名及摘要再跑，保留原信任键 |
+| T2 test_d2_manual_ai.py · `archive_module_scope_covers_host_and_same_origin` | 缺原 `KGNext-D2Verify.exe`。仅核历史 D2 宿主和同源模块清单。按原身份提供后只读解包核指纹，禁止启动旧程序 |
+| T2 test_installer_channels.py · `inno_both_channels_compile_syntax_only` | 未配 `KGM_INNO_ISCC`。只有渠道安装脚本编译语法未证，按核定的 Inno 6.7.3 工具链授权重验 |
+| T2 test_installer_version_info.py · `derived_loader_changes_only_version_info` | 缺指定 Inno 工具链。补核私有 loader 只改版本资源 |
+| 同文件 · `preview_channel_keeps_build_id_and_exact_notices`、`stable_channel_keeps_build_id_and_exact_notices` | 同上。按预览和正式两个渠道分别核构建号、版权及通知 |
+| 同文件 · `wrapper_leaves_the_vendor_toolset_untouched` | 同上。另核发行封装前后供应商目录指纹 |
+| T2 test_installer_channels.py · `nsis_syntax_check_with_synthetic_preview_payload`、`nsis_uninstfinalize_invokes_external_callback` | 未配 NSIS 3 的 `KGM_NSIS_MAKENSIS`。分别补合成载荷语法、卸载封装外部回调，继续禁用真实签名 |
+| T2 test_windows11_portable_static.py · `signed_wrapper_accepts_genuine_runtime_when_supplied` | 缺 `KGM_WEBVIEW2_RUNTIME_INSTALLER_X64` 的固定原件。仅限制真安装文件正例，按原钉住摘要核验，不能用占位文件代替正例 |
+| T2 test_app_updater_version_info.py · `actual_pyinstaller_pe_has_main_and_updater_version_resources` | 唯一显式未选。测试会用 PyInstaller 实际构建两个探针，本轮未授权构建。补验主程序和更新助手 PE 资源，不在受阻设备执行 |
+
+T2 另四个节点来自 test_windows11_portable_static.py。V 在 C 上首先记录守卫拒绝和系统 Windows PowerShell 的脚本策略拒绝。未改变系统执行策略。改用已有 PowerShell 7，仅对摘要、目录和参数匹配的解析夹具及必拒绝的封装输入放行，编译器和实际应用均不存在。`installer_powershell_parses_and_derives_release_identity`、`signed_wrapper_rejects_unrelated_file_with_matching_caller_sha`、`signed_wrapper_rejects_invalid_runtime_paths`、`signed_wrapper_syntax_check_keeps_bounds_without_pin` 由 OC 和 V 在 F2 实测。仅给出解析及拒绝路径结论。
+
+### 恢复、定时与线程的复验
+
+**保护核验。** `RestoreCore.install` 对保护包的二次 verify 先保存 source_revision 和 target_revision，正式包的路径、摘要和 snapshot_id 取自创建结果。`restore_service.py:1020` 调原 `discard_verified`，成功后才进入 `protection_ready`。原根、目录身份、祖先、联接和文件租约检查保持。未加目录扫描或历史清扫。
+
+- V 的 `R24fault` 在释放时注入 OSError，`R24identity` 在同一位置实际移开已核目录、另建同名目录及标记。后者由原清理逻辑报 BACKUP_CLEANUP_UNSAFE。两次均仅到 release，未进入 wait_host_idle 或 stop_transport，返回 failed_keep_old、RESTORE_PROTECTION_FAILED，旧资料和租约状态正确。正式包再核旧库及 16 份资源。独立操作正常重试后，失败现场的 24 个文件与无关核验仍在，各自释放自己的材料。旧保护包、替换标记与域外哨兵未变。
+- `R24reverse` 把 263 字符档生成的包安装到另一非空档案，再将正式保护包恢复到新空目标。原档案与目标的 ID、旧库指纹、历史、资源摘要、当前指针、两份正式包重开一致，完整性 ok、外键零异常。正常退出和新进程冷开没有本次 verify 残留。
+- 新增 ProtectionCleanupGateCase 的 9 项覆盖空和非空、反向恢复、取消、忙、宿主拒绝、核验失败、写日志失败、释放失败重入和 quiesced 后强制退出。另核原崩溃组的 16 节点，含旧库及资产移开、新库及资产安装、installed 日志、终态日志六个强退点。安装完成前回到完整旧组，完成标记后保留新组及所需旧现场。保留 WAL、日志损坏、回执失败与拒绝写入的断言。
+
+**计划记录。** `backup_chain.SCHEDULE_STORE_LOCK` 是进程内共享可重入锁，包住实际文件读与原子替换。成功和失败在锁内重读、核 revision 并提交，成功还要 enabled。设置保存按最新记录保留已完成点，推进 revision。V 在一次中间稿将旧成功写者停在 save 入口，宿主已退出仍能写盘。又注入仅针对计划文件的替换失败，同一操作出现 unknown 和 ok 两条终态。两项均退回 OC。最终退休标志按宿主锁再计划锁更新，停止工作线程和清扫在外。无反向取宿主锁的操作。写入失败仅记录固定码 BACKUP_SCHEDULE_WRITE_FAILED，不含路径与异常文本，不重发备份。文件系统的受限补发见下。
+
+- CC 初稿用未经过 ScheduleStore 的裸句柄，另一例等待超时后未实际落盘。V 排除复制未完成时的未发现节点，复核 `ccTrial05b` 一败、一例超时后表面通过。改用真正的读者、两方写入完成证据和独立释放事件。`testgate-schedulegate-red` 两败，`testgate-schedverify-green` 两过，再进入 F。
+- F2 上 V `R24overlapLock` 实测读者见首次完整记录，释放前没有原子替换，补跑后新读者见第二个包。`R24revision` 最终为 revision 2、禁用，`R24retire` 最后一次获准写在退休返回前，随后成功与失败均不能再写。`R24permissions` 核新文件与已有普通文件均受限。`R24persist` 对计划文件注入拒绝，第二包保留、成功点不推进，恰一条备份成功终态及一个固定码告警。进程外未共享读句柄仍可导致真实写入失败，未承诺跨进程互斥。
+
+**更新取消与联接。** 取消测试初稿在原终态等待后另加 5 秒，退回。最终保留 1 秒取消响应，终态和 join 共用原 8 秒，不延长服务端 10 秒屏障。V 在 `R24cancel` 暂停终态发布后的工作线程，确认测试等待退出，响应已关闭、暂存已移除、服务端未主动放行。两处 mklink 捕获改为直接保留原始字节。CP936 下联接真实创建且退出码 0，仍拒绝越界和保护哨兵。未修改下载、更新服务或系统代码页。
+
+**Windows 拒绝替换文件时的行为。** F2 限计划配置文件的原子替换。仅错误 5、32 可在校验后对原临时文件再尝试一次。复核临时文件身份、单链接、权限、字节和目标的原缺失状态或原身份、长度、时间与内容摘要。不得再次写包、延长等待、放宽权限或循环。第二次成功报固定码 BACKUP_SCHEDULE_PUBLISH_REISSUED。无法核实时保留首错，不移除未知文件。
+
+| V 独立试验 | 观察与判定 |
+| --- | --- |
+| `F2throw`、`F2ident`、`F2edge` | 目标新出现、消失、换身份、保时间改内容，临时文件被换、同字节换身份、碰撞、硬链接、超限和不可核验等反例均保住受保护对象。可安全补发的情形核实际替换次数及日志 |
+| `F2burst` | 对同一计划预设 320 轮，227 轮并发配对完成后，在下一轮**单独重新启用**时遭 WinError 5，进程退出 1。现场仅有配置文件，仍为 revision 454、禁用，保留成功名。没有到达下一对并发动作。该压力试验未跑满，不计通过 |
+| `F2trace`、`F2denySolo` | 单调用者连续保存 1,200 次，1,181 次直接写入、12 次首拒后写入、7 次连续两次错误 5。七次均明确拒绝、原字节不变，最终 revision 1,194。另持真实不共享删除句柄使写者连续被拒，保留上一成功名，释放后显式保存成功。原首败未记录第二次系统调用，无法指定占用者 |
+| `iso24` | 另设 320 个独立起始目录，逐对暂停旧成功写者后提交禁用。320 对均按成功记录、设置更新的顺序各写一次，落盘 revision 2、禁用、成功名保留，零遗留临时文件。与连续更新同一文件的压力试验分列 |
+
+签收范围为进程内锁序、可见拒绝与失败保护。Windows 仍可能拒绝保存。成功打包后若成功点写入被拒，正式包仍保留，旧成功名不变并有固定码告警。不能据此承诺任意占用或连续高频写入都能成功。
+
+### P1.2 业务操作、恢复和重开
+
+本轮以 P1-F1 的 A、B、C、D 为合成角色，固定 2026 年 10 月 19 日和 25 日、当地时区、两学期和历史班名。以下为 V 在 `V/ev` 下的独立重放。`F2` 与 24 日补验的 `R24` 均对应同一最终候选。引用参考夹具时重新建档，并用新的探针直读库、资源或服务返回。
+
+| 场景 | 实际操作和持久结果 | 相对证据 |
+| --- | --- | --- |
+| A1 | A、B 两档案各自同日 POST 201 后 200，返回同一日计划。按 1 保存到 2，旧基准拒绝 409 VERSION_CONFLICT。预览并恢复 1 到 3，同请求重放仍为 3。各自重开只有一份有效计划和三版，指向恢复内容，班名中一班，两档案 ID 不同 | `F2A1` |
+| A2 | V1、V2 对应当时的日稿 2 和 3。重开后核候选、周稿、来源与游戏文字。V2 改来源重算摘要、V1 错 schema 均被 WEEKLY_AI_INPUT_INVALID 拒绝。篡改包逻辑校验失败。合法包恢复后逐版相等 | `F2seed2`、`F2A2` |
+| A3 | F1-U 发送一次，结果未知，候选 0，再试须确认。F1-R 在写结果时中断，dispatching 状态不可重跑，解除故障后原结果落盘、候选 1。两例重启发送数均为 0，未采用没有正文推进 | `F2seed3` |
+| A4 本机 | 失答后返回 422，本机旧计划可读，保留原请求和核验凭据。重试复用两者，完成 200 后待决清零。另建新档案后旧请求返回 422，保留新待办 | `F2seed4` |
+| A5 档案 | 实际制作两个完整包与旧增量链，分别验证完整包和重建包。0030 库摘要相等。日计划 1、日稿 2、周稿 3、确认 1 指向周稿 3，模拟任务和候选各 1，观察资源 2。缺原件时拒绝，重开后数量、指针和图片摘要不变。错父与错链另见 T1 | `F2seed5`、`F2A5` |
+| A6 本机 | 核个人补充、确认版本、跨园班与错误版本拒绝。另接下一表 A4 的实际在线重置结果，解析重置前后 DOCX 的正文与表格 | `F2seed6`、`F2A46`、`R24A46v24` |
+
+**A4 后接 A6。** 两次各建独立 MySQL 0015 业务库，A、B 在同班同周产生共享周稿、确认、活动及同事操作。重置和后续读取使用同一批业务对象。V 通过真实服务与库完成写入，受控响应接入本机代理和导出。没有调用真实园所端点。
+
+| 核对点 | 结果 |
+| --- | --- |
+| 业务重读 | 重置前后 B 所见确认和活动内容摘要不变。作者可空，实名与匿名混排，详情可读。不得以匿名项的作者身份修改。个人栏目未进共享，Word 仅有 B 的补充，正文摘要一致。错班、错园、错个人稿、错确认和过期版本被拒 |
+| 回执 | 核确认操作顶层与保存操作嵌套的 confirmed_by。新重置后，落库、查询、同号重放、代理四处皆空。模拟合法存量时库内仍为原值，后三处皆空。核请求参数指纹与存量快照未被读操作改写。错参重放 REQUEST_CONFLICT，越权回执 OPERATION_NOT_FOUND。必需字段缺失和非法类型拒绝 |
+| 故障和锁序 | 完成回执插入前故障，事务回滚，整组记录摘要未变，后续显式重试成功。保存或确认各与重置交换先后共四组，实测后到者等待，最后落库和返回均无署名。两教师并发重置均完成，二人和相关周操作记录清零，两份确认保持匿名 |
+| 后续风险 | 原协议仍能删除教师。本次只验证匿名共享及原协议恢复。P3 须先保护已关联账号、处理旧客户端和清空请求，再考虑个人档案开通 |
+
+V 在 `R24A1`、`R24f1_a2` 至 `R24f1_a6` 另起新根复验。两次 A4→A6 中，重置前后导出均为 200，正文摘要 `2b6c8f0ec2299ad6…`。第二库执行前只含初始种子行，执行后 9 条无教师列的完成回执，库头、权限与表结构复核见 `G/a24before.log`、`G/a24after.log`。只对照生成的文档内容，没有在 Word 中验排版。
+
+**A5 路径与包。** V 的 `R24short`、`R24259`、`R24260`、`R24261`、`R24263` 各自按普通绝对路径实际测得 234、259、260、261、263 字符，逐档核 8 张衍生图的打开与释放、16 个载荷、正式包、空目标、重开与独立冷开，正常终态无本次临时副本。核 F2 模块来源及测试子进程。取消、并发抢占同名目标和包损坏在 `F2negCancel`、`F2negRace`、`F2negCorrupt` 验证。两向互读见 `F2readsS`、`R24SreadsF`。S 恢复 F2 的包后仍有原版那一个核验目录，不把 S 当作修复版。OC 另用独立根完成四档长路径及两向恢复，跨版本制包的 208 字符普通路径不折算为长路径证据。
+
+### P1.3 平台边界和双库事务
+
+V 在 Windows 与匹配锁的 Linux 各设 9 个冷进程场景。Linux 先按 F2 清单逐个核对 backend。`V/ev/F2w0` 至 `F2w8`、`V/ev/lxF2` 与 `V/ev/lx24` 记录参数、模块、文件来源、异常栈和副作用。Linux 由 `env -i`、独立 HOME、`unshare -Urn` 和审计钩子隔离。按预期结果判定，负对照的退出 0 表示成功捕获既有阻断。
+
+| 入口 | 两平台对账和后续边界 |
+| --- | --- |
+| L1 | `prepare_content` 通过 d1、d2，两种列表、对象、布尔、整数错误字段均拒绝。`default_state`、`build_calendar_candidate` 实际生成 10 月 19–25 日七天，首日教学、末日非教学。另用内存行验证 `explain_range` 的可选日和周次投影。日历及日稿各引入 13、3 个 app 模块，两端集合和业务输出相同 |
+| L2 | 原模板经 `generate_daily_export_docx` 渲染，正文 XML 摘要 `b8e058245a3acc91…`。36 格、2 个表外段落，核园名、班名、教师、第 8 周、19 日和第 11 格（从 0 起）的“比较两种树叶”。日导出与审议分别引入 2、5 个 app 模块。审议生成器仍反向依赖 `app.local.curriculum_content`，拆出内容校验后再接服务 |
+| L3 | Windows 可导入本机入口。Linux 的 local.app:26 经 api:34、config_ai_service:29、ai_config_service:59 首阻于 credentials:195，直接导入 local.runtime 阻于第 68 行，均为导入期 ctypes.WinDLL。旧 app.main 及 services.calendar_read_service 在两端均带入 app.config 和 app.database。local.calendar_read 可独立加载。后续由服务注入配置、会话、日历和凭据接口，原生能力留在 Windows |
+| 副作用 | V 成功试片记录的写文件、读 dotenv、子进程、建目录、改名、删除和网络请求事件均为零。成功试片未加载旧配置、数据库初始化模块、凭据、runtime 或原生窗口。入口探针仅导入，未启动真实服务 |
+
+Windows 的 `F2w5`、`F2w6` 首轮退出 1。导入 SQLAlchemy 期间，Python 的 platform 查询系统版本，尝试在 subprocess 准备阶段读写打开空设备，被审计钩子拒绝。尚未定位到应用平台边界。相同守卫及脚本在独立冷进程 `F2w5check`、`F2w6check` 分别实际导入 runtime 和 app.main，后者确实带入配置与数据库。Linux 两轮均逐一捕获预期边界。环境查询的间歇行为保留，不视为应用已消除平台依赖。
+
+Q 的试验表单独建在隔离库，未写迁移。单教师 SQLite 原模型按班级、日和有效状态约束，Q 试验另含园、教师。`V/ev/F2Q` 使用独立连接、SQLite 外键和条件唯一索引，MySQL 两个专库使用 InnoDB、有效行生成列与唯一键。复读时同时核版本和指针。
+
+| 项 | V 实测 | 交接 |
+| --- | --- | --- |
+| Q1 | SQLite 延迟复合外键允许先指向将写入的首版。MySQL 立即拒绝 1452，改为同一事务内父行空指针、首版、回填指针。提交前另一连接均看不到半成品，重开一条父行、一版及一个相符指针 | P3 在提交前核指针完整，事务外不得暴露空指针 |
+| Q2 | A 同键重复被 SQLITE_CONSTRAINT_UNIQUE 或 1062 拒绝。B 同班、D 异园可各建一条。另一日期先失效再新建，旧版本仍在且仅一条有效 | 身份和有效性同时入键 |
+| Q3 | 同键竞建后只余一条，按旧版本竞写只推进 1→2，竞争者更新 0 行后回滚，无多余版本。SQLite 等约 0.28/0.28 秒，MySQL RC 约 0.22/0.23 秒，RR 约 0.23/0.23 秒 | 时间只描述本轮事件交错。冲突须可辨认并重读 |
+| Q4 | 写父行、写内容、回填指针后提交前分别中断。外部连接在事务中与回滚后均与前态一致。错指针被 SQLITE_CONSTRAINT_FOREIGNKEY 或 1452 拒绝 | 保留约束和三处回滚 |
+| Q5 | 提交前后新连接看到完整 2→3。再写第 4 版，读事务在 RC 看到 4，在 RR 仍为 3，结束后均见 4，正文同版。`V/ev/F2Q5`、`R24Q5` 另用本机实际写事务与屏障，已有写者时快照未生成，新写被 LOCAL_BACKUP_BUSY 拒绝。提交后快照读到两行和一致指针，完整性 ok、外键零异常 | 本机屏障不跨服务器工作进程。服务端一致性与备份另定，不把试验表当线上设计验收 |
+
+CC 的 F2 专库首轮在 JSON 输出后因仓外脚本缺少 sys 导入而退出 1。即使离线断言成功，也排除这对库的通过结论。12 月 24 日改用新实例的两个零表库。实例准备时首次沿用错误的迁移输入目录，尚未建库即停止。核定容器、套接字及 CC 的 F2 后继续。CC 的只读预检首轮有脚本语法错误，修正后先核库，再对 RC、RR 各执行一次，双流、退出 0 及独立断言见 `CC/runs/F2q24`。两库均实测竞建 1062、竞写一方更新 0 行、三处回滚和读可见性。V 只读复查 `G/q24before.log` 与 `G/q24after.log`，各有 9 条父记录、7 条内容记录，按场景区分约束单测与完整计划。另核 OC 的 SQLite 试验与 V 自建的双库结果。
+
+### 证据索引与交接
+
+- 仓外相对路径以 `kgcl01` 为根。`G/index24.txt` 收录 858 份主要证据的相对路径与 SHA-256，索引摘要为 `f684016d8d6b07686670e6a1ae1bf440b2128ec82b0c06a67034b1d6985ebaa7`。E1 位于 `kgcl01/G` 的 RUN.txt、id24.identity、F2-freeze.log、F2-patch.log、F2.json、F2-source、linux-setup.log、linux-pre.log、q24before.log、q24after.log、a24before.log 和 a24after.log。原始提示词、命令、起止和返回值按 OC0–12、CC0–7 分段保留。原生会话退出码与测试进程退出码分别核对。
+- OC 见 `OC/F2-final24.md`、`OC/evidence/F2-*` 和各运行代号的 JUnit、双流、包与指纹。CC 见 `CC/F2-g3.md`、`CC/F2-final24.md`、`CC/runs/F2` 与 `CC/runs/F2q24` 的独立断言。V 的 E2–E4 见 `V/ev` 对应代号的 begin、end、out、err、输入副本和独立数据根，Linux 用 start、end、exit。失败根和未知遗留不清理。数据库核对结束后按容器 ID、镜像和套接字挂载核实，停止本轮三个转发端口和三个 MySQL 实例，保留隔离库。
+- 下一轮建议按 [P1-INTEGRATE-01](../tasks/current.md) 先整合到实际开发线。P2 交接页面入口、桥、会话与档案边界。P3 交接旧重置删除教师、身份防护和双库事务风险。未启用个人在线写入或正式迁移，未执行产品构建、真实 AI、真实同步、签名、推送和发布。
