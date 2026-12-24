@@ -999,7 +999,6 @@ def test_junction_staging_root_rejected_without_write(tmp_path):
     created = subprocess.run(
         ["cmd", "/c", "mklink", "/J", str(junction), str(outside)],
         capture_output=True,
-        text=True,
     )
     assert created.returncode == 0, created.stderr
     package, build_id, package_sha, package_size = _make_package(tmp_path / "pkg")

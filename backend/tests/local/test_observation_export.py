@@ -818,7 +818,6 @@ class ObservationExportCase(LocalTestCase):
         result = subprocess.run(
             ["cmd", "/c", "mklink", "/J", str(root), str(outside)],
             capture_output=True,
-            text=True,
         )
         if result.returncode != 0:
             os.rename(backup, root)
