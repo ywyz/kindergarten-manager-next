@@ -1,8 +1,8 @@
 # 统一教师端 P1 复验记录
 
-2026-12-24 · [P1-CLOSE-01 阶段总验收](#p1-close-01-阶段总验收) · [P1-PATH-01 长路径备份复验](unified-desktop-web-p1-review.md#p1-path-01-windows-长路径备份复验) · [P1-RESET-01 修复复验](unified-desktop-web-p1-review.md#p1-reset-01-修复复验) · [当前运行单](../tasks/current.md)
+2026-12-24 · [P1-INTEGRATE-01 开发线整合](#p1-integrate-01-开发线整合与双会话交接) · [P1-CLOSE-01 阶段总验收](#p1-close-01-阶段总验收) · [P1-PATH-01 长路径备份复验](unified-desktop-web-p1-review.md#p1-path-01-windows-长路径备份复验) · [P1-RESET-01 修复复验](unified-desktop-web-p1-review.md#p1-reset-01-修复复验) · [当前运行单](../tasks/current.md)
 
-**最新结论**　P1 三项出口在组合候选 F2 上通过。开发线仍为原版，六组差量尚未提交。见[阶段总验收](#p1-close-01-阶段总验收)和[下一步运行单](../tasks/current.md)。各历史章节保留当时判定，首版失败和未验项目不跨候选改判。
+**最新结论**　本地 [dev@706dd3a 的三项出口已通过](#p1-integrate-01-开发线整合与双会话交接)，六组修复与整合提交均已落地。[P2a 和 P3a](../tasks/current.md) 已启动技术交接。未开放个人在线写入。各历史章节保留当时判定，首败、未验和发行条件按各次身份记录。
 
 ## 2026-12-22 原版 P1 核查
 
@@ -597,4 +597,85 @@ CC 的 F2 专库首轮在 JSON 输出后因仓外脚本缺少 sys 导入而退�
 
 - 仓外相对路径以 `kgcl01` 为根。`G/index24.txt` 收录 858 份主要证据的相对路径与 SHA-256，索引摘要为 `f684016d8d6b07686670e6a1ae1bf440b2128ec82b0c06a67034b1d6985ebaa7`。E1 位于 `kgcl01/G` 的 RUN.txt、id24.identity、F2-freeze.log、F2-patch.log、F2.json、F2-source、linux-setup.log、linux-pre.log、q24before.log、q24after.log、a24before.log 和 a24after.log。原始提示词、命令、起止和返回值按 OC0–12、CC0–7 分段保留。原生会话退出码与测试进程退出码分别核对。
 - OC 见 `OC/F2-final24.md`、`OC/evidence/F2-*` 和各运行代号的 JUnit、双流、包与指纹。CC 见 `CC/F2-g3.md`、`CC/F2-final24.md`、`CC/runs/F2` 与 `CC/runs/F2q24` 的独立断言。V 的 E2–E4 见 `V/ev` 对应代号的 begin、end、out、err、输入副本和独立数据根，Linux 用 start、end、exit。失败根和未知遗留不清理。数据库核对结束后按容器 ID、镜像和套接字挂载核实，停止本轮三个转发端口和三个 MySQL 实例，保留隔离库。
-- 下一轮建议按 [P1-INTEGRATE-01](../tasks/current.md) 先整合到实际开发线。P2 交接页面入口、桥、会话与档案边界。P3 交接旧重置删除教师、身份防护和双库事务风险。未启用个人在线写入或正式迁移，未执行产品构建、真实 AI、真实同步、签名、推送和发布。
+- 当时建议按 [P1-INTEGRATE-01](#p1-integrate-01-开发线整合与双会话交接) 先整合到实际开发线。P2 交接页面入口、桥、会话与档案边界。P3 交接旧重置删除教师、身份防护和双库事务风险。未启用个人在线写入或正式迁移，未执行产品构建、真实 AI、真实同步、签名、推送和发布。
+
+## P1-INTEGRATE-01 开发线整合与双会话交接
+
+### 冻结依据与权限
+
+2026-12-24，按 `git show ae4b465cd5950826751035dc4cb1d3e8ab3cbff1:docs/tasks/current.md` 中的 G0–G4 执行。R 为该 docs 提交，S 与 B 均为 `b512c48c29862e89d3bae6ebd0745323f153b0d4`。本轮授权本地普通源码提交、整合到 dev、隔离 Linux 锁依赖与 MySQL、复验后启动 P2/P3 技术交接和 docs 提交。未授权远端推送。原生 OpenCode 使用 `opencode-go/glm-5.3`，唯一源码 Git 执行人。原生 Command Code 使用 `deepseek/deepseek-v4.1-flash --effort max`，只读源码。Codex 负责逐步门禁、独立复验和文档。
+
+- 仓外新根 `ki01` 下 G 保存冻结、双流、起止与门禁。实值表 `G/RUN.txt` SHA-256 为 `0cd2c03901e7af71a3ae9c555f97c71194aa1d7370ceadcd8af84662ab6f85b4`。OC、CC、V 分别使用自己的归档、恢复目标、运行目录和凭据。原始材料只在本机。启动时逐树核工作树清单、HEAD、索引、未跟踪和在途操作。六个修复树仅有核准修改，dev、main、docs 干净。nightly 和其它工作树原样保留。
+- 同一 B 归档 1,233 个路径，SHA-256 前缀 `bad3358a84fc1472`，清单 `02b273ed606df334`。P1-F1 `5d7eaf0edbdb1d9f`，HKO 200 份 `bab90dedb91ce5c3`，日模板 `6066515516209824`。重新只读核对 1.0.4-test.20261220v1 的 public-verified 安装器和更新 ZIP，分别为 `24536dcab869f755`、`7b00f6452cb3e05a`，与前述留样一致。
+- Windows 11 26300 x64、标准 GIL CPython 3.14.10、Node 26.12.1。桌面和协作锁 50 项相符。每次运行先启用独立环境、禁 dotenv 与字节码，验证 Python、Node 及子进程拒绝外联。仅限受控测试回环、合成凭据、受限权限及联接夹具。Linux 两个新环境按 backend/uv.lock 离线安装，28 项一致。Ubuntu 进程在独立网络命名空间中运行。MySQL 8.4.11 两个新实例禁外网、禁数据库 TCP，由本机受控代理连接专有套接字。锁定初始化账号，每个别名单库权限，外键与唯一检查均开启。
+- 准备阶段的目录误认、清单默认编码和 WSL 脚本行尾错误均留在 G。改查真实候选文件，显式读 UTF-8 并用 LF 传递脚本。仅在本轮实例的套接字目录给专属组穿越权，逐库核权限后才放行。旧库、旧结果及首败目录不作测试输入。
+- 开工图谱 `kgm-dev1212` 为 12 月 19 日快照。复查 43 条路径及三个范围后按实际文件补核。例如 `RestoreCore.install` 通过 `_service()` 调用保护捕获，不能依据图谱零入边删除。
+
+### G1 与 G2 提交对账
+
+两名执行者和 V 分别核过六组差量。OC 按分组重建，CC 从 B 独立归档应用组合补丁。V 二进制读取原文件，同时按分组和整包执行 `git apply --no-index --whitespace=error-all` 的检查与应用。各组 `git diff --binary --full-index HEAD` 与冻结补丁逐字节相符。全量、差量和补丁三项 SHA-256 分别为 `8af101e878979f72774dce203913f119ac74a5e39eab301aa08b7caac6002fc0`、`547410e10af4f28a74eeeff339139e189445f20d1f9ece71a77bfe679f0d7dab`、`3bb840daaf5f3a98bb9393dce18b33608bfac113eff8833b624f349b6b79544e`。
+
+| 父级均为 B 的本地分支 | 文件 | 提交 | tree |
+| --- | ---: | --- | --- |
+| fix/reset-anonymous-shares | 16 | `a3b0e87706d15cbb076308308a2903fd2ccd5c8c` | `f8d06bf497dcf549b414bbb4e04d217ca3404f1a` |
+| fix/backup-long-path | 4 | `600b1028df1a89a94a70449c51919f7b707a1666` | `b058208f9e10b6f83b1dbbcb433770ab14331a3a` |
+| fix/restore-protection-cleanup | 2 | `42b8f74a46d75c1fe40ef72a8d8e5bbbd8cdad29` | `e4c07e6f1987ac6c17b79f9102b86b77b33f53bb` |
+| fix/scheduled-backup-success | 3 | `bbd63a291d406c12e4d7a31f79b5083dd38c529a` | `d25af93bf6549ec49e2cd2854cd62062a75e1560` |
+| fix/update-cancel-wait | 1 | `c1584114d59b88947dea0e1982ba79bc3812954d` | `bd3cbfd33cae8a4a0da521ae59be0cfc89b40cc1` |
+| fix/junction-output-capture | 2 | `7802b8ed5bcc85503ea7516d29163e7d2c1830ef` | `c8f4062cb9b1f9491d4bbf67a04f5a1923655d42` |
+
+- **实际 dev** 为 `706dd3a572d4b1acd4b60b6b9ed560d63d225af6`，tree `f73259729d8494e2cec4bac48ec824cffe62b676`。第一父级 B，后六个父级依表序。OC 按逐次实值单核每个路径、模式、原始字节、blob、暂存检查和 write-tree。Codex 逐次重读全部 1,233 条目及余差后发下一单。dev 另行核准，通过 `git merge --no-ff --no-commit -s octopus` 后先核暂存与父序，再普通提交。六个分支保留。需要退回时先冻结现场，B 可重建原版，六条分支可分组重放。整合提交可按第一父级另做逆向提交，重验受影响路径。未回退或重写历史。
+- **文件核对** 共改 27 个路径，新增 4,361 行、删除 87 行。其余 1,206 个文件及全体模式保持不变。末两组在 `desktop/tests/test_update_u1.py` 的联接与取消节点同时存在，SHA-256 前缀 `1adeac8eee0d1723`，blob `9f4425416e89a00d4dd8537d5aaa3df1c55506d4`。
+- **行尾** `backend/tests/local/test_restore_core.py` 原始 B blob 为 1,091 个 LF。F2 工作树为 1,091 个 CRLF 和 721 个 LF，摘要前缀 `4e043ee27dccab55`。dev 的 Windows 归档为 1,812 个 CRLF，摘要前缀 `b13a8703fc1f4c39`。还原为 LF 后两者字节完全相同，blob `4e6264873831eb9a8da6b6647228212a4bc5ea18`。三方另取实际 dev 归档 `a410a8d7cd0c24f84f9a270c780434a1f888e2e66419797cb6560f9b42d608c3`，清单 `5ce953b17e680ddebd1fedc2b6f49d6a59a985569866a123459dde0132ba54c3`。下文各根中的 F2 目录为本轮新导出副本。
+- **预演首败** OC 初报行尾误读，仓外重建先后遇到路径索引、集合序列化、混合行尾和缩写索引行比对错误。在 `g1/run-20261224-194333` 与 V 的 `G/gate2.log` 对齐。CC 的 `g1/result1.json`、`result2.json` 核到 27 个新旧 blob。首次写前门禁把字节串与文本比较，停在 HEAD 校验，无暂存。OC 修正检查工具后原门禁通过，见 `g2/run-20261224-195012`、`G/steps.log`、`G/int.json` 和 `G/pack.log`。
+
+### 实际集成树回归
+
+2026-12-24，时间为 UTC+8。OC、CC 的报告见各自 `g2.md`。T1、T2、T4 均使用隔离解释器 `-B -m pytest -p no:cacheprovider -W error::pytest.PytestUnhandledThreadExceptionWarning`。两端 T3 均为独立的离线依赖目录。下表不把子测试、独立复核和重复执行累加成通过总数。
+
+| 套件 | 原生执行结果 | Codex 独立证据 |
+| --- | --- | --- |
+| T1 本机 | OC `r72778fd`，19:55:48 至 21:42:28，`backend/tests/local` 发现 2,503，2,502 通过、1 跳过，另 1,005 子测试通过、194 警告，退出 0 | JUnit `3b07c158ff018008`。V `F2key1` 14 文件 262 通过、40 子测试通过、48 警告，含保护、崩溃、快照、长路径、旧链、匿名共享、重置及来源恢复 |
+| T2 桌面 | OC `rdd67385`，19:55:50 至 20:06:06，`desktop/tests` 发现 1,439，1,429 通过、9 跳过、1 未选，另 3 子测试通过、8 警告，退出 0 | JUnit `e05ae8dede8ce484`。V `F2key2` 10 文件 306 通过，`F2powershell` 4 项解析和拒绝路径通过。核对两份 JUnit 均无失败、无错误，两份标准错误均空 |
+| T3 前端 | CC 20:07:33 至 20:19:05，依次 `npm run typecheck`、`npm run test:d1`、`npm run test:baseline`，全部退出 0 | V 逐条独立运行同三条命令，均退出 0。两方 34 个 D1 文件包含于 79 个完整基线文件，磁盘清单与 PASS 逐项相等，三条标准错误均空。日历 73,049 行、7 项及跨时区对照通过 |
+| T4 协作 | CC 20:02:19 至 20:04:02，`backend/tests/collaboration` 无库 202 通过、36 跳过。再显式绑定不同空库与现行库，238 通过、无跳过。各另 75 子测试通过，退出 0 | JUnit `1676af88bd7bd6c8` 与 `6eec8694a6cd640c`。V `F2nodb`、`F2realdb` 计数相同。CC 与 V 各自的 A4→A6、MySQL RC/RR 和 Linux 冷进程均完成。CC 七个冷根各核 577 个后端文件 |
+
+**发行条件。** 逐项对照[上轮的 11 个条件节点和补验方式](#发行条件节点逐项处置)，与此次实际 JUnit 和未选参数一致。T1 缺正式提示词 v13 原件。T2 缺 D2 原验证包 1 项、Inno 工具链 5 项、NSIS 2 项、WebView2 安装器正例 1 项。另 1 项需用 PyInstaller 真构建主程序和助手资源探针，显式未选。27 个路径未改变这些材料的签名、安装编译、PE 资源、宿主归档或运行库钉住逻辑。更新与联接变化均在测试节点，已直接实跑。11 项保留发行未验，不用于证明本轮通过。发行验收人取得原材料和当轮权限后按原表补验。
+
+**探针首败和恢复依据。**
+
+1. CC 的 `f2-t4-schema` 正确输出表列后以退出 1 结束。它误要求 0014 套件执行后仍无数据。预检实证运行前零表，0005 已插入单例，实库套件还写入测试数据。CC 对保留的 JSON 独立核结构，V 的 `F2postChecks` 用自己的新连接复读，两边 0014 的 9 张非空表及行数一致。仅据预检、运行日志和实库重开签收。未清空或重跑失败库。
+2. OC `rbf9748b` 旧组合探针要求拒绝显式空署名，违反本次匿名合同。T1 明确通过 `test_explicit_null_confirmed_by_accepted_but_missing_or_bad_type_rejected`。V 的 A46 同时核保存与确认回执。新清空后的存储、查询、重放和代理无旧身份。构造的旧存量仍有原 ID，但后三个读通道均屏蔽。存量清洗和恢复后再核另列 P3 风险。OC 的旧进程顺序探针初次缺少后端导入根，另根 `r018cce4` 留下就绪后再启动助手的双流和结果。
+3. OC 与 V 的第一版发送探针直接查询尝试表不存在的 task_id。V 改从执行表关联。第一次重放有一次未发送的启动尝试，标记序列为 0、1，仅一次 sent，单次尝试断言失败。再在两个新根分别验证，`F2notSent3` 延迟 850 ms，停在分配后，未就绪、未标记、未发送，状态 paused / not_sent。`F2marked3` 无注入，ready、marked、sent、persisted 顺序成立，唯一一次已发送超时为 outcome_unknown，两例候选均为零。原 600 ms 预算的 `F2exactDeadline` 和 T1 原节点通过。保留时序敏感性，不推断任意负载下的耗时。
+4. V 的 A1 两个独立档案分别验证旧基准 409 和恢复重放仍为 v3。A2 重开核 V1、V2 的周稿及日依据摘要。A3 的 F1-U 标记和发送各一次，重开仍未知，无重发。F1-R 在落盘故障解除后恢复成功，只生成一份候选。A5 完整包、增量链和附件缺失分别重开，缺件返回 RESTORE_PACKAGE_INVALID，原库、历史和图片摘要保持。见 `F2A1`、`F2seed2–6`、`F2A2`、`F2A5`。
+5. `G/post.log` 复核 OC、CC、V 的基线与实际归档各 1,233 个文件，未发现增删或内容漂移。三方各记录自检 DNS 拒绝 6 次、连接拒绝 6 次、Node 拒绝 4 次。各运行根日志还记录 cmd.exe 子进程拒绝，OC 39、CC 9、V 18 次，其中 T1 主进程 3 次。受控联接及权限用例已实跑，未放宽守卫。两个 MySQL 容器均正常停机，转发已关闭，保留现场。
+
+### 故障、恢复和平台的独立复核
+
+以下均为 V 在本次开发线新副本的实测。括号中为 `V/ev` 下的证据名，省略本轮目录前缀 `F2`。每个 Windows 动态项可以从 begin 和 end 追到独立运行根、命令、时间、退出值、out、err 与守卫日志。
+
+- **定时成功记录**（overlapLock、revision、retire、permissions、persist）。另一读者持锁时不发布半条记录，释放后读到新包。变更设置最终为 revision 2 且停用。退休前已取得锁的操作先完成，退休返回后不再发布。持续拒绝时第二个正式包仍在，成功名保留旧值，终态只有一次备份成功，另记 `BACKUP_SCHEDULE_WRITE_FAILED`。包已生成与设置已保存分别核对。
+- **替换与异物**（throw、ident、edge、burst、deny、publish）。复核临时文件与目标的身份、内容、链接、权限和首错。同一路径 320 对读写，最终 revision 640，出现两次受控补发告警。真实占用导致两次替换均拒绝，配置字节和 revision 1 不动，释放后另一次明确保存才到 2。另做 100 次设置变更，100 次写成。重试计数只描述本机本次运行。
+- **取消与更新**（soloSched、soloCancel、soloJd、soloJb、cancel、ready）。先单跑四节点。两处联接创建及越界保护通过。暂停线程时已发布取消，响应和暂存已释放，随后等线程退出。更新负例记录旧进程启动、就绪、助手启动、未知结果的顺序。未知库头未回退，原进程退出 0，标准错误空，SQLite 完整性 ok。仅使用源码中的合成进程。
+- **恢复**（short、259、260、261、263、negCancel、negRace、negCorrupt、reverse、fault、identity、readS、SreadsF）。短根与四个长度下重开，日内容 4、周内容 2、确认 1、观察原件 4、衍生件 8、倾听 2、倾听附件 4。复核指针、原图、冷开、外键及临时材料。B 在 259 和 dev 在 263 新制的包由另一版本核验、恢复及冷开。取消、改名竞争、损坏均保留原件和域外哨兵。非空目标的保护包可恢复回旧档案。释放失败与目录换身份各保留 24 份现场材料，独立重试成功且未误删异物。
+- **共享和重置**（A46、dual、dbpost）。0014 库的 `teacher_start_over_receipts` 为六列，主键 teacher_id、request_id。0015 库的 `start_over_receipts` 为四列，以 request_id 为主键。两者均有 25 张表。用错凭据不返回完成回执。回执写入前注入故障，独立重读数据不变，另行重试成功。重置与同事保存、确认各交换先后顺序，四次均观测到等待，落盘与读取署名均为空。双教师同时重置后两名教师和双方私有操作均删除，共享确认保留。**旧路径仍可删除教师。** 禁止直接用此路径管理有关联个人档案的身份。
+- **数据库**（Q、Q5）。SQLite 可延迟校验首版外键，MySQL 的相同顺序报 1452。先建允许空指针的父项、插入内容再回填指针，可在同一事务提交。外部连接看不到半成品。同键创建只有一个成功，MySQL 另一写入报 1062，旧版本竞争的另一更新影响 0 行。三个注入位置分别回滚，错误引用拒绝。读已提交在原事务见 v4，可重复读仍见 v3，重开均为 v4。本机快照在已有写提交后进入，快照完整性 ok，无外键违规，竞争写入报 LOCAL_BACKUP_BUSY。试验表不作为产品迁移。
+- **冷进程**（I01、linux.log）。Linux 九个入口独立执行。教学日与非教学日、合法和损坏日稿、日模板 36 个单元格及 2 段、审议生成器对 local 的反向依赖均有记录。导入本机 app 与 runtime 触发 WinDLL 缺失。旧 main 与 calendar_read_service 导入会加载旧配置和数据库模块。未启动真实服务。
+
+### G3 双会话交接与 G4 签收
+
+本轮复核 [D01–D18](../specs/unified-desktop-web-p1.md#四p11-依赖写入和回退清单) 时，S 与 B 无差量。逐项对照[候选写入与回退台账](#p11-入口写入和回退复核)及上述 27 个路径。开发线没有引入 F2 以外的装配、写入或迁移变化。
+
+| 开发线出口 | 本地 dev@706dd3a 的结论 | 适用范围 |
+| --- | --- | --- |
+| P1.1 | 通过 | E1。六组可分拆复原，27 个路径与所有未变文件、模式和父序对账完成 |
+| P1.2 | 通过 | E1、E2、E4。T1–T4、A1–A6 和受影响回归通过。保留上列时序现象、首败、11 个发行条件项和旧重置限制 |
+| P1.3 | 通过 | E1–E3。L1–L3、Q1–Q5 有实际平台和双库证据。Windows 专用导入与旧配置的副作用已定位 |
+
+在 T1 收尾和独立复核完成后，由原两名执行者按同一 dev 树启动技术交接。CC 于 21:44:45 至 21:50:52 交 `CC/p3a.md`，OC 于 21:45:29 至 21:52:05 交 `OC/p2a.md`。两次均退出 0。双方只读代码，未实施 P2、P3 产品、测试或迁移。
+
+- **OC → P2a，D01–D06。** `frontend/d1.html` 与 `src/d1/main.ts` 装配 D1。`App.vue` 现有启动流程在 `bridge.ts` 等待 `window.pywebview.api`。`client.ts` 之外还有周计划、协作、审议的直接请求和宿主另存、导出通道。核对 `d1_server.py` 的本机应用、精确来源及启动令牌，`d1_host_api.py` 的关闭协调，`leave.ts` 的编辑检查及本机单一档案。会话、编辑器和档案各有不同的失效时点。P2.1、P2.6 首先验证无桥启动、越权拒绝、迟答、关闭失败与重开。未把现有代次机制判为已完成跨端隔离。
+- **CC → P3a，D05、D07–D11。** 先验证独立 Linux 生命周期与 P3.1 库头识别。0014 按教师和请求定位，0015 用请求和验证凭据查已完成结果。0015 脚本会删除旧表，有存量时须保全回执并先确定转换办法。`local/reset_service.py` 经协作代理调用 `collaboration/start_over.py`，旧路径仍删除教师。P3.5 要求旧清空与开通在同一教师身份上串行并重查关联，两个先后次序都不能留下孤儿。关联保护、撤销与丢答核对完成前禁止开通。P3.6 需按园、教师、班和日期验证唯一性，再验同号重放、版本竞争、首版指针和失败回滚。以上新保护尚未实现。
+- **共同样本。** 双方对齐 S1、甲园、A、101、PA、W1、会话 7、编辑器 3 和 2026-10-19 的日稿。O1 以基准 1 写 H2，提交后丢答只能核对原 v2。区分同号换文、旧基准、撤销、错身份、换站和迟答。首轮独立切片、文件分工及负例见[当前任务及两份执行提示词](../tasks/current.md)。
+
+本机 `ki01/G/index-final.txt` 按相对路径列出 1,540 份材料的 SHA-256，索引摘要为 `fc4d62b9137332772b1978c1589efc5fc843ca76d5b78ce006db7eb894aa07e8`。核对时由 `G/RUN.txt`、`G/steps.log`、`G/post.log` 进入两方 `g1.md`、`g2.md`、交接报告及 V 的独立证据。原生会话标识、双流和未脱敏现场留在本机。仅本地提交，未推送，未改 main 或 nightly。E5 的实机、Word 与教师体验另验，Windows 10、WPS 和干净机条件未补。未连接真实服务、执行真实 AI、安装升级、打包、签名或发行。

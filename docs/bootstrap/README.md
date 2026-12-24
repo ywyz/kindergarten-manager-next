@@ -2,10 +2,10 @@
 
 当前工作只从[任务入口](../tasks/current.md)接续。[项目协作规则](../../AGENTS.md)、[v2 实施状态](architecture-v2-readiness.md)及[系统架构](../../ARCHITECTURE.md)分别说明权限、证据和架构职责。
 
-## 当前分支与任务（2026-12-22）
+## 当前分支与任务（2026-12-24）
 
 - 正式版使用 `main`，开发版集成使用 `dev`，在研工作使用 `nightly`。文档在 `docs` 维护，修复按 `fix/<问题>` 命名。见[分支调整、清理与工作树交接记录](branch-review-20261222.md#开发线更名与在研线启用)。
-- 统一教师端见 [ADR 0007](../adr/0007-unified-desktop-web-architecture.md)、[P1 计划](../specs/unified-desktop-web-p1.md)及[两份执行提示词](../tasks/current.md)。开发线更名不改变 P1 的待派发状态。
+- 统一教师端见 [ADR 0007](../adr/0007-unified-desktop-web-architecture.md)、[P1 计划](../specs/unified-desktop-web-p1.md)、[开发线整合验收](unified-desktop-web-p1-review.md#p1-integrate-01-开发线整合与双会话交接) 及 [P2a、P3a 运行单和两份执行提示词](../tasks/current.md)。
 
 ## 2026-11-12 预览轮次记录
 

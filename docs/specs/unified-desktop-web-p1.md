@@ -2,7 +2,7 @@
 
 2026-12-24 · [ADR 0007](../adr/0007-unified-desktop-web-architecture.md) · [阶段总表](unified-desktop-web-implementation.md) · [D01–D18 审查](../bootstrap/unified-desktop-web-dependency-review.md) · [正式验收表](unified-desktop-web-acceptance.md) · [当前运行单和提示词](../tasks/current.md)
 
-**P1.1、P1.2、P1.3 已在候选 F2 上通过。** 详见 [P1-CLOSE-01 阶段总验收](../bootstrap/unified-desktop-web-p1-review.md#p1-close-01-阶段总验收)。六组修复仍为未提交差量，下一轮按 [P1-INTEGRATE-01](../tasks/current.md) 核对开发线整合与 P2、P3 交接。整合输出须另验。
+**P1.1、P1.2、P1.3 已在本地 dev@706dd3a 复验通过。** 见 [P1-INTEGRATE-01 开发线验收](../bootstrap/unified-desktop-web-p1-review.md#p1-integrate-01-开发线整合与双会话交接) 和 [P1-CLOSE-01 候选验收](../bootstrap/unified-desktop-web-p1-review.md#p1-close-01-阶段总验收)。下表及末尾勾选保留候选 F2 的身份。[当前任务](../tasks/current.md) 转入 P2a、P3a。
 
 ## 一、阶段判定
 
@@ -188,7 +188,7 @@ OC 使用本轮新建并确认启用外键检查的 SQLite 文件，CC 使用专
 - **逐项处理条件用例。** 能合法隔离并具备材料的节点本轮执行。缺条件只记未验，列出节点、依赖、补验方式、影响和责任人。仅当已依据正式范围和差量证明某节点与三个出口及受影响回归无关时，才可单列为阶段外限制。不能仅因资源缺失或成本高改判不适用。E5 另验。
 - **报告只给一次最终判定。** Codex 在同一复验记录分别列明三项出口的结论、覆盖范围、首败、重跑、仍未验与下一责任边界。候选验收、源码提交、开发线整合和实际发布分别记录。未获得源码 Git 授权时可完成候选复验，不能声称已合入 dev。
 
-**Codex 复核清单**　下列勾选仅对应 P1-CLOSE-01 的 F2。开发线整合时按实际树另验。
+**Codex 复核清单**　下列勾选仅对应 P1-CLOSE-01 的 F2。开发线另见[实际树复验](../bootstrap/unified-desktop-web-p1-review.md#p1-integrate-01-开发线整合与双会话交接)。
 
 - [x] **P1.1 · E1**　18 项主责齐全，S 与 B 差量逐项有去向。复查 D05、D07、D08、D10 及全部写入和回退台账。锁、模板、旧包和测试入口有来源。
 - [x] **P1.2 · E1/E2/E4**　T1–T4 和 A1–A6 有原始结果、首失败与跳过说明。独立重放同日冲突、V1/V2、未知发送、旧重置与恢复重开。确认版本和旧档案能复核，受影响回归全部通过。
