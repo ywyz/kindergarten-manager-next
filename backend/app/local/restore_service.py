@@ -1003,6 +1003,21 @@ class RestoreCore:
                     cancel=cancel,
                     progress=self._snap_progress(progress),
                 )
+                # The verify result is this operation's own temporary staging
+                # copy of the *formal* protection package.  Copy the scalars
+                # the journal needs, then release the staging by its verified
+                # identity - before the protection_ready journal write and
+                # long before the switch - so nothing of the teacher's old
+                # archive stays parked in a verify-* directory.  The formal
+                # package, prior protection packages and every other
+                # operation's directories are never touched; a release
+                # failure surfaces as RESTORE_PROTECTION_FAILED and refuses
+                # the switch instead of being swallowed.
+                protection_facts = {
+                    "source_revision": protection_verified.source_revision,
+                    "target_revision": protection_verified.target_revision,
+                }
+                self._service().discard_verified(protection_verified)
             except RestoreFailure:
                 raise
             except (
@@ -1014,7 +1029,7 @@ class RestoreCore:
                 raise RestoreFailure(
                     "RESTORE_PROTECTION_FAILED",
                     "protection",
-                    "恢复前保护副本创建失败，当前档案未更改；"
+                    "恢复前保护副本创建或核验材料释放失败，当前档案未更改；"
                     "请检查磁盘空间后重试",
                     details={
                         "backup_code": str(
@@ -1030,8 +1045,8 @@ class RestoreCore:
                     "path_name": paths.protection_path.name,
                     "sha256": protection.sha256,
                     "snapshot_id": protection.snapshot_id,
-                    "source_revision": protection_verified.source_revision,
-                    "target_revision": protection_verified.target_revision,
+                    "source_revision": protection_facts["source_revision"],
+                    "target_revision": protection_facts["target_revision"],
                 },
             )
             self._check_cancel(cancel)
