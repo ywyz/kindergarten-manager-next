@@ -4,7 +4,7 @@
 
 ## 实施边界
 
-三轮 50 项意见已归并。P0 的产品方向和目标架构已确认。P1 已在[本地开发线](../bootstrap/unified-desktop-web-p1-review.md#p1-integrate-01-开发线整合与双会话交接)完成复验。P2a、P3a 已启动技术交接，实施范围与写入权限按[当前任务](../tasks/current.md)和当轮授权核对。当前未启用在线个人档案。
+三轮 50 项意见已归并。P0 的产品方向和目标架构已确认。P1 已在[本地开发线](../bootstrap/unified-desktop-web-p1-review.md#p1-integrate-01-开发线整合与双会话交接)完成复验。[首轮隔离复验](../bootstrap/unified-desktop-web-p2a-p3a-review.md)签收了 P2a 的部分场景，P2.6 冷重开未通过，P3a 已退修。候选尚未并入开发线。实施范围与写入权限按[当前任务](../tasks/current.md)和当轮授权核对。当前未启用在线个人档案。
 
 **第一条可交付路径是日计划。** 在同一候选版本证明 Windows 本地、Windows 在线、浏览器接续、双向同步、故障恢复、AI 与 Word，再把已验证的做法推广到周计划、观察、倾听和审议。每个模块都带自己的回归和恢复证据。原 Windows 反馈、协作及提示词维护持续进行。
 
