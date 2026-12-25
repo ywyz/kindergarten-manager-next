@@ -4,7 +4,7 @@
 
 ## 实施边界
 
-三轮 50 项意见已归并。P0 的产品方向和目标架构已确认。P1 已在[本地开发线](../bootstrap/unified-desktop-web-p1-review.md#p1-integrate-01-开发线整合与双会话交接)完成复验。[首轮隔离复验](../bootstrap/unified-desktop-web-p2a-p3a-review.md)签收了 P2a 的部分场景，P2.6 冷重开未通过，P3a 已退修。[第二轮隔离复验](../bootstrap/unified-desktop-web-p2a-p3a-round2-review.md)已补齐 Q1–Q5、A4 → A6，签收页面离开保护和库头、生命周期等退修。P2.6 冷重开仍未通过，P3.1 的 0014 存量转换和正式迁移尚未完成。[第三轮隔离复验](../bootstrap/unified-desktop-web-p2a-p3a-round3-review.md)签收了合成授权下的冷重开、0014 原证明查回与备份重建，以及 0015 登记中断和持锁退修。P2.6 正式恢复和 P3.1 存量转换仍未通过。候选尚未并入开发线。实施范围与写入权限按[当前任务](../tasks/current.md)和当轮授权核对。当前未启用在线个人档案。
+三轮 50 项意见已归并。P0 的产品方向和目标架构已确认。P1 已在[本地开发线](../bootstrap/unified-desktop-web-p1-review.md#p1-integrate-01-开发线整合与双会话交接)完成复验。[首轮隔离复验](../bootstrap/unified-desktop-web-p2a-p3a-review.md)签收了 P2a 的部分场景，P2.6 冷重开未通过，P3a 已退修。[第二轮隔离复验](../bootstrap/unified-desktop-web-p2a-p3a-round2-review.md)已补齐 Q1–Q5、A4 → A6，签收页面离开保护和库头、生命周期等退修。P2.6 冷重开仍未通过，P3.1 的 0014 存量转换和正式迁移尚未完成。[第三轮隔离复验](../bootstrap/unified-desktop-web-p2a-p3a-round3-review.md)签收了合成授权下的冷重开、0014 原证明查回与备份重建，以及 0015 登记中断和持锁退修。[第四轮隔离复验](../bootstrap/unified-desktop-web-p2a-p3a-round4-review.md)签收了双标签页争写保护、合成原始证明查回及登记期间结构和数据变化的退修。未落盘的冲突稿只在原页保留。P2.6 正式身份与密钥边界、P3.1 旧回执长期只读兼容与迁移仍待决定。候选尚未并入开发线。实施范围与写入权限按[当前任务](../tasks/current.md)和当轮授权核对。当前未启用在线个人档案。
 
 **第一条可交付路径是日计划。** 在同一候选版本证明 Windows 本地、Windows 在线、浏览器接续、双向同步、故障恢复、AI 与 Word，再把已验证的做法推广到周计划、观察、倾听和审议。每个模块都带自己的回归和恢复证据。原 Windows 反馈、协作及提示词维护持续进行。
 

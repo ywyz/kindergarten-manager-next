@@ -1,6 +1,6 @@
 # P2a / P3a 第三轮验收 · 冷重开与存量回执
 
-**结论为分项签收，P2.6 和 P3.1 均保留产品级缺口。** 依照[验收表](../specs/unified-desktop-web-acceptance.md)与 [P1 证据合同](../specs/unified-desktop-web-p1.md#七交付验收和退回)，本轮只在隔离副本运行。下一步见[第四轮运行单与两份执行提示词](../tasks/current.md)。
+**结论为分项签收，P2.6 和 P3.1 均保留产品级缺口。** 依照[验收表](../specs/unified-desktop-web-acceptance.md)与 [P1 证据合同](../specs/unified-desktop-web-p1.md#七交付验收和退回)，本轮只在隔离副本运行。第四轮运行单与两份原提示词见 `git show 6c383fd289e72e370de00fe12a3cdaa86700286c:docs/tasks/current.md`。后续见[第四轮验收](unified-desktop-web-p2a-p3a-round4-review.md)及[当前运行单](../tasks/current.md)。
 
 | 验收项 | 本轮签收 | 尚未签收 |
 | --- | --- | --- |
