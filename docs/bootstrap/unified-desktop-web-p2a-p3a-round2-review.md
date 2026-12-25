@@ -1,6 +1,6 @@
 # P2a / P3a 第二轮隔离验收
 
-**第二轮退修已复验，按场景签收。两个切片均未达到整体验收条件。** 继续执行见[下一步运行单与两份执行提示词](../tasks/current.md)。依据为 [ADR 0007](../adr/0007-unified-desktop-web-architecture.md)、[分期](../specs/unified-desktop-web-implementation.md)与[验收表](../specs/unified-desktop-web-acceptance.md)。
+**第二轮退修已复验，按场景签收。两个切片均未达到整体验收条件。** 第三轮原单与两份提示词见 `git show cd16c07c1404f62ed53788217aac06ac688d5d28:docs/tasks/current.md`，后续见[第三轮验收](unified-desktop-web-p2a-p3a-round3-review.md)与[当前任务](../tasks/current.md)。依据为 [ADR 0007](../adr/0007-unified-desktop-web-architecture.md)、[分期](../specs/unified-desktop-web-implementation.md)与[验收表](../specs/unified-desktop-web-acceptance.md)。
 
 | 项目 | 本轮签收 | 仍须解决 |
 | --- | --- | --- |
