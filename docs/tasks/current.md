@@ -12,9 +12,18 @@
 
 1. 核对 [ADR 0007](../adr/0007-unified-desktop-web-architecture.md)、[产品规则](../specs/unified-desktop-web-architecture.md)、[分期](../specs/unified-desktop-web-implementation.md)、[验收条件](../specs/unified-desktop-web-acceptance.md)、[D01–D18](../bootstrap/unified-desktop-web-dependency-review.md)和 [P1 同一组合成资料及证据合同](../specs/unified-desktop-web-p1.md)。Codex 先记录授权、R 与 S 的实际分支、提交、tree、索引、未跟踪、在途状态、运行单原字节与工具身份。第五轮 S 为 dev `706dd3a572d4b1acd4b60b6b9ed560d63d225af6`，tree `f73259729d8494e2cec4bac48ec824cffe62b676`。若移动，先交差异、冲突、迁移字节与取样影响。
 2. 按[第五轮 G4 表](../bootstrap/unified-desktop-web-p2a-p3a-round5-review.md#g4-交接与回退)复算 `k23e/G/index-final.txt` 及所列全摘要，逐包核来源、base、changes、原路径与新增路径。分别从 S 加对应差量重建 OC、CC 及独立 V，核全树、锁、模板、历史 SQL 0001–0015。禁止解到工作树或混用不同轮次的同名包。旧根、首败、备份和故障目标只读保全。
-3. 原 OpenCode `ses_d58324705ffel1mz4lYDGGWAdn` 和原 Command Code `65d2663e-2a38-4307-94be-14a260364c48`。各自仅给本人绝对新根及只读合同，不换模、fork、另派、跨根、并写。结构先查 codebase-memory，覆盖不足回冻结源码。先交 G1 调用关系、逐文件写集和失败撤回，Codex 核准后才能动笔。Codex 不接管业务实现。
+3. 原 OpenCode `ses_d58324705ffel1mz4lYDGGWAdn` 和原 Command Code `65d2663e-2a38-4307-94be-14a260364c48`。按下表为各自的原生会话显式指定本轮模型，记录实际会话 ID、供应商、模型标识和档位。各自仅给本人绝对新根及只读合同，禁止擅自换模、fork、另派、跨根或并写。结构先查 codebase-memory，覆盖不足回冻结源码。先交 G1 调用关系、逐文件写集和失败撤回，Codex 核准后才能动笔。Codex 不接管业务实现。
 4. 核路径、链接、存储和锁。Windows、Linux 按各自锁隔离，禁 dotenv 和字节码，父子网络守卫仅许合成回环和专用套接字。当轮获准才重建 Linux 与 MySQL，端口、实例、库、账号、套接字、凭据、资料根都重新分配。先核零表、权限、前置数据和工具自检。控制脚本使用绝对证据路径。首次动态前冻结，非零停组交双流，核后台停止后只在新副本退修。用过的结构库不清空重跑。
 5. **先查会影响完成的依赖。** Codex 核对旧库升级与只读查询入口、原身份证据与证明来源、园所会话和设备核验、撤销与换钥、正文版本确认和 Windows 退出保护。OpenCode 主责 P2.6 客户端，Command Code 主责 P3.1 协作后端。P2.6 缺少的园所端支持由 Codex 在 G1 按当轮授权指定唯一写入者，双方核对接口、成功与拒绝条件及验证数据。缺少的必要实现当轮优先补齐。涉及分期前置条件、跨原分工的文件或额外权限，先明确最小范围和所需授权，不能跳过阶段出口。需要改变数据权威、模块边界或通信机制时先提 ADR 获确认。
+
+**第六轮模型分配**　沿用原会话和分工，按下表切换模型。本轮不使用 OpenCode Go。
+
+| 原生会话 | 任务 | 指定模型 | 启动前核对 |
+| --- | --- | --- | --- |
+| OpenCode | P2.6 | `DeepSeek/DeepSeek V4.1 Flash 1214` | 走 DeepSeek 直连。核实本机 `deepseek/deepseek-flash` 对应 1214 版本后再使用。支持 `max` 时沿用该档位 |
+| Command Code | P3.1 | `OpenAI/GPT-6.3 Astra` | 本机 `--list-models` 列出的模型标识为 `gpt-6.3-astra`，核对 OpenAI 提供方 |
+
+Codex 在调用前核对模型目录与版本，首次响应及每次续跑核对实际模型记录。无法确认版本、模型不可用或实际路由不符时，停下该会话并报告，禁止回退到 Go、旧模型或工具默认模型。
 
 ### G1、G2　Command Code 完成 P3.1
 
@@ -45,7 +54,7 @@
 ## OpenCode 执行提示词
 
 ```text
-你是 P2a 原生 OpenCode，沿用 ses_d58324705ffel1mz4lYDGGWAdn，opencode-go/deepseek-v4.1-flash，max。P2a-P3a-06 的交付目标是完成 P2.6 方案 B，直到 Codex 独立复验通过。
+你是 P2a 原生 OpenCode，沿用 ses_d58324705ffel1mz4lYDGGWAdn，DeepSeek/DeepSeek V4.1 Flash 1214。使用 DeepSeek 直连，先核实 1214 版本，支持 max 时沿用。禁止使用 OpenCode Go 或自动回退。P2a-P3a-06 的交付目标是完成 P2.6 方案 B，直到 Codex 独立复验通过。
 
 先核当轮授权、本人绝对新根、R/S、第五轮 P2a-F14 包与全树。读 AGENTS.md、docs/tasks/current.md、产品规则、验收表 P2.6 主行及子项、第五轮验收记录。结构先查 codebase-memory，缺口回本人冻结源码。只读交 G1 调用链、服务接口与依赖、逐文件写集、失败复现和回退，等 Codex 核准。仅在本人新副本写入 G1 核准的文件。缺少服务端或 Windows 支持时，立即向 Codex 提交最小依赖和联调条件，按核准分工补齐，不跨根代改。
 
@@ -57,7 +66,7 @@
 ## Command Code 执行提示词
 
 ```text
-你是 P3a 原生 Command Code，沿用 65d2663e-2a38-4307-94be-14a260364c48，z-ai/glm-5.3-flash。P2a-P3a-06 的交付目标是完成 P3.1 方案 B，直到 Codex 独立复验通过。
+你是 P3a 原生 Command Code，沿用 65d2663e-2a38-4307-94be-14a260364c48，OpenAI/GPT-6.3 Astra（本机模型标识 gpt-6.3-astra）。核对实际模型，禁止自动回退。P2a-P3a-06 的交付目标是完成 P3.1 方案 B，直到 Codex 独立复验通过。
 
 先核当轮授权、本人绝对新根、R/S、第五轮 P3a-F5 包与全树、Linux 和 MySQL 8.4 专库边界。读 AGENTS.md、docs/tasks/current.md、产品规则、验收表 P3.1 主行及子项、第五轮验收记录。结构先查 codebase-memory，缺口回本人冻结源码。核历史 SQL 原字节。只读交 G1 库身份与停写、原身份及证明来源、密钥版本、恢复次序、逐文件写集与回退，等 Codex 核准。只写本人获准的协作后端新副本。
 
