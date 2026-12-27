@@ -69,6 +69,35 @@ CREATE_ACTION = "create_daily_plan"
 UPDATE_ACTION = "update_daily_plan"
 PLAN_TARGET_TYPE = "daily_plan"
 
+
+def save_protected_version(session: Session, *, scope: str, expected: int,
+                           body: str, baseline: int, op_no: str, received: bool = False) -> None:
+    """Isolated online copy only. The owner commits version + journal together."""
+    from hashlib import sha256
+    from sqlalchemy import text
+
+    if (type(expected) is not int or expected < 0 or not isinstance(body, str)
+            or not 0 < len(body) <= 100000 or baseline < 1):
+        raise ValueError("invalid protected version")
+    previous = session.execute(text("""SELECT v.local_version,v.op_no,v.baseline,
+            d.result_version FROM protected_daily_version v
+            JOIN protected_delivery d ON d.op_no=v.op_no
+            WHERE scope=:scope ORDER BY local_version DESC LIMIT 1"""),
+        {"scope": scope}).mappings().first()
+    if expected != (previous["local_version"] if previous else 0):
+        raise LocalVersionConflict()
+    if previous:
+        # Only a confirmed chain may advance to a newly received remote head.
+        if not (received and previous["result_version"] and baseline >= previous["result_version"]):
+            baseline = previous["result_version"] or (previous["baseline"] + 1)
+    session.execute(text("""INSERT INTO protected_daily_version
+        (scope,local_version,body,content_fp,baseline,previous_op,op_no)
+        VALUES (:scope,:v,:body,:fp,:base,:previous,:op)"""),
+        dict(scope=scope, v=expected+1, body=body, fp=sha256(body.encode()).hexdigest(),
+             base=baseline, previous=previous["op_no"] if previous else None, op=op_no))
+    session.execute(text("INSERT INTO protected_delivery(op_no,status) VALUES (:op,'pending')"),
+                    {"op": op_no})
+
 # Garden activity library section codes accepted by the local save contract.
 # The same stable codes are used by the share/browse API and the local
 # provenance table; unknown codes are refused instead of stored generically.

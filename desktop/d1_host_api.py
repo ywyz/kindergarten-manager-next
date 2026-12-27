@@ -2334,6 +2334,8 @@ class D1HostApi:
                     release_profiles.allowed_modules(self._release_profile)
                 ),
             }
+            if hasattr(self, "_copy_site"):
+                result["copy_site"] = self._copy_site
             if self._maintenance_notice:
                 result["maintenance_notice"] = self._maintenance_notice
             # A fresh bootstrap retires the old page ticket; its earlier

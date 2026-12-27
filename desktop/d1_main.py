@@ -609,6 +609,8 @@ def build_runtime(args):
         _record_update_startup_stage("service_prepare")
         app = d1_server.build_d1_app(
             runtime=runtime,
+            **({"protected_copy_factory": args.protected_copy_factory}
+               if getattr(args, "protected_copy_factory", None) is not None else {}),
             port=port,
             session_token=token,
             frontend_dir=args.frontend,
@@ -795,6 +797,8 @@ def build_runtime(args):
                 app.state, "listening_export_manager", None
             ),
         )
+        if hasattr(app.state, "copy_site"):
+            host_api._copy_site = app.state.copy_site
         _startup_log("build_runtime:done")
     except _ExecutorUnconfirmed:
         # An unconfirmed AI worker must never be released: keep the executor and
@@ -8125,6 +8129,8 @@ def _run_reopen_sequence(
         try:
             app = d1_server.build_d1_app(
                 runtime=runtime,
+                **({"protected_copy_factory": args.protected_copy_factory}
+                   if getattr(args, "protected_copy_factory", None) is not None else {}),
                 port=port,
                 session_token=token,
                 frontend_dir=args.frontend,
@@ -8150,6 +8156,8 @@ def _run_reopen_sequence(
                     app.state, "listening_export_manager", None
                 ),
             )
+            if hasattr(app.state, "copy_site"):
+                host_api._copy_site = app.state.copy_site
             service_run = ServiceRun(app, port)
             # The maintenance host's reset callback is installed on the app
             # state below; keep the same service shape as the normal launch.

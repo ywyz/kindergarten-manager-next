@@ -7,6 +7,7 @@
  * path, PID, command or URL; it only receives opaque request/operation ids and
  * display-safe DTOs.
  */
+import { isWebRuntime } from './runtime.ts'
 
 export type MaintenanceKind = 'backup' | 'restore'
 
@@ -525,6 +526,8 @@ function webdavRawError(raw: Record<string, unknown>): never {
 }
 
 function webdavBridgeApi(): Record<string, unknown> | null {
+  // P2a: the browser runtime has no host bridge; never probe window.pywebview.
+  if (isWebRuntime()) return null
   const candidate = (globalThis as { window?: { pywebview?: { api?: unknown } } })
     .window?.pywebview?.api
   return candidate && typeof candidate === 'object'

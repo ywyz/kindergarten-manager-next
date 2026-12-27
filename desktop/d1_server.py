@@ -28,6 +28,7 @@ def build_d1_app(
     prompt_package_client_version: str | None = None,
     forget_credentials: object | None = None,
     release_profile: str = "full",
+    protected_copy_factory=None,
 ) -> FastAPI:
     app = create_local_app(
         port=port,
@@ -37,6 +38,9 @@ def build_d1_app(
         prompt_package_client_version=prompt_package_client_version,
         release_profile=release_profile,
     )
+    if protected_copy_factory is not None:
+        from d1_protected_copy import attach
+        attach(app, protected_copy_factory, runtime)
     if forget_credentials is not None:
         # The maintenance host owns the managed credential stores (WebDAV,
         # Nextcloud, backup schedule password, AI key).  Wiring its own clearing

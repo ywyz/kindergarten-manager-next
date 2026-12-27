@@ -1,0 +1,6804 @@
+{
+  "dialect": "mysql",
+  "mysql_version": "8.4.11",
+  "source": {
+    "14": "h1",
+    "15": "current"
+  },
+  "versions": {
+    "14": {
+      "checksum": "dce37e0c5f03acfff5d9dbdf8626c64e8fa6c65c5c82cd1ea3dea252bd1e1833",
+      "name": "0014_start_over_receipts",
+      "tables": {
+        "admin_codes": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "code_hash",
+              "nullable": false,
+              "type": "char(64)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "purpose",
+              "nullable": false,
+              "type": "varchar(16)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "teacher_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "school_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "created_by_admin_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "created_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "expires_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "used_at",
+              "nullable": true,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [
+            {
+              "columns": [
+                "created_by_admin_id"
+              ],
+              "name": "fk_admin_codes_admin",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id"
+              ],
+              "referenced_table": "admin_users",
+              "table": "admin_codes"
+            },
+            {
+              "columns": [
+                "school_id"
+              ],
+              "name": "fk_admin_codes_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id"
+              ],
+              "referenced_table": "schools",
+              "table": "admin_codes"
+            },
+            {
+              "columns": [
+                "teacher_id",
+                "school_id"
+              ],
+              "name": "fk_admin_codes_teacher_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "teachers",
+              "table": "admin_codes"
+            }
+          ],
+          "indexes": [
+            {
+              "columns": [
+                "created_by_admin_id"
+              ],
+              "name": "fk_admin_codes_admin",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "teacher_id",
+                "school_id"
+              ],
+              "name": "fk_admin_codes_teacher_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "school_id",
+                "created_at"
+              ],
+              "name": "ix_admin_codes_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "teacher_id",
+                "purpose",
+                "created_at"
+              ],
+              "name": "ix_admin_codes_teacher",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "id"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            },
+            {
+              "columns": [
+                "code_hash"
+              ],
+              "name": "uq_admin_codes_code_hash",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "id"
+          ]
+        },
+        "admin_sessions": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "admin_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "token_hash",
+              "nullable": false,
+              "type": "char(64)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "csrf_hash",
+              "nullable": false,
+              "type": "char(64)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "created_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "expires_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "revoked_at",
+              "nullable": true,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [
+            {
+              "columns": [
+                "admin_id"
+              ],
+              "name": "fk_admin_sessions_admin",
+              "on_delete": "CASCADE",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id"
+              ],
+              "referenced_table": "admin_users",
+              "table": "admin_sessions"
+            }
+          ],
+          "indexes": [
+            {
+              "columns": [
+                "admin_id"
+              ],
+              "name": "ix_admin_sessions_admin",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "id"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            },
+            {
+              "columns": [
+                "token_hash"
+              ],
+              "name": "uq_admin_sessions_token_hash",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "id"
+          ]
+        },
+        "admin_users": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_bin",
+              "default": null,
+              "extra": "",
+              "name": "username",
+              "nullable": false,
+              "type": "varchar(80)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "password_hash",
+              "nullable": false,
+              "type": "varchar(255)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "1",
+              "extra": "",
+              "name": "active",
+              "nullable": false,
+              "type": "tinyint(1)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "0",
+              "extra": "",
+              "name": "failed_attempts",
+              "nullable": false,
+              "type": "int"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "locked_until",
+              "nullable": true,
+              "type": "datetime(6)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "created_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [],
+          "indexes": [
+            {
+              "columns": [
+                "id"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            },
+            {
+              "columns": [
+                "username"
+              ],
+              "name": "uq_admin_users_username",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "id"
+          ]
+        },
+        "class_promotion_history": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "class_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "school_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "term_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "grade",
+              "nullable": false,
+              "type": "varchar(8)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "version_after",
+              "nullable": false,
+              "type": "int"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "created_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [
+            {
+              "columns": [
+                "class_id",
+                "school_id"
+              ],
+              "name": "fk_promotion_history_class_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "classes",
+              "table": "class_promotion_history"
+            },
+            {
+              "columns": [
+                "term_id",
+                "school_id"
+              ],
+              "name": "fk_promotion_history_term_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "terms",
+              "table": "class_promotion_history"
+            }
+          ],
+          "indexes": [
+            {
+              "columns": [
+                "class_id",
+                "school_id"
+              ],
+              "name": "ix_promotion_history_class_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "term_id",
+                "school_id"
+              ],
+              "name": "ix_promotion_history_term_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "id"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            },
+            {
+              "columns": [
+                "class_id",
+                "term_id"
+              ],
+              "name": "uq_promotion_history_class_term",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "id"
+          ]
+        },
+        "class_promotion_operations": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "actor_teacher_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "request_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "school_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "class_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "effective_term_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "target_grade",
+              "nullable": false,
+              "type": "varchar(8)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "expected_version",
+              "nullable": false,
+              "type": "int"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "result_version",
+              "nullable": false,
+              "type": "int"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "result_grade",
+              "nullable": false,
+              "type": "varchar(8)"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_0900_ai_ci",
+              "default": null,
+              "extra": "",
+              "name": "result_class_name",
+              "nullable": false,
+              "type": "varchar(80)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "request_fingerprint",
+              "nullable": false,
+              "type": "char(64)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "created_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [
+            {
+              "columns": [
+                "actor_teacher_id",
+                "school_id"
+              ],
+              "name": "fk_promotion_operation_actor_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "teachers",
+              "table": "class_promotion_operations"
+            },
+            {
+              "columns": [
+                "class_id",
+                "school_id"
+              ],
+              "name": "fk_promotion_operation_class_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "classes",
+              "table": "class_promotion_operations"
+            },
+            {
+              "columns": [
+                "effective_term_id",
+                "school_id"
+              ],
+              "name": "fk_promotion_operation_term_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "terms",
+              "table": "class_promotion_operations"
+            }
+          ],
+          "indexes": [
+            {
+              "columns": [
+                "actor_teacher_id",
+                "created_at"
+              ],
+              "name": "ix_promotion_operation_actor_created",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "actor_teacher_id",
+                "school_id"
+              ],
+              "name": "ix_promotion_operation_actor_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "class_id",
+                "created_at"
+              ],
+              "name": "ix_promotion_operation_class_created",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "class_id",
+                "school_id"
+              ],
+              "name": "ix_promotion_operation_class_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "effective_term_id",
+                "school_id"
+              ],
+              "name": "ix_promotion_operation_term_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "actor_teacher_id",
+                "request_id"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "actor_teacher_id",
+            "request_id"
+          ]
+        },
+        "class_promotion_states": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "class_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "school_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "class_number",
+              "nullable": false,
+              "type": "int"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "base_grade",
+              "nullable": false,
+              "type": "varchar(8)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "1",
+              "extra": "",
+              "name": "version",
+              "nullable": false,
+              "type": "int"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "created_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "updated_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [
+            {
+              "columns": [
+                "class_id",
+                "school_id"
+              ],
+              "name": "fk_promotion_state_class_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "classes",
+              "table": "class_promotion_states"
+            }
+          ],
+          "indexes": [
+            {
+              "columns": [
+                "class_id",
+                "school_id"
+              ],
+              "name": "ix_promotion_state_class_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "school_id"
+              ],
+              "name": "ix_promotion_state_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "class_id"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "class_id"
+          ]
+        },
+        "classes": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "school_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_0900_ai_ci",
+              "default": null,
+              "extra": "",
+              "name": "display_name",
+              "nullable": false,
+              "type": "text"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_0900_ai_ci",
+              "default": null,
+              "extra": "",
+              "name": "display_name_override",
+              "nullable": true,
+              "type": "varchar(120)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "created_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "deleted_at",
+              "nullable": true,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [
+            {
+              "columns": [
+                "school_id"
+              ],
+              "name": "fk_classes_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id"
+              ],
+              "referenced_table": "schools",
+              "table": "classes"
+            }
+          ],
+          "indexes": [
+            {
+              "columns": [
+                "school_id"
+              ],
+              "name": "ix_classes_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "id"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            },
+            {
+              "columns": [
+                "id",
+                "school_id"
+              ],
+              "name": "uq_classes_id_school",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "id"
+          ]
+        },
+        "feedback_submissions": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "request_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "content_fingerprint",
+              "nullable": false,
+              "type": "char(64)"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_0900_ai_ci",
+              "default": null,
+              "extra": "",
+              "name": "content",
+              "nullable": false,
+              "type": "text"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_0900_ai_ci",
+              "default": null,
+              "extra": "",
+              "name": "contact",
+              "nullable": true,
+              "type": "varchar(200)"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_0900_ai_ci",
+              "default": null,
+              "extra": "",
+              "name": "app_version",
+              "nullable": true,
+              "type": "varchar(100)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "feedback_code_hash",
+              "nullable": true,
+              "type": "char(64)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": "new",
+              "extra": "",
+              "name": "status",
+              "nullable": false,
+              "type": "varchar(16)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "handled_by_admin_id",
+              "nullable": true,
+              "type": "char(32)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "handled_at",
+              "nullable": true,
+              "type": "datetime(6)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "created_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED on update CURRENT_TIMESTAMP(6)",
+              "name": "updated_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_0900_ai_ci",
+              "default": null,
+              "extra": "",
+              "name": "diagnostics_events",
+              "nullable": true,
+              "type": "text"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_0900_ai_ci",
+              "default": null,
+              "extra": "",
+              "name": "admin_reply",
+              "nullable": true,
+              "type": "text"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "replied_at",
+              "nullable": true,
+              "type": "datetime(6)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "receipt_hash",
+              "nullable": true,
+              "type": "char(64)"
+            }
+          ],
+          "foreign_keys": [
+            {
+              "columns": [
+                "handled_by_admin_id"
+              ],
+              "name": "fk_feedback_handled_by_admin",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id"
+              ],
+              "referenced_table": "admin_users",
+              "table": "feedback_submissions"
+            }
+          ],
+          "indexes": [
+            {
+              "columns": [
+                "handled_by_admin_id"
+              ],
+              "name": "fk_feedback_handled_by_admin",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "created_at"
+              ],
+              "name": "ix_feedback_created",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "status",
+                "created_at"
+              ],
+              "name": "ix_feedback_status_created",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "id"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            },
+            {
+              "columns": [
+                "receipt_hash"
+              ],
+              "name": "uq_feedback_receipt_hash",
+              "type": "BTREE",
+              "unique": true
+            },
+            {
+              "columns": [
+                "request_id"
+              ],
+              "name": "uq_feedback_request_id",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "id"
+          ]
+        },
+        "library_activities": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "school_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "author_teacher_id",
+              "nullable": true,
+              "type": "char(32)"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_0900_ai_ci",
+              "default": null,
+              "extra": "",
+              "name": "author_name_snapshot",
+              "nullable": true,
+              "type": "varchar(120)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "status",
+              "nullable": false,
+              "type": "varchar(16)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "current_version_no",
+              "nullable": false,
+              "type": "int"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "created_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "updated_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "withdrawn_at",
+              "nullable": true,
+              "type": "datetime(6)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "share_uid",
+              "nullable": true,
+              "type": "char(64)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "share_rev",
+              "nullable": true,
+              "type": "int"
+            }
+          ],
+          "foreign_keys": [
+            {
+              "columns": [
+                "author_teacher_id",
+                "school_id"
+              ],
+              "name": "fk_library_activity_author_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "teachers",
+              "table": "library_activities"
+            },
+            {
+              "columns": [
+                "school_id"
+              ],
+              "name": "fk_library_activity_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id"
+              ],
+              "referenced_table": "schools",
+              "table": "library_activities"
+            }
+          ],
+          "indexes": [
+            {
+              "columns": [
+                "author_teacher_id",
+                "school_id"
+              ],
+              "name": "ix_library_activity_author_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "school_id",
+                "status",
+                "updated_at"
+              ],
+              "name": "ix_library_activity_school_status",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "author_teacher_id",
+                "school_id",
+                "share_uid"
+              ],
+              "name": "ix_library_share_author",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "id"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            },
+            {
+              "columns": [
+                "share_uid"
+              ],
+              "name": "uq_library_share_uid",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "id"
+          ]
+        },
+        "library_activity_sections": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "activity_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "version_no",
+              "nullable": false,
+              "type": "int"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "section_code",
+              "nullable": false,
+              "type": "varchar(32)"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_0900_ai_ci",
+              "default": null,
+              "extra": "",
+              "name": "section_title",
+              "nullable": false,
+              "type": "varchar(40)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "content_json",
+              "nullable": false,
+              "type": "json"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "1",
+              "extra": "",
+              "name": "content_schema_version",
+              "nullable": false,
+              "type": "int"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_0900_ai_ci",
+              "default": null,
+              "extra": "",
+              "name": "search_text",
+              "nullable": false,
+              "type": "text"
+            }
+          ],
+          "foreign_keys": [
+            {
+              "columns": [
+                "activity_id",
+                "version_no"
+              ],
+              "name": "fk_library_section_version",
+              "on_delete": "CASCADE",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "activity_id",
+                "version_no"
+              ],
+              "referenced_table": "library_activity_versions",
+              "table": "library_activity_sections"
+            }
+          ],
+          "indexes": [
+            {
+              "columns": [
+                "section_code"
+              ],
+              "name": "ix_library_section_code",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "activity_id",
+                "version_no",
+                "section_code"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "activity_id",
+            "version_no",
+            "section_code"
+          ]
+        },
+        "library_activity_versions": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "activity_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "version_no",
+              "nullable": false,
+              "type": "int"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_0900_ai_ci",
+              "default": null,
+              "extra": "",
+              "name": "title",
+              "nullable": false,
+              "type": "varchar(120)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "age_band",
+              "nullable": false,
+              "type": "varchar(8)"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_0900_ai_ci",
+              "default": null,
+              "extra": "",
+              "name": "summary",
+              "nullable": true,
+              "type": "varchar(1000)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "tags_json",
+              "nullable": false,
+              "type": "json"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_0900_ai_ci",
+              "default": null,
+              "extra": "",
+              "name": "teaching_tip",
+              "nullable": true,
+              "type": "text"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "published_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [
+            {
+              "columns": [
+                "activity_id"
+              ],
+              "name": "fk_library_version_activity",
+              "on_delete": "CASCADE",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id"
+              ],
+              "referenced_table": "library_activities",
+              "table": "library_activity_versions"
+            }
+          ],
+          "indexes": [
+            {
+              "columns": [
+                "age_band",
+                "published_at"
+              ],
+              "name": "ix_library_version_age_band",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "activity_id",
+                "version_no"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "activity_id",
+            "version_no"
+          ]
+        },
+        "operations": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "actor_teacher_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "request_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "school_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "class_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "kind",
+              "nullable": false,
+              "type": "varchar(16)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "request_fingerprint",
+              "nullable": false,
+              "type": "varchar(64)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "source_teacher_id",
+              "nullable": true,
+              "type": "char(32)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "source_version",
+              "nullable": true,
+              "type": "int"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "target_version",
+              "nullable": true,
+              "type": "int"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "result_json",
+              "nullable": false,
+              "type": "json"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "created_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [
+            {
+              "columns": [
+                "actor_teacher_id",
+                "school_id"
+              ],
+              "name": "fk_operations_actor_school",
+              "on_delete": "CASCADE",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "teachers",
+              "table": "operations"
+            },
+            {
+              "columns": [
+                "class_id",
+                "school_id"
+              ],
+              "name": "fk_operations_class_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "classes",
+              "table": "operations"
+            },
+            {
+              "columns": [
+                "source_teacher_id",
+                "school_id"
+              ],
+              "name": "fk_operations_source_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "teachers",
+              "table": "operations"
+            }
+          ],
+          "indexes": [
+            {
+              "columns": [
+                "actor_teacher_id",
+                "created_at"
+              ],
+              "name": "ix_operations_actor_created",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "actor_teacher_id",
+                "school_id"
+              ],
+              "name": "ix_operations_actor_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "class_id",
+                "school_id"
+              ],
+              "name": "ix_operations_class_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "source_teacher_id",
+                "school_id"
+              ],
+              "name": "ix_operations_source_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "actor_teacher_id",
+                "request_id"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "actor_teacher_id",
+            "request_id"
+          ]
+        },
+        "prompt_release_drafts": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_0900_ai_ci",
+              "default": null,
+              "extra": "",
+              "name": "notes",
+              "nullable": false,
+              "type": "varchar(500)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "base_stable_sequence",
+              "nullable": true,
+              "type": "int"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "changes",
+              "nullable": false,
+              "type": "json"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "content",
+              "nullable": false,
+              "type": "json"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "revisions",
+              "nullable": false,
+              "type": "json"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "created_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [],
+          "indexes": [
+            {
+              "columns": [
+                "created_at"
+              ],
+              "name": "ix_prompt_release_draft_created",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "id"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "id"
+          ]
+        },
+        "prompt_release_state": {
+          "columns": [
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "id",
+              "nullable": false,
+              "type": "int"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "last_sequence",
+              "nullable": false,
+              "type": "int"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "updated_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [],
+          "indexes": [
+            {
+              "columns": [
+                "id"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "id"
+          ]
+        },
+        "prompt_releases": {
+          "columns": [
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "release_sequence",
+              "nullable": false,
+              "type": "int"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "channel",
+              "nullable": false,
+              "type": "varchar(8)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "draft_id",
+              "nullable": true,
+              "type": "char(32)"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_0900_ai_ci",
+              "default": null,
+              "extra": "",
+              "name": "notes",
+              "nullable": true,
+              "type": "varchar(500)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "rollback_of",
+              "nullable": true,
+              "type": "int"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "expected_stable_sequence",
+              "nullable": true,
+              "type": "int"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "content",
+              "nullable": false,
+              "type": "json"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "revisions",
+              "nullable": false,
+              "type": "json"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "package_sha256",
+              "nullable": false,
+              "type": "char(64)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "package_byte_size",
+              "nullable": false,
+              "type": "int"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "key_id",
+              "nullable": false,
+              "type": "varchar(64)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "manifest_signature",
+              "nullable": false,
+              "type": "char(88)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "created_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [
+            {
+              "columns": [
+                "draft_id"
+              ],
+              "name": "fk_prompt_release_draft",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id"
+              ],
+              "referenced_table": "prompt_release_drafts",
+              "table": "prompt_releases"
+            },
+            {
+              "columns": [
+                "rollback_of"
+              ],
+              "name": "fk_prompt_release_rollback",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "release_sequence"
+              ],
+              "referenced_table": "prompt_releases",
+              "table": "prompt_releases"
+            }
+          ],
+          "indexes": [
+            {
+              "columns": [
+                "channel",
+                "release_sequence"
+              ],
+              "name": "ix_prompt_release_channel_sequence",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "draft_id"
+              ],
+              "name": "ix_prompt_release_draft",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "rollback_of"
+              ],
+              "name": "ix_prompt_release_rollback",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "release_sequence"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            },
+            {
+              "columns": [
+                "channel",
+                "draft_id"
+              ],
+              "name": "uq_prompt_release_channel_draft",
+              "type": "BTREE",
+              "unique": true
+            },
+            {
+              "columns": [
+                "rollback_of",
+                "expected_stable_sequence"
+              ],
+              "name": "uq_prompt_release_rollback",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "release_sequence"
+          ]
+        },
+        "schools": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_0900_ai_ci",
+              "default": null,
+              "extra": "",
+              "name": "name",
+              "nullable": false,
+              "type": "text"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "created_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "deleted_at",
+              "nullable": true,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [],
+          "indexes": [
+            {
+              "columns": [
+                "id"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "id"
+          ]
+        },
+        "teacher_class_memberships": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "teacher_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "school_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "class_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "membership_generation",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "selected_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "updated_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [
+            {
+              "columns": [
+                "class_id",
+                "school_id"
+              ],
+              "name": "fk_membership_class_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "classes",
+              "table": "teacher_class_memberships"
+            },
+            {
+              "columns": [
+                "teacher_id",
+                "school_id"
+              ],
+              "name": "fk_membership_teacher_school",
+              "on_delete": "CASCADE",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "teachers",
+              "table": "teacher_class_memberships"
+            }
+          ],
+          "indexes": [
+            {
+              "columns": [
+                "class_id",
+                "school_id"
+              ],
+              "name": "ix_membership_class",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "teacher_id",
+                "school_id"
+              ],
+              "name": "ix_membership_teacher_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "teacher_id"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "teacher_id"
+          ]
+        },
+        "teacher_game_configs": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "teacher_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "school_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "class_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "version",
+              "nullable": false,
+              "type": "int"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "payload",
+              "nullable": false,
+              "type": "json"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "payload_hash",
+              "nullable": false,
+              "type": "varchar(64)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "updated_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [
+            {
+              "columns": [
+                "class_id",
+                "school_id"
+              ],
+              "name": "fk_config_class_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "classes",
+              "table": "teacher_game_configs"
+            },
+            {
+              "columns": [
+                "teacher_id",
+                "school_id"
+              ],
+              "name": "fk_config_teacher_school",
+              "on_delete": "CASCADE",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "teachers",
+              "table": "teacher_game_configs"
+            }
+          ],
+          "indexes": [
+            {
+              "columns": [
+                "class_id",
+                "school_id"
+              ],
+              "name": "ix_config_class_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "school_id",
+                "class_id"
+              ],
+              "name": "ix_config_school_class",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "teacher_id",
+                "school_id",
+                "class_id"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "teacher_id",
+            "school_id",
+            "class_id"
+          ]
+        },
+        "teacher_start_over_receipts": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "teacher_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "request_id",
+              "nullable": false,
+              "type": "char(36)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "request_fingerprint",
+              "nullable": false,
+              "type": "char(64)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "verify_hash",
+              "nullable": false,
+              "type": "char(64)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "result_json",
+              "nullable": false,
+              "type": "json"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "created_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [],
+          "indexes": [
+            {
+              "columns": [
+                "teacher_id",
+                "request_id"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "teacher_id",
+            "request_id"
+          ]
+        },
+        "teacher_tokens": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "teacher_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "token_hash",
+              "nullable": false,
+              "type": "varchar(64)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "created_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "expires_at",
+              "nullable": true,
+              "type": "datetime(6)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "revoked_at",
+              "nullable": true,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [
+            {
+              "columns": [
+                "teacher_id"
+              ],
+              "name": "fk_teacher_tokens_teacher",
+              "on_delete": "CASCADE",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id"
+              ],
+              "referenced_table": "teachers",
+              "table": "teacher_tokens"
+            }
+          ],
+          "indexes": [
+            {
+              "columns": [
+                "teacher_id"
+              ],
+              "name": "ix_teacher_tokens_teacher",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "id"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            },
+            {
+              "columns": [
+                "token_hash"
+              ],
+              "name": "uq_teacher_tokens_hash",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "id"
+          ]
+        },
+        "teachers": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "school_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_0900_ai_ci",
+              "default": null,
+              "extra": "",
+              "name": "display_name",
+              "nullable": false,
+              "type": "text"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "1",
+              "extra": "",
+              "name": "active",
+              "nullable": false,
+              "type": "tinyint(1)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "created_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "deleted_at",
+              "nullable": true,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [
+            {
+              "columns": [
+                "school_id"
+              ],
+              "name": "fk_teachers_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id"
+              ],
+              "referenced_table": "schools",
+              "table": "teachers"
+            }
+          ],
+          "indexes": [
+            {
+              "columns": [
+                "school_id"
+              ],
+              "name": "ix_teachers_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "id"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            },
+            {
+              "columns": [
+                "id",
+                "school_id"
+              ],
+              "name": "uq_teachers_id_school",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "id"
+          ]
+        },
+        "terms": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "school_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_0900_ai_ci",
+              "default": null,
+              "extra": "",
+              "name": "name",
+              "nullable": false,
+              "type": "varchar(80)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "start_date",
+              "nullable": false,
+              "type": "date"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "end_date",
+              "nullable": false,
+              "type": "date"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "created_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [
+            {
+              "columns": [
+                "school_id"
+              ],
+              "name": "fk_terms_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id"
+              ],
+              "referenced_table": "schools",
+              "table": "terms"
+            }
+          ],
+          "indexes": [
+            {
+              "columns": [
+                "school_id",
+                "start_date"
+              ],
+              "name": "ix_terms_school_start",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "id"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            },
+            {
+              "columns": [
+                "id",
+                "school_id"
+              ],
+              "name": "uq_terms_id_school",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "id"
+          ]
+        },
+        "weekly_plan_confirmations": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "class_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "school_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "term_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "week_start",
+              "nullable": false,
+              "type": "date"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "confirmation_version",
+              "nullable": false,
+              "type": "int"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "version",
+              "nullable": false,
+              "type": "int"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_0900_ai_ci",
+              "default": null,
+              "extra": "",
+              "name": "class_name",
+              "nullable": false,
+              "type": "varchar(80)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "grade",
+              "nullable": false,
+              "type": "varchar(8)"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_0900_ai_ci",
+              "default": null,
+              "extra": "",
+              "name": "term_name",
+              "nullable": false,
+              "type": "varchar(80)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "content",
+              "nullable": false,
+              "type": "json"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "confirmed_by",
+              "nullable": true,
+              "type": "char(32)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "confirmed_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [
+            {
+              "columns": [
+                "class_id",
+                "school_id"
+              ],
+              "name": "fk_weekly_confirmation_class_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "classes",
+              "table": "weekly_plan_confirmations"
+            },
+            {
+              "columns": [
+                "confirmed_by",
+                "school_id"
+              ],
+              "name": "fk_weekly_confirmation_teacher_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "teachers",
+              "table": "weekly_plan_confirmations"
+            },
+            {
+              "columns": [
+                "term_id",
+                "school_id"
+              ],
+              "name": "fk_weekly_confirmation_term_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "terms",
+              "table": "weekly_plan_confirmations"
+            }
+          ],
+          "indexes": [
+            {
+              "columns": [
+                "class_id",
+                "school_id"
+              ],
+              "name": "ix_weekly_confirmation_class_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "confirmed_by",
+                "school_id"
+              ],
+              "name": "ix_weekly_confirmation_teacher_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "term_id",
+                "school_id"
+              ],
+              "name": "ix_weekly_confirmation_term_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "class_id",
+                "term_id",
+                "week_start"
+              ],
+              "name": "ix_weekly_confirmation_week",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "id"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            },
+            {
+              "columns": [
+                "class_id",
+                "term_id",
+                "week_start",
+                "version"
+              ],
+              "name": "uq_weekly_confirmation_saved_version",
+              "type": "BTREE",
+              "unique": true
+            },
+            {
+              "columns": [
+                "class_id",
+                "term_id",
+                "week_start",
+                "confirmation_version"
+              ],
+              "name": "uq_weekly_confirmation_version",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "id"
+          ]
+        },
+        "weekly_plan_operations": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "actor_teacher_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "request_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "school_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "class_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "term_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "week_start",
+              "nullable": false,
+              "type": "date"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "kind",
+              "nullable": false,
+              "type": "varchar(16)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "request_fingerprint",
+              "nullable": false,
+              "type": "char(64)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "result_json",
+              "nullable": false,
+              "type": "json"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "created_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [
+            {
+              "columns": [
+                "actor_teacher_id",
+                "school_id"
+              ],
+              "name": "fk_weekly_operation_actor_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "teachers",
+              "table": "weekly_plan_operations"
+            },
+            {
+              "columns": [
+                "class_id",
+                "school_id"
+              ],
+              "name": "fk_weekly_operation_class_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "classes",
+              "table": "weekly_plan_operations"
+            },
+            {
+              "columns": [
+                "term_id",
+                "school_id"
+              ],
+              "name": "fk_weekly_operation_term_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "terms",
+              "table": "weekly_plan_operations"
+            }
+          ],
+          "indexes": [
+            {
+              "columns": [
+                "actor_teacher_id",
+                "created_at"
+              ],
+              "name": "ix_weekly_operation_actor_created",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "actor_teacher_id",
+                "school_id"
+              ],
+              "name": "ix_weekly_operation_actor_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "class_id",
+                "school_id"
+              ],
+              "name": "ix_weekly_operation_class_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "term_id",
+                "school_id"
+              ],
+              "name": "ix_weekly_operation_term_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "class_id",
+                "term_id",
+                "week_start"
+              ],
+              "name": "ix_weekly_operation_week",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "actor_teacher_id",
+                "request_id"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "actor_teacher_id",
+            "request_id"
+          ]
+        },
+        "weekly_plan_weeks": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "class_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "term_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "week_start",
+              "nullable": false,
+              "type": "date"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "school_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "version",
+              "nullable": false,
+              "type": "int"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "content",
+              "nullable": false,
+              "type": "json"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "updated_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [
+            {
+              "columns": [
+                "class_id",
+                "school_id"
+              ],
+              "name": "fk_weekly_week_class_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "classes",
+              "table": "weekly_plan_weeks"
+            },
+            {
+              "columns": [
+                "term_id",
+                "school_id"
+              ],
+              "name": "fk_weekly_week_term_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "terms",
+              "table": "weekly_plan_weeks"
+            }
+          ],
+          "indexes": [
+            {
+              "columns": [
+                "class_id",
+                "school_id"
+              ],
+              "name": "ix_weekly_week_class_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "school_id",
+                "week_start"
+              ],
+              "name": "ix_weekly_week_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "term_id",
+                "school_id"
+              ],
+              "name": "ix_weekly_week_term_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "class_id",
+                "term_id",
+                "week_start"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "class_id",
+            "term_id",
+            "week_start"
+          ]
+        }
+      }
+    },
+    "15": {
+      "checksum": "b86e158059701f5f1b673ea7c5dc235334b85194a4393cef6728f958f1450cd2",
+      "name": "0015_identity_free_start_over",
+      "tables": {
+        "admin_codes": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "code_hash",
+              "nullable": false,
+              "type": "char(64)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "purpose",
+              "nullable": false,
+              "type": "varchar(16)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "teacher_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "school_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "created_by_admin_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "created_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "expires_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "used_at",
+              "nullable": true,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [
+            {
+              "columns": [
+                "created_by_admin_id"
+              ],
+              "name": "fk_admin_codes_admin",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id"
+              ],
+              "referenced_table": "admin_users",
+              "table": "admin_codes"
+            },
+            {
+              "columns": [
+                "school_id"
+              ],
+              "name": "fk_admin_codes_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id"
+              ],
+              "referenced_table": "schools",
+              "table": "admin_codes"
+            },
+            {
+              "columns": [
+                "teacher_id",
+                "school_id"
+              ],
+              "name": "fk_admin_codes_teacher_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "teachers",
+              "table": "admin_codes"
+            }
+          ],
+          "indexes": [
+            {
+              "columns": [
+                "created_by_admin_id"
+              ],
+              "name": "fk_admin_codes_admin",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "teacher_id",
+                "school_id"
+              ],
+              "name": "fk_admin_codes_teacher_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "school_id",
+                "created_at"
+              ],
+              "name": "ix_admin_codes_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "teacher_id",
+                "purpose",
+                "created_at"
+              ],
+              "name": "ix_admin_codes_teacher",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "id"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            },
+            {
+              "columns": [
+                "code_hash"
+              ],
+              "name": "uq_admin_codes_code_hash",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "id"
+          ]
+        },
+        "admin_sessions": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "admin_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "token_hash",
+              "nullable": false,
+              "type": "char(64)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "csrf_hash",
+              "nullable": false,
+              "type": "char(64)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "created_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "expires_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "revoked_at",
+              "nullable": true,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [
+            {
+              "columns": [
+                "admin_id"
+              ],
+              "name": "fk_admin_sessions_admin",
+              "on_delete": "CASCADE",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id"
+              ],
+              "referenced_table": "admin_users",
+              "table": "admin_sessions"
+            }
+          ],
+          "indexes": [
+            {
+              "columns": [
+                "admin_id"
+              ],
+              "name": "ix_admin_sessions_admin",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "id"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            },
+            {
+              "columns": [
+                "token_hash"
+              ],
+              "name": "uq_admin_sessions_token_hash",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "id"
+          ]
+        },
+        "admin_users": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_bin",
+              "default": null,
+              "extra": "",
+              "name": "username",
+              "nullable": false,
+              "type": "varchar(80)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "password_hash",
+              "nullable": false,
+              "type": "varchar(255)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "1",
+              "extra": "",
+              "name": "active",
+              "nullable": false,
+              "type": "tinyint(1)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "0",
+              "extra": "",
+              "name": "failed_attempts",
+              "nullable": false,
+              "type": "int"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "locked_until",
+              "nullable": true,
+              "type": "datetime(6)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "created_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [],
+          "indexes": [
+            {
+              "columns": [
+                "id"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            },
+            {
+              "columns": [
+                "username"
+              ],
+              "name": "uq_admin_users_username",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "id"
+          ]
+        },
+        "class_promotion_history": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "class_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "school_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "term_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "grade",
+              "nullable": false,
+              "type": "varchar(8)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "version_after",
+              "nullable": false,
+              "type": "int"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "created_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [
+            {
+              "columns": [
+                "class_id",
+                "school_id"
+              ],
+              "name": "fk_promotion_history_class_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "classes",
+              "table": "class_promotion_history"
+            },
+            {
+              "columns": [
+                "term_id",
+                "school_id"
+              ],
+              "name": "fk_promotion_history_term_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "terms",
+              "table": "class_promotion_history"
+            }
+          ],
+          "indexes": [
+            {
+              "columns": [
+                "class_id",
+                "school_id"
+              ],
+              "name": "ix_promotion_history_class_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "term_id",
+                "school_id"
+              ],
+              "name": "ix_promotion_history_term_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "id"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            },
+            {
+              "columns": [
+                "class_id",
+                "term_id"
+              ],
+              "name": "uq_promotion_history_class_term",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "id"
+          ]
+        },
+        "class_promotion_operations": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "actor_teacher_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "request_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "school_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "class_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "effective_term_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "target_grade",
+              "nullable": false,
+              "type": "varchar(8)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "expected_version",
+              "nullable": false,
+              "type": "int"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "result_version",
+              "nullable": false,
+              "type": "int"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "result_grade",
+              "nullable": false,
+              "type": "varchar(8)"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_0900_ai_ci",
+              "default": null,
+              "extra": "",
+              "name": "result_class_name",
+              "nullable": false,
+              "type": "varchar(80)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "request_fingerprint",
+              "nullable": false,
+              "type": "char(64)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "created_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [
+            {
+              "columns": [
+                "actor_teacher_id",
+                "school_id"
+              ],
+              "name": "fk_promotion_operation_actor_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "teachers",
+              "table": "class_promotion_operations"
+            },
+            {
+              "columns": [
+                "class_id",
+                "school_id"
+              ],
+              "name": "fk_promotion_operation_class_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "classes",
+              "table": "class_promotion_operations"
+            },
+            {
+              "columns": [
+                "effective_term_id",
+                "school_id"
+              ],
+              "name": "fk_promotion_operation_term_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "terms",
+              "table": "class_promotion_operations"
+            }
+          ],
+          "indexes": [
+            {
+              "columns": [
+                "actor_teacher_id",
+                "created_at"
+              ],
+              "name": "ix_promotion_operation_actor_created",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "actor_teacher_id",
+                "school_id"
+              ],
+              "name": "ix_promotion_operation_actor_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "class_id",
+                "created_at"
+              ],
+              "name": "ix_promotion_operation_class_created",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "class_id",
+                "school_id"
+              ],
+              "name": "ix_promotion_operation_class_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "effective_term_id",
+                "school_id"
+              ],
+              "name": "ix_promotion_operation_term_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "actor_teacher_id",
+                "request_id"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "actor_teacher_id",
+            "request_id"
+          ]
+        },
+        "class_promotion_states": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "class_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "school_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "class_number",
+              "nullable": false,
+              "type": "int"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "base_grade",
+              "nullable": false,
+              "type": "varchar(8)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "1",
+              "extra": "",
+              "name": "version",
+              "nullable": false,
+              "type": "int"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "created_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "updated_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [
+            {
+              "columns": [
+                "class_id",
+                "school_id"
+              ],
+              "name": "fk_promotion_state_class_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "classes",
+              "table": "class_promotion_states"
+            }
+          ],
+          "indexes": [
+            {
+              "columns": [
+                "class_id",
+                "school_id"
+              ],
+              "name": "ix_promotion_state_class_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "school_id"
+              ],
+              "name": "ix_promotion_state_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "class_id"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "class_id"
+          ]
+        },
+        "classes": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "school_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_0900_ai_ci",
+              "default": null,
+              "extra": "",
+              "name": "display_name",
+              "nullable": false,
+              "type": "text"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_0900_ai_ci",
+              "default": null,
+              "extra": "",
+              "name": "display_name_override",
+              "nullable": true,
+              "type": "varchar(120)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "created_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "deleted_at",
+              "nullable": true,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [
+            {
+              "columns": [
+                "school_id"
+              ],
+              "name": "fk_classes_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id"
+              ],
+              "referenced_table": "schools",
+              "table": "classes"
+            }
+          ],
+          "indexes": [
+            {
+              "columns": [
+                "school_id"
+              ],
+              "name": "ix_classes_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "id"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            },
+            {
+              "columns": [
+                "id",
+                "school_id"
+              ],
+              "name": "uq_classes_id_school",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "id"
+          ]
+        },
+        "feedback_submissions": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "request_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "content_fingerprint",
+              "nullable": false,
+              "type": "char(64)"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_0900_ai_ci",
+              "default": null,
+              "extra": "",
+              "name": "content",
+              "nullable": false,
+              "type": "text"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_0900_ai_ci",
+              "default": null,
+              "extra": "",
+              "name": "contact",
+              "nullable": true,
+              "type": "varchar(200)"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_0900_ai_ci",
+              "default": null,
+              "extra": "",
+              "name": "app_version",
+              "nullable": true,
+              "type": "varchar(100)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "feedback_code_hash",
+              "nullable": true,
+              "type": "char(64)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": "new",
+              "extra": "",
+              "name": "status",
+              "nullable": false,
+              "type": "varchar(16)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "handled_by_admin_id",
+              "nullable": true,
+              "type": "char(32)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "handled_at",
+              "nullable": true,
+              "type": "datetime(6)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "created_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED on update CURRENT_TIMESTAMP(6)",
+              "name": "updated_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_0900_ai_ci",
+              "default": null,
+              "extra": "",
+              "name": "diagnostics_events",
+              "nullable": true,
+              "type": "text"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_0900_ai_ci",
+              "default": null,
+              "extra": "",
+              "name": "admin_reply",
+              "nullable": true,
+              "type": "text"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "replied_at",
+              "nullable": true,
+              "type": "datetime(6)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "receipt_hash",
+              "nullable": true,
+              "type": "char(64)"
+            }
+          ],
+          "foreign_keys": [
+            {
+              "columns": [
+                "handled_by_admin_id"
+              ],
+              "name": "fk_feedback_handled_by_admin",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id"
+              ],
+              "referenced_table": "admin_users",
+              "table": "feedback_submissions"
+            }
+          ],
+          "indexes": [
+            {
+              "columns": [
+                "handled_by_admin_id"
+              ],
+              "name": "fk_feedback_handled_by_admin",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "created_at"
+              ],
+              "name": "ix_feedback_created",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "status",
+                "created_at"
+              ],
+              "name": "ix_feedback_status_created",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "id"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            },
+            {
+              "columns": [
+                "receipt_hash"
+              ],
+              "name": "uq_feedback_receipt_hash",
+              "type": "BTREE",
+              "unique": true
+            },
+            {
+              "columns": [
+                "request_id"
+              ],
+              "name": "uq_feedback_request_id",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "id"
+          ]
+        },
+        "library_activities": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "school_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "author_teacher_id",
+              "nullable": true,
+              "type": "char(32)"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_0900_ai_ci",
+              "default": null,
+              "extra": "",
+              "name": "author_name_snapshot",
+              "nullable": true,
+              "type": "varchar(120)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "status",
+              "nullable": false,
+              "type": "varchar(16)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "current_version_no",
+              "nullable": false,
+              "type": "int"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "created_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "updated_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "withdrawn_at",
+              "nullable": true,
+              "type": "datetime(6)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "share_uid",
+              "nullable": true,
+              "type": "char(64)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "share_rev",
+              "nullable": true,
+              "type": "int"
+            }
+          ],
+          "foreign_keys": [
+            {
+              "columns": [
+                "author_teacher_id",
+                "school_id"
+              ],
+              "name": "fk_library_activity_author_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "teachers",
+              "table": "library_activities"
+            },
+            {
+              "columns": [
+                "school_id"
+              ],
+              "name": "fk_library_activity_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id"
+              ],
+              "referenced_table": "schools",
+              "table": "library_activities"
+            }
+          ],
+          "indexes": [
+            {
+              "columns": [
+                "author_teacher_id",
+                "school_id"
+              ],
+              "name": "ix_library_activity_author_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "school_id",
+                "status",
+                "updated_at"
+              ],
+              "name": "ix_library_activity_school_status",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "author_teacher_id",
+                "school_id",
+                "share_uid"
+              ],
+              "name": "ix_library_share_author",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "id"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            },
+            {
+              "columns": [
+                "share_uid"
+              ],
+              "name": "uq_library_share_uid",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "id"
+          ]
+        },
+        "library_activity_sections": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "activity_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "version_no",
+              "nullable": false,
+              "type": "int"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "section_code",
+              "nullable": false,
+              "type": "varchar(32)"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_0900_ai_ci",
+              "default": null,
+              "extra": "",
+              "name": "section_title",
+              "nullable": false,
+              "type": "varchar(40)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "content_json",
+              "nullable": false,
+              "type": "json"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "1",
+              "extra": "",
+              "name": "content_schema_version",
+              "nullable": false,
+              "type": "int"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_0900_ai_ci",
+              "default": null,
+              "extra": "",
+              "name": "search_text",
+              "nullable": false,
+              "type": "text"
+            }
+          ],
+          "foreign_keys": [
+            {
+              "columns": [
+                "activity_id",
+                "version_no"
+              ],
+              "name": "fk_library_section_version",
+              "on_delete": "CASCADE",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "activity_id",
+                "version_no"
+              ],
+              "referenced_table": "library_activity_versions",
+              "table": "library_activity_sections"
+            }
+          ],
+          "indexes": [
+            {
+              "columns": [
+                "section_code"
+              ],
+              "name": "ix_library_section_code",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "activity_id",
+                "version_no",
+                "section_code"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "activity_id",
+            "version_no",
+            "section_code"
+          ]
+        },
+        "library_activity_versions": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "activity_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "version_no",
+              "nullable": false,
+              "type": "int"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_0900_ai_ci",
+              "default": null,
+              "extra": "",
+              "name": "title",
+              "nullable": false,
+              "type": "varchar(120)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "age_band",
+              "nullable": false,
+              "type": "varchar(8)"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_0900_ai_ci",
+              "default": null,
+              "extra": "",
+              "name": "summary",
+              "nullable": true,
+              "type": "varchar(1000)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "tags_json",
+              "nullable": false,
+              "type": "json"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_0900_ai_ci",
+              "default": null,
+              "extra": "",
+              "name": "teaching_tip",
+              "nullable": true,
+              "type": "text"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "published_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [
+            {
+              "columns": [
+                "activity_id"
+              ],
+              "name": "fk_library_version_activity",
+              "on_delete": "CASCADE",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id"
+              ],
+              "referenced_table": "library_activities",
+              "table": "library_activity_versions"
+            }
+          ],
+          "indexes": [
+            {
+              "columns": [
+                "age_band",
+                "published_at"
+              ],
+              "name": "ix_library_version_age_band",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "activity_id",
+                "version_no"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "activity_id",
+            "version_no"
+          ]
+        },
+        "operations": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "actor_teacher_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "request_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "school_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "class_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "kind",
+              "nullable": false,
+              "type": "varchar(16)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "request_fingerprint",
+              "nullable": false,
+              "type": "varchar(64)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "source_teacher_id",
+              "nullable": true,
+              "type": "char(32)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "source_version",
+              "nullable": true,
+              "type": "int"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "target_version",
+              "nullable": true,
+              "type": "int"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "result_json",
+              "nullable": false,
+              "type": "json"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "created_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [
+            {
+              "columns": [
+                "actor_teacher_id",
+                "school_id"
+              ],
+              "name": "fk_operations_actor_school",
+              "on_delete": "CASCADE",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "teachers",
+              "table": "operations"
+            },
+            {
+              "columns": [
+                "class_id",
+                "school_id"
+              ],
+              "name": "fk_operations_class_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "classes",
+              "table": "operations"
+            },
+            {
+              "columns": [
+                "source_teacher_id",
+                "school_id"
+              ],
+              "name": "fk_operations_source_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "teachers",
+              "table": "operations"
+            }
+          ],
+          "indexes": [
+            {
+              "columns": [
+                "actor_teacher_id",
+                "created_at"
+              ],
+              "name": "ix_operations_actor_created",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "actor_teacher_id",
+                "school_id"
+              ],
+              "name": "ix_operations_actor_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "class_id",
+                "school_id"
+              ],
+              "name": "ix_operations_class_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "source_teacher_id",
+                "school_id"
+              ],
+              "name": "ix_operations_source_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "actor_teacher_id",
+                "request_id"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "actor_teacher_id",
+            "request_id"
+          ]
+        },
+        "prompt_release_drafts": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_0900_ai_ci",
+              "default": null,
+              "extra": "",
+              "name": "notes",
+              "nullable": false,
+              "type": "varchar(500)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "base_stable_sequence",
+              "nullable": true,
+              "type": "int"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "changes",
+              "nullable": false,
+              "type": "json"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "content",
+              "nullable": false,
+              "type": "json"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "revisions",
+              "nullable": false,
+              "type": "json"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "created_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [],
+          "indexes": [
+            {
+              "columns": [
+                "created_at"
+              ],
+              "name": "ix_prompt_release_draft_created",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "id"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "id"
+          ]
+        },
+        "prompt_release_state": {
+          "columns": [
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "id",
+              "nullable": false,
+              "type": "int"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "last_sequence",
+              "nullable": false,
+              "type": "int"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "updated_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [],
+          "indexes": [
+            {
+              "columns": [
+                "id"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "id"
+          ]
+        },
+        "prompt_releases": {
+          "columns": [
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "release_sequence",
+              "nullable": false,
+              "type": "int"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "channel",
+              "nullable": false,
+              "type": "varchar(8)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "draft_id",
+              "nullable": true,
+              "type": "char(32)"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_0900_ai_ci",
+              "default": null,
+              "extra": "",
+              "name": "notes",
+              "nullable": true,
+              "type": "varchar(500)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "rollback_of",
+              "nullable": true,
+              "type": "int"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "expected_stable_sequence",
+              "nullable": true,
+              "type": "int"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "content",
+              "nullable": false,
+              "type": "json"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "revisions",
+              "nullable": false,
+              "type": "json"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "package_sha256",
+              "nullable": false,
+              "type": "char(64)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "package_byte_size",
+              "nullable": false,
+              "type": "int"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "key_id",
+              "nullable": false,
+              "type": "varchar(64)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "manifest_signature",
+              "nullable": false,
+              "type": "char(88)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "created_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [
+            {
+              "columns": [
+                "draft_id"
+              ],
+              "name": "fk_prompt_release_draft",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id"
+              ],
+              "referenced_table": "prompt_release_drafts",
+              "table": "prompt_releases"
+            },
+            {
+              "columns": [
+                "rollback_of"
+              ],
+              "name": "fk_prompt_release_rollback",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "release_sequence"
+              ],
+              "referenced_table": "prompt_releases",
+              "table": "prompt_releases"
+            }
+          ],
+          "indexes": [
+            {
+              "columns": [
+                "channel",
+                "release_sequence"
+              ],
+              "name": "ix_prompt_release_channel_sequence",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "draft_id"
+              ],
+              "name": "ix_prompt_release_draft",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "rollback_of"
+              ],
+              "name": "ix_prompt_release_rollback",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "release_sequence"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            },
+            {
+              "columns": [
+                "channel",
+                "draft_id"
+              ],
+              "name": "uq_prompt_release_channel_draft",
+              "type": "BTREE",
+              "unique": true
+            },
+            {
+              "columns": [
+                "rollback_of",
+                "expected_stable_sequence"
+              ],
+              "name": "uq_prompt_release_rollback",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "release_sequence"
+          ]
+        },
+        "schools": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_0900_ai_ci",
+              "default": null,
+              "extra": "",
+              "name": "name",
+              "nullable": false,
+              "type": "text"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "created_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "deleted_at",
+              "nullable": true,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [],
+          "indexes": [
+            {
+              "columns": [
+                "id"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "id"
+          ]
+        },
+        "start_over_receipts": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "request_id",
+              "nullable": false,
+              "type": "char(36)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "verify_hash",
+              "nullable": false,
+              "type": "char(64)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "result_json",
+              "nullable": false,
+              "type": "json"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "created_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [],
+          "indexes": [
+            {
+              "columns": [
+                "request_id"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "request_id"
+          ]
+        },
+        "teacher_class_memberships": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "teacher_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "school_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "class_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "membership_generation",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "selected_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "updated_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [
+            {
+              "columns": [
+                "class_id",
+                "school_id"
+              ],
+              "name": "fk_membership_class_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "classes",
+              "table": "teacher_class_memberships"
+            },
+            {
+              "columns": [
+                "teacher_id",
+                "school_id"
+              ],
+              "name": "fk_membership_teacher_school",
+              "on_delete": "CASCADE",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "teachers",
+              "table": "teacher_class_memberships"
+            }
+          ],
+          "indexes": [
+            {
+              "columns": [
+                "class_id",
+                "school_id"
+              ],
+              "name": "ix_membership_class",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "teacher_id",
+                "school_id"
+              ],
+              "name": "ix_membership_teacher_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "teacher_id"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "teacher_id"
+          ]
+        },
+        "teacher_game_configs": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "teacher_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "school_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "class_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "version",
+              "nullable": false,
+              "type": "int"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "payload",
+              "nullable": false,
+              "type": "json"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "payload_hash",
+              "nullable": false,
+              "type": "varchar(64)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "updated_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [
+            {
+              "columns": [
+                "class_id",
+                "school_id"
+              ],
+              "name": "fk_config_class_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "classes",
+              "table": "teacher_game_configs"
+            },
+            {
+              "columns": [
+                "teacher_id",
+                "school_id"
+              ],
+              "name": "fk_config_teacher_school",
+              "on_delete": "CASCADE",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "teachers",
+              "table": "teacher_game_configs"
+            }
+          ],
+          "indexes": [
+            {
+              "columns": [
+                "class_id",
+                "school_id"
+              ],
+              "name": "ix_config_class_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "school_id",
+                "class_id"
+              ],
+              "name": "ix_config_school_class",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "teacher_id",
+                "school_id",
+                "class_id"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "teacher_id",
+            "school_id",
+            "class_id"
+          ]
+        },
+        "teacher_tokens": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "teacher_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "token_hash",
+              "nullable": false,
+              "type": "varchar(64)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "created_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "expires_at",
+              "nullable": true,
+              "type": "datetime(6)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "revoked_at",
+              "nullable": true,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [
+            {
+              "columns": [
+                "teacher_id"
+              ],
+              "name": "fk_teacher_tokens_teacher",
+              "on_delete": "CASCADE",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id"
+              ],
+              "referenced_table": "teachers",
+              "table": "teacher_tokens"
+            }
+          ],
+          "indexes": [
+            {
+              "columns": [
+                "teacher_id"
+              ],
+              "name": "ix_teacher_tokens_teacher",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "id"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            },
+            {
+              "columns": [
+                "token_hash"
+              ],
+              "name": "uq_teacher_tokens_hash",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "id"
+          ]
+        },
+        "teachers": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "school_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_0900_ai_ci",
+              "default": null,
+              "extra": "",
+              "name": "display_name",
+              "nullable": false,
+              "type": "text"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "1",
+              "extra": "",
+              "name": "active",
+              "nullable": false,
+              "type": "tinyint(1)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "created_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "deleted_at",
+              "nullable": true,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [
+            {
+              "columns": [
+                "school_id"
+              ],
+              "name": "fk_teachers_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id"
+              ],
+              "referenced_table": "schools",
+              "table": "teachers"
+            }
+          ],
+          "indexes": [
+            {
+              "columns": [
+                "school_id"
+              ],
+              "name": "ix_teachers_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "id"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            },
+            {
+              "columns": [
+                "id",
+                "school_id"
+              ],
+              "name": "uq_teachers_id_school",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "id"
+          ]
+        },
+        "terms": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "school_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_0900_ai_ci",
+              "default": null,
+              "extra": "",
+              "name": "name",
+              "nullable": false,
+              "type": "varchar(80)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "start_date",
+              "nullable": false,
+              "type": "date"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "end_date",
+              "nullable": false,
+              "type": "date"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "created_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [
+            {
+              "columns": [
+                "school_id"
+              ],
+              "name": "fk_terms_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id"
+              ],
+              "referenced_table": "schools",
+              "table": "terms"
+            }
+          ],
+          "indexes": [
+            {
+              "columns": [
+                "school_id",
+                "start_date"
+              ],
+              "name": "ix_terms_school_start",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "id"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            },
+            {
+              "columns": [
+                "id",
+                "school_id"
+              ],
+              "name": "uq_terms_id_school",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "id"
+          ]
+        },
+        "weekly_plan_confirmations": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "class_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "school_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "term_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "week_start",
+              "nullable": false,
+              "type": "date"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "confirmation_version",
+              "nullable": false,
+              "type": "int"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "version",
+              "nullable": false,
+              "type": "int"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_0900_ai_ci",
+              "default": null,
+              "extra": "",
+              "name": "class_name",
+              "nullable": false,
+              "type": "varchar(80)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "grade",
+              "nullable": false,
+              "type": "varchar(8)"
+            },
+            {
+              "charset": "utf8mb4",
+              "collation": "utf8mb4_0900_ai_ci",
+              "default": null,
+              "extra": "",
+              "name": "term_name",
+              "nullable": false,
+              "type": "varchar(80)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "content",
+              "nullable": false,
+              "type": "json"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "confirmed_by",
+              "nullable": true,
+              "type": "char(32)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "confirmed_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [
+            {
+              "columns": [
+                "class_id",
+                "school_id"
+              ],
+              "name": "fk_weekly_confirmation_class_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "classes",
+              "table": "weekly_plan_confirmations"
+            },
+            {
+              "columns": [
+                "confirmed_by",
+                "school_id"
+              ],
+              "name": "fk_weekly_confirmation_teacher_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "teachers",
+              "table": "weekly_plan_confirmations"
+            },
+            {
+              "columns": [
+                "term_id",
+                "school_id"
+              ],
+              "name": "fk_weekly_confirmation_term_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "terms",
+              "table": "weekly_plan_confirmations"
+            }
+          ],
+          "indexes": [
+            {
+              "columns": [
+                "class_id",
+                "school_id"
+              ],
+              "name": "ix_weekly_confirmation_class_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "confirmed_by",
+                "school_id"
+              ],
+              "name": "ix_weekly_confirmation_teacher_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "term_id",
+                "school_id"
+              ],
+              "name": "ix_weekly_confirmation_term_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "class_id",
+                "term_id",
+                "week_start"
+              ],
+              "name": "ix_weekly_confirmation_week",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "id"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            },
+            {
+              "columns": [
+                "class_id",
+                "term_id",
+                "week_start",
+                "version"
+              ],
+              "name": "uq_weekly_confirmation_saved_version",
+              "type": "BTREE",
+              "unique": true
+            },
+            {
+              "columns": [
+                "class_id",
+                "term_id",
+                "week_start",
+                "confirmation_version"
+              ],
+              "name": "uq_weekly_confirmation_version",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "id"
+          ]
+        },
+        "weekly_plan_operations": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "actor_teacher_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "request_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "school_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "class_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "term_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "week_start",
+              "nullable": false,
+              "type": "date"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "kind",
+              "nullable": false,
+              "type": "varchar(16)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "request_fingerprint",
+              "nullable": false,
+              "type": "char(64)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "result_json",
+              "nullable": false,
+              "type": "json"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "created_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [
+            {
+              "columns": [
+                "actor_teacher_id",
+                "school_id"
+              ],
+              "name": "fk_weekly_operation_actor_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "teachers",
+              "table": "weekly_plan_operations"
+            },
+            {
+              "columns": [
+                "class_id",
+                "school_id"
+              ],
+              "name": "fk_weekly_operation_class_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "classes",
+              "table": "weekly_plan_operations"
+            },
+            {
+              "columns": [
+                "term_id",
+                "school_id"
+              ],
+              "name": "fk_weekly_operation_term_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "terms",
+              "table": "weekly_plan_operations"
+            }
+          ],
+          "indexes": [
+            {
+              "columns": [
+                "actor_teacher_id",
+                "created_at"
+              ],
+              "name": "ix_weekly_operation_actor_created",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "actor_teacher_id",
+                "school_id"
+              ],
+              "name": "ix_weekly_operation_actor_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "class_id",
+                "school_id"
+              ],
+              "name": "ix_weekly_operation_class_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "term_id",
+                "school_id"
+              ],
+              "name": "ix_weekly_operation_term_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "class_id",
+                "term_id",
+                "week_start"
+              ],
+              "name": "ix_weekly_operation_week",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "actor_teacher_id",
+                "request_id"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "actor_teacher_id",
+            "request_id"
+          ]
+        },
+        "weekly_plan_weeks": {
+          "columns": [
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "class_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "term_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "week_start",
+              "nullable": false,
+              "type": "date"
+            },
+            {
+              "charset": "ascii",
+              "collation": "ascii_bin",
+              "default": null,
+              "extra": "",
+              "name": "school_id",
+              "nullable": false,
+              "type": "char(32)"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "version",
+              "nullable": false,
+              "type": "int"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": null,
+              "extra": "",
+              "name": "content",
+              "nullable": false,
+              "type": "json"
+            },
+            {
+              "charset": null,
+              "collation": null,
+              "default": "CURRENT_TIMESTAMP(6)",
+              "extra": "DEFAULT_GENERATED",
+              "name": "updated_at",
+              "nullable": false,
+              "type": "datetime(6)"
+            }
+          ],
+          "foreign_keys": [
+            {
+              "columns": [
+                "class_id",
+                "school_id"
+              ],
+              "name": "fk_weekly_week_class_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "classes",
+              "table": "weekly_plan_weeks"
+            },
+            {
+              "columns": [
+                "term_id",
+                "school_id"
+              ],
+              "name": "fk_weekly_week_term_school",
+              "on_delete": "RESTRICT",
+              "on_update": "NO ACTION",
+              "referenced_columns": [
+                "id",
+                "school_id"
+              ],
+              "referenced_table": "terms",
+              "table": "weekly_plan_weeks"
+            }
+          ],
+          "indexes": [
+            {
+              "columns": [
+                "class_id",
+                "school_id"
+              ],
+              "name": "ix_weekly_week_class_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "school_id",
+                "week_start"
+              ],
+              "name": "ix_weekly_week_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "term_id",
+                "school_id"
+              ],
+              "name": "ix_weekly_week_term_school",
+              "type": "BTREE",
+              "unique": false
+            },
+            {
+              "columns": [
+                "class_id",
+                "term_id",
+                "week_start"
+              ],
+              "name": "PRIMARY",
+              "type": "BTREE",
+              "unique": true
+            }
+          ],
+          "primary_key": [
+            "class_id",
+            "term_id",
+            "week_start"
+          ]
+        }
+      }
+    }
+  }
+}

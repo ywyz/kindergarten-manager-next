@@ -7,6 +7,11 @@ import 'element-plus/dist/index.css'
 import 'element-plus/theme-chalk/dark/css-vars.css'
 import './theme.css'
 import App from './App.vue'
+import { installRuntime } from './runtime'
+
+// P2a: the desktop entry declares its runtime explicitly.  Only this mode may
+// touch the restricted local pywebview bridge and the per-launch local token.
+installRuntime('desktop')
 
 const app = createApp(App)
 app.use(ElementPlus, { locale: zhCn })

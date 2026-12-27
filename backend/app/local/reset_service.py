@@ -32,13 +32,14 @@ import secrets
 import stat
 from dataclasses import dataclass, field
 from pathlib import Path
+from uuid import UUID, uuid4
 from typing import Any, Callable, Mapping
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app.local.errors import LocalValidationError
-from app.local.tx import begin_immediate, rollback
+from app.local.errors import LocalError, LocalValidationError
+from app.local.tx import begin_immediate, read_scope, rollback
 
 # The tables a reset clears.  Ordered child-before-parent where a foreign key
 # would otherwise block the delete.  These are exactly the teacher's own business
@@ -238,16 +239,17 @@ def _archive_generation(
 
 
 def _find_receipt(
-    session: Session, present: set[str], request_id: str
+    session: Session, present: set[str], request_id: str, generation: str
 ) -> dict | None:
     if "local_reset_receipts" not in present:
         return None
     row = session.execute(
         text(
             "SELECT generation_hash, summary_json FROM local_reset_receipts "
-            "WHERE request_id = :rid"
+            "WHERE request_id = :rid COLLATE NOCASE "
+            "ORDER BY generation_hash = :generation, request_id LIMIT 1"
         ),
-        {"rid": request_id},
+        {"rid": request_id, "generation": generation},
     ).first()
     if row is None:
         return None
@@ -261,7 +263,7 @@ def _find_receipt(
 
 
 def _pending_reset(
-    session: Session, present: set[str], generation: str
+    session: Session, present: set[str], generation: str, request_id: str | None
 ) -> tuple[str, str] | None:
     """The (request id, verify token) of this archive's unfinished reset.
 
@@ -281,7 +283,11 @@ def _pending_reset(
             "FROM local_reset_pending WHERE singleton = 1"
         )
     ).first()
-    if row is None or str(row[2]) != generation:
+    if row is None:
+        return None
+    if str(row[2]) != generation:
+        if request_id and request_id == str(row[0]).lower():
+            raise LocalValidationError("该请求 ID 属于另一个档案，已拒绝重复使用")
         return None
     token = str(row[1])
     if not token:
@@ -297,7 +303,7 @@ def _remember_pending_reset(
     verify_token: str,
     generation: str,
 ) -> None:
-    """Persist the values before the first network call (idempotent upsert)."""
+    """Record the claim inside the caller's short write transaction."""
     if "local_reset_pending" not in present:
         return
     session.execute(
@@ -311,13 +317,12 @@ def _remember_pending_reset(
         ),
         {"rid": request_id, "token": verify_token, "gen": generation},
     )
-    session.commit()
 
 
 def reset_teacher_data(
     session: Session,
     *,
-    profile_id: str | None = None,
+    profile_id: str | None = "",
     request_id: object = None,
     forget_credentials: Callable[[], Mapping[str, int]] | None = None,
     data_dir: str | Path | None = None,
@@ -326,11 +331,10 @@ def reset_teacher_data(
 ) -> dict[str, Any]:
     """Delete the teacher's own business rows and forget this machine's links.
 
-    ``profile_id`` is the authenticated local profile; it is only used for the
-    per-table synthetic audit and is never taken from a request body for
-    authorization.  The reset is a single transaction, so any failure leaves the
-    database exactly as it was; a second run is a no-op that reports no cleared
-    rows.
+    ``profile_id`` is the local profile read by the caller, never a request
+    field. None pins an unset profile; the empty default means no prior read.
+    The pending proof commits before remote work. Business rows are removed
+    in a separate transaction that rechecks the archive generation.
 
     ``forget_credentials`` is supplied by the desktop host and removes this
     machine's *managed credential files* (WebDAV, Nextcloud, the backup schedule
@@ -341,32 +345,60 @@ def reset_teacher_data(
     """
     if request_id is not None and not isinstance(request_id, str):
         raise LocalValidationError("request_id 必须是字符串")
+    normalized_request_id = None
     if isinstance(request_id, str) and request_id:
         # The reset receipt column is a 36-character UUID with a length check.
         # Validate the shape here so a malformed id is a clear 422 instead of a
         # 503 from a CHECK constraint mid-transaction.
-        import uuid as _uuid
-
         try:
-            normalized_request_id = str(_uuid.UUID(request_id))
+            normalized_request_id = str(UUID(request_id))
         except (ValueError, AttributeError, TypeError) as exc:
             raise LocalValidationError("request_id 必须是标准 UUID") from exc
         if len(request_id) != 36 or normalized_request_id != request_id.lower():
             raise LocalValidationError("request_id 必须是标准 UUID")
     summary = ResetSummary()
-    present = _existing_tables(session)
-    _profile_id, generation = _archive_generation(session, present)
-    # A persisted receipt makes a replay a no-op *across restarts and across a
-    # new profile*: the same request id returns the original result instead of
-    # resetting whatever archive exists now.
-    if isinstance(request_id, str) and request_id:
-        earlier = _find_receipt(session, present, request_id)
-        if earlier is not None:
-            if earlier["generation_hash"] != generation:
-                raise LocalValidationError(
-                    "该请求 ID 属于另一个档案，已拒绝重复使用"
+    receipt_ids = [normalized_request_id] if normalized_request_id else []
+    begin_immediate(session)
+    try:
+        present = _existing_tables(session)
+        current_profile, generation = _archive_generation(session, present)
+        if profile_id != "" and current_profile != profile_id:
+            raise LocalValidationError("本机档案已变化，已停止重新开始")
+        if normalized_request_id:
+            earlier = _find_receipt(session, present, normalized_request_id, generation)
+            if earlier is not None:
+                if earlier["generation_hash"] != generation:
+                    raise LocalValidationError("该请求 ID 属于另一个档案，已拒绝重复使用")
+                rollback(session)
+                return earlier["summary"]
+        if start_over_online is not None:
+            pending = _pending_reset(session, present, generation, normalized_request_id)
+            if pending is None:
+                pending = normalized_request_id or str(uuid4()), secrets.token_urlsafe(32)
+                _remember_pending_reset(
+                    session, present, request_id=pending[0],
+                    verify_token=pending[1], generation=generation,
                 )
-            return earlier["summary"]
+            request_id_for_online, verify_token = pending
+            # A new UI confirmation may finish a previously sent operation.
+            # Reserve both ids in the local completion ledger.
+            if request_id_for_online.lower() not in receipt_ids:
+                earlier = _find_receipt(session, present, request_id_for_online, generation)
+                if earlier is not None:
+                    if earlier["generation_hash"] != generation:
+                        raise LocalValidationError("该请求 ID 属于另一个档案，已拒绝重复使用")
+                    rollback(session)
+                    return earlier["summary"]
+                # Older calls without a request id could persist a non-UUID.
+                # Keep their original proof, but never use it as a receipt key.
+                try:
+                    receipt_ids.append(str(UUID(request_id_for_online)))
+                except ValueError:
+                    pass
+        session.commit()
+    except BaseException:
+        rollback(session)
+        raise
     # Remote work that releases this machine's links happens *before* the SQLite
     # write transaction, so no network call ever holds the database lock.  If the
     # collaboration service is connected but cannot confirm the start-over, the
@@ -381,40 +413,28 @@ def reset_teacher_data(
     #    session, so a 401 on retry proves nothing.  The token is only ever kept
     #    in this machine's own reset receipt.
     if start_over_online is not None:
-        # Reuse this archive's unfinished reset (request id + token) so a retry
-        # after an outage, a close/reopen or a fresh confirm of the same archive
-        # can read the completion receipt an earlier attempt may have written.
-        pending = _pending_reset(session, present, generation)
-        if pending is not None:
-            request_id_for_online, verify_token = pending
-        else:
-            # Store the canonical form so retries with an equivalent id (any case)
-            # find the same pending row.
-            request_id_for_online = (
-                normalized_request_id
-                if isinstance(request_id, str) and request_id
-                else str(request_id)
-            )
-            verify_token = secrets.token_urlsafe(32)
-            _remember_pending_reset(
-                session,
-                present,
-                request_id=request_id_for_online,
-                verify_token=verify_token,
-                generation=generation,
-            )
+        from app.local.collaboration_proxy import ResetProtectionError
+
         try:
             summary.forgotten.update(
                 dict(
                     start_over_online(request_id_for_online, verify_token) or {}
                 )
             )
+        except ResetProtectionError:
+            # The proxy supplies a fixed local message. Keep the pending proof
+            # and return before any cleanup, without suggesting another reset.
+            raise
         except Exception as exc:  # noqa: BLE001 - surfaced, never silent
-            code = getattr(exc, "code", "") or "COLLABORATION_UNAVAILABLE"
-            message = getattr(exc, "message", "") or str(exc)
+            code = exc.code if isinstance(exc, LocalError) else "COLLABORATION_UNAVAILABLE"
+            message = exc.message if isinstance(exc, LocalError) else "在线协作暂时不可用"
             raise LocalValidationError(
                 f"在线协作未确认重新开始（{code}）：{message}；本机数据未删除，请重试"
-            ) from exc
+            ) from None
+    with read_scope(session):
+        _, current_generation = _archive_generation(session, present)
+        if current_generation != generation:
+            raise LocalValidationError("本机档案已变化，已停止重新开始")
     # 1) Delete this machine's own online feedback, one stored private receipt at
     #    a time.  It reaches only submissions this machine submitted (including a
     #    teacher who only used feedback), never guesses ownership.
@@ -433,25 +453,33 @@ def reset_teacher_data(
             raise LocalValidationError(
                 "部分在线反馈未能删除，本机数据与回执已保留；请稍后重试"
             )
-    # 2) Forget this machine's managed credentials, so a WebDAV/Nextcloud/AI/
-    #    collaboration link cannot keep working after the profile is gone.
-    if forget_credentials is not None:
-        try:
-            summary.forgotten.update(dict(forget_credentials() or {}))
-        except Exception as exc:  # noqa: BLE001 - reported, never silent
-            raise LocalValidationError(
-                "无法清除本机连接凭据，已停止重置"
-            ) from exc
-    # 3) Drop the old archive's diagnostics: they record the previous archive's
-    #    operation times and types and must not survive into a fresh setup.
-    if clear_diagnostics is not None:
-        try:
-            clear_diagnostics()
-            summary.forgotten["diagnostics"] = 1
-        except Exception:  # noqa: BLE001 - best effort, never blocks
-            summary.forgotten["diagnostics"] = 0
     begin_immediate(session)
     try:
+        _, current_generation = _archive_generation(session, present)
+        if current_generation != generation:
+            raise LocalValidationError("本机档案已变化，已停止重新开始")
+        for receipt_id in receipt_ids:
+            earlier = _find_receipt(session, present, receipt_id, generation)
+            if earlier is not None:
+                if earlier["generation_hash"] != generation:
+                    raise LocalValidationError("该请求 ID 属于另一个档案，已拒绝重复使用")
+                rollback(session)
+                return earlier["summary"]
+        # Only local cleanup remains; protect it against replacement of the
+        # archive while the remote result was in flight.
+        if forget_credentials is not None:
+            try:
+                summary.forgotten.update(dict(forget_credentials() or {}))
+            except Exception as exc:  # noqa: BLE001 - reported, never silent
+                raise LocalValidationError(
+                    "无法清除本机连接凭据，已停止重置"
+                ) from exc
+        if clear_diagnostics is not None:
+            try:
+                clear_diagnostics()
+                summary.forgotten["diagnostics"] = 1
+            except Exception:  # noqa: BLE001 - best effort, never blocks
+                summary.forgotten["diagnostics"] = 0
         # A full self-reset deletes a web of mutually referencing rows in one
         # transaction (a child of a table that is also removed, e.g. a plan's
         # content rows and the plan, or settings' class reference and the class).
@@ -507,7 +535,7 @@ def reset_teacher_data(
             Path(data_dir) if data_dir is not None else None
         ).items():
             summary.detached[f"assets:{relative}"] = done
-        if isinstance(request_id, str) and request_id:
+        for receipt_id in receipt_ids if "local_reset_receipts" in present else ():
             # Persist the receipt in the same transaction.  The table is
             # profile-independent, so it survives the delete above and a later
             # restart; the generation recorded here is the *pre-reset* one, which
@@ -520,7 +548,7 @@ def reset_teacher_data(
                     "VALUES (:rid, :gen, :summary, CURRENT_TIMESTAMP)"
                 ),
                 {
-                    "rid": request_id,
+                    "rid": receipt_id,
                     "gen": generation,
                     "summary": json.dumps(result_json, ensure_ascii=False),
                 },

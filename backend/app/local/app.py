@@ -151,6 +151,7 @@ def create_local_app(
     executor: object | None = None,
     prompt_package_client_version: str | None = None,
     release_profile: str = release_profiles.FULL,
+    protected_delivery=None,
 ) -> FastAPI:
     """Create the local API for one launch (loopback host/port fixed).
 
@@ -354,6 +355,12 @@ def create_local_app(
 
     @app.exception_handler(StarletteHTTPException)
     async def http_error_handler(_request: Request, exc: StarletteHTTPException):
+        if (_request.url.path.startswith("/api/protected-copy/") and
+                isinstance(exc.detail, str) and exc.detail in {
+                    "PERSON_DISABLED", "REVIEW_REQUIRED", "CLASS_REQUIRED", "PROFILE_REQUIRED",
+                    "COPY_LOCKED", "COPY_CHANGED", "SITE_UNAVAILABLE", "WEB_DEVICE_REVOKED",
+                    "WEB_SESSION_REQUIRED", "WEB_SESSION_REVOKED"}):
+            return _error(exc.status_code, exc.detail, "请核对账号、授权或本机副本状态")
         code = {404: "NOT_FOUND", 405: "METHOD_NOT_ALLOWED"}.get(
             exc.status_code, "HTTP_ERROR"
         )
@@ -364,6 +371,13 @@ def create_local_app(
         return _error(500, "INTERNAL_ERROR", "本地服务内部错误")
 
     app.include_router(local_router)
+    if protected_delivery is not None:
+        from .pending_delivery import ProtectedDelivery
+        if (not isinstance(protected_delivery, ProtectedDelivery)
+                or not protected_delivery.engine.url.database
+                or Path(protected_delivery.engine.url.database).resolve() == runtime.db_path):
+            raise ValueError("isolated protected delivery required")
+        app.include_router(protected_delivery.router())
     app.include_router(curriculum_router)
     app.include_router(directional_revision_router)
     app.include_router(todos_router)

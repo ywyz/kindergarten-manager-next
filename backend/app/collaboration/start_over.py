@@ -93,6 +93,7 @@ def start_over(
     *,
     request_id: UUID | None = None,
     verify_hash: str | None = None,
+    protection=None,
 ) -> dict[str, int]:
     """Release this teacher's own links; keep shared content and other teachers.
 
@@ -106,6 +107,37 @@ def start_over(
             raise CollaborationError(404, "TEACHER_NOT_FOUND", "没有找到该教师")
         if teacher.school_id != principal.school_id:
             raise CollaborationError(404, "TEACHER_NOT_FOUND", "没有找到该教师")
+
+        # The completion receipt claim is checked before any row of this
+        # teacher is deleted: a wrong proof refuses without side effects
+        # and can never proxy or redo another claimant completion.
+        existing_receipt = None
+        if request_id is not None:
+            existing_receipt = session.get(
+                StartOverReceipt, str(request_id), with_for_update=True
+            )
+            if existing_receipt is not None:
+                if (existing_receipt.verify_hash or "") != (verify_hash or ""):
+                    raise CollaborationError(
+                        409,
+                        "START_OVER_REQUEST_MISMATCH",
+                        "该重新开始请求标识已绑定其他完成证明",
+                    )
+                # A committed id with the matching proof is already finished:
+                # return its stored counts without deleting the possibly
+                # re-created account again.
+                return dict(existing_receipt.result_json or {})
+
+        # P3.5 old-reset guard: after the receipt claim matched and before
+        # any destructive change, a stable garden link refuses the reset
+        # with 409 GARDEN_LINKED and no completion receipt.  The guard runs
+        # in this same transaction under the Teacher row lock; the frozen
+        # 0015 contract applies when the optional isolated table is absent,
+        # and any probe failure propagates instead of deleting.
+        from .garden_link import guard_not_linked
+
+        guard_not_linked(session, principal.teacher_id,
+                         protection=protection)
 
         from .weekly_plan_models import WeeklyPlanConfirmation
 
@@ -303,18 +335,17 @@ def start_over(
         # by the random request id and the keyed token digest, so it carries no
         # teacher id and survives the account above.
         if request_id is not None:
-            existing = session.get(StartOverReceipt, str(request_id))
-            if existing is None:
-                session.add(
-                    StartOverReceipt(
-                        request_id=str(request_id),
-                        verify_hash=verify_hash or "",
-                        result_json=result,
-                    )
+            existing = existing_receipt
+            # The hoisted claim already returned stored counts on a match
+            # and refused on a mismatch, so the receipt can only be new.
+            session.add(
+                StartOverReceipt(
+                    request_id=str(request_id),
+                    verify_hash=verify_hash or "",
+                    result_json=result,
                 )
-                session.flush()
-            else:
-                result = dict(existing.result_json or result)
+            )
+            session.flush()
         return result
 
 

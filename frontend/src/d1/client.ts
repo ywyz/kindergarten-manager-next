@@ -58,6 +58,17 @@ export class ApiError extends Error {
 /** Sentinel for a body that could not be read/parsed (never returned). */
 const UNREADABLE = Symbol('unreadable')
 
+/** Code of ApiError thrown when a response arrives after the session epoch moved. */
+export const STALE_SESSION_EPOCH = 'STALE_SESSION_EPOCH'
+
+function staleSessionError(): ApiError {
+  return new ApiError(0, '应用会话已换代，旧请求结果已丢弃', STALE_SESSION_EPOCH)
+}
+
+export function isStaleSessionError(err: unknown): boolean {
+  return err instanceof ApiError && err.code === STALE_SESSION_EPOCH
+}
+
 function toError(status: number, body: unknown): ApiError {
   const error = (body as ApiErrorBody)?.error
   const code = error?.code
@@ -65,7 +76,7 @@ function toError(status: number, body: unknown): ApiError {
   return new ApiError(status, message, code, error?.details)
 }
 
-async function requestWithStatus<T>(
+async function requestWithStatusRaw<T>(
   method: string,
   path: string,
   body?: unknown,
@@ -106,6 +117,29 @@ async function requestWithStatus<T>(
   return { status: response.status, data: payload as T }
 }
 
+/**
+ * P2a: every response belongs to the session epoch it was issued under.  If
+ * the token changed (login switch / logout / new launch) while the request
+ * was in flight, the late answer is discarded instead of being applied to the
+ * new context.
+ */
+async function requestWithStatus<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+): Promise<{ status: number; data: T }> {
+  const epochAtRequest = sessionEpoch
+  let result: { status: number; data: T }
+  try {
+    result = await requestWithStatusRaw<T>(method, path, body)
+  } catch (err) {
+    if (epochAtRequest !== sessionEpoch) throw staleSessionError()
+    throw err
+  }
+  if (epochAtRequest !== sessionEpoch) throw staleSessionError()
+  return result
+}
+
 async function request<T>(
   method: string,
   path: string,
@@ -144,7 +178,7 @@ export function apiDelete<T>(path: string, body: unknown): Promise<T> {
 }
 
 /** Multipart upload (the browser sets the boundary; never set content-type). */
-export async function apiUpload<T>(path: string, form: FormData): Promise<T> {
+async function apiUploadRaw<T>(path: string, form: FormData): Promise<T> {
   const headers: Record<string, string> = { 'cache-control': 'no-store' }
   if (sessionToken !== null) headers[SESSION_HEADER] = sessionToken
   let response: Response
@@ -168,11 +202,24 @@ export async function apiUpload<T>(path: string, form: FormData): Promise<T> {
   return payload as T
 }
 
+export async function apiUpload<T>(path: string, form: FormData): Promise<T> {
+  const epochAtRequest = sessionEpoch
+  let result: T
+  try {
+    result = await apiUploadRaw<T>(path, form)
+  } catch (err) {
+    if (epochAtRequest !== sessionEpoch) throw staleSessionError()
+    throw err
+  }
+  if (epochAtRequest !== sessionEpoch) throw staleSessionError()
+  return result
+}
+
 /**
  * Authenticated binary read (observation photos). The session header is
  * required even for images; callers receive a Blob and own its object URL.
  */
-export async function apiGetBlob(
+async function apiGetBlobRaw(
   path: string,
   signal?: AbortSignal,
 ): Promise<Blob> {
@@ -198,6 +245,22 @@ export async function apiGetBlob(
   } catch (err) {
     throw new ApiError(0, `图片读取失败：${String(err)}`)
   }
+}
+
+export async function apiGetBlob(
+  path: string,
+  signal?: AbortSignal,
+): Promise<Blob> {
+  const epochAtRequest = sessionEpoch
+  let result: Blob
+  try {
+    result = await apiGetBlobRaw(path, signal)
+  } catch (err) {
+    if (epochAtRequest !== sessionEpoch) throw staleSessionError()
+    throw err
+  }
+  if (epochAtRequest !== sessionEpoch) throw staleSessionError()
+  return result
 }
 
 /** Percent-encode one path segment (term/plan/request ids are opaque). */

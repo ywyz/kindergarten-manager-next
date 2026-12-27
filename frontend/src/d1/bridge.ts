@@ -95,6 +95,7 @@ export interface HostApi {
     release_profile?: string
     /** Module keys reachable in this release; absent means the full preview. */
     allowed_modules?: string[]
+    copy_site?: string
     update_install?: {
       plan_id: string
       nonce: string

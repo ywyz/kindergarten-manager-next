@@ -35,6 +35,14 @@ class CollaborationSettings:
     # only for deployment compatibility, is ignored by the feedback endpoint
     # and stays out of repr.
     feedback_code: str = field(repr=False, default="")
+    # Plan-B compatibility sources (optional; absent values keep the legacy
+    # paths disabled and old startup unchanged).
+    legacy_database_url: str = field(repr=False, default="")
+    legacy_token_pepper: str = field(repr=False, default="")
+    legacy_key_version: str = field(default="")
+    identity_database_url: str = field(repr=False, default="")
+    identity_pepper: str = field(repr=False, default="")
+    identity_admin_token: str = field(repr=False, default="")
 
     @classmethod
     def from_env(
@@ -56,6 +64,12 @@ class CollaborationSettings:
             preview_secret=os.environ.get("KGM_COLLAB_PREVIEW_SECRET", ""),
             preview_ttl_seconds=ttl,
             feedback_code=os.environ.get("KGM_COLLAB_FEEDBACK_CODE", "").strip(),
+            legacy_database_url=os.environ.get("KGM_COLLAB_LEGACY_DATABASE_URL", "").strip(),
+            legacy_token_pepper=os.environ.get("KGM_COLLAB_LEGACY_TOKEN_PEPPER", "").strip(),
+            legacy_key_version=os.environ.get("KGM_COLLAB_LEGACY_KEY_VERSION", "").strip(),
+            identity_database_url=os.environ.get("KGM_COLLAB_IDENTITY_DATABASE_URL", "").strip(),
+            identity_pepper=os.environ.get("KGM_COLLAB_IDENTITY_PEPPER", "").strip(),
+            identity_admin_token=os.environ.get("KGM_COLLAB_IDENTITY_ADMIN_TOKEN", "").strip(),
         )
         settings.validate(require_preview_secret=require_preview_secret)
         return settings
@@ -89,3 +103,26 @@ class CollaborationSettings:
                 "KGM_COLLAB_PREVIEW_TTL_SECONDS must be between "
                 f"{MIN_PREVIEW_TTL_SECONDS} and {MAX_PREVIEW_TTL_SECONDS}"
             )
+        # Plan-B compatibility sources: when a source is configured its
+        # pepper must be a real secret and its key version must be named,
+        # so a mis-wired deployment fails at startup instead of at lookup.
+        if self.legacy_database_url:
+            if len(self.legacy_token_pepper) < MIN_SECRET_CHARS:
+                raise RuntimeError(
+                    "KGM_COLLAB_LEGACY_TOKEN_PEPPER must be at least "
+                    f"{MIN_SECRET_CHARS} characters when a legacy source is set"
+                )
+            if not self.legacy_key_version:
+                raise RuntimeError(
+                    "KGM_COLLAB_LEGACY_KEY_VERSION is required with a legacy source"
+                )
+        if self.identity_database_url:
+            if len(self.identity_pepper) < MIN_SECRET_CHARS:
+                raise RuntimeError(
+                    "KGM_COLLAB_IDENTITY_PEPPER must be at least "
+                    f"{MIN_SECRET_CHARS} characters when an identity source is set"
+                )
+            if not self.identity_admin_token:
+                raise RuntimeError(
+                    "KGM_COLLAB_IDENTITY_ADMIN_TOKEN is required with an identity source"
+                )

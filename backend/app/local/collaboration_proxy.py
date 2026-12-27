@@ -724,6 +724,20 @@ def _redeem_service_error(origin: str | None) -> LocalError:
     )
 
 
+class ResetProtectionError(LocalError):
+    """An explicit refusal of the old reset, never an ambiguous lost reply."""
+
+
+_RESET_REFUSALS = {
+    (409, "GARDEN_LINKED"):
+        "已关联园所个人档案，无法通过旧版重新开始。本机数据未删除，请联系园方管理员。",
+    (503, "GARDEN_PROTECTION_UNAVAILABLE"):
+        "园所档案保护暂时无法核验，已停止重新开始。本机数据未删除，请保留原档案并联系园方管理员。",
+    (409, "GARDEN_GENERATION_MISMATCH"):
+        "园所档案保护信息不一致，已停止重新开始。本机数据未删除，请保留原档案并联系园方管理员。",
+}
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
         # Returning None makes urllib stop at the 3xx response instead of
@@ -1191,6 +1205,8 @@ class CollaborationProxy(LibraryProxyMixin):
                 {},
                 extra_headers=private_headers,
             )
+        except ResetProtectionError:
+            raise
         except Exception:  # noqa: BLE001 - the response may be lost
             proven = self.read_start_over_receipt(request_id, verify_token)
             if proven is None:
@@ -1625,7 +1641,9 @@ class CollaborationProxy(LibraryProxyMixin):
                 raw = response.read(MAX_RESPONSE_BYTES + 1)
         except urllib.error.HTTPError as exc:
             self._ensure_current(generation)
-            self._raise_http_error(exc, generation)
+            self._raise_http_error(
+                exc, generation, reset=(method == "POST" and path == "/me/start-over")
+            )
             raise AssertionError("unreachable")
         except (urllib.error.URLError, TimeoutError, ssl.SSLError, OSError):
             self._ensure_current(generation)
@@ -1646,7 +1664,7 @@ class CollaborationProxy(LibraryProxyMixin):
             raise _upstream_invalid() from None
 
     def _raise_http_error(
-        self, exc: urllib.error.HTTPError, generation: int
+        self, exc: urllib.error.HTTPError, generation: int, *, reset: bool = False
     ) -> None:
         try:
             if 300 <= exc.code < 400:
@@ -1654,8 +1672,16 @@ class CollaborationProxy(LibraryProxyMixin):
             if exc.code == 401:
                 self._invalidate(generation)
                 raise _auth_failed() from None
-            if exc.code in (400, 403, 404, 409, 422):
+            if exc.code in (400, 403, 404, 409, 422) or (reset and exc.code == 503):
                 code, details = _read_upstream_error(exc)
+                message = _RESET_REFUSALS.get((exc.code, code)) if reset else None
+                if message and code:
+                    refusal = ResetProtectionError(message)
+                    refusal.status_code = exc.code
+                    refusal.code = code
+                    raise refusal from None
+                if exc.code == 503:
+                    raise _upstream_unavailable() from None
                 if code == "AUTH_REQUIRED":
                     self._invalidate(generation)
                 if exc.code == 403 and code not in _UPSTREAM_ERRORS:
