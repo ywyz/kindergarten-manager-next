@@ -16,7 +16,7 @@ A Windows desktop application for kindergarten teachers, maintained by [ywyz](ht
 - 整理游戏观察记录的文字、照片、保存历史和 Word 导出；指定观察 Word 的工程页检与教师回执见[另机测试收口](docs/bootstrap/desktop-weekly-target-test-closeout.md)。
 - 使用本地教师档案、班级及学期配置，无需旧版账号注册和管理员分班。
 - 在「设置 → 备份与恢复」选择本地文件夹或 WebDAV，手动或定时生成完整包。换电脑时选择远端备份，预览核对后确认恢复。应用先保护本机原档。详见[备份与恢复](docs/specs/desktop-backup-restore.md)。
-- [Windows 本地优先](docs/adr/0008-windows-local-first-and-webdav.md)为当前方向。已配置的同班协作继续兼容。跨电脑自动检查和分歧提示、幼见明天班务接入均处于方案阶段。
+- [Windows 本地优先](docs/adr/0008-windows-local-first-and-webdav.md)为当前方向。已配置的同班协作继续兼容。[跨电脑接续与分歧提示](docs/specs/desktop-webdav-continuity.md)、[幼见明天班务接入](docs/specs/desktop-classroom-implementation.md)均处于方案阶段。
 
 当前采用 Vue 3、TypeScript、Element Plus，Python/FastAPI、SQLAlchemy/Alembic、SQLite，以及 pywebview/WebView2。系统架构见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 

@@ -8,6 +8,11 @@
 - 当前方向见 [ADR 0008](../adr/0008-windows-local-first-and-webdav.md)。Windows C/S 保留本机个人档案、已有协作和 [WebDAV 备份](../specs/desktop-webdav-and-online-feedback.md)。[完整包复验](desktop-feedback-20261213-review.md)与[周计划历史及备份核查](desktop-feedback-20261221-review.md)分别按原候选解释。
 - [P1 已整合](unified-desktop-web-p1-review.md#p1-integrate-01-开发线整合与双会话交接)。[P2、P3 归档](unified-desktop-web-archive-20261227.md)提供源码、两包、十轮验收和恢复方法。统一教师端已暂停，以下各日期记录只说明当时的执行状态。
 
+### 新专项的设计与验收
+
+- WebDAV 先以旧资料补跑为复现入口，见[跨电脑接续实施方案](../specs/desktop-webdav-continuity.md)和[验收矩阵](../specs/desktop-webdav-continuity-acceptance.md)。
+- 《幼见明天》先做来源复审，见[班务数据及表格合同](../modules/desktop-classroom.md)、[接入实施方案](../specs/desktop-classroom-implementation.md)和[验收矩阵](../specs/desktop-classroom-acceptance.md)。两项均未实施。
+
 ## 2026-11-12 预览轮次记录
 
 - 当时集成为 `dev/0.1`（`d1a4261`），`main` 为稳定线；签名预览为 `v0.1.0-listening-test.20261114`，不是稳定正式发行。入口与待验见[当前任务](../tasks/current.md)。
