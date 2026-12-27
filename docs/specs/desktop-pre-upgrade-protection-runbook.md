@@ -67,6 +67,13 @@ A 和 B 从同一旧点分开修改，分别生成 OA、OB，旧读端各冷开�
 
 沿用 LC 的受控 pytest 参数，每组独立 basetemp。`backend/tests/local/` 依次跑 test_d2_migration_safety、test_d2_runtime、test_migrations、test_backup_schema_ddl、新保护套件、test_backup_snapshot、test_restore_core、test_restore_crash_recovery、test_restore_portable_ai、test_backup_incremental 及 LC 新套件。`desktop/tests/` 跑 test_maintenance_lifecycle、test_maintenance_host、test_webdav_backup、test_backup_schedule_policy。以上文件均补 `.py`。列出收集、执行、跳过和故障实测，汇总不能代替逐点核查。
 
+### 回退操作卡
+
+1. 记下受阻阶段、程序版本、两台电脑最后工作点和未保存输入。停自动发布与写入，保留两端原组及维护记录。若已进入切换，先由恢复日志确认活动组，不能强行关闭后手工换文件。
+2. 逐个核旧点的源版本、库头、快照号、大小和摘要。只在新的受控旧版环境取一份完整包，核旧端可读及资源完整性。未保存输入、仅有 SQLite、口令不对、双点不一致或当前组不明均不得直接切换。
+3. 在旧端空根完成预览、明确确认、恢复、冷开两次及再备份。逐项勾选最近的日计划、周计划历史、两类原件和衍生物、待办正文及原任务状态。登记哪些凭据需重新配置。旧点之后的修改单列，不承诺自动带回。
+4. 教师确认采用哪一份后才安排回切。回切操作另按当轮权限执行。旧目标保留，两端未在同一合格版本重新核对前不共同发布。若无法证明资料完整，保留所有副本，继续前向修复。
+
 ## G4　撤出与交接
 
 提交候选版本、父／树／文件 blob、全部 E1–E4、各窗口最后阶段与真实头、旧端冷开证据、首败和复验、两机回退表与未验项。Codex 重取新根独立核冷恢复、提交缝隙、坏记录、恢复冲突及 LC 回归。

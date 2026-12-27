@@ -2,6 +2,8 @@
 
 2026-12-27 · 首次 G0 已核，G1 兼容未通过，G2 未启动 · [唯一执行提示词](../tasks/current.md) · [WD0 复现](../bootstrap/desktop-webdav-wd0-review.md) · [写入清单](../bootstrap/desktop-webdav-wd0-write-inventory.md) · [总方案](desktop-webdav-continuity.md) · [验收矩阵](desktop-webdav-continuity-acceptance.md)
 
+[差集和测试数据](desktop-webdav-wd1-test-matrix.md)列出 14 张空表、T01–07、K01–09、V01–04。G1 重开时、批 02 前评审 [ADR 0009 提案](../adr/0009-webdav-snapshot-lineage-proposal.md)是否影响新头。未定案时仅按获准的本机状态范围设计，后续若需来源字段再独立评审迁移。禁止提前加入未知清单字段、偷偷写说明或借提案开启联网。
+
 ## 交付边界
 
 让教师能判断当前档案在本机是否还有已保存、尚未确认上传到当前 WebDAV 目标的内容。先在现有备份面板提供最小只读状态，保留现有编辑、离开保护、口令和手工恢复流程。输出可供 WD2 使用的稳定读取结果。**WD1 完成后仍有 WD0 的旧点抢发风险**，不得单独宣布跨机接续安全或放行发行。
