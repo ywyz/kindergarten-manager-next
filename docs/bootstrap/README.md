@@ -10,8 +10,8 @@
 
 ### 新专项的设计与验收
 
-- WebDAV 先以旧资料补跑为复现入口，见[跨电脑接续实施方案](../specs/desktop-webdav-continuity.md)和[验收矩阵](../specs/desktop-webdav-continuity-acceptance.md)。
-- 《幼见明天》先做来源复审，见[班务数据及表格合同](../modules/desktop-classroom.md)、[接入实施方案](../specs/desktop-classroom-implementation.md)和[验收矩阵](../specs/desktop-classroom-acceptance.md)。两项均未实施。
+- WebDAV 已完成 [WD0 补跑复现](desktop-webdav-wd0-review.md)和[业务写入核查](desktop-webdav-wd0-write-inventory.md)。下一阶段见 [WD1 运行单](../specs/desktop-webdav-wd1-runbook.md)、[跨电脑接续实施方案](../specs/desktop-webdav-continuity.md)和[验收矩阵](../specs/desktop-webdav-continuity-acceptance.md)。
+- 《幼见明天》先做来源复审，见[班务数据及表格合同](../modules/desktop-classroom.md)、[接入实施方案](../specs/desktop-classroom-implementation.md)和[验收矩阵](../specs/desktop-classroom-acceptance.md)。两项均未启动业务实现。
 
 ## 2026-11-12 预览轮次记录
 

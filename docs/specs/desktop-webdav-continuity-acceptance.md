@@ -2,7 +2,7 @@
 
 [实施方案](desktop-webdav-continuity.md) · [原有备份合同](desktop-backup-restore.md) · [班务接入验收](desktop-classroom-acceptance.md)
 
-**状态　待实施、待实测。** 本文给出合成目标和通过条件。过去的备份成功、F41 隔离验证和源码审查不能代替本专项的两台物理设备验收。
+**状态　WD0 已复现，WD1–WD8 尚未验收。** [单机双根结果](../bootstrap/desktop-webdav-wd0-review.md)与[写入清单](../bootstrap/desktop-webdav-wd0-write-inventory.md)为后续对照。[WD1 运行单](desktop-webdav-wd1-runbook.md)细化 1.1–1.6。 本文给出合成目标和通过条件。过去的备份成功、F41 隔离验证和源码审查不能代替本专项的两台物理设备验收。
 
 ## 主场景 WD0-01
 
