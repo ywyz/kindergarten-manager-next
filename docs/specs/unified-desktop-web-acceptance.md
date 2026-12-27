@@ -1,5 +1,7 @@
 # 统一教师端测试与验收标准
 
+> **2026-12-27 历史资料。** P1 已整合至开发线，P2、P3 按 [F41 联合候选](../bootstrap/unified-desktop-web-archive-20261227.md)归档，P4 及后续工作暂停。下文的默认在线、浏览器教师端及分期仅适用于原方案。当前采用 [ADR 0008](../adr/0008-windows-local-first-and-webdav.md)。
+
 2026-12-26 · [ADR 0007](../adr/0007-unified-desktop-web-architecture.md) · [阶段方案](unified-desktop-web-implementation.md) · [依赖审查](../bootstrap/unified-desktop-web-dependency-review.md) · [产品与审核记录](unified-desktop-web-architecture.md)
 
 **这是验收设计。** 53 个编号分别对应阶段出口，一个编号可以包含多条测试。除本轮文档核对外，未执行候选程序或服务。不得把用例数、检索命中数、历史回归或跳过的集成检查报作新版本通过数。

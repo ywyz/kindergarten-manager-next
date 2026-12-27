@@ -1,5 +1,7 @@
 # 统一教师端分阶段实施方案
 
+> **2026-12-27 历史资料。** P1 已整合至开发线，P2、P3 按 [F41 联合候选](../bootstrap/unified-desktop-web-archive-20261227.md)归档，P4 及后续工作暂停。下文的默认在线、浏览器教师端及分期仅适用于原方案。当前采用 [ADR 0008](../adr/0008-windows-local-first-and-webdav.md)。
+
 2026-12-26 · [ADR 0007](../adr/0007-unified-desktop-web-architecture.md) · [依赖审查 D01–D18](../bootstrap/unified-desktop-web-dependency-review.md) · [验收用例](unified-desktop-web-acceptance.md) · [产品方案](unified-desktop-web-architecture.md)
 
 ## 实施边界
@@ -16,7 +18,7 @@
 
 [P3d 第一轮验收与出口复核](../bootstrap/unified-desktop-web-p3d-review.md)通过 P3.6 隔离合同。已在预置合成档案上验证同班同日、两端真实事务竞争、原号回执、新旧版本互读、变更与删除标记、丢答和恢复。P3.1–P3.5 已回归。当时园所与旧协作的稳定身份保护仍依赖隔离装配。
 
-[P3 收口第一轮](../bootstrap/unified-desktop-web-p3-close-review.md)已签收 P3.1–P3.6 开发出口。同版隔离候选验证了 Linux 正常启动、受控关联、旧重置保护、关闭新增入口及双库恢复。历史班与当前班不一致时拒绝开通该预置工作日，保留本人原版本只读查回。累计候选留在隔离根，真实个人档案开通、生产迁移与切换未放行。下轮按[当前任务](../tasks/current.md)准备 P4 日计划试点，尚未启动。
+[P3 收口第一轮](../bootstrap/unified-desktop-web-p3-close-review.md)已签收 P3.1–P3.6 开发出口。同版隔离候选验证了 Linux 正常启动、受控关联、旧重置保护、关闭新增入口及双库恢复。历史班与当前班不一致时拒绝开通该预置工作日，保留本人原版本只读查回。累计候选留在隔离根，真实个人档案开通、生产迁移与切换未放行。原 P4 日计划试点未启动，2026-12-27 暂停。
 
 **第一条可交付路径是日计划。** 在同一候选版本证明 Windows 本地、Windows 在线、浏览器接续、双向同步、故障恢复、AI 与 Word，再把已验证的做法推广到周计划、观察、倾听和审议。每个模块都带自己的回归和恢复证据。原 Windows 反馈、协作及提示词维护持续进行。
 

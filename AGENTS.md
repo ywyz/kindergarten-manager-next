@@ -8,6 +8,8 @@ For structural codebase exploration, use the installed `codebase-memory` skill.
 
 `main` 为默认分支，保存已确认的正式版代码。`dev` 用于开发版集成，`nightly` 用于正在开发的代码，`docs` 专门维护文档，`fix/<问题>` 用于对应修复。主工作树检出 `nightly`，开发版集成使用独立的 `dev` 工作树。见[分支职责与交接记录](docs/bootstrap/branch-review-20261222.md#当前分支布局)。唯一执行入口为 [当前任务](docs/tasks/current.md)。在线协作见 [模块合同](docs/modules/online-collaboration.md) 和 [部署联调](docs/bootstrap/online-collaboration-integration-review.md#2026-11-12-管理端学期更名部署与联调)。Windows 教师反馈、长文本和签名预览见 [多设备预览验收](docs/bootstrap/desktop-multi-device-preview-review.md)。倾听、关闭／恢复和旧测试机证据见 [倾听核查](docs/bootstrap/desktop-one-to-one-listening-review.md) 及 [原测试机记录](docs/bootstrap/desktop-windows11-white-concurrency-review.md)。
 
+当前采用 [ADR 0008](docs/adr/0008-windows-local-first-and-webdav.md)。Windows C/S 为唯一教师产品开发主线。保留现有协作，暂停扩展。个人资料使用本机档案和 WebDAV 快照接续。优先解决跨电脑版本保护，班务专项按独立规格推进。P1 已整合到 dev，P2、P3 的 [F41 归档](docs/bootstrap/unified-desktop-web-archive-20261227.md)只供查证，原 P4 及之后的统一教师端计划暂停。不得在归档分支继续开发或将其并入日常分支。
+
 Codex 维护正式规格和审核记录。已结束轮次的写入白名单与原生会话权限归各轮结果，后续工作按当轮责任执行。
 
 ## 产品与架构原则
@@ -16,9 +18,9 @@ Codex 维护正式规格和审核记录。已结束轮次的写入白名单与�
 
 当前架构以 [ARCHITECTURE.md](ARCHITECTURE.md)、[ADR](docs/adr/)及[模块Contract](docs/modules/)为准：Vue3／TypeScript／Vite／Element Plus；Python／FastAPI；SQLAlchemy2／Alembic＋SQLite；pywebview／WebView2与PyInstaller当前桌面路径。备份与可选待办以被验代码对应的规格和 [ADR 0006](docs/adr/0006-optional-nextcloud-tasks.md) 为准；数据库业务版本及确认快照为历史权威，Git不作业务存储。
 
-本地模式面向教师个人，先 Windows 11、Win10 后验。使用一个本地档案及全新数据。班级维护／同班升班、多学期及旧计划编辑已确认，多班新增／切换后置。可选在线协作按 [ADR 0005](docs/adr/0005-optional-online-class-collaboration.md) 独立管理。教师自主选班，同园同班自动配对，班级游戏配置经预览和确认后带入。在线数据库按当前任务的隔离合成门槛验证。
+本地模式面向教师个人，发行范围 Windows 10 / 11 x64，实机范围按报告分列。使用一个本地档案及全新数据。班级维护／同班升班、多学期及旧计划编辑已确认，多班新增／切换后置。可选在线协作按 [ADR 0005](docs/adr/0005-optional-online-class-collaboration.md) 独立管理。教师自主选班，同园同班自动配对，班级游戏配置经预览和确认后带入。原在线个人档案验证止于隔离候选。
 
-日计划、游戏观察、周计划已有各自的产品规格和验证记录。周计划支持手工制作、本人来源、确认版本 Word，以及分别发起游戏、栏目和材料 AI 操作。可选在线班级的同周共享晨谈、集体活动和游戏，其他栏目由一位老师在本地填写。人数、缺勤／退费、拍照点名等另定。应用供应商是 DeepSeek 官方与 MiMo 标准 API，开发 Go 套餐只用于开发工具。
+日计划、游戏观察、周计划已有各自的产品规格和验证记录。周计划支持手工制作、本人来源、确认版本 Word，以及分别发起游戏、栏目和材料 AI 操作。可选在线班级的同周共享晨谈、集体活动和游戏，其他栏目由一位老师在本地填写。班级人数、缺勤和退费处于接入设计，拍照点名另定。应用供应商是 DeepSeek 官方与 MiMo 标准 API，开发 Go 套餐只用于开发工具。
 
 ## 权限与文件责任
 

@@ -1,6 +1,6 @@
 # kindergarten-manager-next
 
-面向幼儿园教师的本地教育工作支持应用，支持每日活动计划、游戏观察记录和周计划。项目由个人维护，原创内容采用 MIT 许可，暂无商业发行计划。
+面向幼儿园教师的 Windows 10 / 11 x64 桌面软件。可在本机编写日计划、周计划、游戏观察、一对一倾听和课程审议，管理历史版本并导出 Word。个人维护，原创内容采用 MIT 许可，暂无商业发行计划。
 
 默认分支 [`main`](https://github.com/ywyz/kindergarten-manager-next/tree/main) 保存已确认的正式版。[`dev`](https://github.com/ywyz/kindergarten-manager-next/tree/dev) 用于开发版集成，[`nightly`](https://github.com/ywyz/kindergarten-manager-next/tree/nightly) 用于在研工作，[`docs`](https://github.com/ywyz/kindergarten-manager-next/tree/docs) 专门维护文档。修复分支按 `fix/<问题>` 命名。见[分支职责与交接记录](docs/bootstrap/branch-review-20261222.md#当前分支布局)。
 
@@ -15,9 +15,10 @@ A Windows desktop application for kindergarten teachers, maintained by [ywyz](ht
 - 按教师主动发起的操作，使用 AI 生成候选内容、重写并选择采用；生成失败或结果不明时可手动重试。
 - 整理游戏观察记录的文字、照片、保存历史和 Word 导出；指定观察 Word 的工程页检与教师回执见[另机测试收口](docs/bootstrap/desktop-weekly-target-test-closeout.md)。
 - 使用本地教师档案、班级及学期配置，无需旧版账号注册和管理员分班。
-- 从应用创建完整本地备份、校验预览并明确恢复；源码验证、内部包静态与目标机实际恢复的结果分别记录。
+- 在「设置 → 备份与恢复」选择本地文件夹或 WebDAV，手动或定时生成完整包。换电脑时选择远端备份，预览核对后确认恢复。应用先保护本机原档。详见[备份与恢复](docs/specs/desktop-backup-restore.md)。
+- [Windows 本地优先](docs/adr/0008-windows-local-first-and-webdav.md)为当前方向。已配置的同班协作继续兼容。跨电脑自动检查和分歧提示、幼见明天班务接入均处于方案阶段。
 
-首发面向 Windows 11。当前采用 Vue 3、TypeScript、Element Plus，Python/FastAPI、SQLAlchemy/Alembic、SQLite，以及 pywebview/WebView2。系统架构见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+当前采用 Vue 3、TypeScript、Element Plus，Python/FastAPI、SQLAlchemy/Alembic、SQLite，以及 pywebview/WebView2。系统架构见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
 ## 开发状态
 
@@ -25,7 +26,7 @@ A Windows desktop application for kindergarten teachers, maintained by [ywyz](ht
 
 周计划首片的指定 Word 和教师确认、后续周 AI 与材料的实际操作各有独立记录。旧候选的结果按各自来源保存；Windows 10、WPS、其它显示配置及干净机仍待验证。见[周计划目标机收口](docs/bootstrap/desktop-weekly-target-test-closeout.md)和[周 AI 目标机报告](docs/bootstrap/desktop-weekly-ai-windows11-target-review.md)。
 
-一对一倾听记录和课程审议已实现并纳入当前桌面源码；可选同班在线协作已部署到隔离测试范围，桌面仍以本地 SQLite 保存个人资料，在线服务保存同班共享字段。见[倾听产品规格](docs/specs/desktop-one-to-one-listening.md)、[倾听工程设计](docs/specs/desktop-one-to-one-listening-engineering.md)、[课程审议规格](docs/specs/desktop-curriculum-deliberation.md)及[当前任务](docs/tasks/current.md)。
+一对一倾听记录和课程审议已实现并纳入当前桌面源码；可选同班在线协作保留原有授权范围，桌面仍以本地 SQLite 保存个人资料，在线服务保存同班共享字段。见[倾听产品规格](docs/specs/desktop-one-to-one-listening.md)、[倾听工程设计](docs/specs/desktop-one-to-one-listening-engineering.md)、[课程审议规格](docs/specs/desktop-curriculum-deliberation.md)及[当前任务](docs/tasks/current.md)。
 
 应用更新通过本项目 GitHub Releases 判断版本。普通分支提交不会触发更新提示。源码运行只读检查版本，禁止下载或安装更新以替换仓库程序。旧预览 `20261113 → 20261114` 的下载、验签与未验范围见[多设备反馈与签名预览验收](docs/bootstrap/desktop-multi-device-preview-review.md)。AI 失败时保留原内容，结果不明的重试须确认可能重复处理或计费。见[更新核查](docs/bootstrap/desktop-retry-github-review.md)。
 

@@ -1,5 +1,7 @@
 # 分支现状审查与调整清理方案
 
+> 2026-12-27 增补了只读用途的 [archive/unified-desktop-web-20261227](unified-desktop-web-archive-20261227.md)，只保存 F41。以下分支清理清单保留原日期，当前路线见 [ADR 0008](../adr/0008-windows-local-first-and-webdav.md)。
+
 2026-12-22 · [已确认的分支职责](../specs/unified-desktop-web-architecture.md#十四-版本与发行管理) · [P1 详细计划](../specs/unified-desktop-web-p1.md) · [当前任务](../tasks/current.md)
 
 **第四批复核与清理已完成。** 本地分支由 38 个减至 7 个，远端由 21 个减至 5 个。25 个工作树全部保留。见[审核决定](#审核决定)、[第一批](#第一批清理结果)、[第二批](#第二批清理结果)、[第三批](#第三批清理结果)和[第四批清理结果](#第四批清理结果)。下方原审查保留清理前的数量、名称和当时的建议。

@@ -1,5 +1,7 @@
 # 统一教师端 P1 详细实施计划
 
+> **2026-12-27 历史资料。** P1 已整合至开发线，P2、P3 按 [F41 联合候选](../bootstrap/unified-desktop-web-archive-20261227.md)归档，P4 及后续工作暂停。下文的默认在线、浏览器教师端及分期仅适用于原方案。当前采用 [ADR 0008](../adr/0008-windows-local-first-and-webdav.md)。
+
 2026-12-24 · [ADR 0007](../adr/0007-unified-desktop-web-architecture.md) · [阶段总表](unified-desktop-web-implementation.md) · [D01–D18 审查](../bootstrap/unified-desktop-web-dependency-review.md) · [正式验收表](unified-desktop-web-acceptance.md) · [当前运行单和提示词](../tasks/current.md)
 
 **P1.1、P1.2、P1.3 已在本地 dev@706dd3a 复验通过。** 见 [P1-INTEGRATE-01 开发线验收](../bootstrap/unified-desktop-web-p1-review.md#p1-integrate-01-开发线整合与双会话交接) 和 [P1-CLOSE-01 候选验收](../bootstrap/unified-desktop-web-p1-review.md#p1-close-01-阶段总验收)。下表及末尾勾选保留候选 F2 的身份。[当前任务](../tasks/current.md) 转入 P2a、P3a。

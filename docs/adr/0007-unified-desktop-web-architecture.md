@@ -3,7 +3,7 @@
 | 项目 | 记录 |
 | --- | --- |
 | 决定日期 | 2026-12-22 |
-| 状态 | **已接受为目标架构。** 依据用户确认的三轮 50 项产品决定编制。运行实现和验收另行记录 |
+| 状态 | **2026-12-27 暂停实施。** 当前采用 [ADR 0008](0008-windows-local-first-and-webdav.md)。以下为当时接受的目标，三轮 50 项原始意见与 [F41 归档](../bootstrap/unified-desktop-web-archive-20261227.md)保留备查 |
 | 适用范围 | Windows 本地、Windows 在线、Web 在线，园所自建 Linux 服务，现有本机档案与协作站点的兼容 |
 | 决定依据 | [统一方案与原始审核记录](../specs/unified-desktop-web-architecture.md) · [依赖审查](../bootstrap/unified-desktop-web-dependency-review.md) |
 | 落地依据 | [实施分期](../specs/unified-desktop-web-implementation.md) · [测试与验收](../specs/unified-desktop-web-acceptance.md) |

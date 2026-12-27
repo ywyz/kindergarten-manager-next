@@ -307,6 +307,14 @@ columns按日期升序，每项严格为 `{date,day_state}`：固定周一至周
 
 operations的result_json采用严格版本化metadata，唯一键为 `schema_version=1,weekly_plan_id,draft_id,draft_version,confirmation_id,confirmation_version,snapshot_id,token_id`；不适用引用为null，适用引用须成对完整，且与operation结果列及归属完全一致。不得存正文、snapshot全文、header／facts／路径／DOCX、context_token或明文export_id，也不复制operation自身已有ID。业务响应按确切draft／confirmation引用投影；导出响应按确切snapshot／token及runtime推导同一export_id。先查已提交回执再核临时预览资格，不能因token过期或缓存丢失抹掉已提交结果；不得读取最新head冒充原结果。
 
+#### 2026-12-21 周计划文字覆盖的保存回执
+
+上述八键合同适用于 V1。仅当 `save` 产生相邻新版本，且教师显式修改了仍指向同一个日来源的游戏或重点区域文字时，写入 V2。V2 保留同一组结果列和八个原键，`schema_version` 取整数 2，另有唯一的 `override_proof` 摘要。其余操作、无变化保存和既有记录沿用 V1。本文后续关于固定八键的描述指 V1。公共写入响应、重放、同键异请求冲突和确认快照合同不变。
+
+保存回执的摘要绑定档案、周计划、请求、原输入指纹、新草稿标识及版本、相邻两版内容摘要和有变化的同来源槽位集合。按固定域和规范 JSON 计算，槽位去重排序。回执不保存游戏文字、临时键、原始补丁或额外业务快照。备份从已经校验的相邻草稿独立重算，错绑定或错版本拒绝。该摘要用于校验记录之间的一致性，不能证明整个数据库未被有意重写。
+
+旧版兼容只采用已有证据。原始保存请求可由相邻稿重建时须核对输入指纹。已验证的同一项目在后续版本原样保留时，核对相邻关系、变更类型与必要的原采用身份。若首次覆盖时同一请求中有不可还原的临时手工键或已被规范化掉的首尾空格，且无独立证据可核对，不把一张普通保存回执当成任意修改的依据。
+
 ### 11.7 导出manifest严格嵌套结构
 
 manifest顶层严格为 `schema_version,profile_id,mode,requested_range,selection,warnings_as_of,missing,warnings,items`。每个item严格为完整ConfirmationSnapshotV1的14键，另加 `confirmation_id,confirmation_version,confirmation_hash` 三键；不另增term、week_anchor_date、week_number等重复字段。先核17键集合，再提取14键投影调用统一确认validator；confirmation_hash等于该14键投影的canonical hash，不对含自身hash的17键对象算确认hash。manifest_hash覆盖完整manifest。

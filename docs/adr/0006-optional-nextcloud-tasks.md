@@ -16,4 +16,4 @@
 
 每条同步关系须绑定账户、清单和任务标识。重试同一笔新增时，应能认出已经写入的任务。两端都发生修改时，保留两份修改并提示冲突，避免用旧内容覆盖后保存的一方。
 
-账户口令按桌面凭据边界保存。个人待办仅在本机和教师所选的 Nextcloud 之间传输。阿里云协作库继续负责园所和同班共享业务。个人档案的备份及恢复流程见 [WebDAV 与在线反馈规格](https://github.com/ywyz/kindergarten-manager-next/blob/b512c48c29862e89d3bae6ebd0745323f153b0d4/docs/specs/desktop-webdav-and-online-feedback.md)。
+账户口令按桌面凭据边界保存。个人待办仅在本机和教师所选的 Nextcloud 之间传输。阿里云协作库继续负责园所和同班共享业务。个人档案的备份及恢复流程见 [WebDAV 与在线反馈规格](../specs/desktop-webdav-and-online-feedback.md)。
