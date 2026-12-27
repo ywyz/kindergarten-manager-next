@@ -1,6 +1,6 @@
 # WD1 本机修改与备份覆盖点运行单
 
-2026-12-27 · 待授权执行 · [唯一执行提示词](../tasks/current.md) · [WD0 复现](../bootstrap/desktop-webdav-wd0-review.md) · [写入清单](../bootstrap/desktop-webdav-wd0-write-inventory.md) · [总方案](desktop-webdav-continuity.md) · [验收矩阵](desktop-webdav-continuity-acceptance.md)
+2026-12-27 · 首次 G0 已核，G1 兼容未通过，G2 未启动 · [唯一执行提示词](../tasks/current.md) · [WD0 复现](../bootstrap/desktop-webdav-wd0-review.md) · [写入清单](../bootstrap/desktop-webdav-wd0-write-inventory.md) · [总方案](desktop-webdav-continuity.md) · [验收矩阵](desktop-webdav-continuity-acceptance.md)
 
 ## 交付边界
 
@@ -8,9 +8,17 @@
 
 本轮不增加启动网络请求、自动拦截和选版、远端说明文件、分支合并、快捷切换、工作台全局提醒或班务接入。启动顺序归 WD2，远端证明、分歧和并发归 WD3，工作台与恢复体验归 WD4–WD5。WD6–WD8 承担兼容、双机、故障和交付复核。
 
+## 首次核查与重新进入条件
+
+[结论](../bootstrap/desktop-webdav-wd1-g0-g1-review.md) · [来源与文件](../bootstrap/desktop-webdav-wd1-g0-baseline.md) · [实测](../bootstrap/desktop-webdav-wd1-g1-evidence.md) · [字段及资源](../bootstrap/desktop-webdav-wd1-g1-fields.md)
+
+1. 暂停 G2。先取[旧链 LC](desktop-legacy-incremental-restore-runbook.md)和[升级保护 UP](desktop-pre-upgrade-protection-runbook.md)各自 G4 交付，在含两项的同一候选复核旧链和 0029 → 0030 升级回退。两项均不改变库头。
+2. 重开 G0 核候选和差集。重开 G1 核当前支持版本实证、旧端拒读取舍、双机路径、字段计数和设计。当前条件、审查与当轮迁移授权齐备才进入 G2。此时未来新头的实证仍为待验。
+3. G2 批 02 首次有真实新头时执行下述追加检查。缺证则停在该批，不进入批 03。G3、WD6 再以各自整合候选复验，WD7 另核实机。
+
 ## G0 来源、授权与责任
 
-1. 记录实际时间、git worktree list、各工作树 status、远端 dev、nightly、main、docs 完整提交、实施分支及来源树。起点为 `dev@706dd3a572d4b1acd4b60b6b9ed560d63d225af6`，树 `f73259729d8494e2cec4bac48ec824cffe62b676`。原 nightly 早于 P1。若已前进，先比较变化并更新受影响入口，禁止回退、覆盖在途文件或从 F41 拼接。实施使用经授权的开发副本，最终整合归原 OpenCode。
+1. 记录实际时间、git worktree list、各工作树 status、远端 dev、nightly、main、docs 完整提交、实施分支及来源树。首次对照为 `dev@706dd3a572d4b1acd4b60b6b9ed560d63d225af6`，树 `f73259729d8494e2cec4bac48ec824cffe62b676`。重新进入时以含 P1、LC 和 UP 的实际集成树为准。原 nightly 早于 P1。若已前进，先比较变化并更新受影响入口，禁止回退、覆盖在途文件或从 F41 拼接。实施使用经授权的开发副本，最终整合归原 OpenCode。
 2. 同时核查 `backend/migrations_local/versions/20261201_0030_local_weekly_domain.py`、实际 Alembic 单头、数据表、资源注册、共享文件和班务 M2 占用。禁止抢占迁移号或并行写共用文件。新头先冻结，后续按已整合头重算。保留旧库、旧包、日志和首败。
 3. 环境按 WD0 匹配 Windows x64、标准 GIL CPython 3.14.10、desktop 锁及实际 Node／前端锁。每轮新绝对根，最小环境、独立凭据／数据／临时目录、禁 dotenv、禁字节码、验证网络与子进程守卫。仅当轮回环合成服务。DPAPI、AI、在线协作和待办使用合成替身。无真实账号、真实 WebDAV、部署、构建、签名或发行。
 4. Codex 负责规格、逐批审查、独立验证与文档。原 OpenCode 为唯一实现、迁移、自动化及源码整合写入者。Command Code 无本轮授权，不启动或分派子代理。G0 只交基线、差异、计划文件逐项 blob、新文件预定路径、用例与退路。文中路径是候选范围，不能据此批量改动。
@@ -23,6 +31,12 @@
 - **哪些变化算可恢复业务。** 按 WD0 的 73 表和 3 类资源提交字段级判定。着重核任务可续状态、个人提示、反馈、待办列表设置、主题／桌面偏好、可选 AI 配置。附“修改 → 包 → 恢复读回”的证据。纯设备口令、授权、诊断、心跳、导出尝试排除。存在争议或未覆盖时返回待核对，列为未通过，不得靠跳过此类写入宣告完成。
 
 推荐方案为本机 SQLite 保存谱系和事务序号，随数据库快照携带。设备及目标账本独立保存在本机受保护目录。先审查最小迁移、旧库升级、备份校验和重置合同。若变更系统数据权威、通信或包格式，按 [ADR 0008](../adr/0008-windows-local-first-and-webdav.md) 和架构治理先提决定并获确认。只读核查与合成夹具可先行，不得从本单推导迁移或协议授权。
+
+### 首次 G1 的待补证明
+
+按 73 表 719 列与三类资源对照重算，给原样本 14 张空表补合法输入或说明可达性。核提示自动补种的 edit、反馈与任务恢复状态、待办解绑、设备密文重封。逐一证明实际编辑、同值重放、保存点撤销、整笔回滚及提交后退出。重新对照 226 项接口、48 个桥方法、43 个文件、137 个候选作用域及 132 个显式提交点，新增或减少均解释。严禁把字段分类直接当成事务覆盖。
+
+旧头只建立本机起始谱系与空 K。两端独立升级不推断同源，恢复旧点按新恢复代隔离。前一头完整点须可用对应旧程序恢复。较新头被旧端拒绝时保留旧点，双机顺序与回退依据 [UP 方案](desktop-pre-upgrade-protection.md)。不伪造向下兼容。
 
 ### 状态合同
 
@@ -58,6 +72,12 @@
 | 05 宿主记账 | desktop/maintenance_host.py、backup_chain.py、d1_main.py、d1_host_api.py 及必要的受保护存储模块。先核 webdav_backup.py 和 webdav_credentials.py 现有证据是否足够 | 同时覆盖手动、定时、未核实、迟到、目标切换和宿主退休。保持 P1 计划锁、修订及失败语义。不改变远端协议 |
 | 06 最小显示 | D1 的 backupMaintenance.ts、bridge.ts、views/BackupRestorePanel.vue 和对应测试。复用既有未保存保护 | 分开显示本机修改、未保存输入、最近确认上传、本地成功及计划成功。未知值、断网、长文本与错误可解释 |
 | 07 联验 | 串行冻结完整候选及所有依赖身份，Codex 取独立副本验证 | 逐项提交 G3 记录、退修和未验。不得由分批通过推断整合通过 |
+
+### 批 02 新迁移退出条件
+
+- 只对实际最新单头追加增量迁移，核空档、已有当前档、更早头、重置、旧包移入及未知／同头异常结构。按新表更新精确 DDL 验证，历史迁移保持原样。
+- 在该候选按 [LC 矩阵](desktop-legacy-incremental-restore-acceptance.md)走旧完整包及多层链两个入口，按 [UP 矩阵](desktop-pre-upgrade-protection-acceptance.md)核双点、旧端空根回退、旧端拒读新包、所有提交窗口与新头首次启动。再核 F、N、恢复代、K 及无错误发布。
+- 批 04 改快照或恢复、批 05 改宿主时重跑受影响格。批 07 串行重跑整组。若迁移头出现分叉、保护失败或升级后独有内容无法保全，撤出本候选并保留两组，不对已升级库执行降级。
 
 ### 实现时不可遗漏的时序
 

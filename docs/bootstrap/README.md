@@ -10,7 +10,10 @@
 
 ### 新专项的设计与验收
 
-- WebDAV 已完成 [WD0 补跑复现](desktop-webdav-wd0-review.md)和[业务写入核查](desktop-webdav-wd0-write-inventory.md)。下一阶段见 [WD1 运行单](../specs/desktop-webdav-wd1-runbook.md)、[跨电脑接续实施方案](../specs/desktop-webdav-continuity.md)和[验收矩阵](../specs/desktop-webdav-continuity-acceptance.md)。
+- WebDAV [WD0 补跑复现](desktop-webdav-wd0-review.md)与[写入清单](desktop-webdav-wd0-write-inventory.md)已核。WD1 [首次 G0、G1 结论](desktop-webdav-wd1-g0-g1-review.md) · [来源与文件](desktop-webdav-wd1-g0-baseline.md) · [实测与首败](desktop-webdav-wd1-g1-evidence.md) · [73 表与字段](desktop-webdav-wd1-g1-fields.md)。兼容性未通过，新迁移暂停。
+- LC 历史增量链跨版本恢复 · [实施方案](../specs/desktop-legacy-incremental-restore.md) · [验收标准](../specs/desktop-legacy-incremental-restore-acceptance.md) · [运行单](../specs/desktop-legacy-incremental-restore-runbook.md) · [提示词](../tasks/current.md#lc-执行提示词)。
+- UP 升级前完整备份及回退 · [实施方案](../specs/desktop-pre-upgrade-protection.md) · [验收标准](../specs/desktop-pre-upgrade-protection-acceptance.md) · [运行单](../specs/desktop-pre-upgrade-protection-runbook.md) · [提示词](../tasks/current.md#up-执行提示词)。
+- LC、UP 完成后重核 [WD1 运行单](../specs/desktop-webdav-wd1-runbook.md)。后续依[跨电脑接续实施方案](../specs/desktop-webdav-continuity.md)和[验收矩阵](../specs/desktop-webdav-continuity-acceptance.md)执行。
 - 《幼见明天》先做来源复审，见[班务数据及表格合同](../modules/desktop-classroom.md)、[接入实施方案](../specs/desktop-classroom-implementation.md)和[验收矩阵](../specs/desktop-classroom-acceptance.md)。两项均未启动业务实现。
 
 ## 2026-11-12 预览轮次记录
