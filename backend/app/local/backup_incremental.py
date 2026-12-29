@@ -30,6 +30,7 @@ import shutil
 import struct
 import threading
 import zipfile
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
@@ -85,7 +86,9 @@ def _safe_member(path: str) -> PurePosixPath:
     if not isinstance(path, str) or not path or "\x00" in path or "\\" in path or ":" in path:
         raise _error("BACKUP_DELTA_PATH_INVALID", "增量成员路径不合法")
     member = PurePosixPath(path)
-    if member.is_absolute() or any(part in ("", ".", "..") for part in member.parts):
+    if member.is_absolute() or any(
+        part in ("", ".", "..") or part.endswith((".", " ")) for part in path.split("/")
+    ):
         raise _error("BACKUP_DELTA_PATH_INVALID", "增量成员路径不合法")
     if any(part.split(".", 1)[0].lower() in _DEVICE_NAMES for part in member.parts):
         raise _error("BACKUP_DELTA_PATH_INVALID", "增量成员路径不合法")
@@ -242,10 +245,22 @@ def _read_header_and_meta(path: Path):
     if _header_digest(bytearray(raw), meta_raw) != raw[70:102]:
         raise _error("BACKUP_HEADER_DIGEST", "增量备份头校验失败")
     try:
-        metadata = json.loads(meta_raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        metadata = backup_validate.parse_manifest_json(meta_raw)
+    except backup_validate.BackupValidationError as exc:
         raise _error("BACKUP_HEADER_INVALID", "增量备份元数据无法解析") from exc
-    if not isinstance(metadata, dict) or metadata.get("kind") != "incremental":
+    if (
+        not isinstance(metadata, dict)
+        or set(metadata) != {
+            "kind", "parent_name", "parent_identity", "current_identity",
+            "created_at", "files", "deletions",
+        }
+        or metadata["kind"] != "incremental"
+        or any(type(metadata[key]) is not int or metadata[key] < 0 for key in ("files", "deletions"))
+        or any(
+            not isinstance(metadata[key], str) or not metadata[key]
+            for key in ("parent_name", "parent_identity", "current_identity", "created_at")
+        )
+    ):
         raise _error("BACKUP_HEADER_INVALID", "增量备份元数据不完整")
     return parsed, metadata
 
@@ -511,8 +526,10 @@ def _sqlite_page_size(path: Path) -> int:
 
 
 def _database_delta(parent, current) -> dict[str, Any]:
-    parent_db = parent.database_path
-    current_db = current.database_path
+    # The descriptor names the original bytes in both manifests. A full
+    # writer check may also have created a migrated working copy.
+    parent_db = parent.source_database_path
+    current_db = current.source_database_path
     after = current.manifest["database"]
     descriptor: dict[str, Any] = {
         "kind": "full",
@@ -566,21 +583,33 @@ def _database_delta(parent, current) -> dict[str, Any]:
     return descriptor
 
 
-def _verify_input(service, path: Path, password: str | None, cancel):
+def _input_password(path: Path, password: str | None) -> str | None:
     header, _ = backup_format.read_header(path)
-    secret = password if header.mode == backup_format.MODE_PASSWORD else None
-    return service.verify(path, password=secret, cancel=cancel)
+    return password if header.mode == backup_format.MODE_PASSWORD else None
 
 
-def _delta_for(
-    parent, current
-) -> tuple[list[dict[str, Any]], list[str], dict[str, Any]]:
-    parent_resources = {
-        str(entry["path"]): entry for entry in parent.manifest.get("resources", [])
-    }
-    current_resources = {
-        str(entry["path"]): entry for entry in current.manifest.get("resources", [])
-    }
+def _verify_input(service, path: Path, password: str | None, cancel):
+    """Borrow a layer in its original revision, including the resealed result."""
+    return service._verify_source(
+        path, password=_input_password(path, password), cancel=cancel
+    )
+
+
+@contextmanager
+def _verified_for_write(service, path: Path, password: str | None, cancel):
+    # Writing still requires full validation of both source snapshots.
+    result = service.verify(path, password=_input_password(path, password), cancel=cancel)
+    try:
+        yield result
+    finally:
+        service.discard_verified(result)
+
+
+def _resource_delta(
+    before_manifest: dict[str, Any], after_manifest: dict[str, Any]
+) -> tuple[list[dict[str, Any]], list[str]]:
+    parent_resources = {entry["path"]: entry for entry in before_manifest["resources"]}
+    current_resources = {entry["path"]: entry for entry in after_manifest["resources"]}
     files: list[dict[str, Any]] = []
     for path, entry in current_resources.items():
         before = parent_resources.get(path)
@@ -596,7 +625,13 @@ def _delta_for(
                 }
             )
     files.sort(key=lambda item: item["path"])
-    deletions = sorted(set(parent_resources) - set(current_resources))
+    return files, sorted(set(parent_resources) - set(current_resources))
+
+
+def _delta_for(
+    parent, current
+) -> tuple[list[dict[str, Any]], list[str], dict[str, Any]]:
+    files, deletions = _resource_delta(parent.manifest, current.manifest)
     manifest = {
         "parent_name": None,
         "parent_identity": _identity(parent.manifest),
@@ -656,12 +691,15 @@ def create_incremental(
     if output_path.suffix.lower() != backup_format.EXTENSION:
         raise _error("BACKUP_EXTENSION_INVALID", "备份文件必须使用 .kgmbackup 扩展名")
 
-    parent = _verify_input(service, parent_path, password, cancel)
-    current = _verify_input(service, current_path, password, cancel)
-    work = backup_fs.PrivateWorkArea(service._snapshot_work_root(), "incremental")
-    work.__enter__()
-    success = False
-    try:
+    if cancel is None:
+        cancel = threading.Event()
+    with (
+        _verified_for_write(service, parent_path, password, cancel) as parent,
+        _verified_for_write(service, current_path, password, cancel) as current,
+        backup_fs.PrivateWorkArea(service._snapshot_work_root(), "incremental") as work,
+    ):
+        if "ai_portable" in current.manifest and password is None:
+            raise _error("AI_PORTABLE_PASSWORD_REQUIRED", "携带 AI 配置的备份必须加密")
         zip_path = work.path / "delta-payload.zip"
         fd = work.create_file(zip_path)
         os.close(fd)
@@ -686,7 +724,10 @@ def create_incremental(
         ) as archive:
             _zip_add_bytes(archive, _DELTA_NAME, metadata_json)
             _append_database_delta(
-                archive, metadata["database_delta"], current.database_path, cancel=cancel
+                archive,
+                metadata["database_delta"],
+                current.source_database_path,
+                cancel=cancel,
             )
             for entry in metadata["files"]:
                 source = current.resources_root.joinpath(
@@ -705,7 +746,6 @@ def create_incremental(
             password=password,
             cancel=cancel,
         )
-        success = True
         return {
             "path": str(output_path),
             "size": output_path.stat().st_size,
@@ -717,20 +757,6 @@ def create_incremental(
             "files": len(metadata["files"]),
             "deletions": len(metadata["deletions"]),
         }
-    finally:
-        try:
-            service.discard_verified(parent)
-        except Exception:
-            pass
-        try:
-            service.discard_verified(current)
-        except Exception:
-            pass
-        try:
-            work.cleanup()
-        except Exception:
-            if not success:
-                pass
 
 
 def _read_delta_zip(zip_path: Path) -> dict[str, Any]:
@@ -741,6 +767,11 @@ def _read_delta_zip(zip_path: Path) -> dict[str, Any]:
                 raise _error("BACKUP_DELTA_INVALID", "增量清单不是首个成员")
             if len(names) > backup_format.MAX_MEMBERS:
                 raise _error("BACKUP_DELTA_INVALID", "增量成员数量超过上限")
+            if len(set(names)) != len(names):
+                raise _error("BACKUP_DELTA_INVALID", "增量成员重复")
+            expanded = sum(item.file_size for item in archive.infolist())
+            if expanded > backup_format.MAX_EXPANDED_BYTES:
+                raise _error("BACKUP_SIZE_INVALID", "增量展开超过上限")
             for name in names:
                 _safe_member(name)
             info = archive.getinfo(_DELTA_NAME)
@@ -750,27 +781,53 @@ def _read_delta_zip(zip_path: Path) -> dict[str, Any]:
                 raw = handle.read(backup_format.MAX_MANIFEST_BYTES + 1)
             if len(raw) > backup_format.MAX_MANIFEST_BYTES:
                 raise _error("BACKUP_MANIFEST_TOO_LARGE", "增量清单超过上限")
-            data = json.loads(raw.decode("utf-8"))
+            data = backup_validate.parse_manifest_json(raw)
+    except backup_validate.BackupValidationError as exc:
+        raise _error("BACKUP_DELTA_INVALID", "增量清单无法解析") from exc
     except zipfile.BadZipFile as exc:
         raise _error("BACKUP_DELTA_INVALID", "增量载荷不是有效 ZIP") from exc
-    if not isinstance(data, dict) or data.get("kind") != "incremental":
-        # The writer omits kind in the payload for compatibility; identity fields
-        # are the required contract.
-        if not isinstance(data, dict):
-            raise _error("BACKUP_DELTA_INVALID", "增量清单结构不合法")
-    for key in (
-        "parent_identity",
-        "current_identity",
-        "database",
-        "database_delta",
-        "files",
-        "deletions",
-        "current_manifest",
-    ):
-        if key not in data:
-            raise _error("BACKUP_DELTA_INVALID", "增量清单字段不完整")
+    # Historical writers omit kind in the payload.
+    if not isinstance(data, dict) or data.get("kind", "incremental") != "incremental":
+        raise _error("BACKUP_DELTA_INVALID", "增量清单结构不合法")
+    if data.keys() - {"kind"} != {
+        "parent_name", "parent_identity", "current_identity", "created_at",
+        "database", "database_delta", "files", "deletions", "current_manifest",
+    }:
+        raise _error("BACKUP_DELTA_INVALID", "增量清单字段不合法")
     if not isinstance(data["files"], list) or not isinstance(data["deletions"], list):
         raise _error("BACKUP_DELTA_INVALID", "增量清单字段不合法")
+    delta = data["database_delta"]
+    if (
+        not isinstance(delta, dict)
+        or set(delta) != {"kind", "before", "after", "changed", "page_size", "after_pages"}
+        or delta["kind"] not in ("full", "sqlite-pages")
+        or type(delta["page_size"]) is not int
+        or type(delta["after_pages"]) is not int
+        or not isinstance(delta["changed"], list)
+        or any(
+            not isinstance(item, dict) or set(item) != {"page", "bytes", "sha256"}
+            or type(item["page"]) is not int or type(item["bytes"]) is not int
+            for item in delta["changed"]
+        )
+        or any(
+            not isinstance(item, dict) or type(item.get("bytes")) is not int
+            for item in (data["database"], delta["before"], delta["after"], *data["files"])
+        )
+    ):
+        raise _error("BACKUP_DELTA_INVALID", "增量数据库描述不合法")
+    try:
+        expected = {_DELTA_NAME}
+        expected.update(f"resources/{item['path']}" for item in data["files"])
+        if delta.get("kind") == "full":
+            if delta["changed"] or delta.get("page_size") != 0 or delta.get("after_pages") != 0:
+                raise _error("BACKUP_DELTA_INVALID", "整库段不能包含页差异")
+            expected.add(_DB_NAME)
+        else:
+            expected.update(f"{_DB_PAGES}/{item['page']}" for item in delta["changed"])
+    except (KeyError, TypeError) as exc:
+        raise _error("BACKUP_DELTA_INVALID", "增量成员描述不合法") from exc
+    if set(names) != expected:
+        raise _error("BACKUP_DELTA_INVALID", "增量成员与清单不一致")
     return data
 
 
@@ -814,13 +871,15 @@ def _apply_delta_files(
                 raise _error("BACKUP_DELTA_INVALID", "增量文件摘要不匹配")
 
 
-def _validate_tree(manifest: dict[str, Any], db_path: Path, resources_root: Path) -> None:
+def _validate_tree(
+    manifest: dict[str, Any], db_path: Path, resources_root: Path, *, cancel=None
+) -> None:
     database = manifest.get("database") if isinstance(manifest, dict) else None
     if not isinstance(database, dict):
         raise _error("BACKUP_DELTA_INVALID", "增量清单缺少数据库")
     if db_path.stat().st_size != int(database.get("bytes", -1)):
         raise _error("BACKUP_DELTA_INVALID", "增量数据库长度不匹配")
-    if backup_format.sha256_file(db_path) != str(database.get("sha256", "")):
+    if backup_format.sha256_file(db_path, cancel=cancel) != str(database.get("sha256", "")):
         raise _error("BACKUP_DELTA_INVALID", "增量数据库摘要不匹配")
     resources = manifest.get("resources")
     if not isinstance(resources, list):
@@ -839,7 +898,7 @@ def _validate_tree(manifest: dict[str, Any], db_path: Path, resources_root: Path
             raise _error("BACKUP_DELTA_INVALID", "增量资源缺失")
         if target.stat().st_size != int(entry.get("bytes", -1)):
             raise _error("BACKUP_DELTA_INVALID", "增量资源长度不匹配")
-        if backup_format.sha256_file(target) != str(entry.get("sha256", "")):
+        if backup_format.sha256_file(target, cancel=cancel) != str(entry.get("sha256", "")):
             raise _error("BACKUP_DELTA_INVALID", "增量资源摘要不匹配")
 
 
@@ -928,6 +987,92 @@ def _write_full_container(
                 pass
 
 
+def _verified_pages(parent_db: Path, zip_path: Path, metadata: dict[str, Any], cancel):
+    delta = metadata["database_delta"]
+    if delta.get("kind") != "sqlite-pages":
+        raise _error("BACKUP_DELTA_INVALID", "数据库增量类型不合法")
+    page_size = delta.get("page_size")
+    after_bytes = metadata["database"]["bytes"]
+    after_pages = delta.get("after_pages")
+    if (
+        type(page_size) is not int
+        or page_size <= 0
+        or page_size != _sqlite_page_size(parent_db)
+        or type(after_pages) is not int
+        or after_pages * page_size != after_bytes
+    ):
+        raise _error("BACKUP_DELTA_INVALID", "数据库增量页参数不合法")
+    changed = delta.get("changed", [])
+    expected = {item["page"] for item in changed}
+    if len(expected) != len(changed):
+        raise _error("BACKUP_DELTA_INVALID", "数据库增量页重复")
+    with zipfile.ZipFile(zip_path, "r") as archive:
+        names = set(archive.namelist())
+        for entry in changed:
+            _check_cancel(cancel)
+            page = entry["page"]
+            if page < 0 or page >= after_pages:
+                raise _error("BACKUP_DELTA_INVALID", "数据库增量页越界")
+            name = f"{_DB_PAGES}/{page}"
+            if name not in names:
+                raise _error("BACKUP_DELTA_INVALID", "数据库增量页缺失")
+            info = archive.getinfo(name)
+            if info.file_size != page_size or entry["bytes"] != page_size:
+                raise _error("BACKUP_DELTA_INVALID", "数据库增量页长度不匹配")
+            data = archive.read(info)
+            if hashlib.sha256(data).hexdigest() != entry.get("sha256"):
+                raise _error("BACKUP_DELTA_INVALID", "数据库增量页摘要不匹配")
+            yield page, data
+
+
+def _reconstruction_parent(parent, zip_path: Path, metadata: dict[str, Any], work, cancel) -> Path:
+    """Select the baseline before applying any pages. Never retry a failed layer."""
+    original = parent.source_database_path
+    manifest = metadata["current_manifest"]
+    delta = metadata["database_delta"]
+    # This writer compared the upgraded verification copy with the new
+    # snapshot, but recorded the *original* parent's identity and digest.
+    if (
+        delta.get("kind") != "sqlite-pages"
+        or parent.source_revision != "20261129_0029_local_collaboration_hint"
+        or manifest["database_revision"] != "20261201_0030_local_weekly_domain"
+        or parent.manifest["source_identity"].get("commit")
+        != "e4e3cda98b0d69048f89131956403251a1499143"
+        or manifest["source_identity"].get("commit")
+        != "505051094fd878ccd34d48835631b3f65908cb6b"
+        or delta.get("page_size") != _PAGE_SIZE_DEFAULT
+        or metadata["database"]["bytes"] <= parent.source_bytes
+        or backup_validate.head_revision() != manifest["database_revision"]
+    ):
+        return original
+
+    # A raw diff necessarily includes every page beyond the original EOF.
+    # Validate all entries and their bytes before opening a migration copy.
+    first_new = parent.source_bytes // delta["page_size"]
+    added = sum(
+        page >= first_new for page, _ in _verified_pages(original, zip_path, metadata, cancel)
+    )
+    if added == delta["after_pages"] - first_new:
+        return original
+
+    _check_cancel(cancel)
+    baseline = work.subdir("legacy") / "baseline.db"
+    os.close(work.create_file(baseline))
+    _copy_stream(original, baseline, cancel=cancel)
+    facts = backup_validate.validate_database(
+        baseline, migrate_old=True, scratch_dir=work.subdir("legacy-schema")
+    )
+    _check_cancel(cancel)
+    if (
+        facts["source_revision"] != parent.source_revision
+        or facts["source_bytes"] != parent.source_bytes
+        or facts["source_sha256"] != parent.source_sha256
+        or facts["revision"] != manifest["database_revision"]
+    ):
+        raise _error("BACKUP_PARENT_MISMATCH", "旧版增量基线与原始父包不一致")
+    return baseline
+
+
 def _materialize_database(
     parent_db: Path,
     zip_path: Path,
@@ -942,6 +1087,8 @@ def _materialize_database(
             if _DB_NAME not in archive.namelist():
                 raise _error("BACKUP_DELTA_INVALID", "增量缺少数据库")
             info = archive.getinfo(_DB_NAME)
+            if info.file_size != metadata["database"]["bytes"]:
+                raise _error("BACKUP_DELTA_INVALID", "增量整库长度不匹配")
             with archive.open(info, "r") as source, target.open("wb") as out:
                 while True:
                     _check_cancel(cancel)
@@ -951,40 +1098,50 @@ def _materialize_database(
                     out.write(chunk)
         return
 
-    if delta.get("kind") != "sqlite-pages":
-        raise _error("BACKUP_DELTA_INVALID", "数据库增量类型不合法")
-    page_size = int(delta.get("page_size", 0))
-    after_bytes = int(metadata["database"].get("bytes", -1))
-    after_pages = int(delta.get("after_pages", 0))
-    if page_size <= 0 or after_bytes < 0 or after_pages * page_size != after_bytes:
-        raise _error("BACKUP_DELTA_INVALID", "数据库增量页参数不合法")
     _copy_stream(parent_db, target, cancel=cancel)
-    changed = delta.get("changed", [])
-    if not isinstance(changed, list):
-        raise _error("BACKUP_DELTA_INVALID", "数据库增量页列表不合法")
-    expected = {int(item["page"]) for item in changed if isinstance(item, dict)}
-    if len(expected) != len(changed):
-        raise _error("BACKUP_DELTA_INVALID", "数据库增量页重复")
-    with zipfile.ZipFile(zip_path, "r") as archive, target.open("r+b") as out:
-        names = set(archive.namelist())
-        for entry in changed:
-            page = int(entry["page"])
-            if page < 0 or page >= after_pages:
-                raise _error("BACKUP_DELTA_INVALID", "数据库增量页越界")
-            name = f"{_DB_PAGES}/{page}"
-            if name not in names:
-                raise _error("BACKUP_DELTA_INVALID", "数据库增量页缺失")
-            info = archive.getinfo(name)
-            if info.file_size != page_size or info.file_size != int(entry["bytes"]):
-                raise _error("BACKUP_DELTA_INVALID", "数据库增量页长度不匹配")
-            data = archive.read(info)
-            if hashlib.sha256(data).hexdigest() != str(entry["sha256"]):
-                raise _error("BACKUP_DELTA_INVALID", "数据库增量页摘要不匹配")
+    page_size = delta.get("page_size")
+    after_bytes = metadata["database"]["bytes"]
+    with target.open("r+b") as out:
+        for page, data in _verified_pages(parent_db, zip_path, metadata, cancel):
             out.seek(page * page_size)
             out.write(data)
         out.truncate(after_bytes)
         out.flush()
         os.fsync(out.fileno())
+    if _sqlite_page_size(target) != page_size:
+        raise _error("BACKUP_DELTA_INVALID", "增量目标页大小不匹配")
+
+
+def _validate_layer(
+    parent, header: dict[str, Any], metadata: dict[str, Any]
+) -> dict[str, Any]:
+    for key in ("parent_name", "parent_identity", "current_identity", "created_at"):
+        if metadata.get(key) != header.get(key):
+            raise _error("BACKUP_DELTA_INVALID", "增量头与清单不一致")
+    if _identity(parent.manifest) != metadata["parent_identity"]:
+        raise _error("BACKUP_PARENT_MISMATCH", "前序完整包与增量基线不一致")
+
+    manifest = backup_validate._validate_manifest_schema(metadata["current_manifest"])
+    if _identity(manifest) != metadata["current_identity"]:
+        raise _error("BACKUP_DELTA_INVALID", "增量当前清单身份不一致")
+    delta = metadata["database_delta"]
+    before = {"bytes": parent.source_bytes, "sha256": parent.source_sha256}
+    after = {key: manifest["database"][key] for key in ("bytes", "sha256")}
+    if (
+        delta.get("before") != before
+        or delta.get("after") != after
+        or metadata["database"] != after
+    ):
+        raise _error("BACKUP_DELTA_INVALID", "增量数据库描述与前后清单不一致")
+    files, deletions = _resource_delta(parent.manifest, manifest)
+    if (
+        metadata["files"] != files
+        or metadata["deletions"] != deletions
+        or header.get("files") != len(files)
+        or header.get("deletions") != len(deletions)
+    ):
+        raise _error("BACKUP_DELTA_INVALID", "增量资源变化与前后清单不一致")
+    return manifest
 
 
 def materialize_incremental(
@@ -1007,99 +1164,76 @@ def materialize_incremental(
     if inspect is None:
         raise _error("BACKUP_NOT_INCREMENTAL", "不是增量备份")
     parsed, header_meta = _read_header_and_meta(delta_path)
-    work = backup_fs.PrivateWorkArea(service._snapshot_work_root(), "materialize")
-    work.__enter__()
-    parent = None
-    success = False
+    if cancel is None:
+        cancel = threading.Event()
+    if os.path.lexists(output_path):
+        raise _error("BACKUP_TARGET_EXISTS", "重建目标已存在")
     token = secrets.token_hex(8)
     staged_output = output_path.with_name(f".{output_path.name}.build-{token}.kgmbackup")
     try:
-        zip_path = work.path / "delta.zip"
-        fd = work.create_file(zip_path)
-        os.close(fd)
-        _decrypt_to_zip(
-            delta_path,
-            parsed,
-            header_meta,
-            password=password,
-            target=zip_path,
-            cancel=cancel,
-        )
-        metadata = _read_delta_zip(zip_path)
-        if str(metadata.get("parent_identity")) != str(header_meta.get("parent_identity")):
-            raise _error("BACKUP_DELTA_INVALID", "增量头与清单父身份不一致")
-        if str(metadata.get("current_identity")) != str(header_meta.get("current_identity")):
-            raise _error("BACKUP_DELTA_INVALID", "增量头与清单当前身份不一致")
-        parent = _verify_input(service, parent_path, password, cancel)
-        if _identity(parent.manifest) != str(metadata["parent_identity"]):
-            raise _error("BACKUP_PARENT_MISMATCH", "前序完整包与增量基线不一致")
+        with backup_fs.PrivateWorkArea(service._snapshot_work_root(), "materialize") as work:
+            zip_path = work.path / "delta.zip"
+            os.close(work.create_file(zip_path))
+            _decrypt_to_zip(
+                delta_path,
+                parsed,
+                header_meta,
+                password=password,
+                target=zip_path,
+                cancel=cancel,
+            )
+            metadata = _read_delta_zip(zip_path)
+            with _verify_input(service, parent_path, password, cancel) as parent:
+                manifest = _validate_layer(parent, header_meta, metadata)
+                if "ai_portable" in manifest and not inspect["encrypted"]:
+                    raise _error("BACKUP_PASSWORD_REQUIRED", "携带 AI 配置的增量必须加密")
+                resources_root = work.subdir("resources")
+                _copy_parent_resources(parent, resources_root, cancel)
+                for path in metadata["deletions"]:
+                    _check_cancel(cancel)
+                    resources_root.joinpath(*_safe_member(path).parts).unlink()
+                _apply_delta_files(zip_path, metadata, resources_root, cancel)
+                db_path = work.path / "kindergarten.db"
+                os.close(work.create_file(db_path))
+                baseline = _reconstruction_parent(parent, zip_path, metadata, work, cancel)
+                _materialize_database(baseline, zip_path, metadata, db_path, cancel=cancel)
 
-        resources_root = work.path / "resources"
-        resources_root.mkdir(parents=True, exist_ok=True)
-        _copy_parent_resources(parent, resources_root, cancel)
-        for path in metadata.get("deletions", []):
-            member = _safe_member(str(path))
-            target = resources_root.joinpath(*member.parts)
-            if target.exists():
-                target.unlink()
-        _apply_delta_files(zip_path, metadata, resources_root, cancel)
+            _validate_tree(manifest, db_path, resources_root, cancel=cancel)
+            _write_full_container(
+                staged_output,
+                manifest,
+                db_path,
+                resources_root,
+                password=password,
+                cancel=cancel,
+            )
+            # Re-open the actual container. Identity alone omits fields such
+            # as the revision, AI section and resource roles.
+            with _verify_input(service, staged_output, password, cancel) as rebuilt:
+                header, _ = backup_format.read_header(staged_output)
+                encrypted = header.mode == backup_format.MODE_PASSWORD
+                if (
+                    encrypted != (password is not None)
+                    or rebuilt.manifest != manifest
+                    or _identity(rebuilt.manifest) != metadata["current_identity"]
+                ):
+                    raise _error("BACKUP_DELTA_INVALID", "重建完整包清单不一致")
+                digest = backup_format.sha256_file(staged_output, cancel=cancel)
 
-        db_path = work.path / "kindergarten.db"
-        fd = work.create_file(db_path)
-        os.close(fd)
-        _materialize_database(
-            parent.database_path,
-            zip_path,
-            metadata,
-            db_path,
-            cancel=cancel,
-        )
-        if backup_format.sha256_file(db_path) != str(metadata["database"].get("sha256", "")):
-            raise _error("BACKUP_DELTA_INVALID", "增量数据库摘要不匹配")
-        manifest = metadata["current_manifest"]
-        if _identity(manifest) != str(metadata["current_identity"]):
-            raise _error("BACKUP_DELTA_INVALID", "增量当前清单身份不一致")
-        _validate_tree(manifest, db_path, resources_root)
-
-        _write_full_container(
-            staged_output,
-            manifest,
-            db_path,
-            resources_root,
-            password=password,
-            cancel=cancel,
-        )
-        rebuilt = _verify_input(service, staged_output, password, cancel)
+        # Release both read leases before the atomic handoff.
+        _check_cancel(cancel)
+        backup_fs.publish_no_replace(staged_output, output_path)
+    except BaseException as primary:
         try:
-            if _identity(rebuilt.manifest) != str(metadata["current_identity"]):
-                raise _error("BACKUP_DELTA_INVALID", "重建完整包身份不一致")
-            _check_cancel(cancel)
-            os.replace(staged_output, output_path)
-            success = True
-            return {
-                "path": str(output_path),
-                "sha256": backup_format.sha256_file(output_path, cancel=cancel),
-                "parent_identity": metadata["parent_identity"],
-                "current_identity": metadata["current_identity"],
-                "files": len(metadata["files"]),
-                "deletions": len(metadata["deletions"]),
-            }
-        finally:
-            try:
-                service.discard_verified(rebuilt)
-            except Exception:
-                pass
-    finally:
-        if parent is not None:
-            try:
-                service.discard_verified(parent)
-            except Exception:
-                pass
-        try:
-            work.cleanup()
-        except Exception:
-            pass
-        try:
-            staged_output.unlink()
-        except FileNotFoundError:
-            pass
+            staged_output.unlink(missing_ok=True)
+        except OSError as cleanup:
+            primary.add_note(f"rebuilt snapshot cleanup failed: {cleanup}")
+        raise
+    return {
+        "path": str(output_path),
+        "sha256": digest,
+        "parent_identity": metadata["parent_identity"],
+        "current_identity": metadata["current_identity"],
+        "files": len(metadata["files"]),
+        "deletions": len(metadata["deletions"]),
+    }

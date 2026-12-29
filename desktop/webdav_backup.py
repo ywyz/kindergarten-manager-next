@@ -95,6 +95,12 @@ class WebdavVersion:
     modified_at: str | None
 
 
+class _TruncatedVersions(list[WebdavVersion]):
+    """The visible window cannot prove an absent parent is missing."""
+
+    truncated = True
+
+
 @dataclass(frozen=True)
 class UploadResult:
     name: str
@@ -216,6 +222,7 @@ def _parse_version_entries(body: bytes, collection_path: str) -> list[WebdavVers
     except ET.ParseError as exc:
         raise WebdavError("WEBDAV_RESPONSE_INVALID", "WebDAV 版本列表格式不正确") from exc
     entries: list[WebdavVersion] = []
+    seen: set[str] = set()
     for response in root.iter(f"{{{DAV_NS}}}response"):
         href = response.findtext(f"{{{DAV_NS}}}href")
         if not href:
@@ -242,6 +249,9 @@ def _parse_version_entries(body: bytes, collection_path: str) -> list[WebdavVers
         except ValueError:
             size = -1
         modified = prop.findtext(f"{{{DAV_NS}}}getlastmodified")
+        if name in seen:
+            raise WebdavError("WEBDAV_RESPONSE_INVALID", "远端备份列表存在同名版本，请保留整组文件并重新检查")
+        seen.add(name)
         entries.append(
             WebdavVersion(
                 name=name,
@@ -497,7 +507,9 @@ class WebdavClient:
             self._finish(connection, response, guard)
         _check_cancel(cancel)
         entries = _parse_version_entries(raw, self._collection_path_quoted)
-        return entries[:MAX_LIST_VERSIONS]
+        if len(entries) > MAX_LIST_VERSIONS:
+            return _TruncatedVersions(entries[:MAX_LIST_VERSIONS])
+        return entries
 
     def _propfind_status(
         self, body: bytes, *, depth: str, deadline: float

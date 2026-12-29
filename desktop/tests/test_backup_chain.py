@@ -9,6 +9,7 @@ first full point, one merged catch-up run, and a periodic re-base.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import threading
@@ -118,6 +119,17 @@ def test_local_series_names_lists_only_this_series_newest_first(tmp_path):
 # ---------------------------------------------------------------------------
 # Chain resolution
 # ---------------------------------------------------------------------------
+
+
+def test_resolve_chain_counts_the_full_parent_against_the_limit():
+    def read(name):
+        number = int(name.split(".")[0])
+        return {"parent_name": f"{number - 1}.kgmbackup"} if number else None
+
+    assert len(bc.resolve_chain("2.kgmbackup", read_parent=read, max_depth=3)) == 3
+    with pytest.raises(bc.BackupChainError) as refused:
+        bc.resolve_chain("3.kgmbackup", read_parent=read, max_depth=3)
+    assert refused.value.code == "BACKUP_CHAIN_TOO_LONG"
 
 
 def test_resolve_chain_walks_to_full_baseline():
@@ -587,7 +599,7 @@ class FakeWebdavClient:
         class Result:
             encrypted = True
             size = len(data)
-            sha256 = "0" * 64
+            sha256 = hashlib.sha256(data).hexdigest()
 
         return Result()
 

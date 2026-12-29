@@ -210,6 +210,9 @@ def resolve_chain(
     while True:
         if current in seen:
             raise BackupChainError("BACKUP_CHAIN_CYCLE", "备份版本链出现循环")
+        # The complete baseline consumes one slot, just as in the host.
+        if len(chain) >= max_depth:
+            raise BackupChainError("BACKUP_CHAIN_TOO_LONG", "备份版本链超过上限")
         seen.add(current)
         detail = read_parent(current)
         if detail is None:
@@ -235,10 +238,6 @@ def resolve_chain(
                 depth=len(chain),
             )
         )
-        if len(chain) > max_depth:
-            raise BackupChainError(
-                "BACKUP_CHAIN_TOO_LONG", "备份版本链超过上限"
-            )
         current = chain[-1].parent_name or ""
     chain.reverse()
     return chain

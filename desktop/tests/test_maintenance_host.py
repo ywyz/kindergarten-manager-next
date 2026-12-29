@@ -9,6 +9,7 @@ monotonicity, retirement, exact protection/reopen text and safe error DTOs.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import os
 import sqlite3
 import threading
@@ -1489,7 +1490,10 @@ class FakeWebdavClient:
             Path(destination).write_bytes(self.download_bytes)
         if progress is not None:
             progress({"stage": "download", "done": 1, "total": 1, "message": "下载备份"})
-        return FakeDownload(name=name, size=len(self.download_bytes))
+        return FakeDownload(
+            name=name, size=len(self.download_bytes),
+            sha256=hashlib.sha256(self.download_bytes).hexdigest(),
+        )
 
 
 def webdav_host(tmp_path: Path, *, store=None, client=None, backup=None):

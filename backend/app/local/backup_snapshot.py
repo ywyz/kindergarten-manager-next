@@ -26,6 +26,8 @@ import time
 import uuid
 import warnings
 import zipfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -85,6 +87,20 @@ class VerifiedSnapshot:
     source_revision: str
     target_revision: str
     staging_identity: tuple[int, int] | None = None
+
+
+@dataclass(frozen=True)
+class _VerifiedSource:
+    """Borrowed original bytes and resources. Valid only inside _verify_source."""
+
+    manifest: dict[str, Any]
+    source_database_path: Path
+    source_revision: str
+    source_bytes: int
+    source_sha256: str
+    resources_root: Path
+    staging_root: Path
+    staging_identity: tuple[int, int] | None
 
 
 class SnapshotService:
@@ -541,7 +557,64 @@ class SnapshotService:
         cancel: threading.Event,
         progress: Callable[[SnapshotProgress], None] | None = None,
     ) -> VerifiedSnapshot:
+        """Fully validate a restore candidate. The caller owns discard_verified."""
         path = Path(path)
+        with self._verification_area(path, password, "verify") as work:
+            with self._read_source(path, work, password, cancel, progress) as source:
+                db_path = source.resources_root / backup_format.DATABASE_NAME
+                facts = backup_validate.validate_database(
+                    db_path,
+                    migrate_old=True,
+                    require_current=False,
+                    scratch_dir=work.path / "schema",
+                )
+                if (
+                    facts["source_revision"] != source.source_revision
+                    or facts["source_bytes"] != source.source_bytes
+                    or facts["source_sha256"] != source.source_sha256
+                ):
+                    raise backup_validate.BackupValidationError(
+                        "BACKUP_MANIFEST_INVALID", "备份数据库工作副本与原始字节不匹配"
+                    )
+                self._check_cancel(cancel)
+                self._progress(progress, "verify", 1, 1, "校验完成")
+                self._check_cancel(cancel)
+                result = VerifiedSnapshot(
+                    path=path,
+                    manifest=source.manifest,
+                    database_path=db_path,
+                    source_database_path=source.source_database_path,
+                    resources_root=source.resources_root,
+                    staging_root=source.staging_root,
+                    source_sha256=source.source_sha256,
+                    target_sha256=facts["database_sha256"],
+                    source_revision=source.source_revision,
+                    target_revision=facts["revision"],
+                    staging_identity=source.staging_identity,
+                )
+            # Close both leases before transferring ownership of the staging tree.
+            work.detach()
+            return result
+
+    @contextmanager
+    def _verify_source(
+        self,
+        path: str | Path,
+        *,
+        password: str | None,
+        cancel: threading.Event,
+        progress: Callable[[SnapshotProgress], None] | None = None,
+    ) -> Iterator[_VerifiedSource]:
+        """Borrow a validated, unmigrated source. Never an install candidate."""
+        path = Path(path)
+        with self._verification_area(path, password, "source") as work:
+            with self._read_source(path, work, password, cancel, progress) as source:
+                yield source
+
+    @contextmanager
+    def _verification_area(
+        self, path: Path, password: str | None, kind: str
+    ) -> Iterator[backup_fs.PrivateWorkArea]:
         if password is not None and (not isinstance(password, str) or not password):
             raise backup_format.BackupFormatError(
                 "BACKUP_PASSWORD_REQUIRED", "加密备份必须提供非空密码"
@@ -566,12 +639,30 @@ class SnapshotService:
             raise backup_format.BackupFormatError(
                 "BACKUP_TARGET_INVALID", "备份文件名不合法"
             )
-        work = backup_fs.PrivateWorkArea(self._snapshot_work_root(), "verify")
+        work = backup_fs.PrivateWorkArea(self._snapshot_work_root(), kind)
         work.__enter__()
-        lease = backup_fs.FileLease(path)
-        success = False
         try:
-            lease.__enter__()
+            yield work
+        except BaseException as primary:
+            try:
+                work.cleanup()
+            except Exception as cleanup:  # noqa: BLE001 - preserve primary
+                primary.add_note(f"verify staging cleanup failed: {cleanup}")
+            raise
+        else:
+            # A detached full result belongs to the caller; cleanup then does nothing.
+            work.cleanup()
+
+    @contextmanager
+    def _read_source(
+        self,
+        path: Path,
+        work: backup_fs.PrivateWorkArea,
+        password: str | None,
+        cancel: threading.Event,
+        progress: Callable[[SnapshotProgress], None] | None,
+    ) -> Iterator[_VerifiedSource]:
+        with backup_fs.FileLease(path) as lease:
             lease.seek(0)
             raw_header = lease.read(backup_format.HEADER_LEN)
             header = backup_format.parse_header(
@@ -599,6 +690,7 @@ class SnapshotService:
             fd = work.create_file(source_path)
             with os.fdopen(fd, "wb") as out, db_path.open("rb") as source:
                 while True:
+                    self._check_cancel(cancel)
                     chunk = source.read(_CHUNK)
                     if not chunk:
                         break
@@ -606,53 +698,46 @@ class SnapshotService:
                 out.flush()
                 os.fsync(out.fileno())
             schema_dir = work.subdir("schema")
-            # Validate the original revision/schema/hash/resources before any
-            # migration of the isolated copy.  A bad package is refused here,
-            # not after it has already been upgraded.
+            # Only the working copy is ever opened by SQLite, including
+            # resource enumeration. The original is reserved for byte reads.
+            self._check_cancel(cancel)
             source_facts = backup_validate.inspect_source_database(
                 db_path, scratch_dir=schema_dir
             )
+            self._check_cancel(cancel)
             backup_validate.validate_manifest(
                 manifest,
-                source_db_path=source_path,
+                source_db_path=db_path,
                 resources_root=extracted,
                 facts=source_facts,
                 cancel=cancel,
             )
-            facts = backup_validate.validate_database(
-                db_path,
-                migrate_old=True,
-                require_current=False,
-                scratch_dir=schema_dir,
-            )
-            self._progress(progress, "verify", 1, 1, "校验完成")
-            result = VerifiedSnapshot(
-                path=path,
-                manifest=manifest,
-                database_path=db_path,
-                source_database_path=source_path,
-                resources_root=extracted,
-                staging_root=work.path,
-                source_sha256=facts["source_sha256"],
-                target_sha256=facts["database_sha256"],
-                source_revision=facts["source_revision"],
-                target_revision=facts["revision"],
-                staging_identity=work.path_identity,
-            )
-            work.detach()
-            success = True
-            return result
-        finally:
-            lease.close()
-            if not success:
-                active = sys.exc_info()[1]
-                try:
-                    work.cleanup()
-                except Exception as cleanup:  # noqa: BLE001 - preserve primary
-                    if active is not None:
-                        active.add_note(f"verify staging cleanup failed: {cleanup}")
-                    else:
-                        raise
+            self._check_cancel(cancel)
+            # Pin the exact bytes against writes and replacement until the
+            # consumer finishes. No migration or target-only checks here.
+            with backup_fs.FileLease(source_path, root=work.path) as original:
+                digest = hashlib.sha256()
+                while chunk := original.read(_CHUNK):
+                    self._check_cancel(cancel)
+                    digest.update(chunk)
+                if (
+                    original.size != source_facts["source_bytes"]
+                    or digest.hexdigest() != source_facts["source_sha256"]
+                ):
+                    raise backup_validate.BackupValidationError(
+                        "BACKUP_MANIFEST_INVALID", "备份清单数据库 hash 不匹配原始字节"
+                    )
+                self._check_cancel(cancel)
+                yield _VerifiedSource(
+                    manifest=manifest,
+                    source_database_path=source_path,
+                    source_revision=source_facts["source_revision"],
+                    source_bytes=source_facts["source_bytes"],
+                    source_sha256=source_facts["source_sha256"],
+                    resources_root=extracted,
+                    staging_root=work.path,
+                    staging_identity=work.path_identity,
+                )
 
     @staticmethod
     def _overlaps(left: Path, right: Path) -> bool:

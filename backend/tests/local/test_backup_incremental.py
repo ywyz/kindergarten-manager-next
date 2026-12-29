@@ -15,6 +15,7 @@ import unittest
 import uuid
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 from sqlalchemy import select, text
 
@@ -524,6 +525,139 @@ class IncrementalBackupTests(IncrementalBackupCase):
         names = {entry["path"] for entry in verified.manifest["resources"]}
         self.assertTrue(any(keep in name for name in names))
         self.assertFalse(any(remove in name for name in names))
+
+    def test_layers_borrow_originals_but_writing_and_restore_use_full_checks(self):
+        service = self.service()
+        first = self.full("base.kgmbackup")
+        self.observation()
+        second = self.full("middle.kgmbackup")
+        self.observation("2026-09-16")
+        third = self.full("last.kgmbackup")
+        d1 = self.tmp_root / "d1.kgmbackup"
+        d2 = self.tmp_root / "d2.kgmbackup"
+        with mock.patch.object(service, "verify", wraps=service.verify) as verify:
+            for parent, current, delta in ((first, second, d1), (second, third, d2)):
+                backup_incremental.create_incremental(
+                    service, parent, current, delta,
+                    parent_name=parent.name, password=None,
+                )
+            self.assertEqual(
+                [call.args[0] for call in verify.call_args_list],
+                [first, second, second, third],
+            )
+            self.assertFalse(list(service._snapshot_work_root().iterdir()))
+
+            middle = self.tmp_root / "rebuilt-middle.kgmbackup"
+            last = self.tmp_root / "rebuilt-last.kgmbackup"
+            with mock.patch.object(
+                service, "_verify_source", wraps=service._verify_source
+            ) as borrow:
+                for parent, delta, out in ((first, d1, middle), (middle, d2, last)):
+                    result = backup_incremental.materialize_incremental(
+                        service, parent, delta, out
+                    )
+                    self.assertEqual(result["sha256"], backup_format.sha256_file(out))
+                    self.assertFalse(list(service._snapshot_work_root().iterdir()))
+                self.assertEqual(borrow.call_count, 4)
+                self.assertEqual(verify.call_count, 4)
+
+        for target, direct in ((middle, second), (last, third)):
+            rebuilt = service.verify(target, password=None, cancel=threading.Event())
+            try:
+                with service._verify_source(
+                    direct, password=None, cancel=threading.Event()
+                ) as reference:
+                    self.assertEqual(rebuilt.manifest, reference.manifest)
+                    self.assertEqual(rebuilt.source_sha256, reference.source_sha256)
+            finally:
+                service.discard_verified(rebuilt)
+
+    def test_resealed_layer_binds_manifest_and_encryption_beyond_identity(self):
+        service = self.service()
+        password = "synthetic-layer"
+        parent = self.full("base.kgmbackup")
+        self.observation()
+        current = self.full("current.kgmbackup", password)
+        delta = self.tmp_root / "delta.kgmbackup"
+        backup_incremental.create_incremental(
+            service, parent, current, delta, parent_name=parent.name, password=password
+        )
+        output = self.tmp_root / "out.kgmbackup"
+        write = backup_incremental._write_full_container
+
+        def wrong_manifest(path, manifest, *args, **kwargs):
+            changed = {**manifest, "app_version": "different"}
+            self.assertEqual(
+                backup_incremental._identity(changed),
+                backup_incremental._identity(manifest),
+            )
+            write(path, changed, *args, **kwargs)
+
+        def wrong_mode(*args, **kwargs):
+            kwargs["password"] = None
+            write(*args, **kwargs)
+
+        for tamper in (wrong_manifest, wrong_mode):
+            with self.subTest(tamper=tamper.__name__), mock.patch.object(
+                backup_incremental, "_write_full_container", tamper
+            ):
+                with self.assertRaises(backup_incremental.IncrementalBackupError) as error:
+                    backup_incremental.materialize_incremental(
+                        service, parent, delta, output, password=password
+                    )
+                self.assertEqual(error.exception.code, "BACKUP_DELTA_INVALID")
+                self.assertFalse(output.exists())
+                self.assertFalse(list(output.parent.glob(f".{output.name}.build-*")))
+                self.assertFalse(list(service._snapshot_work_root().iterdir()))
+
+    def test_writer_releases_verified_parent_on_second_input_failure(self):
+        service = self.service()
+        parent = self.full("base.kgmbackup")
+        current = self.full("current.kgmbackup", "synthetic-layer")
+        delta = self.tmp_root / "delta.kgmbackup"
+        with self.assertRaises(backup_format.BackupFormatError) as error:
+            backup_incremental.create_incremental(
+                service, parent, current, delta, parent_name=parent.name, password=None
+            )
+        self.assertEqual(error.exception.code, "BACKUP_PASSWORD_REQUIRED")
+        self.assertFalse(delta.exists())
+        self.assertFalse(list(service._snapshot_work_root().iterdir()))
+
+    def test_legacy_delta_requires_unambiguous_format_one_metadata(self):
+        bi = backup_incremental
+        parent = self.full("strict-parent.kgmbackup")
+        second = self.full("strict-target.kgmbackup")
+        delta = self.tmp_root / "strict.kgmbackup"
+        bi.create_incremental(
+            self.service(), parent, second, delta,
+            parent_name=parent.name, password=None, cancel=threading.Event(),
+        )
+        _, header = bi._read_header_and_meta(delta)
+        with _delta_zip(delta) as archive:
+            raw = archive.read("delta.json")
+            members = {n: archive.read(n) for n in archive.namelist() if n != "delta.json"}
+        unexpected = json.loads(raw)
+        unexpected["database_delta"]["extension"] = True
+        for case, metadata, payload in (
+            ("header", {**header, "extension": True}, raw),
+            ("boolean", {**header, "files": False}, raw),
+            ("truncated", header, raw[:-1]),
+            ("duplicate", header, b'{"database":{},' + raw[1:]),
+            ("extra", header, json.dumps(unexpected).encode()),
+        ):
+            with self.subTest(case=case):
+                package = self.tmp_root / f"{case}.kgmbackup"
+                source = self.tmp_root / f"{case}.zip"
+                with zipfile.ZipFile(source, "w") as archive:
+                    archive.writestr("delta.json", payload)
+                    for name, value in members.items():
+                        archive.writestr(name, value)
+                bi._write_delta_container(package, source, metadata, password=None, cancel=None)
+                output = self.tmp_root / f"{case}-out.kgmbackup"
+                with self.assertRaises(bi.IncrementalBackupError) as raised:
+                    bi.materialize_incremental(self.service(), parent, package, output)
+                self.assertIn(raised.exception.code, {"BACKUP_HEADER_INVALID", "BACKUP_DELTA_INVALID"})
+                self.assertFalse(output.exists())
 
     def test_wrong_parent_truncated_delta_and_corrupt_header_are_refused(self):
         observation_id = self.observation()

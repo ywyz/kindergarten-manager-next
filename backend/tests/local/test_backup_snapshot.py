@@ -976,6 +976,27 @@ def test_known_old_database_is_migrated_only_in_isolated_copy(tmp_path):
             old.read_bytes(),
             {},
         )
+        service = case.service()
+        with mock.patch.object(backup_validate, "validate_database") as upgrade:
+            with service._verify_source(
+                container, password=None, cancel=threading.Event()
+            ) as source:
+                assert source.source_revision == facts["source_revision"]
+                assert source.source_sha256 == original_hash
+                assert source.source_bytes == old.stat().st_size
+                assert source.source_database_path.read_bytes() == old.read_bytes()
+                assert source.manifest == manifest
+                assert not hasattr(source, "database_path")
+                assert not hasattr(source, "target_revision")
+                # The borrowed original is readable, but cannot be opened for writes.
+                with pytest.raises(PermissionError):
+                    source.source_database_path.open("r+b").close()
+                with pytest.raises(backup_fs.BackupPathError) as wrong_owner:
+                    service.discard_verified(source)
+                assert wrong_owner.value.code == "BACKUP_CLEANUP_UNSAFE"
+            upgrade.assert_not_called()
+        assert not source.staging_root.exists()
+
         verified = case.service().verify(
             container, password=None, cancel=threading.Event()
         )
@@ -996,6 +1017,112 @@ def test_known_old_database_is_migrated_only_in_isolated_copy(tmp_path):
             case.service().discard_verified(verified)
     finally:
         case.tearDown()
+
+
+@pytest.fixture
+def source_snapshot():
+    case = BackupSnapshotCase()
+    case.setUp()
+    try:
+        case.import_photo(case.create_observation())
+        result, _ = case.create_snapshot()
+        yield case.service(), result.path
+    finally:
+        case.tearDown()
+
+
+def test_source_and_full_verification_reject_the_same_tampering(source_snapshot):
+    service, package = source_snapshot
+    raw, database, resources = _plain_parts(package)
+    invalid = package.with_name("invalid.kgmbackup")
+    bad_photo = dict(resources)
+    bad_photo[next(iter(resources))] = b"broken"
+    for manifest, files in (
+        (raw.replace(b"{", b'{"unexpected":1,', 1), resources),
+        (raw, bad_photo),
+    ):
+        _write_plain(invalid, manifest, database, files)
+        with mock.patch.object(backup_validate, "validate_database") as upgrade:
+            with pytest.raises(backup_validate.BackupValidationError) as partial:
+                with service._verify_source(
+                    invalid, password=None, cancel=threading.Event()
+                ):
+                    pytest.fail("untrusted source handed to caller")
+            with pytest.raises(backup_validate.BackupValidationError) as full:
+                service.verify(invalid, password=None, cancel=threading.Event())
+            upgrade.assert_not_called()
+        assert partial.value.code == full.value.code == "BACKUP_MANIFEST_INVALID"
+        assert not list(service._snapshot_work_root().iterdir())
+
+
+def test_source_does_not_replace_current_head_business_checks(source_snapshot):
+    service, package = source_snapshot
+    failure = backup_validate.BackupValidationError("TEST_LOGICAL", "logical check")
+    with mock.patch.object(backup_validate, "_logical_checks", side_effect=failure):
+        with service._verify_source(
+            package, password=None, cancel=threading.Event()
+        ) as source:
+            assert source.source_revision == head_revision()
+            for entry in source.manifest["resources"]:
+                path = source.resources_root / entry["path"]
+                assert hashlib.sha256(path.read_bytes()).hexdigest() == entry["sha256"]
+        with pytest.raises(backup_validate.BackupValidationError) as full:
+            service.verify(package, password=None, cancel=threading.Event())
+        assert full.value is failure
+    assert not list(service._snapshot_work_root().iterdir())
+
+
+def test_source_cancellation_before_handoff_also_blocks_upgrade(source_snapshot):
+    service, package = source_snapshot
+    cancel = threading.Event()
+    validate = backup_validate.validate_manifest
+
+    def cancel_after_manifest(*args, **kwargs):
+        result = validate(*args, **kwargs)
+        cancel.set()
+        return result
+
+    with (
+        mock.patch.object(backup_validate, "validate_manifest", cancel_after_manifest),
+        mock.patch.object(backup_validate, "validate_database") as upgrade,
+    ):
+        with pytest.raises(backup_barrier.SnapshotCancelled):
+            with service._verify_source(package, password=None, cancel=cancel):
+                pytest.fail("cancelled source handed to caller")
+        assert not list(service._snapshot_work_root().iterdir())
+        cancel.clear()
+        with pytest.raises(backup_barrier.SnapshotCancelled):
+            service.verify(package, password=None, cancel=cancel)
+        upgrade.assert_not_called()
+    assert not list(service._snapshot_work_root().iterdir())
+
+
+def test_borrowed_source_cleanup_preserves_caller_error_and_full_result(source_snapshot):
+    service, package = source_snapshot
+    cancel = threading.Event()
+    full = service.verify(package, password=None, cancel=cancel)
+    cleanup = backup_fs.PrivateWorkArea.cleanup
+
+    def fail_after_cleanup(work):
+        cleanup(work)
+        raise OSError("injected cleanup failure")
+
+    try:
+        with mock.patch.object(backup_fs.PrivateWorkArea, "cleanup", fail_after_cleanup):
+            with pytest.raises(RuntimeError, match="fixture failure") as error:
+                with service._verify_source(package, password=None, cancel=cancel) as source:
+                    assert source.staging_identity != full.staging_identity
+                    raise RuntimeError("fixture failure")
+            assert "injected cleanup failure" in error.value.__notes__[0]
+            assert not source.staging_root.exists()
+            with pytest.raises(OSError, match="injected cleanup failure"):
+                with service._verify_source(package, password=None, cancel=cancel):
+                    pass
+        assert list(service._snapshot_work_root().iterdir()) == [full.staging_root]
+        assert full.database_path.is_file()
+    finally:
+        service.discard_verified(full)
+    assert not full.staging_root.exists()
 
 
 def test_snapshot_freezes_by_owner_without_revoking_ai():

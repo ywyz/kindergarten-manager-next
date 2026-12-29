@@ -509,6 +509,10 @@ class MaintenanceHost:
             with backup_chain.SCHEDULE_STORE_LOCK:
                 self._retired = True
             staged_ops = list(self._ops.values())
+            for op in staged_ops:
+                if op["kind"] == "restore" and op["phase"] in ("downloading", "verifying"):
+                    op["_cancel"].set()
+        self._retire_restore_previews(closing=True)
         # A retired host must not leave rebuilt packages behind, even for an
         # operation that never reached a terminal phase.
         for op in staged_ops:
@@ -614,7 +618,10 @@ class MaintenanceHost:
         return [
             op
             for op in self._ops.values()
-            if op.get("category") == "webdav"
+            if (
+                op.get("category") == "webdav"
+                or self._remote_selections.get(op.get("_selection_id"), {}).get("category") == "webdav"
+            )
             and op["phase"] not in _TERMINAL
             and not op.get("_core_retired")
         ]
@@ -1382,7 +1389,7 @@ class MaintenanceHost:
         terminal, cancelled, or the host is retiring.
         """
         with self._lock:
-            if op["phase"] not in _TERMINAL and not self._retired:
+            if op["phase"] not in _TERMINAL and op["phase"] != "password" and not self._retired:
                 return
             work = op.pop("_staged_work", None)
             op.pop("_staged_package", None)
@@ -1647,10 +1654,15 @@ class MaintenanceHost:
 
         if max_layers is None:
             max_layers = MAX_CHAIN_LAYERS
+        from app.local import backup_fs
+
         layer_names: list[str] = []
+        identities = {}
         name = head_name
         seen: set[str] = set()
         while True:
+            if cancel.is_set():
+                raise MaintenanceHostError("RESTORE_CANCELED", "恢复已取消")
             if name in seen:
                 raise MaintenanceHostError(
                     "BACKUP_CHAIN_CYCLE", "备份版本链出现循环"
@@ -1664,11 +1676,13 @@ class MaintenanceHost:
                 )
             path = Path(folder) / name
             try:
-                info = self.incremental_module.inspect_incremental(path)
+                with backup_fs.FileLease(path, root=folder) as lease:
+                    info = self.incremental_module.inspect_incremental(path)
+                    identities[name] = lease.identity
             except Exception as exc:  # noqa: BLE001 - container boundary
                 raise MaintenanceHostError(
                     "BACKUP_CHAIN_BROKEN",
-                    "备份文件无法读取；请重新创建一次完整备份",
+                    "这份增量备份缺少匹配的前序备份。请找齐原来同一组文件，或另选完整备份。",
                 ) from exc
             if info is None:
                 break
@@ -1685,10 +1699,12 @@ class MaintenanceHost:
         # photos × days before).  Only the final result is kept: preview →
         # confirm depends on it.
         names = list(reversed(layer_names))
-        rebuilt = self._stage_local_layer(work, Path(folder), names[0], index=0)
+        rebuilt = self._stage_local_layer(
+            work, folder, names[0], index=0, identity=identities[names[0]], cancel=cancel
+        )
         for index, layer_name in enumerate(names[1:], start=1):
             delta_path = self._stage_local_layer(
-                work, Path(folder), layer_name, index=index
+                work, folder, layer_name, index=index, identity=identities[layer_name], cancel=cancel
             )
             target = work.path / f"rebuilt-{index}.kgmbackup"
             try:
@@ -1731,6 +1747,35 @@ class MaintenanceHost:
         except Exception:  # noqa: BLE001 - cleanup never masks a result
             pass
 
+    @staticmethod
+    def _require_remote_parent(client, parent: str) -> None:
+        incomplete = "当前列表无法核齐前序备份，请保留整组文件，稍后重新检查或从完整的本地目录恢复"
+        try:
+            versions = client.list_versions()
+        except Exception as exc:  # noqa: BLE001 - transport boundary
+            code = getattr(exc, "code", "WEBDAV_LIST_FAILED")
+            raise MaintenanceHostError(
+                code, incomplete if code == "WEBDAV_RESPONSE_INVALID"
+                else getattr(exc, "message", "无法读取远端备份列表"),
+            ) from exc
+        matches = sum(item.name == parent for item in versions)
+        if matches == 1:
+            return
+        if matches or getattr(versions, "truncated", False):
+            raise MaintenanceHostError("WEBDAV_RESPONSE_INVALID", incomplete)
+        raise MaintenanceHostError(
+            "BACKUP_CHAIN_BROKEN",
+            "这份增量备份缺少匹配的前序备份。请找齐原来同一组文件，或另选完整备份。",
+        )
+
+    def _check_remote_origin(self, origin: dict) -> None:
+        store = self.nextcloud_store if origin["category"] == "nextcloud" else self.webdav_store
+        current = self._load_endpoint_from(store)
+        if current != origin["endpoint"] or self._endpoint_fingerprint(current) != origin["fingerprint"]:
+            raise MaintenanceHostError(
+                "WEBDAV_ENDPOINT_CHANGED", "远端备份配置已变更，请刷新版本列表后重新选择"
+            )
+
     def _remote_materialize_chain(
         self,
         work,
@@ -1756,15 +1801,10 @@ class MaintenanceHost:
         if max_layers is None:
             max_layers = MAX_CHAIN_LAYERS
         endpoint = origin.get("endpoint")
-        fingerprint = str(origin.get("fingerprint") or "")
         if endpoint is None:
             raise MaintenanceHostError(
                 "BACKUP_CHAIN_BROKEN", "远端备份来源已失效，请重新下载"
             )
-        if fingerprint and fingerprint != self._endpoint_fingerprint(endpoint):
-            # The configured endpoint changed under us.  Stay on the original
-            # endpoint for this selection instead of mixing two servers.
-            pass
         client = self._webdav_client(endpoint)
         layer_paths: list[Path] = [head_path]
         name = str(origin.get("version_name") or head_path.name)
@@ -1795,19 +1835,10 @@ class MaintenanceHost:
                 raise MaintenanceHostError(
                     "BACKUP_CHAIN_TOO_LONG", "远端备份版本链超过上限"
                 )
+            if cancel.is_set():
+                raise MaintenanceHostError("RESTORE_CANCELED", "恢复已取消")
             seen.add(parent)
-            try:
-                listed = {item.name for item in client.list_versions()}
-            except Exception as exc:  # noqa: BLE001 - transport boundary
-                raise MaintenanceHostError(
-                    getattr(exc, "code", "WEBDAV_LIST_FAILED"),
-                    getattr(exc, "message", "无法读取远端备份列表"),
-                ) from exc
-            if parent not in listed:
-                raise MaintenanceHostError(
-                    "BACKUP_CHAIN_BROKEN",
-                    "远端缺少所需的前序备份；请重新创建一次完整备份",
-                )
+            self._require_remote_parent(client, parent)
             local = work.path / f"remote-layer-{len(layer_paths)}.kgmbackup"
             fd = work.create_file(local)
             try:
@@ -1888,6 +1919,8 @@ class MaintenanceHost:
                 raise MaintenanceHostError(
                     "BACKUP_CHAIN_TOO_LONG", "远端备份版本链超过上限"
                 )
+            if cancel.is_set():
+                raise MaintenanceHostError("RESTORE_CANCELED", "恢复已取消")
             staged = download(name)
             try:
                 info = self.incremental_module.inspect_incremental(staged)
@@ -1931,19 +1964,24 @@ class MaintenanceHost:
         return rebuilt
 
     def _stage_local_layer(
-        self, work, folder: Path, name: str, *, index: int
+        self, work, folder: Path, name: str, *, index: int, identity, cancel: threading.Event
     ) -> Path:
         """Copy one local layer into private staging (never mutate the folder)."""
-        import shutil
+        from app.local import backup_fs
 
         source = Path(folder) / name
         target = work.path / f"layer-{index}.kgmbackup"
         try:
-            shutil.copyfile(source, target)
-        except OSError as exc:
+            with backup_fs.FileLease(source, root=folder) as lease, target.open("xb") as output:
+                if lease.identity != identity:
+                    raise MaintenanceHostError("RESTORE_PACKAGE_CHANGED", "备份文件已变更，请重新选择")
+                while chunk := lease.read(1024 * 1024):
+                    if cancel.is_set():
+                        raise MaintenanceHostError("RESTORE_CANCELED", "恢复已取消")
+                    output.write(chunk)
+        except (OSError, backup_fs.BackupPathError) as exc:
             raise MaintenanceHostError(
-                "BACKUP_CHAIN_BROKEN",
-                "备份文件无法读取；请重新创建一次完整备份",
+                "BACKUP_CHAIN_BROKEN", "无法暂存备份，请检查原文件和可用空间，保留整组文件。"
             ) from exc
         return target
 
@@ -2333,16 +2371,13 @@ class MaintenanceHost:
         with self._lock:
             return self._completion_notice
 
-    def _retire_superseded_password_ops(self) -> None:
-        """Retire earlier wrong-password verifications via the core.
+    def _retire_restore_previews(self, *, closing: bool = False) -> None:
+        """Release core staging without changing the closing page's last status.
 
-        A wrong-password preview is no longer an active worker and keeps no
-        staging, but its host phase stays ``password`` so the panel can ask
-        for a retry.  Starting a new verification or closing the window must
-        not leave that superseded record looking active.  Only ``password``
-        records are touched; preview/install operations are never cancelled
-        by this cleanup.
+        A retry supersedes password prompts only. Retirement also invalidates
+        ready previews, whose tokens can no longer be confirmed.
         """
+        phases = ("password", "preview") if closing else ("password",)
         if self.restore_core is None:
             return
         with self._lock:
@@ -2350,7 +2385,7 @@ class MaintenanceHost:
                 op
                 for op in self._ops.values()
                 if op["kind"] == "restore"
-                and op["phase"] == "password"
+                and op["phase"] in phases
                 and not op.get("_core_retired")
             ]
         for op in candidates:
@@ -3299,6 +3334,8 @@ class MaintenanceHost:
                     # later verify must resolve ancestors from *this* endpoint
                     # and series, never from whatever is configured by then.
                     self._remote_selections[selection_id] = {
+                        "category": op["category"],
+                        "sha256": download.sha256,
                         "endpoint": endpoint,
                         "fingerprint": self._endpoint_fingerprint(endpoint),
                         "version_name": version_name,
@@ -3354,7 +3391,7 @@ class MaintenanceHost:
         selection_id: str,
         password: str | None,
     ) -> dict[str, Any]:
-        self._retire_superseded_password_ops()
+        self._retire_restore_previews()
         with self._lock:
             fingerprint = self._fingerprint(
                 "restore-verify",
@@ -3436,6 +3473,10 @@ class MaintenanceHost:
             # a later refusal must be retired through ``core.cancel``.  A
             # failure *before* this line left no core record at all.
             with self._lock:
+                if self._retired or op["_cancel"].is_set():
+                    op["phase"] = "cancelled"
+                    op["_cancelling"] = False
+                    return
                 op["_core_submitted"] = True
             preview = self.restore_core.preview(
                 resolved,
@@ -3508,12 +3549,18 @@ class MaintenanceHost:
             core_message = getattr(exc, "message", "") or ""
             if not _has_cjk(core_message):
                 core_message = "备份校验失败，当前档案未更改"
+            if code == "BACKUP_PARENT_MISMATCH":
+                core_message = "这份增量备份缺少匹配的前序备份。请找齐原来同一组文件，或另选完整备份。"
+            elif code == "BACKUP_DELTA_INVALID":
+                core_message = "这份增量备份校验失败，请重新取得原文件，或另选完整备份。"
             event = op.get("_source") or "local_restore"
             retire_wrong = False
             with self._lock:
                 if op["phase"] in _TERMINAL:
                     return
-                if code == "RESTORE_CANCELED" or op.get("_cancelling") is True:
+                if op["_cancel"].is_set() or code in (
+                    "RESTORE_CANCELED", "BACKUP_CANCELLED", "WEBDAV_CANCELLED"
+                ):
                     op["phase"] = "cancelled"
                     op["_preview_obj"] = None
                     op["preview"] = None
@@ -3557,11 +3604,8 @@ class MaintenanceHost:
         finally:
             # The rebuilt package must survive until the operation is terminal:
             # ``core.prepare`` (run at confirm time) reads the *same* file and
-            # re-checks its original fingerprint.  A wrong password keeps it
-            # too, so the same selection can be retried; only a terminal
-            # cancel/error, or host retirement, releases it.
-            if op["phase"] != "password":
-                self._release_staged_work(op)
+            # re-checks its original fingerprint. Password retries only need
+            # the selected download, never a reconstructed intermediate.
             self._resume_weekly(weekly_owner)
             self._retire_operation_selection(op)
             self._sweep_managed_staging()
@@ -3577,6 +3621,18 @@ class MaintenanceHost:
         reported as such, so the teacher is told to create a full point rather
         than shown a misleading package error.
         """
+        origin = self._remote_selections.get(str(op.get("_selection_id") or ""))
+        if origin is not None:
+            from app.local import backup_format
+
+            self._check_remote_origin(origin)
+            if (
+                path != origin["staged_path"]
+                or backup_format.sha256_file(path, cancel=op["_cancel"]) != origin["sha256"]
+            ):
+                raise MaintenanceHostError(
+                    "RESTORE_PACKAGE_CHANGED", "已下载的备份文件发生变化，请重新下载"
+                )
         # A full package needs no container module, so the module is consulted
         # only when it can actually classify the file.  An unreadable head is
         # reported by the restore core's own reader.
@@ -3598,9 +3654,6 @@ class MaintenanceHost:
         )
         try:
             work.__enter__()
-            origin = self._remote_selections.get(
-                str(op.get("_selection_id") or "")
-            )
             if origin is not None:
                 # A remote head: ancestors live in the same WebDAV series, not
                 # beside the staging file, so they are fetched (and
@@ -3680,6 +3733,9 @@ class MaintenanceHost:
                 token = preview.get("preview_id") if isinstance(preview, dict) else None
                 if not token or token != confirmation_token:
                     raise MaintenanceHostError("PREVIEW_STALE", "预览已失效，请重新校验")
+                origin = self._remote_selections.get(op.get("_selection_id"))
+                if origin is not None:
+                    self._check_remote_origin(origin)
                 if self.restore_core is None:
                     raise MaintenanceHostError("HOST_CORE_UNAVAILABLE", "恢复核心尚未就绪")
             except MaintenanceHostError as exc:
@@ -3697,8 +3753,6 @@ class MaintenanceHost:
                 )
                 raise
             op["request_id"] = request_id
-
-
             op["_fingerprint"] = fingerprint
             self._by_request[request_id] = op
             op["phase"] = "waiting"
@@ -4121,6 +4175,9 @@ class MaintenanceHost:
                 return {"accepted": True, "state": "unknown"}
             op["_cancelling"] = True
             op["_cancel"].set()
+            if phase == "verifying" and not op.get("_core_submitted"):
+                # The chain worker owns the operation until it hands it to the core.
+                return {"accepted": True, "state": "unknown"}
 
         try:
             result = self.restore_core.cancel(operation_id)
