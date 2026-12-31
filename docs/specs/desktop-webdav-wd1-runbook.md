@@ -1,6 +1,6 @@
 # WD1 本机修改与备份覆盖点运行单
 
-2026-12-27 · 首次 G0 已核，G1 兼容未通过，G2 未启动 · [唯一执行提示词](../tasks/current.md) · [WD0 复现](../bootstrap/desktop-webdav-wd0-review.md) · [写入清单](../bootstrap/desktop-webdav-wd0-write-inventory.md) · [总方案](desktop-webdav-continuity.md) · [验收矩阵](desktop-webdav-continuity-acceptance.md)
+2026-12-31 · [WD1 G1 退修复审](../bootstrap/desktop-webdav-wd1-g1-rework-20261231.md)通过，G2 未启动 · [唯一执行提示词](../tasks/current.md) · [WD0 复现](../bootstrap/desktop-webdav-wd0-review.md) · [写入清单](../bootstrap/desktop-webdav-wd0-write-inventory.md) · [总方案](desktop-webdav-continuity.md) · [验收矩阵](desktop-webdav-continuity-acceptance.md)
 
 [差集和测试数据](desktop-webdav-wd1-test-matrix.md)列出 14 张空表、T01–07、K01–09、V01–04。G1 重开时、批 02 前评审 [ADR 0009 提案](../adr/0009-webdav-snapshot-lineage-proposal.md)是否影响新头。未定案时仅按获准的本机状态范围设计，后续若需来源字段再独立评审迁移。禁止提前加入未知清单字段、偷偷写说明或借提案开启联网。
 
@@ -11,6 +11,8 @@
 本轮不增加启动网络请求、自动拦截和选版、远端说明文件、分支合并、快捷切换、工作台全局提醒或班务接入。启动顺序归 WD2，远端证明、分歧和并发归 WD3，工作台与恢复体验归 WD4–WD5。WD6–WD8 承担兼容、双机、故障和交付复核。
 
 ## 首次核查与重新进入条件
+
+2026-12-31 已在 `dev@e6ccff9` 完成[重开评审](../bootstrap/desktop-webdav-wd1-reopen-20261231.md)和[WD1 G1 退修复审](../bootstrap/desktop-webdav-wd1-g1-rework-20261231.md)。R1 反馈事务、R2 计划身份和 R3 上传证明已有设计与失败回归判据，尚未修复。下列第 3 项须待批 02 单独授权。
 
 [结论](../bootstrap/desktop-webdav-wd1-g0-g1-review.md) · [来源与文件](../bootstrap/desktop-webdav-wd1-g0-baseline.md) · [实测](../bootstrap/desktop-webdav-wd1-g1-evidence.md) · [字段及资源](../bootstrap/desktop-webdav-wd1-g1-fields.md)
 
@@ -85,7 +87,7 @@
 
 1. 先在真实业务事务中判断有效变化。ORM 多次 flush、批量 SQL、仓储转发、原生 SQLite、上下文提交、同事务子操作与嵌套回滚逐类测试。变化与业务同事务提交，不能在 after_commit 单独补写。禁止只给 begin_immediate 计数，禁止按请求次数、文件时间或 WAL 判断。
 2. 图片先受管落地、按登记内容校验，再提交引用和序号。移除引用也要计。快照沿用 barrier 的进入、等待和排他顺序，校验库副本及历史引用，释放业务写锁后才做网络传输。
-3. 启动工作线程前固定 O、作用域、手动或定时标志及计划修订。核查 `_start_scheduled_backup` 调用后再 `_mark_scheduled` 的快速完成窗口，注入立即成功与迟到成功两条路径。此项为静态风险，WD0 未证明发生丢记。
+3. 启动工作线程前固定 O、作用域、手动或定时标志及计划修订。核查 `_start_scheduled_backup` 调用后再 `_mark_scheduled` 的快速完成窗口，注入立即成功与迟到成功两条路径。重开评审用 WebDAV 替身控制顺序，已复现先完成时计划成功回调为零。修订后两种顺序都应仅记一次。
 4. 发布状态至少区分准备、已冻结、传输中、远端结果待核、确认完成、明确失败与取消。仅当前代次且可证明对应所冻包的结果能提交 K。孤立 MOVE、长度未知、只有文件名、相同大小不同内容、超时和账本写失败都不能清除未传。若现有证据不足，保持待核，列明 WD3 需增加的确认条件。
 5. 原子持久化操作记录并可幂等重读。网络结束后重新核对作用域、当前基准及计划修订，旧操作不能覆盖较新成功。异常退出后按原 O 对照已有包，不盲目重复上传。计划结果和业务覆盖分别落账，记账失败不倒推远端文件已消失。
 6. 测试 N=7 冻结后拦住 PUT，本地保存到 8，再放行 7。结果仅能覆盖 7，显示 8 未传。再确认新快照 8 后才消除。倒序返回 7、重复回调、换目标后回调均不可改写 8。该数值只用于同一作用域的合成断言。

@@ -4,7 +4,7 @@
 
 ## 基线与复算
 
-以 [S 的提交树](../bootstrap/desktop-webdav-wd1-g0-baseline.md)为开发对照。WD0 和 G1 同树，原合成清单比对差集为零。当前复核仍为 S。下表是原始测量与本轮对照，LC、UP 之后必须重新采样。所有 T、K、V 用例均待运行。
+以 [S 的提交树](../bootstrap/desktop-webdav-wd1-g0-baseline.md)为开发对照。WD0 和 G1 同树，原合成清单比对差集为零。下表保留 S 的原始测量。[2026-12-31 重开评审](../bootstrap/desktop-webdav-wd1-reopen-20261231.md)已在含 LC、UP 的 `dev@e6ccff9` 重新采样，分组补齐 14 张空表，并记录 T03、K04、K05 的现状反例。[WD1 G1 退修复审](../bootstrap/desktop-webdav-wd1-g1-rework-20261231.md)列出失败回归断言。真实 N、K 及新头尚未实现，T、K、V 的完整验收待执行。
 
 | 对象 | 对照结果 | 下一次逐行比对键 |
 | --- | --- | --- |
