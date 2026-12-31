@@ -103,6 +103,39 @@ class _VerifiedSource:
     staging_identity: tuple[int, int] | None
 
 
+@dataclass(frozen=True)
+class ProtectionPackageVerification:
+    """LC source-validation result for one protection package.
+
+    Only immutable metadata is exposed; no extracted or installable paths
+    survive the verification scope.
+    """
+
+    path: Path
+    snapshot_id: str
+    manifest: dict[str, Any]
+    source_revision: str
+    source_bytes: int
+    source_sha256: str
+    resource_count: int
+    resource_bytes: int
+    verified: bool = True
+
+
+@dataclass(frozen=True)
+class StagedProtectionPackage:
+    """One verified plaintext protection package awaiting exclusive publish."""
+
+    path: Path
+    snapshot_id: str
+    size: int
+    sha256: str
+    manifest: dict[str, Any]
+    source_revision: str
+    source_bytes: int
+    source_sha256: str
+
+
 class SnapshotService:
     def __init__(
         self,
@@ -463,42 +496,20 @@ class SnapshotService:
                 progress,
             )
             self._progress(progress, "package", 0, 1, "生成备份文件")
-            manifest_path = work.path / "manifest.json"
-            fd = work.create_file(manifest_path)
-            os.close(fd)
-            manifest = self._build_manifest(
-                manifest_path,
+            container_path, size, digest, _manifest = self._stage_container_file(
+                work=work,
                 db_path=db_path,
-                resources_jsonl=work.path / "resources.jsonl",
                 facts=facts,
-                snapshot_id=snapshot_id,
-                resource_count=resource_count,
-                resource_bytes=resource_bytes,
-                database_bytes=db_path.stat().st_size,
-                ai_portable=ai_portable,
-            )
-            payload_path = work.path / "payload.zip"
-            fd = work.create_file(payload_path)
-            os.close(fd)
-            self._write_payload_zip(
-                payload_path,
-                manifest_path=manifest_path,
-                db_path=db_path,
                 resources_root=resources_root,
                 resources_jsonl=work.path / "resources.jsonl",
+                resource_count=resource_count,
+                resource_bytes=resource_bytes,
+                snapshot_id=snapshot_id,
+                password=password,
+                ai_portable=ai_portable,
                 cancel=cancel,
+                progress=progress,
             )
-            # The writer itself must satisfy the same bounded central-directory
-            # precheck used by verify.
-            backup_zip.precheck_payload_zip(payload_path, cancel=cancel)
-            container_path = work.path / "container.kgmbackup"
-            fd = work.create_file(container_path)
-            os.close(fd)
-            self._write_container(
-                container_path, payload_path, password, cancel, progress
-            )
-            self._progress(progress, "package", 1, 1, "备份文件生成完成")
-            size, digest = self._size_and_hash(container_path, cancel)
             self._progress(progress, "verify", 0, 1, "校验备份")
             verified = self.verify(
                 container_path,
@@ -548,6 +559,131 @@ class SnapshotService:
                         )
                     else:
                         raise
+
+    def _stage_container_file(
+        self,
+        *,
+        work: backup_fs.PrivateWorkArea,
+        db_path: Path,
+        facts: dict[str, Any],
+        resources_root: Path,
+        resources_jsonl: Path,
+        resource_count: int,
+        resource_bytes: int,
+        snapshot_id: str,
+        password: str | None,
+        ai_portable: dict[str, Any] | None,
+        cancel: threading.Event,
+        progress: Callable[[SnapshotProgress], None] | None,
+        container_name: str = "container.kgmbackup",
+    ) -> tuple[Path, int, str, dict[str, Any]]:
+        """Write manifest, STORED payload ZIP and Format 1 container in work."""
+        manifest_path = work.path / "manifest.json"
+        fd = work.create_file(manifest_path)
+        os.close(fd)
+        manifest = self._build_manifest(
+            manifest_path,
+            db_path=db_path,
+            resources_jsonl=resources_jsonl,
+            facts=facts,
+            snapshot_id=snapshot_id,
+            resource_count=resource_count,
+            resource_bytes=resource_bytes,
+            database_bytes=db_path.stat().st_size,
+            ai_portable=ai_portable,
+        )
+        payload_path = work.path / "payload.zip"
+        fd = work.create_file(payload_path)
+        os.close(fd)
+        self._write_payload_zip(
+            payload_path,
+            manifest_path=manifest_path,
+            db_path=db_path,
+            resources_root=resources_root,
+            resources_jsonl=resources_jsonl,
+            cancel=cancel,
+        )
+        # The writer itself must satisfy the same bounded central-directory
+        # precheck used by verify.
+        backup_zip.precheck_payload_zip(payload_path, cancel=cancel)
+        container_path = work.path / container_name
+        fd = work.create_file(container_path)
+        os.close(fd)
+        self._write_container(container_path, payload_path, password, cancel, progress)
+        self._progress(progress, "package", 1, 1, "备份文件生成完成")
+        size, digest = self._size_and_hash(container_path, cancel)
+        return container_path, size, digest, manifest
+
+    def write_protection_package(
+        self,
+        *,
+        work: backup_fs.PrivateWorkArea,
+        verification_root: Path,
+        source_db_path: Path,
+        source_facts: dict[str, Any],
+        resources_root: Path,
+        resources_jsonl: Path,
+        resource_count: int,
+        resource_bytes: int,
+        cancel: threading.Event,
+        progress: Callable[[SnapshotProgress], None] | None = None,
+    ) -> StagedProtectionPackage:
+        """Write and source-verify a plaintext old-head protection package.
+
+        The verified SQLite copy and registered resources are already staged
+        in ``work``.  The returned container is restricted staging bytes only:
+        the caller must publish it exclusively and re-read the published file.
+        """
+        self._check_cancel(cancel)
+        snapshot_id = uuid.uuid4().hex
+        container_path, size, digest, manifest = self._stage_container_file(
+            work=work,
+            db_path=source_db_path,
+            facts=source_facts,
+            resources_root=resources_root,
+            resources_jsonl=resources_jsonl,
+            resource_count=resource_count,
+            resource_bytes=resource_bytes,
+            snapshot_id=snapshot_id,
+            password=None,
+            ai_portable=None,
+            cancel=cancel,
+            progress=progress,
+            container_name="container.staging",
+        )
+        verification = self.verify_protection_package(
+            container_path,
+            work_root=verification_root,
+            cancel=cancel,
+            expected_source_revision=source_facts["source_revision"],
+            expected_source_bytes=source_facts["source_bytes"],
+            expected_source_sha256=source_facts["source_sha256"],
+            expected_manifest=manifest,
+            progress=progress,
+        )
+        if (
+            verification.resource_count != resource_count
+            or verification.resource_bytes != resource_bytes
+            or verification.source_revision != source_facts["source_revision"]
+        ):
+            raise backup_validate.BackupValidationError(
+                "BACKUP_MANIFEST_INVALID", "保护包源校验结果不一致"
+            )
+        current_size, current_digest = self._size_and_hash(container_path, cancel)
+        if current_size != size or current_digest != digest:
+            raise backup_format.BackupFormatError(
+                "BACKUP_TARGET_INVALID", "保护暂存包校验后发生变化"
+            )
+        return StagedProtectionPackage(
+            path=container_path,
+            snapshot_id=snapshot_id,
+            size=size,
+            sha256=digest,
+            manifest=manifest,
+            source_revision=source_facts["source_revision"],
+            source_bytes=source_facts["source_bytes"],
+            source_sha256=source_facts["source_sha256"],
+        )
 
     def verify(
         self,
@@ -604,16 +740,84 @@ class SnapshotService:
         password: str | None,
         cancel: threading.Event,
         progress: Callable[[SnapshotProgress], None] | None = None,
+        work_root: Path | None = None,
     ) -> Iterator[_VerifiedSource]:
         """Borrow a validated, unmigrated source. Never an install candidate."""
         path = Path(path)
-        with self._verification_area(path, password, "source") as work:
+        with self._verification_area(
+            path, password, "source", work_root=work_root
+        ) as work:
             with self._read_source(path, work, password, cancel, progress) as source:
                 yield source
 
+    def verify_protection_package(
+        self,
+        path: str | Path,
+        *,
+        work_root: Path,
+        cancel: threading.Event,
+        expected_source_revision: str | None = None,
+        expected_source_bytes: int | None = None,
+        expected_source_sha256: str | None = None,
+        expected_manifest: dict[str, Any] | None = None,
+        progress: Callable[[SnapshotProgress], None] | None = None,
+    ) -> ProtectionPackageVerification:
+        """Validate a plaintext protection package with LC source checks.
+
+        This never migrates or installs the package: the disposable staging
+        tree is removed before returning immutable metadata only.
+        """
+        path = Path(path)
+        with self._verification_area(
+            path, None, "source", work_root=work_root
+        ) as work, self._read_source(
+            path, work, None, cancel, progress, protection_source=True
+        ) as source:
+            if (
+                expected_source_revision is not None
+                and source.source_revision != expected_source_revision
+            ):
+                raise backup_validate.BackupValidationError(
+                    "BACKUP_MANIFEST_INVALID", "保护包数据库版本与预期不一致"
+                )
+            if (
+                expected_source_bytes is not None
+                and source.source_bytes != expected_source_bytes
+            ):
+                raise backup_validate.BackupValidationError(
+                    "BACKUP_MANIFEST_INVALID", "保护包数据库长度与预期不一致"
+                )
+            if (
+                expected_source_sha256 is not None
+                and source.source_sha256 != expected_source_sha256
+            ):
+                raise backup_validate.BackupValidationError(
+                    "BACKUP_MANIFEST_INVALID", "保护包数据库摘要与预期不一致"
+                )
+            if expected_manifest is not None and source.manifest != expected_manifest:
+                raise backup_validate.BackupValidationError(
+                    "BACKUP_MANIFEST_INVALID", "保护包清单与预期不一致"
+                )
+            counts = source.manifest["counts"]
+            return ProtectionPackageVerification(
+                path=path,
+                snapshot_id=source.manifest["snapshot_id"],
+                manifest=source.manifest,
+                source_revision=source.source_revision,
+                source_bytes=source.source_bytes,
+                source_sha256=source.source_sha256,
+                resource_count=int(counts["resources"]),
+                resource_bytes=int(counts["resources_bytes"]),
+            )
+
     @contextmanager
     def _verification_area(
-        self, path: Path, password: str | None, kind: str
+        self,
+        path: Path,
+        password: str | None,
+        kind: str,
+        *,
+        work_root: Path | None = None,
     ) -> Iterator[backup_fs.PrivateWorkArea]:
         if password is not None and (not isinstance(password, str) or not password):
             raise backup_format.BackupFormatError(
@@ -639,7 +843,8 @@ class SnapshotService:
             raise backup_format.BackupFormatError(
                 "BACKUP_TARGET_INVALID", "备份文件名不合法"
             )
-        work = backup_fs.PrivateWorkArea(self._snapshot_work_root(), kind)
+        root = work_root if work_root is not None else self._snapshot_work_root()
+        work = backup_fs.PrivateWorkArea(root, kind)
         work.__enter__()
         try:
             yield work
@@ -661,6 +866,8 @@ class SnapshotService:
         password: str | None,
         cancel: threading.Event,
         progress: Callable[[SnapshotProgress], None] | None,
+        *,
+        protection_source: bool = False,
     ) -> Iterator[_VerifiedSource]:
         with backup_fs.FileLease(path) as lease:
             lease.seek(0)
@@ -701,9 +908,14 @@ class SnapshotService:
             # Only the working copy is ever opened by SQLite, including
             # resource enumeration. The original is reserved for byte reads.
             self._check_cancel(cancel)
-            source_facts = backup_validate.inspect_source_database(
-                db_path, scratch_dir=schema_dir
-            )
+            if protection_source:
+                source_facts = backup_validate.inspect_protection_source_database(
+                    db_path, scratch_dir=schema_dir
+                )
+            else:
+                source_facts = backup_validate.inspect_source_database(
+                    db_path, scratch_dir=schema_dir
+                )
             self._check_cancel(cancel)
             backup_validate.validate_manifest(
                 manifest,
@@ -909,24 +1121,54 @@ class SnapshotService:
         work: backup_fs.PrivateWorkArea,
         cancel: threading.Event,
         progress: Callable[[SnapshotProgress], None] | None,
+        *,
+        source_root: Path | None = None,
+        expected_identities: dict[str, tuple[int, int, int, int]] | None = None,
+        resource_entries: list[dict[str, Any]] | None = None,
+        observed_identities: dict[str, tuple[int, int, int, int]] | None = None,
     ) -> tuple[int, int]:
         count = 0
         total_bytes = 0
+        seen_paths: set[str] = set()
+        root = Path(source_root) if source_root is not None else Path(self.runtime.data_dir)
+        entries = (
+            list(backup_validate.iter_registered_resources(db_path))
+            if resource_entries is None
+            else resource_entries
+        )
         fd = work.create_file(jsonl_path)
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as jsonl:
-            for entry in backup_validate.iter_registered_resources(db_path):
+            for entry in entries:
                 self._check_cancel(cancel)
-                source_path = (
-                    Path(self.runtime.data_dir)
-                    .joinpath(*PurePosixPath(entry["path"]).parts)
-                )
+                source_path = root.joinpath(*PurePosixPath(entry["path"]).parts)
                 target = resources_root.joinpath(
                     *PurePosixPath(entry["path"]).parts
                 )
                 work.subdir(*target.parent.relative_to(work.path).parts)
-                size, digest = self._copy_managed_file(
-                    source_path, target, work, cancel
+                expected_identity = (
+                    expected_identities.get(entry["path"])
+                    if expected_identities is not None
+                    else None
                 )
+                if expected_identities is not None and expected_identity is None:
+                    raise backup_format.BackupFormatError(
+                        "BACKUP_RESOURCE_CHANGED", "受管资源与预检集合不一致"
+                    )
+                size, digest, identity = self._copy_managed_file(
+                    source_path,
+                    target,
+                    work,
+                    cancel,
+                    expected_identity=expected_identity,
+                    require_stable=expected_identities is not None,
+                )
+                if expected_identity is not None and identity != expected_identity:
+                    raise backup_format.BackupFormatError(
+                        "BACKUP_RESOURCE_CHANGED", "受管资源在复制前后身份变化"
+                    )
+                if observed_identities is not None:
+                    observed_identities[entry["path"]] = identity
+                seen_paths.add(entry["path"])
                 if size > backup_format.MAX_RESOURCE_BYTES:
                     raise backup_format.BackupFormatError(
                         "BACKUP_RESOURCE_TOO_LARGE", "备份资源超过单资源上限"
@@ -978,6 +1220,10 @@ class SnapshotService:
                     self._progress(
                         progress, "resources", count, 0, "复制受管资源"
                     )
+            if expected_identities is not None and seen_paths != set(expected_identities):
+                raise backup_format.BackupFormatError(
+                    "BACKUP_RESOURCE_CHANGED", "受管资源登记与预检集合不一致"
+                )
             jsonl.flush()
             os.fsync(jsonl.fileno())
         return count, total_bytes
@@ -988,10 +1234,22 @@ class SnapshotService:
         target: Path,
         work: backup_fs.PrivateWorkArea,
         cancel: threading.Event,
-    ) -> tuple[int, str]:
+        *,
+        expected_identity: tuple[int, int, int, int] | None = None,
+        require_stable: bool = False,
+    ) -> tuple[int, str, tuple[int, int, int, int]]:
         hasher = hashlib.sha256()
         total = 0
         with backup_fs.FileLease(source) as lease:
+            if lease.identity is None:
+                raise backup_format.BackupFormatError(
+                    "BACKUP_PATH_INVALID", "受管资源文件身份无法校验"
+                )
+            identity = tuple(int(value) for value in lease.identity)
+            if expected_identity is not None and identity != expected_identity:
+                raise backup_format.BackupFormatError(
+                    "BACKUP_RESOURCE_CHANGED", "受管资源文件身份与预检不一致"
+                )
             fd = work.create_file(target)
             with os.fdopen(fd, "wb") as out:
                 while True:
@@ -1013,7 +1271,24 @@ class SnapshotService:
                     )
                 out.flush()
                 os.fsync(out.fileno())
-        return total, hasher.hexdigest()
+        if require_stable:
+            info = os.lstat(backup_fs.extended(source))
+            after = (
+                int(info.st_dev),
+                int(info.st_ino),
+                int(info.st_size),
+                int(info.st_mtime_ns),
+            )
+            if (
+                getattr(info, "st_file_attributes", 0)
+                & backup_fs.FILE_ATTRIBUTE_REPARSE_POINT
+                or after != identity
+                or (expected_identity is not None and after != expected_identity)
+            ):
+                raise backup_format.BackupFormatError(
+                    "BACKUP_RESOURCE_CHANGED", "受管资源在复制后身份发生变化"
+                )
+        return total, hasher.hexdigest(), identity
 
     # -- manifest --------------------------------------------------------
     def _build_manifest(

@@ -5902,6 +5902,61 @@ def inspect_source_database(
     return _inspect_source_database(path, scratch_dir=scratch_dir)
 
 
+def inspect_protection_source_database(
+    path: Path, *, scratch_dir: Path | None = None
+) -> dict[str, Any]:
+    """Strict source check used only by UP pre-upgrade protection.
+
+    Applies the same integrity, foreign-key, unique-revision, exact canonical
+    schema and whole-file hash checks as normal source inspection.  AI
+    contracts are read strictly when the verified canonical schema for the
+    source revision actually contains ``local_prompt_bundles``.  Revisions
+    whose canonical schema has no such table (pre-0004) yield the empty
+    contract list from that proven schema, never from a swallowed query error.
+    """
+    connection = _connect_readonly(path)
+    try:
+        integrity = connection.execute("PRAGMA integrity_check").fetchone()
+        if not integrity or integrity[0] != "ok":
+            raise BackupValidationError(
+                "BACKUP_DB_INTEGRITY", "备份数据库完整性失败"
+            )
+        if connection.execute("PRAGMA foreign_key_check").fetchall():
+            raise BackupValidationError(
+                "BACKUP_DB_FOREIGN_KEY", "备份数据库外键失败"
+            )
+        revision = _revision(connection)
+        if revision is None:
+            raise BackupValidationError(
+                "BACKUP_DB_REVISION", "备份数据库版本缺失或不唯一"
+            )
+        if revision not in _known_revisions():
+            raise BackupValidationError(
+                "BACKUP_DB_REVISION_UNSUPPORTED", "备份数据库版本未知"
+            )
+        actual = _schema_snapshot(connection)
+        expected = _canonical_schema(revision, scratch_dir)
+        if actual != expected:
+            raise BackupValidationError(
+                "BACKUP_DB_SCHEMA_UNTRUSTED", "备份数据库结构与可信版本不一致"
+            )
+        if "local_prompt_bundles" in expected["tables"]:
+            contracts = _ai_contracts(connection)
+        else:
+            contracts = []
+    finally:
+        connection.close()
+    size, digest = _file_hash(
+        path, limit=backup_format.MAX_DATABASE_BYTES
+    )
+    return {
+        "source_revision": revision,
+        "source_bytes": size,
+        "source_sha256": digest,
+        "source_ai_contracts": contracts,
+    }
+
+
 def validate_database(
     path: Path,
     *,

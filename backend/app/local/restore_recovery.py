@@ -42,7 +42,8 @@ class _RuntimeProxy:
         self.credential_root = credential_root
 
 
-def resolve_startup_restore(runtime) -> dict[str, Any] | None:
+def inspect_startup_restore(runtime) -> dict[str, Any] | None:
+    """Read and validate the startup restore journal/receipt without mutation."""
     proxy = _RuntimeProxy(Path(runtime.data_dir), Path(runtime.credential_root))
     empty_paths = operation_paths(proxy, "0" * 32, create=False)
     try:
@@ -69,6 +70,22 @@ def resolve_startup_restore(runtime) -> dict[str, Any] | None:
             "LOCAL_RESTORE_RECOVERY_REQUIRED",
             "恢复回执无法读取或完整性校验失败；拒绝写入",
         ) from exc
+    return {
+        "operation_id": operation_id,
+        "journal": journal,
+        "receipt": receipt,
+        "paths": paths,
+    }
+
+
+def resolve_startup_restore(runtime) -> dict[str, Any] | None:
+    preflight = inspect_startup_restore(runtime)
+    if preflight is None:
+        return None
+    operation_id = preflight["operation_id"]
+    journal = preflight["journal"]
+    receipt = preflight["receipt"]
+    paths = preflight["paths"]
     if receipt is not None:
         # A terminal receipt for this operation makes any active journal a
         # stale replay.  Never compare current DB bytes with the install hash.

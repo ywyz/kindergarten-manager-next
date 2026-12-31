@@ -36,8 +36,10 @@ import os
 import sqlite3
 import threading
 import weakref
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from sqlalchemy import event
 from sqlalchemy.engine import Engine
@@ -400,6 +402,8 @@ class LocalRuntime:
         *,
         db_path: str | Path | None = None,
         credential_root: str | Path | None = None,
+        upgrade_protection_notice_callback=None,
+        upgrade_protection_metadata=None,
     ):
         if db_path is not None:
             raw_db = _absolute_unresolved(Path(db_path))
@@ -465,6 +469,13 @@ class LocalRuntime:
         self._weekly_export_binding: tuple[str, str] | None = None
         self._weekly_export_bind_lock = threading.RLock()
         self.listening_export_manager: object | None = None
+        # Optional G2-04 host seams for pre-upgrade notice/metadata.  Normal
+        # loading never imports desktop modules; callers may supply actual
+        # app_version/source_identity through this mapping/callable.
+        self.upgrade_protection_notice_callback = upgrade_protection_notice_callback
+        self.upgrade_protection_metadata = upgrade_protection_metadata
+        self.upgrade_protection_notice: dict | None = None
+        self.upgrade_protection_state: dict | None = None
 
     @property
     def prepared(self) -> bool:
@@ -878,6 +889,105 @@ class LocalRuntime:
     # Prepare / dispose
     # ------------------------------------------------------------------
 
+    def _upgrade_protection_relative_paths(
+        self, operation_dir: Path | None
+    ) -> tuple[str, str]:
+        op_name: str | None = None
+        if operation_dir is not None:
+            try:
+                candidate = Path(operation_dir)
+                if (
+                    candidate.parent.name == "migration-backups"
+                    and len(candidate.name) == 32
+                    and all(ch in "0123456789abcdef" for ch in candidate.name)
+                ):
+                    op_name = candidate.name
+            except Exception:  # noqa: BLE001 - display context fallback
+                op_name = None
+        if op_name is not None:
+            rel = f"migration-backups/{op_name}"
+            return rel, f"{rel}/pre-upgrade.kgmbackup"
+        return "migration-backups", "migration-backups/<操作号>/pre-upgrade.kgmbackup"
+
+    def _confirm_host_upgrade_metadata(self, resolution: Any) -> None:
+        """Validate the host-provided protection metadata under the root lock.
+
+        Only called for inspection.state == "upgrade" when a real old-head
+        upgrade will start or resume.  Callers with no host metadata provider
+        keep the historical runtime behavior; a host provider must supply a
+        confirmable app_version/source_identity and its exceptions are treated
+        as unconfirmed (original exception preserved with host context).
+        """
+        provider = getattr(self, "upgrade_protection_metadata", None)
+        if provider is None:
+            return
+        op_rel, pkg_rel = self._upgrade_protection_relative_paths(
+            getattr(resolution, "operation_dir", None)
+        )
+        phase = None
+        resolution_state = getattr(resolution, "state", None)
+        if isinstance(resolution_state, Mapping):
+            candidate_phase = resolution_state.get("phase")
+            if isinstance(candidate_phase, str) and candidate_phase:
+                phase = candidate_phase
+        context = {
+            "kind": "identity_unavailable",
+            "old_version_usable": False,
+            "committed": False,
+            "phase": phase,
+            "operation_relative_path": op_rel,
+            "package_relative_path": pkg_rel,
+            "code": "UPGRADE_PROTECTION_IDENTITY_UNAVAILABLE",
+        }
+        try:
+            metadata = provider() if callable(provider) else provider
+        except BaseException as exc:
+            inherited_code = getattr(exc, "code", None)
+            if isinstance(inherited_code, str) and inherited_code:
+                context["code"] = inherited_code
+            self._host_upgrade_identity_unavailable = True
+            self._host_upgrade_identity_context = context
+            try:
+                setattr(exc, "kgm_upgrade_host", context)
+            except Exception:  # noqa: BLE001 - preserve original exception
+                pass
+            raise
+        valid = False
+        if isinstance(metadata, Mapping):
+            version = metadata.get("app_version")
+            source = metadata.get("source_identity")
+            if (
+                isinstance(version, str)
+                and 1 <= len(version) <= 128
+                and "\x00" not in version
+                and isinstance(source, Mapping)
+            ):
+                try:
+                    from app.local import upgrade_protection as _upgrade_prot
+
+                    _upgrade_prot._normalise_source_identity(source)  # noqa: SLF001
+                    valid = True
+                except Exception:  # noqa: BLE001 - unconfirmed metadata
+                    valid = False
+        if not valid:
+            error = LocalDatabaseStateError(
+                "UPGRADE_PROTECTION_IDENTITY_UNAVAILABLE",
+                "程序版本身份无法确认，已停止升级前保护",
+            )
+            try:
+                setattr(error, "kgm_upgrade_host", context)
+            except Exception:  # noqa: BLE001 - preserve original error
+                pass
+            self._host_upgrade_identity_unavailable = True
+            self._host_upgrade_identity_context = context
+            raise error
+        # Cache the one host confirmation so the subsequent protection
+        # manifest construction uses exactly the confirmed identity.
+        try:
+            self.upgrade_protection_metadata = dict(metadata)
+        except Exception:  # noqa: BLE001 - metadata remains validated
+            pass
+
     def prepare(self) -> DatabaseInspection:
         """Hold the OS-exclusive runtime lock for the full lifetime.
 
@@ -906,40 +1016,122 @@ class LocalRuntime:
         self._acquire_lock()
         engine: Engine | None = None
         guard: D1UpgradeGuard | None = None
+        upgrade_operation_dir: Path | None = None
+        upgrade_committed = False
+        upgrade_finalized = False
+        initial_inspection = None
+        self._host_upgrade_identity_unavailable = False
+        self._host_upgrade_identity_context = None
         try:
             # The lock is verified through the handle just acquired, not a
             # second handle, so a second instance still reports
             # LOCAL_APP_ALREADY_RUNNING rather than a path error.
             self._validate_lock_handle()
             # Restore repair runs while the data-root lock is held, before any
-            # schema migration, prompt sync, AI executor, HTTP or UI.
-            from app.local.restore_recovery import resolve_startup_restore
+            # schema migration, prompt sync, AI executor, HTTP or UI.  Read the
+            # real restore journal/receipt first; if an upgrade operation is
+            # also unresolved, prove the same active group before any restore
+            # file move or journal cleanup.
+            from app.local import (
+                restore_recovery,
+                upgrade_protection as upgrade_prot,
+            )
 
-            self.restore_notice = resolve_startup_restore(self)
+            restore_preflight = restore_recovery.inspect_startup_restore(self)
+            if restore_preflight is not None:
+                upgrade_prot.preflight_restore_upgrade_same_group(
+                    self, restore_preflight
+                )
+            self.restore_notice = restore_recovery.resolve_startup_restore(self)
+            # Preserve the raw backup-directory junction refusal before any
+            # upgrade state scan or write.
+            self._check_backup_dir(self._raw_data_dir / "migration-backups")
             config = alembic_config(self.db_path)
             inspection = inspect_database(self.db_path, config)
+            initial_inspection = inspection
 
-            if inspection.state in ("empty", "current"):
+            resolution = upgrade_prot.resolve_upgrade_protection(
+                self, inspection, config
+            )
+            backup_path: Path | None = None
+
+            if resolution.action == "verified_current":
+                if inspection.state != "current":
+                    raise LocalDatabaseStateError(
+                        "LOCAL_UPGRADE_RECOVERY_REQUIRED",
+                        "升级保护已完成记录与实际数据库头不符；已暂停写入",
+                    )
+                upgrade_finalized = True
+            elif inspection.state in ("empty", "current"):
+                if resolution.action != "none":
+                    raise LocalDatabaseStateError(
+                        "LOCAL_UPGRADE_RECOVERY_REQUIRED",
+                        "升级保护状态与空库/当前库不符；已暂停写入和自动备份",
+                    )
                 # Nothing to upgrade: empty DB baselines by ensure path, or
                 # already at head. No backup/summary is produced here.
-                pass
             elif inspection.state == "upgrade":
-                # Known non-empty old revision: cold-upgrade guards apply.
-                # Probe real occupation (the old D1 program does not know the
-                # runtime lock), take the consistent backup, then build the
-                # in-transaction guard from that verified backup.
-                self.check_database_not_occupied()
                 if not inspection.current_revision:
                     raise LocalDatabaseStateError(
                         "LOCAL_DB_MIGRATION_FAILED",
                         "升级前无法确认旧数据库版本",
                     )
-                backup_path = self.backup_before_migration(
-                    inspection.current_revision
-                )
-                guard = self._build_upgrade_guard(
-                    backup_path, inspection.current_revision
-                )
+                if resolution.action in (
+                    "resume_protected",
+                    "resume_migrating_old",
+                    "none",
+                    "intent_aborted",
+                ):
+                    # The real state classification already happened under the
+                    # root lock after restore coordination.  Confirm the host's
+                    # version metadata once whenever this old-head upgrade will
+                    # start or resume.
+                    self._confirm_host_upgrade_metadata(resolution)
+                if resolution.action in (
+                    "resume_protected",
+                    "resume_migrating_old",
+                ):
+                    if (
+                        resolution.operation_dir is None
+                        or resolution.backup_path is None
+                        or resolution.guard is None
+                    ):
+                        raise LocalDatabaseStateError(
+                            "LOCAL_UPGRADE_RECOVERY_REQUIRED",
+                            "升级保护恢复上下文不完整；已暂停写入和自动备份",
+                        )
+                    upgrade_operation_dir = resolution.operation_dir
+                    guard, backup_path = upgrade_prot.verify_and_mark_migrating(
+                        upgrade_operation_dir,
+                        self,
+                        resolution.backup_path,
+                        guard=resolution.guard,
+                    )
+                elif resolution.action in ("none", "intent_aborted"):
+                    # Known non-empty old revision: path/space/permission
+                    # preflight and durable intent precede the backup.
+                    self.check_database_not_occupied()
+                    operation = upgrade_prot.begin_upgrade_operation(
+                        self, inspection.current_revision
+                    )
+                    upgrade_operation_dir = operation.operation_dir
+                    backup_path = self.backup_before_migration(
+                        inspection.current_revision
+                    )
+                    guard = self._build_upgrade_guard(
+                        backup_path, inspection.current_revision
+                    )
+                    upgrade_prot.complete_upgrade_protection(
+                        operation, self, backup_path, guard=guard
+                    )
+                    guard, backup_path = upgrade_prot.verify_and_mark_migrating(
+                        operation, self, backup_path, guard=guard
+                    )
+                else:
+                    raise LocalDatabaseStateError(
+                        "LOCAL_UPGRADE_RECOVERY_REQUIRED",
+                        "升级保护状态与真实数据库状态不符；已暂停写入和自动备份",
+                    )
             elif inspection.state in ("unknown_version",):
                 raise LocalDatabaseStateError(
                     "LOCAL_DB_VERSION_UNSUPPORTED",
@@ -954,12 +1146,23 @@ class LocalRuntime:
             if guard is None:
                 inspection = ensure_local_schema(self.db_path)
             else:
+                if upgrade_operation_dir is None:
+                    raise LocalDatabaseStateError(
+                        "LOCAL_UPGRADE_RECOVERY_REQUIRED",
+                        "升级保护状态目录缺失；已暂停写入和自动备份",
+                    )
                 inspection = ensure_local_schema(
                     self.db_path, d1_guard=guard
                 )
-                # Post-COMMIT read-back; a failure refuses startup without
-                # rolling back the already committed database.
-                self._verify_committed_upgrade(guard, config)
+                upgrade_committed = True
+                # COMMIT returned: persist committed_pending_verify before
+                # post-COMMIT verification; verified is persisted and read
+                # back before any engine or startup writes open.
+                upgrade_prot.record_committed_pending(upgrade_operation_dir)
+                upgrade_prot.verify_committed_and_mark_verified(
+                    upgrade_operation_dir, self, guard, config
+                )
+                upgrade_finalized = True
             engine = create_local_engine(self.db_path)
             self._session_factory = sessionmaker(
                 bind=engine,
@@ -973,7 +1176,46 @@ class LocalRuntime:
             self._invalidate_weekly_attempts()
             self._sync_prompt_bundles_best_effort()
             return inspection
-        except BaseException:
+        except BaseException as exc:
+            # Preserve the original exception type/message/cause while carrying
+            # truthful upgrade-maintenance context to the host UI.
+            existing_context = getattr(exc, "kgm_upgrade_host", None)
+            identity_context = (
+                self._host_upgrade_identity_unavailable
+                or (
+                    isinstance(existing_context, dict)
+                    and existing_context.get("kind") == "identity_unavailable"
+                )
+            )
+            if (
+                identity_context
+                and not (
+                    isinstance(existing_context, dict)
+                    and existing_context.get("kind") == "identity_unavailable"
+                )
+                and isinstance(self._host_upgrade_identity_context, dict)
+            ):
+                try:
+                    setattr(
+                        exc,
+                        "kgm_upgrade_host",
+                        self._host_upgrade_identity_context,
+                    )
+                except Exception:  # noqa: BLE001 - preserve original exception
+                    pass
+            if not upgrade_finalized and not identity_context:
+                try:
+                    from app.local import upgrade_protection as _upgrade_prot
+
+                    _upgrade_prot.attach_prepare_failure_context(
+                        self,
+                        exc,
+                        committed=upgrade_committed,
+                        operation_dir=upgrade_operation_dir,
+                        inspection=initial_inspection,
+                    )
+                except Exception:  # noqa: BLE001 - never mask original failure
+                    pass
             # A partially created engine must not stay half-prepared: close it,
             # clear every handle, and release only this runtime's own lock.
             if engine is not None:

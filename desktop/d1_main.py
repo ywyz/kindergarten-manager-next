@@ -541,6 +541,376 @@ def _initialize_runtime_identity(runtime) -> tuple[str | None, str]:
     return prompt_version, release_profile
 
 
+UPGRADE_PROTECTION_TITLE = "升级前保护"
+
+
+def _format_upgrade_protection_prompt(payload: dict) -> str:
+    """Teacher-facing pre-upgrade protection plan; relative paths only."""
+    data = payload if isinstance(payload, dict) else {}
+    notice = data.get("notice")
+    if not isinstance(notice, str) or not notice.strip():
+        notice = "升级前将保存一份包含照片的本机完整备份。它没有设置备份密码，请勿直接分享。"
+    location = data.get("package_relative_path") or data.get("operation_relative_path") or ""
+    if not isinstance(location, str):
+        location = ""
+    if (
+        not location
+        or location.startswith(("/", "\\"))
+        or (len(location) > 1 and location[1] == ":")
+    ):
+        location = "migration-backups/<操作号>/pre-upgrade.kgmbackup"
+
+    def _space(key: str) -> int:
+        value = data.get(key)
+        if type(value) is int and value >= 0:
+            return value
+        return 0
+
+    required = _space("required_free_bytes")
+    available = _space("available_free_bytes")
+    return "\n".join(
+        [
+            "打开旧版本档案前需要先执行升级：先保存本机完整保护点，保护和升级后核验通过后才打开新版档案。",
+            "保护点类型：未加密的普通完整包（包含照片）。",
+            f"保护点相对位置：{location}",
+            f"预计所需可用空间：{required} 字节（约 {required / (1024 * 1024):.1f} MB）；当前可用：{available} 字节。",
+            "",
+            notice.strip(),
+            "保护点默认保留在本机，不上传，也不会自动删除。",
+            "保护点完成并通过核验后会继续保留在本机：它记录升级前的档案时点；如需取回，只能在另一个与原档案版本匹配的旧版本空白数据目录中，用该旧版本程序核验并恢复。不保证跨版本可读，保护点不包含升级后的新修改，也不能用原地降级代替当前档案。",
+            "点击“确定”继续升级；点击“取消”或关闭提示将不执行升级，原档案保持原版本。",
+            "升级进行中请勿关闭程序或断电；关闭程序或窗口不等于回滚。升级前保护和升级后核验完成前，不会开放业务写入，也不会启动业务服务。",
+        ]
+    )
+
+
+def _native_upgrade_protection_confirm(title: str, message: str) -> bool:
+    import ctypes
+
+    result = ctypes.windll.user32.MessageBoxW(
+        0,
+        message,
+        title,
+        0x00000001  # MB_OKCANCEL
+        | 0x00000040  # MB_ICONINFORMATION
+        | 0x00000100,  # MB_DEFBUTTON2 (cancel is the safe default)
+    )
+    return result == 1  # IDOK; cancel/close/other never upgrades
+
+
+def _confirm_upgrade_protection(payload: dict, *, box=None) -> bool:
+    try:
+        message = _format_upgrade_protection_prompt(payload)
+        show = box or _native_upgrade_protection_confirm
+        return bool(show(UPGRADE_PROTECTION_TITLE, message))
+    except Exception:  # noqa: BLE001 - any prompt failure refuses upgrade
+        return False
+
+
+def _upgrade_protection_metadata(runtime) -> dict:
+    """Real packaged/source version identity for protection manifests."""
+    version, source = _maintenance_labels(runtime)
+    if not version:
+        return {}
+    return {"app_version": version, "source_identity": source}
+
+
+def _upgrade_protection_metadata_from_identity(identity) -> dict:
+    if identity is None:
+        return {}
+    try:
+        version = getattr(identity, "version", None)
+        source = identity.as_dict()
+    except Exception:  # noqa: BLE001 - unconfirmed identity is not fabricated
+        return {}
+    if not isinstance(version, str) or not version or not isinstance(source, dict):
+        return {}
+    return {"app_version": version, "source_identity": dict(source)}
+
+
+class _UpgradeIdentityUnavailable(RuntimeError):
+    code = "UPGRADE_PROTECTION_IDENTITY_UNAVAILABLE"
+
+
+def _startup_maintenance_notice(runtime) -> str | None:
+    """Display-only completion/restore-recovery notice; never claims success early."""
+    try:
+        state = getattr(runtime, "upgrade_protection_state", None)
+        if isinstance(state, dict) and state.get("phase") == "verified":
+            op_id = state.get("operation_id")
+            if (
+                isinstance(op_id, str)
+                and len(op_id) == 32
+                and all(ch in "0123456789abcdef" for ch in op_id)
+            ):
+                rel = f"migration-backups/{op_id}/pre-upgrade.kgmbackup"
+            else:
+                rel = "migration-backups/<操作号>/pre-upgrade.kgmbackup"
+            return (
+                "升级前保护已完成，并已通过升级后核验；本机保护点保存在 "
+                f"{rel}，默认保留、不上传、不会自动删除。"
+                "如需取回升级前时点，只能在另一个与原档案版本匹配的旧版本空白数据目录中，"
+                "用该旧版本程序核验并恢复；不保证跨版本可读，并请另行保全新版之后的修改。"
+                "关闭程序或窗口不改变已完成的升级。"
+            )
+        restore = getattr(runtime, "restore_notice", None)
+        if isinstance(restore, dict):
+            state_name = restore.get("state")
+            protection_path = restore.get("protection_display_path")
+            has_protection = bool(
+                isinstance(protection_path, str) and protection_path.strip()
+            )
+            if state_name == "rolled_back":
+                if has_protection:
+                    return (
+                        "上次恢复未完成，已回退并保留原档案组；恢复前保护点已保留在本机。"
+                        "如需取回旧版时点，请用与原档案版本匹配的旧版本程序在独立空目录中核验，"
+                        "不保证跨版本可读；请核对档案内容后再继续。"
+                    )
+                return (
+                    "上次恢复未完成，已回退并保留原档案组；未找到可确认的恢复前保护点。"
+                    "请核对档案内容后再继续。"
+                )
+            if state_name == "failed_keep_old":
+                if has_protection:
+                    return (
+                        "上次恢复未完成，原档案组已保留；恢复前保护点已保留在本机，"
+                        "未执行恢复切换。"
+                    )
+                return (
+                    "上次恢复未完成，原档案组已保留；未执行恢复切换，"
+                    "未找到可确认的恢复前保护点。"
+                )
+            if state_name == "installed":
+                if has_protection:
+                    return (
+                        "上次恢复已完成；原档案组和恢复前保护点已保留在本机，"
+                        "可在需要时核对或取回；是否可由旧版读取取决于与该保护点匹配的旧版本程序，"
+                        "不保证跨版本可读。"
+                    )
+                return (
+                    "上次恢复已完成；原档案组已保留在本机；"
+                    "本次未找到可确认的恢复前保护点。"
+                )
+    except Exception:  # noqa: BLE001 - display-only notice never blocks launch
+        return None
+    return None
+
+
+def _safe_relative_protection_display(value) -> str:
+    text = value if isinstance(value, str) else ""
+    if (
+        not text
+        or text.startswith(("/", "\\"))
+        or (len(text) > 1 and text[1] == ":")
+        or ".." in text.split("/")
+        or "\\" in text
+    ):
+        return "migration-backups/<操作号>/pre-upgrade.kgmbackup"
+    return text
+
+
+def _safe_startup_error(exc: BaseException) -> tuple[str, str]:
+    """Map startup failures to safe teacher text (no raw exception/path/body)."""
+    code = getattr(exc, "code", None)
+    code = code if isinstance(code, str) else ""
+    context = getattr(exc, "kgm_upgrade_host", None)
+    if code == "UPGRADE_PROTECTION_IDENTITY_UNAVAILABLE" or (
+        isinstance(context, dict) and context.get("kind") == "identity_unavailable"
+    ):
+        rel = (
+            _safe_relative_protection_display(
+                context.get("package_relative_path")
+                or context.get("operation_relative_path")
+            )
+            if isinstance(context, dict)
+            else "migration-backups/<操作号>/pre-upgrade.kgmbackup"
+        )
+        return (
+            "无法确认程序版本",
+            "当前程序版本身份无法确认，已停止升级处理，不再开放业务写入。\n"
+            f"若存在保护点，相对位置：{rel}\n"
+            "请保全原档案和 migration-backups 目录中的现有内容，不要手工覆盖、移动或降级。\n"
+            "请使用与当前档案版本匹配、身份可核验的程序版本打开，或联系维护人员处理。",
+        )
+    if isinstance(context, dict):
+        kind = context.get("kind")
+        rel = _safe_relative_protection_display(
+            context.get("package_relative_path")
+            or context.get("operation_relative_path")
+        )
+        if kind == "declined":
+            return (
+                "升级前保护已取消",
+                "已取消升级前保护，未执行升级。\n原档案保持不变，可继续使用原版本。",
+            )
+        if kind == "pre_upgrade_protection_failed":
+            if code == "UPGRADE_PROTECTION_SPACE_INSUFFICIENT":
+                return (
+                    "升级前保护未完成",
+                    "本机同卷可用空间不足，升级前保护未完成，未执行升级。\n"
+                    f"若存在保护点，相对位置：{rel}\n"
+                    "原档案未被本次保护改动，可继续使用原版本。请保全原档案和 migration-backups "
+                    "目录中的现有内容，释放空间后重试。",
+                )
+            return (
+                "升级前保护未完成",
+                "升级前保护未完成，未执行升级。\n"
+                f"若存在保护点，相对位置：{rel}\n"
+                "原档案未被本次保护改动，可继续使用原版本。请保全原档案和 migration-backups "
+                "目录中的现有内容，检查本机同卷可用空间及目录权限后重试，或联系维护人员处理。",
+            )
+        if kind == "pending_verify":
+            if code.startswith("LOCAL_RESTORE_"):
+                return (
+                    "恢复与升级尚未核验",
+                    "检测到未完成的恢复记录和升级保护记录，当前档案组尚未核验。\n"
+                    "升级尚未核验，已暂停写入和自动备份。\n"
+                    f"若存在保护点，相对位置：{rel}\n"
+                    "请保全原档案、恢复记录和 migration-backups 目录中的现有内容，不要删除或覆盖；"
+                    "请联系维护人员核对后再打开。\n"
+                    "关闭程序或窗口不等于回滚，也不代表本次升级或恢复已完成。",
+                )
+            return (
+                "升级尚未核验",
+                "升级尚未核验，已暂停写入和自动备份。\n"
+                f"若存在保护点，相对位置：{rel}\n"
+                "请保全原档案、恢复记录和 migration-backups 目录中的现有内容，不要删除或覆盖；"
+                "请联系维护人员核对后再打开。\n"
+                "关闭程序或窗口不等于回滚，也不代表升级已完成。",
+            )
+        if kind == "closed_unknown":
+            if code.startswith("LOCAL_RESTORE_"):
+                return (
+                    "恢复尚未完成",
+                    "检测到尚未完成的恢复记录（可能与升级保护记录并存），无法确认当前档案组。\n"
+                    "升级尚未核验，已暂停写入和自动备份。\n"
+                    f"若存在保护点，相对位置：{rel}\n"
+                    "请保全原档案、恢复记录、恢复前保护点和升级保护点（如有），不要手工移动、删除或覆盖；"
+                    "请联系维护人员处理。\n"
+                    "关闭程序或窗口不等于回滚。",
+                )
+            if code == "LOCAL_DB_MIGRATION_FAILED":
+                return (
+                    "升级未完成",
+                    "本机档案升级未完成，已停止写入。\n"
+                    "升级尚未核验，已暂停写入和自动备份。\n"
+                    f"若存在保护点，相对位置：{rel}\n"
+                    "请保全原档案和 migration-backups 目录中的现有内容，不要手工移动、删除或覆盖；"
+                    "请重新打开程序核验，或联系维护人员处理。\n"
+                    "关闭程序或窗口不等于回滚。",
+                )
+            return (
+                "升级保护未完成",
+                "升级保护或升级后核验未通过，无法确认当前升级状态。\n"
+                "升级尚未核验，已暂停写入和自动备份。\n"
+                f"若存在保护点，相对位置：{rel}\n"
+                "请保全原档案、恢复记录和 migration-backups 目录中的现有内容，不要删除或覆盖；"
+                "请联系维护人员核对后再打开。\n"
+                "关闭程序或窗口不等于回滚。",
+            )
+    if code == "UPGRADE_PROTECTION_DECLINED":
+        return (
+            "升级前保护已取消",
+            "已取消升级前保护，未执行升级。\n原档案保持不变，可继续使用原版本。",
+        )
+    if code == "LOCAL_APP_ALREADY_RUNNING":
+        return (
+            "启动失败",
+            "另一份程序正在使用本机档案。请先关闭已打开的程序窗口，再重新打开本程序。",
+        )
+    if code == "LOCAL_DB_OCCUPIED":
+        return (
+            "启动失败",
+            "本机档案正在被另一程序占用，升级已停止。请先关闭旧程序或占用档案的程序后重试。",
+        )
+    if code == "LOCAL_UPGRADE_PENDING_VERIFY":
+        return (
+            "升级尚未核验",
+            "升级尚未核验，已暂停写入和自动备份。\n"
+            "若存在保护点，相对位置：migration-backups/<操作号>/pre-upgrade.kgmbackup\n"
+            "请保全原档案、恢复记录和 migration-backups 目录中的现有内容，不要删除或覆盖；"
+            "请联系维护人员核对后再打开。\n"
+            "关闭程序或窗口不等于回滚，也不代表升级已完成。",
+        )
+    if code in ("LOCAL_UPGRADE_RECOVERY_REQUIRED", "LOCAL_UPGRADE_SOURCE_DRIFT"):
+        return (
+            "升级保护未完成",
+            "升级保护状态未通过核验，已暂停写入和自动备份。\n"
+            "若存在保护点，相对位置：migration-backups/<操作号>/pre-upgrade.kgmbackup\n"
+            "请保全原档案、恢复记录和 migration-backups 目录中的现有内容，不要删除或覆盖；"
+            "请联系维护人员核对后再打开。\n"
+            "关闭程序或窗口不等于回滚。",
+        )
+    if code == "LOCAL_RESTORE_RECOVERY_REQUIRED":
+        return (
+            "恢复尚未完成",
+            "检测到尚未完成的恢复记录（可能与升级保护记录并存），无法确认当前档案组，已停止写入。\n"
+            "若存在保护点，相对位置：migration-backups/<操作号>/pre-upgrade.kgmbackup\n"
+            "请保全原档案、恢复记录、恢复前保护点和升级保护点（如有），不要手工移动、删除或覆盖；"
+            "请联系维护人员处理。\n"
+            "关闭程序或窗口不等于回滚。",
+        )
+    if code == "LOCAL_DB_VERSION_UNSUPPORTED":
+        return (
+            "无法打开档案",
+            "当前档案版本无法由本程序识别（可能来自更新版本）。\n"
+            "请保全原档案和 migration-backups 目录中的现有内容，不要手工覆盖、移动或降级。\n"
+            "请使用与档案版本匹配的程序打开；如需回退，只能在另一个空白数据目录中，"
+            "用与保护点匹配的旧版本程序核验并恢复升级前时点，不保证跨版本可读，"
+            "并另行保全新版之后的修改，联系维护人员协助核对。",
+        )
+    if code == "LOCAL_DB_NOT_MANAGED":
+        return (
+            "无法打开档案",
+            "当前数据文件不是本程序可识别的档案，已停止启动。\n"
+            "请保全原数据和 migration-backups 目录中的现有内容，不要手工移动、删除或覆盖；"
+            "确认数据目录是否正确后联系维护人员。",
+        )
+    if code == "LOCAL_DB_MIGRATION_FAILED":
+        return (
+            "升级未完成",
+            "本机档案升级未完成，已停止写入。\n"
+            "请保全原档案和 migration-backups 目录中的现有内容，不要手工移动、删除或覆盖；"
+            "请重新打开程序核验，或联系维护人员处理。\n"
+            "关闭程序或窗口不等于回滚。",
+        )
+    if code == "UPGRADE_PROTECTION_SPACE_INSUFFICIENT":
+        return (
+            "升级前保护未完成",
+            "本机同卷可用空间不足，升级前保护未完成。\n"
+            "请保全原档案和 migration-backups 目录中的现有内容，不要手工移动、删除或覆盖；"
+            "释放空间后重试，或联系维护人员处理。",
+        )
+    if code.startswith("UPGRADE_PROTECTION_"):
+        return (
+            "升级保护未完成",
+            "升级保护未完成。\n"
+            "请保全原档案和 migration-backups 目录中的现有内容，不要手工移动、删除或覆盖；"
+            "请检查本机同卷可用空间及目录权限后重试，或联系维护人员处理。",
+        )
+    if code.startswith("LOCAL_RESTORE_") or code.startswith("RESTORE_"):
+        return (
+            "恢复尚未完成",
+            "恢复或恢复前保护未完成，已停止写入。\n"
+            "请保全原档案、恢复记录和 migration-backups 目录中的现有内容，不要手工移动、删除或覆盖；"
+            "请联系维护人员处理。",
+        )
+    return (
+        "启动失败",
+        "初始化本地运行时失败。\n"
+        "请保全原档案和 migration-backups 目录中的现有内容，不要手工移动、删除或覆盖；"
+        "请重新打开程序，如仍失败请联系维护人员处理。",
+    )
+
+
+def _safe_startup_log_tag(exc: BaseException) -> str:
+    code = getattr(exc, "code", None)
+    if isinstance(code, str) and code:
+        return code
+    return type(exc).__name__
+
+
 def build_runtime(args):
     """Create (service, host_api, runtime) for one window run."""
     _startup_log("build_runtime:start")
@@ -569,11 +939,30 @@ def build_runtime(args):
     data_dir = args.data
     if data_dir:
         os.environ["KGM_LOCAL_DATA_DIR"] = str(Path(data_dir))
+    def _host_upgrade_protection_notice(payload):
+        if getattr(args, "selftest", False):
+            # Source verification exits remain non-interactive: never open a
+            # native dialog there, but still validate/format the plan.
+            _format_upgrade_protection_prompt(payload)
+            return True
+        return _confirm_upgrade_protection(payload)
+
+    def _host_upgrade_protection_metadata():
+        identity = _load_verified_identity(runtime)
+        metadata = _upgrade_protection_metadata_from_identity(identity)
+        if not metadata:
+            raise _UpgradeIdentityUnavailable(
+                "upgrade protection identity unavailable"
+            )
+        return metadata
+
     runtime = LocalRuntime(
         args.data,
         credential_root=getattr(args, "credential_root", None),
+        upgrade_protection_notice_callback=_host_upgrade_protection_notice,
+        upgrade_protection_metadata=_host_upgrade_protection_metadata,
     )
-    _startup_log(f"build_runtime:runtime at {runtime.db_path}")
+    _startup_log("build_runtime:runtime initialized")
     service = None
     executor = None
     try:
@@ -787,6 +1176,7 @@ def build_runtime(args):
             ready_receipt=ready_receipt,
             service_port=port,
             release_profile=release_profile,
+            maintenance_notice=_startup_maintenance_notice(runtime),
             ui_state_path=runtime.data_dir / "ui-state.json",
             weekly_export_manager=getattr(
                 app.state, "weekly_export_manager", None
@@ -6018,6 +6408,10 @@ def run_w6_resources(args) -> int:
 
         os.environ["KGM_LOCAL_DATA_DIR"] = str(Path(args.data).resolve())
         runtime = LocalRuntime(args.data)
+        # Source verification exits are non-interactive and still use the real
+        # version identity if they encounter an old database needing protection.
+        runtime.upgrade_protection_notice_callback = lambda _payload: True
+        runtime.upgrade_protection_metadata = lambda: _upgrade_protection_metadata(runtime)
         inspection = runtime.prepare()
         summary["db_path"] = str(runtime.db_path)
         summary["data_dir"] = str(runtime.data_dir)
@@ -7349,10 +7743,14 @@ def run_selftest(args) -> int:
             service, host_api, runtime = build_runtime(args)
             _startup_log("run_selftest:runtime ready")
         except Exception as exc:
-            summary["startup_error"] = str(exc)
+            _title, message = _safe_startup_error(exc)
+            summary["startup_error"] = message
+            summary["startup_error_code"] = _safe_startup_log_tag(exc)
             summary["ok"] = False
             _write_summary(summary, args.out)
-            _startup_log(f"run_selftest:startup_error {exc}")
+            _startup_log(
+                f"run_selftest:startup_error {_safe_startup_log_tag(exc)}"
+            )
             return 2
         if not service.start_and_wait():
             summary["startup_error"] = service.error
@@ -7834,12 +8232,7 @@ def _install_close_handlers(
 def _maintenance_labels(runtime) -> tuple[str, dict]:
     """Safe manifest labels for a snapshot; never a path or credential."""
     try:
-        import update_identity
-
-        identity = update_identity.load_app_identity(
-            database_revision=runtime.current_revision or "",
-            require_packaged=False,
-        )
+        identity = _load_verified_identity(runtime)
     except Exception:  # noqa: BLE001 - identity is optional metadata
         identity = None
     if identity is None:
@@ -8280,13 +8673,19 @@ def _run_interactive_session(args, state: dict) -> int:
         state["service"] = service
         state["runtime"] = runtime
     except Exception as exc:
-        show_error("启动失败", f"初始化本地运行时失败：\n{exc}")
+        _title, message = _safe_startup_error(exc)
+        _startup_log(f"interactive:startup_error {_safe_startup_log_tag(exc)}")
+        show_error(_title, message)
         return 2
     _record_update_startup_stage("service_start")
     if not service.start_and_wait():
-        error = service.error
         _stop_service(service)
-        show_error("启动失败", f"本地服务启动失败：\n{error}")
+        _startup_log("interactive:service_start_failed")
+        show_error(
+            "启动失败",
+            "本地服务启动失败，已停止本次启动。\n"
+            "原档案未被改写，请关闭其他程序后重试；如仍失败请联系维护人员。",
+        )
         return 2
     import webview
 
@@ -8340,7 +8739,11 @@ def _run_interactive_session(args, state: dict) -> int:
         )
     except Exception as exc:
         _stop_service(service)
-        show_error("窗口失败", f"窗口启动失败：\n{exc}")
+        _startup_log(f"interactive:window_start_failed {type(exc).__name__}")
+        show_error(
+            "窗口失败",
+            "窗口启动失败，已停止本次启动服务。\n请重新打开程序；如仍失败请联系维护人员。",
+        )
         return 2
     try:
         latest = lifecycle.current()

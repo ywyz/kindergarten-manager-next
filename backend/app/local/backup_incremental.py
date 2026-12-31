@@ -293,7 +293,9 @@ def _decrypt_to_zip(
         aad = parsed["header"] + json.dumps(
             metadata, ensure_ascii=False, sort_keys=True, separators=(",", ":")
         ).encode("utf-8")
-        with path.open("rb") as source, target.open("wb") as out:
+        with path.open("rb") as source, open(
+            backup_fs.extended(target), "wb"
+        ) as out:
             source.seek(_HEADER_LEN + parsed["meta_len"])
             try:
                 backup_format.decrypt_payload(
@@ -314,7 +316,9 @@ def _decrypt_to_zip(
                 raise _error("BACKUP_AUTH_FAILED", "备份密码或认证失败") from exc
         return
 
-    with path.open("rb") as source, target.open("wb") as out:
+    with path.open("rb") as source, open(
+        backup_fs.extended(target), "wb"
+    ) as out:
         source.seek(_HEADER_LEN + parsed["meta_len"])
         remaining = parsed["payload_len"]
         while remaining:
@@ -331,8 +335,10 @@ class _IncrementalCancelled(Exception):
 
 
 def _copy_stream(source: Path, target: Path, *, cancel: threading.Event | None) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with source.open("rb") as src, target.open("wb") as out:
+    os.makedirs(backup_fs.extended(target.parent), exist_ok=True)
+    with open(backup_fs.extended(source), "rb") as src, open(
+        backup_fs.extended(target), "wb"
+    ) as out:
         while True:
             _check_cancel(cancel)
             chunk = src.read(_CHUNK)
@@ -353,8 +359,9 @@ def _zip_add_file(
     info = zipfile.ZipInfo(name, date_time=_ZIP_DATE)
     info.compress_type = zipfile.ZIP_STORED
     info.external_attr = 0o600 << 16
-    info.file_size = source.stat().st_size
-    with source.open("rb") as handle, archive.open(info, "w") as target:
+    source_path = backup_fs.extended(source)
+    info.file_size = os.stat(source_path).st_size
+    with open(source_path, "rb") as handle, archive.open(info, "w") as target:
         while True:
             _check_cancel(cancel)
             chunk = handle.read(_CHUNK)
@@ -384,7 +391,8 @@ def _write_delta_container(
     password: str | None,
     cancel: threading.Event | None,
 ) -> None:
-    payload_len = payload.stat().st_size
+    payload_path = backup_fs.extended(payload)
+    payload_len = os.stat(payload_path).st_size
     if payload_len > backup_format.MAX_TOTAL_BYTES:
         raise _error("BACKUP_SIZE_INVALID", "增量载荷超过上限")
     meta = _metadata_bytes(metadata)
@@ -408,7 +416,7 @@ def _write_delta_container(
     output.parent.mkdir(parents=True, exist_ok=True)
     temp = output.with_name(f"{output.name}.tmp-{secrets.token_hex(8)}")
     try:
-        with temp.open("wb") as out, payload.open("rb") as source:
+        with temp.open("wb") as out, open(payload_path, "rb") as source:
             out.write(header)
             out.write(meta)
             if mode == backup_format.MODE_PLAINTEXT:
@@ -511,7 +519,7 @@ def read_parent(path: str | Path, *, password: str | None = None) -> str:
 
 def _sqlite_page_size(path: Path) -> int:
     try:
-        with path.open("rb") as handle:
+        with open(backup_fs.extended(path), "rb") as handle:
             header = handle.read(100)
     except OSError as exc:
         raise _error("BACKUP_READ_FAILED", "无法读取数据库") from exc
@@ -761,7 +769,7 @@ def create_incremental(
 
 def _read_delta_zip(zip_path: Path) -> dict[str, Any]:
     try:
-        with zipfile.ZipFile(zip_path, "r") as archive:
+        with zipfile.ZipFile(backup_fs.extended(zip_path), "r") as archive:
             names = archive.namelist()
             if not names or names[0] != _DELTA_NAME:
                 raise _error("BACKUP_DELTA_INVALID", "增量清单不是首个成员")
@@ -846,7 +854,7 @@ def _apply_delta_files(
     cancel,
 ) -> None:
     expected = {str(item["path"]): item for item in metadata.get("files", [])}
-    with zipfile.ZipFile(zip_path, "r") as archive:
+    with zipfile.ZipFile(backup_fs.extended(zip_path), "r") as archive:
         names = set(archive.namelist())
         for path, entry in expected.items():
             name = f"resources/{path}"
@@ -857,9 +865,11 @@ def _apply_delta_files(
             if info.file_size != int(entry.get("bytes", -1)):
                 raise _error("BACKUP_DELTA_INVALID", "增量文件长度不匹配")
             target = target_root.joinpath(*member.parts)
-            target.parent.mkdir(parents=True, exist_ok=True)
+            os.makedirs(backup_fs.extended(target.parent), exist_ok=True)
             digest = hashlib.sha256()
-            with archive.open(info, "r") as source, target.open("wb") as out:
+            with archive.open(info, "r") as source, open(
+                backup_fs.extended(target), "wb"
+            ) as out:
                 while True:
                     _check_cancel(cancel)
                     chunk = source.read(_CHUNK)
@@ -877,9 +887,12 @@ def _validate_tree(
     database = manifest.get("database") if isinstance(manifest, dict) else None
     if not isinstance(database, dict):
         raise _error("BACKUP_DELTA_INVALID", "增量清单缺少数据库")
-    if db_path.stat().st_size != int(database.get("bytes", -1)):
+    db_path_extended = backup_fs.extended(db_path)
+    if os.stat(db_path_extended).st_size != int(database.get("bytes", -1)):
         raise _error("BACKUP_DELTA_INVALID", "增量数据库长度不匹配")
-    if backup_format.sha256_file(db_path, cancel=cancel) != str(database.get("sha256", "")):
+    if backup_format.sha256_file(
+        Path(db_path_extended), cancel=cancel
+    ) != str(database.get("sha256", "")):
         raise _error("BACKUP_DELTA_INVALID", "增量数据库摘要不匹配")
     resources = manifest.get("resources")
     if not isinstance(resources, list):
@@ -894,11 +907,14 @@ def _validate_tree(
             raise _error("BACKUP_DELTA_INVALID", "增量资源重复")
         seen.add(path)
         target = resources_root.joinpath(*member.parts)
-        if not target.is_file():
+        target_extended = backup_fs.extended(target)
+        if not os.path.isfile(target_extended):
             raise _error("BACKUP_DELTA_INVALID", "增量资源缺失")
-        if target.stat().st_size != int(entry.get("bytes", -1)):
+        if os.stat(target_extended).st_size != int(entry.get("bytes", -1)):
             raise _error("BACKUP_DELTA_INVALID", "增量资源长度不匹配")
-        if backup_format.sha256_file(target, cancel=cancel) != str(entry.get("sha256", "")):
+        if backup_format.sha256_file(
+            Path(target_extended), cancel=cancel
+        ) != str(entry.get("sha256", "")):
             raise _error("BACKUP_DELTA_INVALID", "增量资源摘要不匹配")
 
 
@@ -913,17 +929,20 @@ def _write_full_container(
 ) -> None:
     # The plaintext rebuild ZIP stays inside the private work area; only the
     # final container bytes (already encrypted when a password is set) are
-    # written beside the chosen output.
+    # written beside the chosen output.  Internal temp names stay short and
+    # random instead of nesting output.name, so a deep output directory does
+    # not multiply the chosen filename into a >MAX_PATH sibling path.
     temp_zip = db_path.parent / f"full-payload-{secrets.token_hex(8)}.zip"
-    temp_out = output.parent / f".{output.name}.tmp-{secrets.token_hex(8)}"
+    temp_out = output.parent / f".kgm-out-{secrets.token_hex(12)}.tmp"
     try:
         manifest_raw = json.dumps(
             manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")
         ).encode("utf-8")
         if len(manifest_raw) > backup_format.MAX_MANIFEST_BYTES:
             raise _error("BACKUP_MANIFEST_TOO_LARGE", "清单超过上限")
+        temp_zip_path = backup_fs.extended(temp_zip)
         with zipfile.ZipFile(
-            temp_zip, "w", compression=zipfile.ZIP_STORED, allowZip64=True
+            temp_zip_path, "w", compression=zipfile.ZIP_STORED, allowZip64=True
         ) as archive:
             _zip_add_bytes(archive, backup_format.MANIFEST_NAME, manifest_raw)
             _zip_add_file(archive, backup_format.DATABASE_NAME, db_path, cancel=cancel)
@@ -936,7 +955,7 @@ def _write_full_container(
                     resources_root.joinpath(*member.parts),
                     cancel=cancel,
                 )
-        payload_size = temp_zip.stat().st_size
+        payload_size = os.stat(temp_zip_path).st_size
         if payload_size + backup_format.HEADER_LEN + (
             backup_format.TAG_LEN if password is not None else 0
         ) > backup_format.MAX_TOTAL_BYTES:
@@ -954,7 +973,7 @@ def _write_full_container(
         header = backup_format.encode_header(
             mode=mode, payload_len=payload_size, salt=salt, nonce=nonce
         )
-        with temp_out.open("wb") as out, temp_zip.open("rb") as source:
+        with temp_out.open("wb") as out, open(temp_zip_path, "rb") as source:
             out.write(header)
             if mode == backup_format.MODE_PLAINTEXT:
                 while True:
@@ -980,9 +999,15 @@ def _write_full_container(
         _check_cancel(cancel)
         os.replace(temp_out, output)
     finally:
-        for path in (temp_zip, temp_out):
+        for path, extended_path in (
+            (temp_zip, backup_fs.extended(temp_zip)),
+            (temp_out, None),
+        ):
             try:
-                path.unlink()
+                if extended_path is not None:
+                    os.unlink(extended_path)
+                else:
+                    path.unlink()
             except FileNotFoundError:
                 pass
 
@@ -1006,7 +1031,7 @@ def _verified_pages(parent_db: Path, zip_path: Path, metadata: dict[str, Any], c
     expected = {item["page"] for item in changed}
     if len(expected) != len(changed):
         raise _error("BACKUP_DELTA_INVALID", "数据库增量页重复")
-    with zipfile.ZipFile(zip_path, "r") as archive:
+    with zipfile.ZipFile(backup_fs.extended(zip_path), "r") as archive:
         names = set(archive.namelist())
         for entry in changed:
             _check_cancel(cancel)
@@ -1083,13 +1108,15 @@ def _materialize_database(
 ) -> None:
     delta = metadata["database_delta"]
     if delta.get("kind") == "full":
-        with zipfile.ZipFile(zip_path, "r") as archive:
+        with zipfile.ZipFile(backup_fs.extended(zip_path), "r") as archive:
             if _DB_NAME not in archive.namelist():
                 raise _error("BACKUP_DELTA_INVALID", "增量缺少数据库")
             info = archive.getinfo(_DB_NAME)
             if info.file_size != metadata["database"]["bytes"]:
                 raise _error("BACKUP_DELTA_INVALID", "增量整库长度不匹配")
-            with archive.open(info, "r") as source, target.open("wb") as out:
+            with archive.open(info, "r") as source, open(
+                backup_fs.extended(target), "wb"
+            ) as out:
                 while True:
                     _check_cancel(cancel)
                     chunk = source.read(_CHUNK)
@@ -1101,7 +1128,7 @@ def _materialize_database(
     _copy_stream(parent_db, target, cancel=cancel)
     page_size = delta.get("page_size")
     after_bytes = metadata["database"]["bytes"]
-    with target.open("r+b") as out:
+    with open(backup_fs.extended(target), "r+b") as out:
         for page, data in _verified_pages(parent_db, zip_path, metadata, cancel):
             out.seek(page * page_size)
             out.write(data)
@@ -1168,8 +1195,12 @@ def materialize_incremental(
         cancel = threading.Event()
     if os.path.lexists(output_path):
         raise _error("BACKUP_TARGET_EXISTS", "重建目标已存在")
-    token = secrets.token_hex(8)
-    staged_output = output_path.with_name(f".{output_path.name}.build-{token}.kgmbackup")
+    # Internal staging stays beside the chosen output but with a short random
+    # name, independent of the user's output filename.  The final handoff is
+    # still no-replace, and the verified package keeps the requested name.
+    staged_output = output_path.with_name(
+        f".kgm-build-{secrets.token_hex(12)}.tmp"
+    )
     try:
         with backup_fs.PrivateWorkArea(service._snapshot_work_root(), "materialize") as work:
             zip_path = work.path / "delta.zip"
@@ -1191,7 +1222,11 @@ def materialize_incremental(
                 _copy_parent_resources(parent, resources_root, cancel)
                 for path in metadata["deletions"]:
                     _check_cancel(cancel)
-                    resources_root.joinpath(*_safe_member(path).parts).unlink()
+                    os.unlink(
+                        backup_fs.extended(
+                            resources_root.joinpath(*_safe_member(path).parts)
+                        )
+                    )
                 _apply_delta_files(zip_path, metadata, resources_root, cancel)
                 db_path = work.path / "kindergarten.db"
                 os.close(work.create_file(db_path))

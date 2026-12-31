@@ -54,6 +54,8 @@ import time
 import uuid
 from pathlib import Path
 
+import pytest
+
 FIXED_COMMITS = {
     "O": ("e4e3cda98b0d69048f89131956403251a1499143", "20261129_0029_local_collaboration_hint"),
     "V": ("505051094fd878ccd34d48835631b3f65908cb6b", "20261201_0030_local_weekly_domain"),
@@ -838,6 +840,374 @@ def test_v_pages_written_against_upgraded_o_parent(tmp_path, monkeypatch):
         assert sha256_file(parent) == hashes["parent"]
     finally:
         runtime.dispose()
+
+
+def _long_materialize_base(
+    tmp_path: Path, label: str, *, min_length: int = 99
+) -> Path:
+    """Build a path of at least ``min_length`` chars under ``tmp_path``.
+
+    The fixture's longest resource path is about 104 chars; the private
+    ``backup-work/materialize-<24hex>/resources`` prefix adds 60 chars.  A
+    136-char base therefore makes an internal derivative target 300 chars
+    (V base 146 chars -> 310 chars), while the short test path keeps the
+    ordinary pytest root usable.  A normal ``tmp_path`` can already be longer
+    than the requested target; in that case return a child path at or above
+    the minimum instead of failing an exact-length assertion.
+    """
+    leaf = f"m{label}"
+    bare_length = len(str(tmp_path)) + 1 + len(leaf)
+    if bare_length >= min_length:
+        base = tmp_path / leaf
+    else:
+        pad = max(1, min_length - len(str(tmp_path)) - 2 - len(leaf))
+        base = tmp_path / ("l" * pad) / leaf
+    assert len(str(base)) >= min_length, (
+        str(base),
+        len(str(base)),
+        min_length,
+    )
+    return base
+
+
+def test_long_work_path_o_v_materialize_cold_open_cancel_and_negative(
+    tmp_path, monkeypatch
+):
+    install_memory_dpapi(monkeypatch)
+    from app.local import backup_incremental as bi
+    from app.local.backup_snapshot import SnapshotService
+
+    for role in ("O", "V"):
+        fixture = load_fixture(role)
+        package_hashes = {
+            key: sha256_file(fixture[key]) for key in ("B0", "D1", "B1")
+        }
+        short_base = tmp_path / f"short_{role}"
+        short_runtime = open_runtime(short_base, fresh=True)
+        short_service = SnapshotService(
+            short_runtime,
+            app_version=f"lc-long-short-{role}",
+            source_identity={"lc_test": f"short-{role}"},
+        )
+        short_rebuilt = tmp_path / f"short_rebuilt_{role}.kgmbackup"
+        short_result, short_observed = _materialize_with_observer(
+            bi, short_service, fixture, short_rebuilt, short_runtime
+        )
+        _assert_materialize_observation(
+            short_observed, fixture, short_rebuilt, short_result
+        )
+        short_restore_base = tmp_path / f"short_restore_{role}"
+        short_proof, short_protection = restore_confirm(
+            short_rebuilt,
+            short_restore_base,
+            fixture_head=fixture["manifest"]["head"],
+            app_version=f"lc-long-short-restore-{role}",
+        )
+        assert short_protection.is_file()
+
+        long_base = _long_materialize_base(tmp_path, f"{role.lower()}r")
+        long_runtime = open_runtime(long_base, fresh=True)
+        long_service = SnapshotService(
+            long_runtime,
+            app_version=f"lc-long-deep-{role}",
+            source_identity={"lc_test": f"long-{role}"},
+        )
+        long_rebuilt = long_base / "rebuilt_long.kgmbackup"
+        observed_targets: list[str] = []
+        original_copy_stream = bi._copy_stream
+
+        def observe_copy(source, target, *, cancel):
+            observed_targets.append(str(target))
+            return original_copy_stream(source, target, cancel=cancel)
+
+        bi._copy_stream = observe_copy
+        try:
+            long_result, long_observed = _materialize_with_observer(
+                bi, long_service, fixture, long_rebuilt, long_runtime
+            )
+        finally:
+            bi._copy_stream = original_copy_stream
+        derivative_targets = [
+            target
+            for target in observed_targets
+            if "derivatives" in target and len(target) > 260
+        ]
+        assert derivative_targets, [
+            (len(target), target) for target in observed_targets
+        ]
+        assert max(len(target) for target in observed_targets) > 260
+        _assert_materialize_observation(
+            long_observed, fixture, long_rebuilt, long_result
+        )
+        long_restore_base = tmp_path / f"long_restore_{role}"
+        long_proof, long_protection = restore_confirm(
+            long_rebuilt,
+            long_restore_base,
+            fixture_head=fixture["manifest"]["head"],
+            app_version=f"lc-long-deep-restore-{role}",
+        )
+        assert long_protection.is_file()
+        _assert_proofs_business_equal(
+            long_proof, short_proof, fixture["manifest"]["manifests"]["B1"]
+        )
+        assert todo_titles(
+            long_restore_base / "data" / "kindergarten.db"
+        ) == sorted([TODO_FIRST, TODO_SECOND])
+        cold_again, cold_todos = proof_at_base(long_restore_base)
+        assert cold_again["head"] == long_proof["head"]
+        assert cold_again["resources"] == long_proof["resources"]
+        assert cold_todos == sorted([TODO_FIRST, TODO_SECOND])
+
+        # Cancel on a long runtime work root must not create a package.
+        cancel_base = _long_materialize_base(tmp_path, f"{role.lower()}c")
+        cancel_runtime = open_runtime(cancel_base, fresh=True)
+        cancel_service = SnapshotService(
+            cancel_runtime,
+            app_version=f"lc-long-cancel-{role}",
+            source_identity={"lc_test": f"cancel-{role}"},
+        )
+        cancel_out = cancel_base / "cancelled.kgmbackup"
+        cancel_event = threading.Event()
+        cancel_event.set()
+        cancel_error = None
+        try:
+            try:
+                bi.materialize_incremental(
+                    cancel_service,
+                    fixture["B0"],
+                    fixture["D1"],
+                    cancel_out,
+                    cancel=cancel_event,
+                )
+            except bi.IncrementalBackupError as exc:
+                cancel_error = exc
+        finally:
+            cancel_runtime.dispose()
+        assert cancel_error is not None and cancel_error.code == "BACKUP_CANCELLED"
+        assert not cancel_out.exists()
+
+        # Wrong parent negative on a long runtime work root.
+        negative_base = _long_materialize_base(tmp_path, f"{role.lower()}n")
+        negative_runtime = open_runtime(negative_base, fresh=True)
+        negative_service = SnapshotService(
+            negative_runtime,
+            app_version=f"lc-long-negative-{role}",
+            source_identity={"lc_test": f"negative-{role}"},
+        )
+        negative_out = negative_base / "wrong_parent.kgmbackup"
+        negative_error = None
+        try:
+            try:
+                bi.materialize_incremental(
+                    negative_service,
+                    fixture["B1"],
+                    fixture["D1"],
+                    negative_out,
+                    cancel=threading.Event(),
+                )
+            except bi.IncrementalBackupError as exc:
+                negative_error = exc
+        finally:
+            negative_runtime.dispose()
+        assert negative_error is not None
+        assert negative_error.code == "BACKUP_PARENT_MISMATCH"
+        assert not negative_out.exists()
+        assert {
+            key: sha256_file(fixture[key]) for key in ("B0", "D1", "B1")
+        } == package_hashes
+
+
+def test_long_managed_output_path_o_v_materialize_preview_publish_and_cleanup(
+    tmp_path, monkeypatch
+):
+    install_memory_dpapi(monkeypatch)
+    from app.local import backup_fs
+    from app.local import backup_incremental as bi
+    from app.local.backup_snapshot import SnapshotService
+    from app.local.restore_service import RestoreCore
+
+    for role in ("O", "V"):
+        fixture = load_fixture(role)
+        package_hashes = {
+            key: sha256_file(fixture[key]) for key in ("B0", "D1", "B1")
+        }
+        base_min = 136 if role == "O" else 146
+        output_parent_min = 195 if role == "O" else 205
+        base = _long_materialize_base(
+            tmp_path, f"{role.lower()}deep", min_length=base_min
+        )
+        out_parent = _long_materialize_base(
+            tmp_path, f"{role.lower()}out", min_length=output_parent_min
+        )
+        out_parent.mkdir(parents=True, exist_ok=True)
+        out_name = "rebuilt_long.kgmbackup"
+        output = out_parent / out_name
+        assert len(str(out_parent)) >= output_parent_min
+        assert len(str(output)) >= output_parent_min + 1 + len(out_name)
+        # The pre-repair names nest output.name twice: a 56-char staged name
+        # and a 78-char temp_out name.  Keep the regression at the observed
+        # host-local depth (temp_out 274/284 chars) without shrinking the root
+        # or the fixture.
+        legacy_staged_name = f".{out_name}.build-{'0' * 16}.kgmbackup"
+        legacy_temp_out_name = f".{legacy_staged_name}.tmp-{'0' * 16}"
+        legacy_staged_len = len(str(out_parent)) + 1 + len(legacy_staged_name)
+        legacy_temp_out_len = len(str(out_parent)) + 1 + len(legacy_temp_out_name)
+        assert legacy_temp_out_len >= (274 if role == "O" else 284)
+        assert legacy_staged_len >= (252 if role == "O" else 262)
+
+        runtime = open_runtime(base, fresh=True)
+        service = SnapshotService(
+            runtime,
+            app_version=f"lc-deep-output-{role}",
+            source_identity={"lc_test": f"deep-output-{role}"},
+        )
+        observed_targets: list[str] = []
+        validated: list[str] = []
+        publishes: list[tuple[str, str, bool]] = []
+        original_copy_stream = bi._copy_stream
+        original_validate_tree = bi._validate_tree
+        original_publish = backup_fs.publish_no_replace
+
+        def observe_copy(source, target, *, cancel):
+            observed_targets.append(str(target))
+            return original_copy_stream(source, target, cancel=cancel)
+
+        def observe_validate(manifest, db_path, resources_root, *, cancel):
+            validated.append(str(resources_root))
+            return original_validate_tree(
+                manifest, db_path, resources_root, cancel=cancel
+            )
+
+        def observe_publish(temp, destination):
+            temp_path = Path(temp)
+            dest_path = Path(destination)
+            publishes.append(
+                (str(temp_path), str(dest_path), temp_path.is_file())
+            )
+            return original_publish(temp, destination)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(bi, "_copy_stream", observe_copy)
+            patch.setattr(bi, "_validate_tree", observe_validate)
+            patch.setattr(backup_fs, "publish_no_replace", observe_publish)
+            result, observed = _materialize_with_observer(
+                bi, service, fixture, output, runtime
+            )
+
+        assert len(validated) == 1
+        resource_targets = [
+            target for target in observed_targets if "\\resources\\" in target
+        ]
+        assert resource_targets
+        max_resource_len = max(len(target) for target in resource_targets)
+        assert max_resource_len >= (300 if role == "O" else 310), (
+            max_resource_len,
+            max(resource_targets, key=len),
+        )
+        _assert_materialize_observation(observed, fixture, output, result)
+        assert Path(result["path"]) == output
+        assert len(publishes) == 1
+        staged_temp, published_target, staged_was_file = publishes[0]
+        assert staged_was_file is True
+        assert Path(published_target) == output
+        assert Path(staged_temp).parent == out_parent
+        assert staged_temp != str(output)
+        assert len(staged_temp) < 260, len(staged_temp)
+        assert not Path(staged_temp).exists()
+        assert sorted(path.name for path in out_parent.iterdir()) == [out_name]
+        work_root = base / "backup-work"
+        if work_root.exists():
+            assert list(work_root.iterdir()) == []
+
+        preview_base = tmp_path / f"deep_preview_{role}"
+        preview_runtime = open_runtime(preview_base, fresh=True)
+        try:
+            core = RestoreCore(
+                preview_runtime,
+                app_version=f"lc-deep-preview-{role}",
+                source_identity={"lc_test": f"deep-preview-{role}"},
+            )
+            preview = core.preview(
+                output,
+                None,
+                operation_id=uuid.uuid4().hex,
+                cancel=threading.Event(),
+            )
+            assert preview.profile_present is True
+            assert preview.source_revision == fixture["manifest"]["head"]
+        finally:
+            preview_runtime.dispose()
+
+        before = output.read_bytes()
+        duplicate_runtime = open_runtime(tmp_path / f"deep_dup_{role}", fresh=True)
+        try:
+            duplicate_service = SnapshotService(
+                duplicate_runtime,
+                app_version=f"lc-deep-dup-{role}",
+                source_identity={"lc_test": f"deep-dup-{role}"},
+            )
+            with pytest.raises(bi.IncrementalBackupError) as caught:
+                bi.materialize_incremental(
+                    duplicate_service,
+                    fixture["B0"],
+                    fixture["D1"],
+                    output,
+                    cancel=threading.Event(),
+                )
+            assert caught.value.code == "BACKUP_TARGET_EXISTS"
+        finally:
+            duplicate_runtime.dispose()
+        assert output.read_bytes() == before
+        assert sorted(path.name for path in out_parent.iterdir()) == [out_name]
+
+        race_target = out_parent / "race_target.kgmbackup"
+        race_runtime = open_runtime(tmp_path / f"deep_race_{role}", fresh=True)
+        race_publishes: list[tuple[str, str, bool]] = []
+
+        def racing_publish(temp, destination):
+            temp_path = Path(temp)
+            dest_path = Path(destination)
+            race_publishes.append(
+                (str(temp_path), str(dest_path), temp_path.is_file())
+            )
+            if not dest_path.exists():
+                dest_path.write_bytes(b"concurrent-existing-target")
+            return original_publish(temp, destination)
+
+        try:
+            race_service = SnapshotService(
+                race_runtime,
+                app_version=f"lc-deep-race-{role}",
+                source_identity={"lc_test": f"deep-race-{role}"},
+            )
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    backup_fs, "publish_no_replace", racing_publish
+                )
+                with pytest.raises(backup_fs.BackupPathError) as caught:
+                    bi.materialize_incremental(
+                        race_service,
+                        fixture["B0"],
+                        fixture["D1"],
+                        race_target,
+                        cancel=threading.Event(),
+                    )
+            assert caught.value.code == "BACKUP_TARGET_EXISTS"
+        finally:
+            race_runtime.dispose()
+        assert race_target.read_bytes() == b"concurrent-existing-target"
+        assert len(race_publishes) == 1
+        race_temp, race_dest, race_temp_file = race_publishes[0]
+        assert race_temp_file is True
+        assert Path(race_dest) == race_target
+        assert len(race_temp) < 260, len(race_temp)
+        assert not Path(race_temp).exists()
+        assert sorted(path.name for path in out_parent.iterdir()) == sorted(
+            [out_name, race_target.name]
+        )
+        assert {
+            key: sha256_file(fixture[key]) for key in ("B0", "D1", "B1")
+        } == package_hashes
 
 
 def _cli(argv: list[str] | None = None) -> int:
