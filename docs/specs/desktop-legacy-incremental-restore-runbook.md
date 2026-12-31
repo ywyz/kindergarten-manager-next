@@ -1,6 +1,6 @@
 # LC　历史增量链跨版本恢复运行单
 
-2026-12-27 · 待后续代码授权 · [方案](desktop-legacy-incremental-restore.md) · [验收 LC01–LC14](desktop-legacy-incremental-restore-acceptance.md) · [唯一执行提示词](../tasks/current.md#lc-执行提示词)
+2026-12-29 · LC 已合入 `dev`，验收范围见交接记录 · [方案](desktop-legacy-incremental-restore.md) · [验收 LC01–LC14](desktop-legacy-incremental-restore-acceptance.md) · [验收与提交记录](../bootstrap/desktop-legacy-incremental-restore-review.md)
 
 ## G0　固定来源和边界
 
@@ -47,7 +47,7 @@
 | --- | --- | --- |
 | 01 | 先落可重复的 LC01–03 跨版本回归，旧树只作外部夹具来源 | O 成功、S 失败及普通完整点成功的三组独立证据，测试在修复前确实报错 |
 | 02 | 抽取受限源验证，与普通 `verify` 共用严格前半段，明确结果所有权、清理和取消 | 同一旧完整包分别得到原头与目标头。普通完整包错误集合不变，源结果不能用于安装 |
-| 03 | 修正重建输入、重封复验和各层交接。检查写端共用调用。仅按已确认差集调整宿主 | LC02–07 逐层日志，终点前无输入升库。直接完整点和重建终点业务对照一致 |
+| 03 | 修正重建输入、重封复验和各层交接。检查写端共用调用。仅按已确认差集调整宿主 | LC02–07 逐层日志，普通链终点前无输入升库。另核 [O → V 私有基线](../bootstrap/desktop-legacy-incremental-restore-review.md#交给-up-的约束)及反例。直接完整点和重建终点业务对照一致 |
 | 04 | 补 LC08–14、关闭和故障清理，核教师可见错误、计划与保护 | 首败、退修和新根复验对应。无错误接受、越界清理或计划行为变化 |
 
 每批交文件前后 blob、差异、夹具身份、原始结果和退路。失败保留输入与首次输出，下一次新建根。必须改协议、迁移或引入新依赖时停止该扩展，交具体缺口。

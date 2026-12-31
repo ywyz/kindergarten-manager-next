@@ -1,6 +1,6 @@
 # LC　历史增量链跨版本恢复实施方案
 
-2026-12-27 · 已排在 WD1 新迁移之前，尚未实施 · [验收标准](desktop-legacy-incremental-restore-acceptance.md) · [运行单](desktop-legacy-incremental-restore-runbook.md) · [执行提示词](../tasks/current.md#lc-执行提示词)
+2026-12-29 · LC 已合入 `dev`，验收范围见交接记录 · [验收标准](desktop-legacy-incremental-restore-acceptance.md) · [运行单](desktop-legacy-incremental-restore-runbook.md) · [验收与提交记录](../bootstrap/desktop-legacy-incremental-restore-review.md)
 
 ## 教师需要找回的是所选的那一天
 
@@ -20,11 +20,13 @@
 
 | 来源 | 用途 | 当前证据／要求 |
 | --- | --- | --- |
-| 0023 `893fd6a8f4f9a01e708edd5428afad2f0e450949` | 该开发线引入增量模块的旧写端，测跨多个迁移 | 只核了源码。先自读，再向当前端交同一链 |
+| 0023 `893fd6a8f4f9a01e708edd5428afad2f0e450949` | 该开发线引入增量模块的旧写端，测跨多个迁移 | 已核原读端与候选的合成链 |
 | 0024 `8d6b6f407767d446049ef4ad30c218729becfc60`、0026 `5198b0d3df00c65dcb31b17def0c66bf7de7a86c` | 增加来源、桌面偏好等版本边界 | 按各自真实可生成内容建档，缺功能不得用新表补造 |
-| 0029 O | LC01–03 固定首败与必过主样例 | 单层原端可恢复，V/M/S 原读端失败，候选待验 |
+| 0029 O | LC01–03 固定首败与必过主样例 | 单层原端可恢复，V/M/S 原读端失败，候选两入口通过 |
 | 0030 V、M、S | 同头对照及直接完整点 | V 生成的同头链在 S 样例通过。S 不恢复教师增量写入口 |
 | 后续实际单头 | LC 交 UP，WD1 及每次班务迁移复用 | 新头出现后补测。未知、缺失、多头、同头结构漂移均拒绝 |
+
+**O → V 的历史写端例外。** V 记录原父身份，实际采用升级后的基线计算差异。只有固定 O、V 来源和 0029 → 0030 头、运行头仍为 0030、4,096 字节页、库增长且变化页未覆盖全部新增页时，才在原父和页验证后、应用前对私有副本复现一次基线。只读原件、逐层校验、重封与终点校验均保留。禁止失败后换基线重试。新头须复评[原样本及反例](../bootstrap/desktop-legacy-incremental-restore-review.md#交给-up-的约束)。
 
 0025、0027、0028 是上述提交之间的迁移步骤，未据此认定存在独立发布写端。发现合法实包或其它支持来源须补行，既有支持不能因缺样本删除。新增历史组合若夹具或依赖未能复原，记录受阻，不缩减为同头通过。旧完整包另按来源头验证，不把增量模块引入前的完整包排除。
 
@@ -46,9 +48,9 @@ S 每次取远端父层都调用 `list_versions`，可见上限 200 项、响应
 | --- | --- | --- |
 | 1　固定所选点 | `_resolve_selection_for_preview` 固定操作、目标配置代、所选对象、受控目录和口令上下文。`_local_materialize_chain`、`_remote_materialize_chain`、`_materialize_staged_chain` 循父名回溯至完整基点 | 校验名称、目录、对象种类、解析唯一性、循环和现有 `MAX_CHAIN_LAYERS`。禁止跨目录补父、从同名最新项猜父、越界路径和源目标重合。记录输入大小、摘要和顺序 |
 | 2　验证原版本 | 从 `backend/app/local/backup_snapshot.py` 的 `SnapshotService.verify` 抽出内部源验证步骤。按原口令策略读取容器、受限展开、核清单和原库，返回有生命周期的源材料 | `backup_validate.inspect_source_database` 在隔离副本做完整性、外键、唯一已知头、对应 DDL 和 AI 合同检查，`validate_manifest` 对原字节和资源做全量检查。原始数据库的长度及摘要与清单一致 |
-| 3　逐层向前 | `backup_incremental.materialize_incremental` 前后两次 `_verify_input` 均走源验证。检查层元数据及 `parent_identity`，以源数据库和上层资源为基线，在全新位置构造下一层 | 页差异只读本层已核原父库。`full` 使用本层完整数据库但仍须核父关系。禁止把 `VerifiedSnapshot.database_path` 的已升级工作库带入本环节 |
+| 3　逐层向前 | `backup_incremental.materialize_incremental` 前后两次 `_verify_input` 均走源验证。检查层元数据及 `parent_identity`，以源数据库和上层资源为基线，在全新位置构造下一层 | 普通页差异只读本层已核原父库。固定 O → V 层见下述例外。`full` 使用本层完整数据库但仍须核父关系。禁止把 `VerifiedSnapshot.database_path` 的已升级工作库带入本环节 |
 | 4　验证新一层 | 按层应用资源删除、新增和替换。核数据库目标大小、SHA-256、`current_manifest`、`current_identity`、`_validate_tree`。按原合同重封临时完整包后再读回 | 对该层真实原版本重做步骤 2，数据库、清单、登记资源完全相符才可成为下一父点。只能在私有暂存区交接。任一中间层失败则整次停止 |
-| 5　进入原恢复流程 | 全链通过后把最终完整点交原 `RestoreCore.preview` 和后续准备流程。在独立工作副本按需向前迁移并执行当前版本完整业务校验 | 仅目标点可升库。预览与确认阶段可按既有合同各自复验，均须绑定同一目标内容。不得在父层预迁移，不得把只验过源的结果直接安装 |
+| 5　进入原恢复流程 | 全链通过后把最终完整点交原 `RestoreCore.preview` 和后续准备流程。在独立工作副本按需向前迁移并执行当前版本完整业务校验 | 安装所需升级仅限目标点。预览与确认阶段可按既有合同各自复验，均须绑定同一目标内容。不得改动父库或把只验过源的结果直接安装 |
 | 6　确认与收尾 | 确认时重核操作、来源、会话、内容身份与未保存输入。按[恢复合同](desktop-backup-restore.md)保护当前组、切换、重开、复核 | 成功后才更新采用状态。失败按原恢复日志核对完整组。无任何发布、计划成功或已上传记账。结束只释放本次持有且路径身份未变的临时文件 |
 
 ### 两种验证结果的责任

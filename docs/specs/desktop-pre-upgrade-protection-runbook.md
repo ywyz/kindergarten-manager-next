@@ -1,6 +1,6 @@
 # UP　升级前完整备份及回退保护运行单
 
-2026-12-27 · 仅在 LC 交接及当轮授权后执行 · [方案](desktop-pre-upgrade-protection.md) · [验收 UP01–UP16](desktop-pre-upgrade-protection-acceptance.md) · [唯一执行提示词](../tasks/current.md#up-执行提示词)
+2026-12-31 · G0–G4 已完成，供复核原批次使用 · [方案](desktop-pre-upgrade-protection.md) · [验收 UP01–UP16](desktop-pre-upgrade-protection-acceptance.md) · [验收与提交记录](../bootstrap/desktop-pre-upgrade-protection-review.md)
 
 ## G0　首报与责任
 

@@ -1,6 +1,6 @@
 # UP　升级前完整备份及回退保护验收标准
 
-2026-12-27 · 全部待验 · [方案](desktop-pre-upgrade-protection.md) · [运行单](desktop-pre-upgrade-protection-runbook.md) · [执行提示词](../tasks/current.md#up-执行提示词)
+2026-12-31 · 当前头已完成源码合成验收，新头及实机另验 · [方案](desktop-pre-upgrade-protection.md) · [运行单](desktop-pre-upgrade-protection-runbook.md) · [验收与提交记录](../bootstrap/desktop-pre-upgrade-protection-review.md)
 
 ## 两轮版本矩阵
 
