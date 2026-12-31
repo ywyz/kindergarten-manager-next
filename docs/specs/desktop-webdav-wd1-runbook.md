@@ -12,11 +12,11 @@
 
 ## 首次核查与重新进入条件
 
-2026-12-31 已在 `dev@e6ccff9` 完成[重开评审](../bootstrap/desktop-webdav-wd1-reopen-20261231.md)和[WD1 G1 退修复审](../bootstrap/desktop-webdav-wd1-g1-rework-20261231.md)。R1 反馈事务、R2 计划身份和 R3 上传证明已有设计与失败回归判据，尚未修复。下列第 3 项须待批 02 单独授权。
+2026-12-31 已在 `dev@e6ccff9` 完成[重开评审](../bootstrap/desktop-webdav-wd1-reopen-20261231.md)和[WD1 G1 退修复审](../bootstrap/desktop-webdav-wd1-g1-rework-20261231.md)。R1 反馈事务、R2 计划身份和 R3 上传证明已有设计与失败回归判据，尚未修复。第 1、2 项记录首轮暂停及重开条件。第 3 项纳入下一轮 G2 批 02，迁移和跨版检查在同一轮完成。
 
 [结论](../bootstrap/desktop-webdav-wd1-g0-g1-review.md) · [来源与文件](../bootstrap/desktop-webdav-wd1-g0-baseline.md) · [实测](../bootstrap/desktop-webdav-wd1-g1-evidence.md) · [字段及资源](../bootstrap/desktop-webdav-wd1-g1-fields.md)
 
-1. 暂停 G2。先取[旧链 LC](desktop-legacy-incremental-restore-runbook.md)和[升级保护 UP](desktop-pre-upgrade-protection-runbook.md)各自 G4 交付，在含两项的同一候选复核旧链和 0029 → 0030 升级回退。两项均不改变库头。
+1. 首轮暂停 G2 后，先取[旧链 LC](desktop-legacy-incremental-restore-runbook.md)和[升级保护 UP](desktop-pre-upgrade-protection-runbook.md)各自 G4 交付，在含两项的同一候选复核旧链和 0029 → 0030 升级回退。两项均不改变库头。
 2. 重开 G0 核候选和差集。重开 G1 核当前支持版本实证、旧端拒读取舍、双机路径、字段计数和设计。当前条件、审查与当轮迁移授权齐备才进入 G2。此时未来新头的实证仍为待验。
 3. G2 批 02 首次有真实新头时执行下述追加检查。缺证则停在该批，不进入批 03。G3、WD6 再以各自整合候选复验，WD7 另核实机。
 
@@ -65,17 +65,19 @@
 
 ## G2 串行实施与批次交接
 
+**下一轮交付范围为批 01–07 全部内容。** 按[当前任务](../tasks/current.md#wd1-执行提示词)执行。批 01 是七批的起点，批 02 的本机迁移审查、实施和跨版复验纳入同轮。原 OpenCode 会话逐批交付，Codex 独立复核通过后直接接续下一批。未过项在原批保留首败、退修并另根复验，不能跳批。
+
 每批提交路径、修改前后 blob、实际事务、回滚点、测试原始结果和剩余风险。后批只用前批核准结果。下列相对路径中 L 为 `backend/app/local/`，D1 为 `frontend/src/d1/`。同一文件由原 OpenCode 串行维护。新增路径须在该批开始前明确，未在清单的文件停写并交差异。
 
 | 批次 | 实施动作与文件候选 | 交接条件 |
 | --- | --- | --- |
 | 01 基准与夹具 | backend/tests/local、desktop/tests 内明确到单文件。复用 WD0 的合成建档、回环服务、列表闸门、冷开与多目标夹具。建立逐项用例索引 | 旧源码先观察到 WD0 顺序。新断言能在旧行为下正确失败。固定时钟、原始包与预期数据 |
-| 02 身份和事务 | 获准后处理 backend/migrations_local 单一新迁移、L 的 models、sqlite、tx、runtime、profile_service、reset_service、backup_validate 及必要的新内部模块 | 新档、旧档升级、空档、失败回滚、备份严格校验、清空重建和回退证据齐备 |
+| 02 身份和事务 | 核准实际父头、迁移文件和回退点后处理 backend/migrations_local 单一新迁移、L 的 models、sqlite、tx、runtime、profile_service、reset_service、backup_validate 及必要的新内部模块 | 新档、旧档升级、空档、失败回滚、备份严格校验、清空重建和回退证据齐备 |
 | 03 业务接入 | 以[清单](../bootstrap/desktop-webdav-wd0-write-inventory.md)的实际提交函数为名单来源。先五模块及资源，再配置、候选、后台任务、待办、反馈和修复。能统一覆盖处不重复改页面与每个服务 | 每个操作有正例、反例或不适用理由。每个未覆盖写口都必须可观察并阻断通过 |
 | 04 快照和恢复 | L 的 backup_barrier、backup_snapshot、backup_validate、restore_service、runtime，按需核 restore_group 和旧链 | 一致性副本取 N，同点校验资源，上传期间允许 N+1。切换成功才换基准，原档可恢复。不得重发未知 AI |
 | 05 宿主记账 | desktop/maintenance_host.py、backup_chain.py、d1_main.py、d1_host_api.py 及必要的受保护存储模块。先核 webdav_backup.py 和 webdav_credentials.py 现有证据是否足够 | 同时覆盖手动、定时、未核实、迟到、目标切换和宿主退休。保持 P1 计划锁、修订及失败语义。不改变远端协议 |
 | 06 最小显示 | D1 的 backupMaintenance.ts、bridge.ts、views/BackupRestorePanel.vue 和对应测试。复用既有未保存保护 | 分开显示本机修改、未保存输入、最近确认上传、本地成功及计划成功。未知值、断网、长文本与错误可解释 |
-| 07 联验 | 串行冻结完整候选及所有依赖身份，Codex 取独立副本验证 | 逐项提交 G3 记录、退修和未验。不得由分批通过推断整合通过 |
+| 07 联验 | 串行冻结完整候选及所有依赖身份，Codex 取独立副本验证 | 复核 01–06 的交付，在同一候选重跑 LC、UP、R1–R3 和 T／K／V 矩阵，按 1.1–1.6 留证。列出退修、未验和 G2 结论，单独交接后续 G3 正式验收 |
 
 ### 批 02 新迁移退出条件
 

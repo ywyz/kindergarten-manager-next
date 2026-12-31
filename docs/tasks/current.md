@@ -4,7 +4,7 @@
 
 [ADR 0008](../adr/0008-windows-local-first-and-webdav.md) 已确定当前方向。P1 六组修复的基线为 `706dd3a`，[LC](../bootstrap/desktop-legacy-incremental-restore-review.md) 为 `b07c802`，[UP](../bootstrap/desktop-pre-upgrade-protection-review.md) 已合入并推送至 `dev@e6ccff9`。P2、P3 的 [F41 源码与十轮验收](../bootstrap/unified-desktop-web-archive-20261227.md) 已归档。原 P4-01 未启动，统一教师端的运行单、双会话提示词和后续分期不再执行。既有在线协作保持兼容，暂停新增。正式版的日计划、周计划和其余桌面模块继续接受教师反馈。
 
-**[WD1 G1 退修复审](../bootstrap/desktop-webdav-wd1-g1-rework-20261231.md)通过，限设计和失败回归方案。G2 未启动。** LC、UP 联合文档已归档至 `docs@19ae1b0`。当前 0029 → 0030 合成兼容前置条件已满足。开发线仍为 `dev@e6ccff9`，三个原始失效场景保留。未实施修复、计数或迁移。物理双机、安装包和未来新头另验。
+**[WD1 G1 退修复审](../bootstrap/desktop-webdav-wd1-g1-rework-20261231.md)通过，限设计和失败回归方案。下一轮完成 [WD1 G2 全部七批](../specs/desktop-webdav-wd1-runbook.md#g2-串行实施与批次交接)，当前尚未启动。** LC、UP 联合文档已归档至 `docs@19ae1b0`。当前 0029 → 0030 合成兼容前置条件已满足。开发线仍为 `dev@e6ccff9`，三个原始失效场景保留。未实施修复、计数或迁移。物理双机、安装包和未来新头另验。
 
 ### 已完成 A01–A06
 
@@ -24,7 +24,7 @@
 
 [核查结论](../bootstrap/desktop-webdav-wd1-g0-g1-review.md) · [版本、环境及文件](../bootstrap/desktop-webdav-wd1-g0-baseline.md) · [兼容实测](../bootstrap/desktop-webdav-wd1-g1-evidence.md) · [字段及资源](../bootstrap/desktop-webdav-wd1-g1-fields.md)
 
-G0 已核。G1 评审结束，兼容性未通过，G2 暂停。真实 0029 页差异在三个 0030 读端均未能重建。首轮还观察到仅 SQLite 保护缺图、提交后复核失败再启动可能漏检。LC 已通过旧链恢复合成验收。UP 在 LC 基线上重现了后两项问题，随后验证了旧端只凭升级前完整包即可找回照片，提交后重启也须先完成复核。WD1 首轮的兼容性结论保留。
+首轮 G0 已核，G1 当时因兼容性未通过而暂停 G2。真实 0029 页差异在三个 0030 读端均未能重建。首轮还观察到仅 SQLite 保护缺图、提交后复核失败再启动可能漏检。LC 已通过旧链恢复合成验收。UP 在 LC 基线上重现了后两项问题，随后验证了旧端只凭升级前完整包即可找回照片，提交后重启也须先完成复核。WD1 首轮的兼容性结论保留。
 
 | 顺序 | 入口 | 完成标志 |
 | --- | --- | --- |
@@ -32,7 +32,7 @@ G0 已核。G1 评审结束，兼容性未通过，G2 暂停。真实 0029 页�
 | LC 已合入 dev | [旧链方案](../specs/desktop-legacy-incremental-restore.md) · [LC01–14](../specs/desktop-legacy-incremental-restore-acceptance.md) · [运行单](../specs/desktop-legacy-incremental-restore-runbook.md) · [验收与提交](../bootstrap/desktop-legacy-incremental-restore-review.md) | G4 冻结树与正式提交一致。原头与包格式不变 |
 | UP 已合入 dev | [升级保护方案](../specs/desktop-pre-upgrade-protection.md) · [UP01–16](../specs/desktop-pre-upgrade-protection-acceptance.md) · [运行单](../specs/desktop-pre-upgrade-protection-runbook.md) · [验收与提交](../bootstrap/desktop-pre-upgrade-protection-review.md) | G4 冻结树与提交一致。旧端独立恢复、中断重启和 LC 两个入口已复核 |
 | 依赖告警待修复版 | [Pillow 核查](../bootstrap/desktop-pillow-20261231-review.md) | 三条中危告警对应同一公告。核查时 13.1.0 未正式发布，锁未变。发布后按核查记录升级与复验 |
-| WD1 G1 设计复审通过 | [重开评审](../bootstrap/desktop-webdav-wd1-reopen-20261231.md) · [WD1 G1 退修复审](../bootstrap/desktop-webdav-wd1-g1-rework-20261231.md) · [运行单](../specs/desktop-webdav-wd1-runbook.md) · [提示词](#wd1-执行提示词) | 等候 G2 授权。若仅启动批 01，先锁定基线、测试文件和旧行为失败证据。批 02 另核迁移、旧端拒读取舍及 LC、UP 重验 |
+| WD1 下一轮完成 G2 全部 01–07 批 | [重开评审](../bootstrap/desktop-webdav-wd1-reopen-20261231.md) · [WD1 G1 退修复审](../bootstrap/desktop-webdav-wd1-g1-rework-20261231.md) · [运行单](../specs/desktop-webdav-wd1-runbook.md) · [提示词](#wd1-执行提示词) | 同轮串行完成基准与夹具、身份和事务、业务接入、快照和恢复、宿主记账、最小显示及整合联验。以批 07 同一候选的独立复核结果交接 |
 
 ### 开发前核对结果
 
@@ -53,9 +53,9 @@ UP 已结项，原执行提示词已撤下。查阅[验收与提交记录](../bo
 
 ### WD1 执行提示词
 
-**[WD1 G1 退修复审](../bootstrap/desktop-webdav-wd1-g1-rework-20261231.md)已完成。** 仅在对应批次获授权后接续。先核来源差异，保留 [R1–R3 原始反例](../bootstrap/desktop-webdav-wd1-reopen-20261231.md)。WD1 目标是准确反映本机已保存修改与当前 WebDAV 目标确认覆盖的位置。WD2 处理启动顺序，WD1 结束不代表旧点抢发已经消除。
+**[WD1 G1 退修复审](../bootstrap/desktop-webdav-wd1-g1-rework-20261231.md)已完成。** 下一轮范围为 G2 批 01–07，包含批 02 本机单头迁移和批 07 整合联验。原 OpenCode Go / deepseek-v4.1-flash max 会话负责实施，Codex 逐批独立核验、退修复验和交接。每批通过后在同一轮接续下一批。先核来源差异，保留 [R1–R3 原始反例](../bootstrap/desktop-webdav-wd1-reopen-20261231.md)。WD1 目标是准确反映本机已保存修改与当前 WebDAV 目标确认覆盖的位置。WD2 处理启动顺序，WD1 结束不代表旧点抢发已经消除。
 
-#### 原 OpenCode 执行提示词（后续获授权后使用）
+#### 原 OpenCode 执行提示词（下一轮 G2 全部七批）
 
 ~~~text
 你是本轮 WD1 唯一源码、迁移及测试写入者。先核当轮授权和实际工作树，读取 docs 分支的 AGENTS.md、docs/tasks/current.md、docs/adr/0008-windows-local-first-and-webdav.md、docs/bootstrap/desktop-webdav-wd0-review.md、docs/bootstrap/desktop-webdav-wd0-write-inventory.md、docs/specs/desktop-webdav-wd1-runbook.md、docs/specs/desktop-webdav-continuity.md 和 docs/specs/desktop-webdav-continuity-acceptance.md。补读 docs/specs/desktop-webdav-wd1-test-matrix.md 和 ADR 0009 的当前状态。先取 LC、UP 的 G4 和同一候选复验记录。仅执行 WD1，不接管其他在途工作，不 fork 或另派代理，不在 docs 工作树实现。
@@ -64,17 +64,17 @@ UP 已结项，原执行提示词已撤下。查阅[验收与提交记录](../bo
 
 以 docs/bootstrap/desktop-webdav-wd1-g1-rework-20261231.md 为 R1–R3 的设计与反例基准。若来源或合同改变，先复核受影响的 G0、G1 项，逐项提交写入清单差集、73 表及资源的计数判定、同事务证明方案、设备与目标隔离、冻结与记账状态转移、新旧包兼容及回退实证。审查旧版拒读时的升级顺序、旧端可读保护点、回退及两端独有编辑保全。把首次 73 表 719 列的样例与当前树对照，补核 14 张空表和自动补种。任何新迁移、包格式或通信决定按运行单审查，不自行扩展。未获对应授权时交只读核查和缺口。
 
-在确认的范围内按 G2 的 01–07 顺序串行实施。批 02 获迁移授权并生成真实新头后立即重跑 LC 和 UP 跨版矩阵，未过不进批 03。各批只写逐文件核定范围，交实际变更、首败与复验。修改位置与业务同事务，设备记账独立。冻结 N 后本机又保存到 N+1，确认 N 只能记到 N。迟到、异档、换目标、未核实和失败均不得误清。禁止用 WAL、时间、列表首项或计划成功推断一致。保持 P1 调度锁、修订检查、旧链恢复、教师手工路径及离开保护。
+在同一轮按运行单串行完成 G2 全部七批。批 01 在旧树复现 R1–R3，建立 T01–T07、K01–K09、V01–V04 用例索引。批 02 先核迁移范围、当前单头、旧端拒读与回退点，再实施档案身份和事务计数。首次生成真实新头后立即重跑 LC、UP 跨版矩阵和 V01–V04，未过不进批 03。批 03 接入业务写入并修复 R1。批 04 核快照冻结和恢复换代。批 05 修复 R2、R3，区分计划、传输与覆盖。批 06 完成备份面板最小只读显示。批 07 冻结同一整合候选，重跑整组并提交联验记录。各批只写逐文件核定范围，交实际变更、首败与复验。修改位置与业务同事务，设备记账独立。冻结 N 后本机又保存到 N+1，确认 N 只能记到 N。迟到、异档、换目标、未核实和失败均不得误清。禁止用 WAL、时间、列表首项或计划成功推断一致。保持 P1 调度锁、修订检查、旧链恢复、教师手工路径及离开保护。
 
-G3 每条 1.1–1.6 按前置、操作、预期、实得、证据路径及摘要、判定、未验、退修号交表。重放 WD0 六组和第三点插入。分别交来源、自动化、数据、请求、交互证据。遇到资料损失、漏记或虚报立即停止相关操作，保全首败，在新根复验。只用回环隔离服务与合成档案、凭据和图片。禁 dotenv、外联、真实密钥、真 AI、真实 WebDAV、构建、发布和系统时间修改。
+批 07 按 G3 的记录格式为 1.1–1.6 准备联验证据，逐条列出前置、操作、预期、实得、证据路径及摘要、判定、未验和退修号。重放 WD0 六组和第三点插入。分别交来源、自动化、数据、请求、交互证据。遇到资料损失、漏记或虚报立即停止相关操作，保全首败，在新根复验。只用回环隔离服务与合成档案、凭据和图片。禁 dotenv、外联、真实密钥、真 AI、真实 WebDAV、构建、发布和系统时间修改。
 
-G4 交文件清单、逐个 blob、候选树、父提交、回退与 WD2 遗留，等 Codex 独立复核。未经本轮明确授权不提交、合并、推送源码或进入 WD2。不改 main、docs、归档和发布设置。
+批 07 交文件清单、逐个 blob、候选树、父提交、回退与 WD2 遗留，等 Codex 独立复核。本轮范围止于 G2，不自动进入 G3 正式验收或 G4。未经本轮明确授权不提交、合并、推送源码或进入 WD2。不改 main、docs、归档和发布设置。
 ~~~
 
 #### Codex 独立复核提示词
 
 ~~~text
-先按 docs/bootstrap/desktop-webdav-wd1-g1-rework-20261231.md 和 docs/bootstrap/desktop-webdav-wd1-reopen-20261231.md 对照修订设计与原始反例，再按 docs/specs/desktop-webdav-wd1-runbook.md 和当轮授权审核逐批交付。先锁定实际文件与来源，复核入口和表差集，关注非 ORM、后台、任务和资源。验证 LC、UP 交付、兼容取舍与批准范围。在批 02 核真实新头的旧链、旧端读回和中断复核，在批 07 对整合候选重验。只在全新隔离副本运行，独立核对 1.1–1.6 的事务前后值、冻结包、原始请求、迟到结果和冷开，保留失败。按 E1–E4 分列通过、失败、未验，不用替身代替真机。逐项核白名单、父、树、blob 和工作树差异，给出退修或交接结论。维护正式文档，不接管业务代码和测试实现，不自动释放下一阶段权限。
+先按 docs/bootstrap/desktop-webdav-wd1-g1-rework-20261231.md 和 docs/bootstrap/desktop-webdav-wd1-reopen-20261231.md 对照修订设计与原始反例，再按 docs/specs/desktop-webdav-wd1-runbook.md 在同轮独立核验 G2 批 01–07。每批通过即交接下一批，未过则在该批退修、另根复验。批 07 核完同一候选的七批证据后给出 G2 结论和下一步建议。先锁定实际文件与来源，复核入口和表差集，关注非 ORM、后台、任务和资源。验证 LC、UP 交付、兼容取舍与批准范围。在批 02 核真实新头的旧链、旧端读回和中断复核，在批 07 对整合候选重验。只在全新隔离副本运行，独立核对 1.1–1.6 的事务前后值、冻结包、原始请求、迟到结果和冷开，保留失败。按 E1–E4 分列通过、失败、未验，不用替身代替真机。逐项核白名单、父、树、blob 和工作树差异，给出退修或交接结论。维护正式文档，不接管业务代码和测试实现，不自动释放下一阶段权限。
 ~~~
 
 ### WD2 至 WD8 和班务各阶段的共同执行条件
