@@ -1,5 +1,13 @@
 # 当前任务
 
+## 2027-01-02　每次完成一个大项
+
+**WD3 已结项。下一大项为 [WD4 教师工作台与状态提示](#wd4-执行提示词)，尚未启动。** [WebDAV 剩余大项](#正式使用前的范围与预览版升级)按顺序推进，班务按[专项队列](#专项队列)另排。
+
+WD4、WD5 各算一项，班务 M1、M2 等也各算一项。G0–G4 和各验收编号都在本项内完成。获准执行整项后，逐关核查，发现问题就在本项内退修、复验，直到验收和交接完成。用户指定停点、需要新决定或缺少必要条件时，记录当前进度和待解决事项。
+
+每项交接先报结果、未验范围和下一项建议。涉及 Git 的，按当轮授权完成提交、整合与推送，分别核对 GitHub 上的源码和文档分支，列出分支、提交链接及未推送内容。当前项未完成时不转项，交接后也不自动启动下一项。
+
 ## 2027-01-01　Windows C/S 与 WebDAV 跨电脑接续
 
 [ADR 0008](../adr/0008-windows-local-first-and-webdav.md) 已确定当前方向。P1 六组修复的基线为 `706dd3a`，[LC](../bootstrap/desktop-legacy-incremental-restore-review.md) 为 `b07c802`，[UP](../bootstrap/desktop-pre-upgrade-protection-review.md) 已合入并推送至 `dev@e6ccff9`。P2、P3 的 [F41 源码与十轮验收](../bootstrap/unified-desktop-web-archive-20261227.md) 已归档。原 P4-01 未启动，统一教师端的运行单、双会话提示词和后续分期不再执行。既有在线协作保持兼容，暂停新增。正式版的日计划、周计划和其余桌面模块继续接受教师反馈。
@@ -65,9 +73,9 @@ WD1 保留的旧点抢发已在 [WD2](../bootstrap/desktop-webdav-wd2-review.md)
 
 WD2 已结项，原提示词见 `docs@df5d7e46` 历史。[复验与整合](../bootstrap/desktop-webdav-wd2-review.md)列出单父提交 `d20ac8b2c19f58931d4169b3dde5ede70e6f39d2`、树 `6ce453d87833d06b829d3bf92425c84c5be7af9c`、11 个文件、R1–R3、首败和未验范围。原会话与独立复验均确认，六组启动未抢发，重连检查完成前无发布写请求。
 
-### WD3 至 WD8 和班务各阶段的共同执行条件
+### WebDAV 与班务的共同执行条件
 
-下列每段单独按对应阶段使用。阅读[交接总表](../bootstrap/desktop-development-readiness-20261227.md)、[WebDAV 验收](../specs/desktop-webdav-continuity-acceptance.md)或[班务验收](../specs/desktop-classroom-acceptance.md)。原 OpenCode 只在获准的实现轮写逐个核定的源码、测试和迁移文件。Codex 独立复验与维护结果。M1、WD6–8、M6 默认只取证。不能从提示词推导后续阶段授权。
+按页首约定，只使用当前大项的提示词。阅读[交接总表](../bootstrap/desktop-development-readiness-20261227.md)、[WebDAV 验收](../specs/desktop-webdav-continuity-acceptance.md)或[班务验收](../specs/desktop-classroom-acceptance.md)。原 OpenCode 只在获准的实现轮写逐个核定的源码、测试和迁移文件。Codex 逐关独立复核并维护交接记录。M1、WD6–8、M6 默认只取证。不能从提示词推导后续阶段授权。
 
 ### WD3 执行提示词
 
@@ -147,12 +155,15 @@ WD3 已结项，原提示词见 `docs@a9f4f062` 历史。[方案与确认](../bo
 
 ### 正式使用前的范围与预览版升级
 
-这里的目标是两台 Windows 电脑之间的 WebDAV 接续。WD3 结项后，[验收标准](../specs/desktop-webdav-continuity-acceptance.md)还有 WD4–8 五个阶段、20 个主编号，不能按编号折算工期。班务另排，未接入时 6.6 记录排除范围。
+两台 Windows 电脑之间的 WebDAV 接续还剩五个大项，共 [20 个验收主编号](../specs/desktop-webdav-continuity-acceptance.md)，不能按编号折算工期。各项操作见 [WD4–5 运行单](../specs/desktop-webdav-wd4-wd5-runbook.md)和 [WD6–8 运行单](../specs/desktop-webdav-wd6-wd8-runbook.md)。班务另排，未接入时 6.6 记录排除范围。
 
-| 阶段 | 正式使用前要解决的问题 | 主编号数 |
-| --- | --- | ---: |
-| [WD4–5](../specs/desktop-webdav-wd4-wd5-runbook.md) | 教师能辨认本机和远端状态，预览、确认接续、取消或失败后找回原档 | 9 |
-| [WD6–8](../specs/desktop-webdav-wd6-wd8-runbook.md) | 同树整合、旧版兼容、两台实机与教师独立操作、实际制品升级回退和发行判定 | 11 |
+| 大项 | 本项交付 | 验收编号 |
+| --- | --- | --- |
+| [WD4 教师工作台](#wd4-执行提示词) | 首页和详情一致呈现本机未传、远端待核、离线和最近成功时间 | 4.1–4.4 |
+| [WD5 确认接续](#wd5-执行提示词) | 教师可预览和确认，取消或失败能找回原档，失效确认不能换档 | 5.1–5.5 |
+| [WD6 合成联验](#wd6-执行提示词) | 在同一候选上复核各模块、旧版兼容和恢复，逐项列出退修与未验 | 6.1–6.6 |
+| [WD7 双机验收](#wd7-执行提示词) | 两台 Windows 实机交换角色，分别记录双方恢复和教师独立操作结果 | 7.1–7.3 |
+| [WD8 交付审核](#wd8-执行提示词) | 核对实际制品的升级和回退证据，列出发行阻断项，另提发行决定 | 8.1–8.2 |
 
 **把常用预览版一步升级列为 WD8 的验收目标。** [版本记录](../bootstrap/branch-review-20261222.md)中，`1.0.4-test.20261222v1` 和正式版 `1.0.4` 同源于 `b512c48`，制品分开。[应用更新](../specs/desktop-application-update.md)按已装完整版本与所选检查渠道判定。12 月 12 日 v1、v2 及 13、15、20、22 日的 1.0.4 预览源码均以 0030 为库头。WD1 已验证 0029 和 0030 到 0031，WD3 已验证 0029、0030、0031 到 0032 的合成迁移，实际发行包能否直升仍待验证。
 
@@ -166,11 +177,11 @@ WD8 按实际在用的预览版、随装更新助手和正式版分别列支持�
 
 | 优先次序 | 入口 | 下一步与交付 |
 | --- | --- | --- |
-| 1　WebDAV | [WD0–WD8 实施方案](../specs/desktop-webdav-continuity.md) · [验收标准](../specs/desktop-webdav-continuity-acceptance.md) | LC、UP、WD1、WD2、WD3 已合入 dev → WD4–5 提示与接续 → WD6–8 兼容、双机及交付 |
+| 1　WebDAV | [WD0–WD8 实施方案](../specs/desktop-webdav-continuity.md) · [验收标准](../specs/desktop-webdav-continuity-acceptance.md) | LC、UP、WD1、WD2、WD3 已合入 dev。余项按 WD4 → WD5 → WD6 → WD7 → WD8 逐项交接 |
 | 2　幼见明天 | [班务合同和表格范围](../modules/desktop-classroom.md) · [M0–M6 实施方案](../specs/desktop-classroom-implementation.md) · [验收标准](../specs/desktop-classroom-acceptance.md) | M0 文档完成。M1 等第十轮交付及冻结，独立复验 R10-01–17 和 A0。M2 前单列私密资料备份、园方规则、正式模板与迁移范围。禁止带入演示库和访客服务 |
 
 ### 共同核查
 
-- 先核实际 dev、nightly、拟实施分支、来源树、依赖和已有改动。WebDAV 与班务共享本机迁移、快照校验、恢复、工作台和状态提示。每个共用文件指定唯一责任，先合入的迁移确定新基线，后一项从新头接续。独立样例和只读评审可并行。
+- 先核实际 dev、nightly、拟实施分支、来源树、依赖和已有改动。WebDAV 与班务共享本机迁移、快照校验、恢复、工作台和状态提示。每个共用文件指定唯一责任，先合入的迁移确定新基线，后一项从新头接续。仅同一大项内互不影响的样例和只读评审可并行。
 - 记录源码、合成测试、数据库状态、实际桌面、双机、模板实开和教师体验各自结论。两台逻辑根不能替代两台电脑，演示预览不能替代正式表格。原始首败和未验限制必须保留。
 - 当前仍使用 Windows 教师客户端与 WebDAV 完整快照。尚未验证自动接续或班务接入。旧客户端兼容和已有教师问题独立维护。
