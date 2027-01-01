@@ -1,6 +1,6 @@
 # WD1 本机修改与备份覆盖点运行单
 
-2027-01-01 · [WD1 G1 退修复审](../bootstrap/desktop-webdav-wd1-g1-rework-20261231.md)通过 · [WD1 G2 七批复核](../bootstrap/desktop-webdav-wd1-g2-20270101.md)完成 · [WD1 G3 正式合成验收](../bootstrap/desktop-webdav-wd1-g3-20270101.md)通过，止于 G3 · [唯一执行提示词](../tasks/current.md) · [WD0 复现](../bootstrap/desktop-webdav-wd0-review.md) · [写入清单](../bootstrap/desktop-webdav-wd0-write-inventory.md) · [总方案](desktop-webdav-continuity.md) · [验收矩阵](desktop-webdav-continuity-acceptance.md)
+2027-01-01 · [WD1 G1 退修复审](../bootstrap/desktop-webdav-wd1-g1-rework-20261231.md)通过 · [WD1 G2 七批复核](../bootstrap/desktop-webdav-wd1-g2-20270101.md)完成 · [WD1 G3 正式合成验收](../bootstrap/desktop-webdav-wd1-g3-20270101.md)通过 · [WD1 G4 审核与整合](../bootstrap/desktop-webdav-wd1-g4-20270101.md)通过，止于 WD1 · [唯一执行提示词](../tasks/current.md) · [WD0 复现](../bootstrap/desktop-webdav-wd0-review.md) · [写入清单](../bootstrap/desktop-webdav-wd0-write-inventory.md) · [总方案](desktop-webdav-continuity.md) · [验收矩阵](desktop-webdav-continuity-acceptance.md)
 
 [差集和测试数据](desktop-webdav-wd1-test-matrix.md)列出 14 张空表、T01–07、K01–09、V01–04。G1 重开时、批 02 前评审 [ADR 0009 提案](../adr/0009-webdav-snapshot-lineage-proposal.md)是否影响新头。未定案时仅按获准的本机状态范围设计，后续若需来源字段再独立评审迁移。禁止提前加入未知清单字段、偷偷写说明或借提案开启联网。
 
@@ -96,7 +96,7 @@
 
 ## G3 验收运行顺序
 
-**[WD1 G3 正式合成验收](../bootstrap/desktop-webdav-wd1-g3-20270101.md)通过，未启动 G4。** 2027-01-01 在候选树 `72530bae` 依次完成 WD0 先行复现和同树分工验收。旧点仍可能抢先发布，普通 MOVE 只有长度时仍待核。下表保留运行与复验条件。
+**[WD1 G3 正式合成验收](../bootstrap/desktop-webdav-wd1-g3-20270101.md)通过。** 2027-01-01 在候选树 `72530bae` 依次完成 WD0 先行复现和同树分工验收。旧点仍可能抢先发布，普通 MOVE 只有长度时仍待核。下表保留运行与复验条件。
 
 先在独立副本重放 WD0。每行留存 E1 版本、E2 数据、E3 请求、E4 交互，写出样例代号、前置 F/G/T/C、N/K、动作、实际值、预期、证据路径与摘要、判定、首败和退修号。每行均含冷开。只读和不适用项不能空白。未跑实机时分列组件和宿主结果。
 
@@ -113,6 +113,8 @@
 现有回归入口包括 `backend/tests/local` 下 test_backup_schema_ddl、test_backup_snapshot、test_backup_incremental、test_restore_core、test_reset_self、test_calendar_2027、test_todo_sync_service、test_weekly_plan_service 及对应模块历史与资产套件。`desktop/tests` 下 test_webdav_backup、test_backup_chain、test_backup_schedule_hours、test_backup_schedule_policy、test_maintenance_host、test_maintenance_lifecycle、test_d1_maintenance_api、test_weekly_backup_roundtrip。前端核 package.json 的 typecheck、现有 D1 回归与新增状态测试。运行前逐套审查网络、凭据、子进程、依赖和临时根。记录命令、收集数、退出码、跳过、替身与原生差异，不能把替身结果算作平台实测。
 
 ## G4 判定与交接
+
+**2027-01-01 [WD1 G4 审核与整合](../bootstrap/desktop-webdav-wd1-g4-20270101.md)通过。** 单父提交 `99baf5cdd48b118177ee74fbbca600d22d303b8c` 的树与核准树 `72530baefcd690f6fad3f08c0ee609f935557a07` 一致。`dev` 已快进至该提交并完成普通推送。1.1–1.6 的结论限隔离合成环境。普通 MOVE 长度回执仍待核，旧点抢发交 WD2。本轮未启动 WD2。下列条款保留为复核条件。
 
 - 候选文件逐项核对来源、blob、父提交和树，重算路由、表、桥、资源及事务差集。独立复看 1.1–1.6 的数据、冷开、请求和显示。任何有效修改漏记、旧回调污染、未传误清、旧包丢失、成功虚报或未知任务重发都阻断。未覆盖项保留待核与退修，不准合格结案。
 - 失败立即停止候选自动发布或接续，保留两端档案、保护包、远端对象、日志和第一失败现场。换新根复验。回退只在已验证副本恢复兼容保护点，不让旧客户端直接打开升级过的活动库，不覆盖仍有独有修改的一端。
