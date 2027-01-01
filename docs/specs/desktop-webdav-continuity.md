@@ -1,6 +1,6 @@
 # WebDAV 跨电脑接续与版本保护实施方案
 
-**2026-12-31　LC、UP 已合入开发线，[WD1 G1 退修复审](../bootstrap/desktop-webdav-wd1-g1-rework-20261231.md)通过。G2 未启动。** [ADR 0008](../adr/0008-windows-local-first-and-webdav.md) · [现行 WebDAV 规格](desktop-webdav-and-online-feedback.md) · [备份与恢复](desktop-backup-restore.md) · [验收矩阵](desktop-webdav-continuity-acceptance.md)
+**2027-01-01　LC、UP、[WD1 G4](../bootstrap/desktop-webdav-wd1-g4-20270101.md)和 [WD2 G4](../bootstrap/desktop-webdav-wd2-review.md) 已合入开发线。WD3 未启动。** [ADR 0008](../adr/0008-windows-local-first-and-webdav.md) · [现行 WebDAV 规格](desktop-webdav-and-online-feedback.md) · [备份与恢复](desktop-backup-restore.md) · [验收矩阵](desktop-webdav-continuity-acceptance.md)
 
 ## 阶段执行索引
 

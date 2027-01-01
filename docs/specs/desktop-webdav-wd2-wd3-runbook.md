@@ -1,6 +1,6 @@
 # WD2、WD3　启动检查、版本判定与发布运行单
 
-[总方案](desktop-webdav-continuity.md) · [验收](desktop-webdav-continuity-acceptance.md) · [WD1 数据](desktop-webdav-wd1-test-matrix.md) · [WD2 提示词](../tasks/current.md#wd2-执行提示词) · [WD3 提示词](../tasks/current.md#wd3-执行提示词)
+[总方案](desktop-webdav-continuity.md) · [验收](desktop-webdav-continuity-acceptance.md) · [WD1 数据](desktop-webdav-wd1-test-matrix.md) · [WD2 交接](../tasks/current.md#wd2-执行提示词) · [WD3 提示词](../tasks/current.md#wd3-执行提示词)
 
 以下两阶段单独取候选，分别交接。执行前复核[共同条件和证据格式](../bootstrap/desktop-development-readiness-20261227.md)。仅用合成档案和隔离回环 HTTPS。未批准的通信设计只做合同评审和离线样例。不得由旧客户端忽略附加文件推断允许写新协议。
 
@@ -11,6 +11,8 @@
 每组同时保留两类输入。原始旧包没有可信关系，预期只能手动核对。候选组在同一业务数据上另建已核基准和关系，方可验证唯一后继。未实现 WD3 时使用可控判定替身测 WD2 时序，未知真实输入保持待核。替身结果不能签真实关系判定。
 
 ## WD2　先查再决定是否补跑
+
+**2027-01-01　[WD2 复验与整合](../bootstrap/desktop-webdav-wd2-review.md) 已完成，`dev@d20ac8b2`。** 以下保留执行依据。真实版本关系仍待核，同源放行仅经受控替身验证。WD3 未启动。
 
 ### G0、G1 核启动入口
 
