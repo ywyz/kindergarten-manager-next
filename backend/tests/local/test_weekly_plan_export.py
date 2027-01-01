@@ -55,6 +55,7 @@ from app.local.models import (
     LocalWeeklyPlanOperation,
 )
 from app.local.normalize import normalize_initialization
+from app.local.tx import begin_immediate
 from app.services import word_export_docx as word_docx
 from starlette.requests import Request
 from tests.local.support import LocalTestCase
@@ -284,6 +285,7 @@ class WeeklyExportTests(LocalTestCase):
         plan_id, source_id, draft_version = self._make_confirmation(
             theme="旧确认主题"
         )
+        begin_immediate(self.session)
         source_row = self.session.get(
             LocalWeeklyPlanConfirmation, source_id
         )
@@ -301,6 +303,7 @@ class WeeklyExportTests(LocalTestCase):
         self.assertNotIn("学期：", old_text)
         self.assertIn("旧确认主题", old_text)
 
+        begin_immediate(self.session)
         self.term.name = "新学期"
         self.session.commit()
         preview = weekly_plan_service.confirmation_preview(
@@ -1356,6 +1359,7 @@ class WeeklyExportTests(LocalTestCase):
     def _rewrite_states(
         self, plan_id: str, confirmation_id: str, states: list[str]
     ) -> None:
+        begin_immediate(self.session)
         row = self.session.get(LocalWeeklyPlanConfirmation, confirmation_id)
         self.assertIsNotNone(row)
         self.assertEqual(row.weekly_plan_id, plan_id)
@@ -3002,6 +3006,7 @@ class WeeklyExportTests(LocalTestCase):
         self.assertEqual(attempt["filename"], "合法.docx")
 class Schema2WeeklyExportTests(WeeklyExportTests):
     def _promote_current_schema2(self, plan_id: str) -> int:
+        begin_immediate(self.session)
         plan = self.session.get(LocalWeeklyPlan, plan_id)
         current = self.session.get(LocalWeeklyPlanContent, plan.current_draft_id)
         content = copy.deepcopy(current.content_json)
@@ -3021,6 +3026,7 @@ class Schema2WeeklyExportTests(WeeklyExportTests):
             editor_profile_id=self.profile.id,
         ))
         self.session.commit()
+        begin_immediate(self.session)
         plan = self.session.get(LocalWeeklyPlan, plan_id)
         plan.current_draft_id = new_id
         plan.current_draft_version = new_version

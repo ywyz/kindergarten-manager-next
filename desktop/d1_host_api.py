@@ -109,6 +109,8 @@ BRIDGE_ALLOWED_ENDPOINTS = frozenset(
         "get_backup_schedule",
         "set_backup_schedule",
         "choose_backup_schedule_folder",
+        "get_backup_continuity_status",
+        "get_continuity_status",
         "webdav_get_config",
         "save_webdav_config",
         "webdav_list_versions",
@@ -1947,6 +1949,69 @@ class D1HostApi:
             return host.query(payload if isinstance(payload, dict) else {})
         except Exception:
             return {"state": "unavailable"}
+
+    def get_backup_continuity_status(self) -> dict:
+        """Minimal display-safe continuity state for the future WD4/WD5 UI."""
+        if self._retired:
+            return {
+                "available": False,
+                "state": "unavailable",
+                "local_change_seq": None,
+                "covered_change_seq": None,
+                "has_unuploaded_changes": None,
+                "confirmed_upload_at": None,
+                "adopted_at": None,
+                "upload_unknown": False,
+                "uploading": False,
+                "restore_pending": False,
+                "config_pending": False,
+                "last_local_backup_at": None,
+                "last_plan_success_at": None,
+                "last_failure": None,
+                "reasons": ["HOST_RETIRED"],
+            }
+        host = self._maintenance_host
+        if host is None:
+            return {
+                "available": False,
+                "state": "unavailable",
+                "local_change_seq": None,
+                "covered_change_seq": None,
+                "has_unuploaded_changes": None,
+                "confirmed_upload_at": None,
+                "adopted_at": None,
+                "upload_unknown": False,
+                "uploading": False,
+                "restore_pending": False,
+                "config_pending": False,
+                "last_local_backup_at": None,
+                "last_plan_success_at": None,
+                "last_failure": None,
+                "reasons": ["HOST_CORE_UNAVAILABLE"],
+            }
+        try:
+            return dict(host.continuity_status())
+        except Exception:  # noqa: BLE001 - status stays a safe value
+            return {
+                "available": False,
+                "state": "unknown",
+                "local_change_seq": None,
+                "covered_change_seq": None,
+                "has_unuploaded_changes": None,
+                "confirmed_upload_at": None,
+                "adopted_at": None,
+                "upload_unknown": True,
+                "uploading": False,
+                "restore_pending": False,
+                "config_pending": False,
+                "last_local_backup_at": None,
+                "last_plan_success_at": None,
+                "last_failure": None,
+                "reasons": ["CONTINUITY_STATUS_UNAVAILABLE"],
+            }
+
+    def get_continuity_status(self) -> dict:
+        return self.get_backup_continuity_status()
 
     def cancel_maintenance(self, payload: object = None) -> dict:
         if self._retired:

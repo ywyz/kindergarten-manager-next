@@ -2806,6 +2806,9 @@ def sync_prompt_bundles(
     defaults_advanced = 0
 
     begin_immediate(session)
+    from app.local import business_continuity
+
+    business_continuity.suppress_capture(session)
     try:
         existing = {
             (row.task_type, row.contract_version, row.default_revision): row

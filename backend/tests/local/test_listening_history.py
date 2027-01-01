@@ -35,6 +35,7 @@ from app.local.errors import (
 from app.local.migrate import head_revision
 from app.local.normalize import normalize_initialization
 from app.local.runtime import LocalRuntime
+from app.local.tx import begin_immediate
 from tests.local.listening_fixture_support import (
     get_bytes,
     jpeg_bytes,
@@ -297,6 +298,7 @@ def test_adoption_kernel_retains_history(tmp_path) -> None:
     profile_id, _term_id = _initials(runtime)
     session = runtime.session()
     try:
+        begin_immediate(session)
         result, changed = listening_service.domain_patch_kernel_no_tx(
             session,
             profile_id=profile_id,

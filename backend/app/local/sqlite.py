@@ -127,6 +127,9 @@ def create_local_engine(
         connect_args=connect_args,
     )
     install_pragmas(engine)
+    from app.local import business_continuity
+
+    business_continuity.install_engine(engine)
     return engine
 
 

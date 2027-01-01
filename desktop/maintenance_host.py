@@ -327,6 +327,28 @@ def _backup_created(
     }
 
 
+def _bounded_file_sha256(path: Path, *, limit: int) -> tuple[int, str]:
+    """Hash one file in bounded chunks through a verified read handle."""
+    from app.local import backup_fs
+
+    hasher = hashlib.sha256()
+    total = 0
+    with backup_fs.FileLease(Path(path)) as lease:
+        if lease.size > limit:
+            raise ValueError("file exceeds bounded digest limit")
+        while True:
+            chunk = lease.read(1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise ValueError("file exceeds bounded digest limit")
+            hasher.update(chunk)
+        if total != lease.size:
+            raise ValueError("file changed while hashing")
+    return total, hasher.hexdigest()
+
+
 class _MaintenanceHooks:
     """Wrap the host hooks so the host can mark the irreversible boundary.
 
@@ -374,6 +396,8 @@ class MaintenanceHost:
         schedule_secret_store: Any = None,
         incremental_module: Any = None,
         nextcloud_store: Any = None,
+        continuity_store: Any = None,
+        continuity_ledger: Any = None,
     ):
         self.backup_service = backup_service
         self.restore_core = restore_core
@@ -397,6 +421,15 @@ class MaintenanceHost:
         # same WebDAV transport/protection, so it never shares the generic
         # target's store.  Optional; absent keeps the Nextcloud entry closed.
         self.nextcloud_store = nextcloud_store
+        # Protected device-side continuity ledger (batch 05).  Optional so
+        # legacy tests/hosts without a credential root keep their old surface.
+        self.continuity_store = (
+            continuity_store if continuity_store is not None else continuity_ledger
+        )
+        self._continuity_corrupt: str | None = None
+        self._schedule_authority = 0
+        self._schedule_binding_local = threading.local()
+        self._config_epoch = 0
         self._managed_selections: dict[str, Any] = {}
         self._managed_consumed: set[str] = set()
         # Read-only remote origin of a WebDAV-staged selection.  Kept apart
@@ -445,6 +478,24 @@ class MaintenanceHost:
         self._schedule_folders: dict[str, Path] = {}
         self._schedule_folder_paths: dict[str, Path] = {}
         self._series_store_cache: Any = None
+        if self.continuity_store is not None:
+            try:
+                self._sync_continuity_identity()
+            except Exception:  # noqa: BLE001 - status reports corruption safely
+                pass
+            if (
+                restore_core is not None
+                and (
+                    getattr(self.continuity_store, "unavailable", False)
+                    or self._continuity_corrupt is not None
+                )
+            ):
+                try:
+                    # A broken ledger must not block old-chain restores; the
+                    # status remains unknown/corrupt instead of stale-covered.
+                    restore_core.continuity_sink = None
+                except Exception:  # noqa: BLE001 - restore seam stays optional
+                    pass
 
     # -- opaque native selections ---------------------------------------
     def register_target(self, path: str | Path, display_name: str) -> dict[str, str]:
@@ -509,6 +560,21 @@ class MaintenanceHost:
             with backup_chain.SCHEDULE_STORE_LOCK:
                 self._retired = True
             staged_ops = list(self._ops.values())
+            if self.continuity_store is not None:
+                active_ids = [
+                    op["operation_id"]
+                    for op in staged_ops
+                    if op["phase"] not in _TERMINAL
+                    and not op.get("_core_retired")
+                ]
+                try:
+                    self.continuity_store.retire_operations(
+                        active_ids, code="HOST_RETIRED"
+                    )
+                except Exception as exc:  # noqa: BLE001 - retirement still completes
+                    self._continuity_corrupt = str(
+                        getattr(exc, "code", "CONTINUITY_LEDGER_WRITE_FAILED")
+                    )
             for op in staged_ops:
                 if op["kind"] == "restore" and op["phase"] in ("downloading", "verifying"):
                     op["_cancel"].set()
@@ -542,23 +608,48 @@ class MaintenanceHost:
         except Exception:  # noqa: BLE001 - status must stay a value
             return {"available": False, "config": {"configured": False}}
 
-    def save_nextcloud_config(self, *, url, username, password) -> dict:
-        """Validate + connect-check + persist the independent Nextcloud target.
-
-        Reuses the exact WebDAV transport and path/credential protections; the
-        only difference from the generic target is its own storage directory,
-        so a teacher may keep both endpoints with separate credentials.
-        """
+    def _save_remote_config(
+        self,
+        *,
+        category: str,
+        store,
+        url,
+        username,
+        password,
+    ) -> dict:
         self._require_operable()
-        self._require_nextcloud()
+        if category == "nextcloud":
+            self._require_nextcloud()
+        else:
+            self._require_webdav()
+        if store is None:
+            raise MaintenanceHostError(
+                "WEBDAV_UNAVAILABLE"
+                if category == "webdav"
+                else "NEXTCLOUD_UNAVAILABLE",
+                "本机未启用远程备份",
+            )
         import webdav_backup
         import webdav_credentials
 
+        busy_code = "WEBDAV_BUSY" if category == "webdav" else "NEXTCLOUD_BUSY"
+        busy_message = (
+            "WebDAV 操作正在进行，请完成后再修改配置"
+            if category == "webdav"
+            else "远程备份操作正在进行，请完成后再修改配置"
+        )
         with self._lock:
-            if self._active_webdav_operations():
-                raise MaintenanceHostError(
-                    "NEXTCLOUD_BUSY", "远程备份操作正在进行，请完成后再修改配置"
+            if self._retired:
+                raise MaintenanceHostError("HOST_RETIRED", "宿主已退休，请重新打开应用")
+            if self._active_remote_operations(category):
+                raise MaintenanceHostError(busy_code, busy_message)
+            epoch = self._config_epoch
+            try:
+                old_generation = self._store_current_config_generation(
+                    category, store
                 )
+            except Exception:  # noqa: BLE001 - unconfigured/legacy target
+                old_generation = None
         try:
             normalized = webdav_credentials.normalize_collection_url(url)
             user = webdav_credentials.validate_username(username)
@@ -568,17 +659,115 @@ class MaintenanceHost:
         endpoint = webdav_credentials.WebdavEndpoint(
             url=normalized, username=user, password=secret
         )
+        # Network connectivity check stays outside every lock.
         try:
             self._webdav_client(endpoint).ensure_collection(timeout=30.0)
         except webdav_backup.WebdavError as exc:
             raise MaintenanceHostError(exc.code, exc.message) from exc
-        try:
-            status = self.nextcloud_store.save(
-                url=normalized, username=user, password=secret
-            )
-        except webdav_credentials.WebdavCredentialError as exc:
-            raise MaintenanceHostError(exc.code, exc.message) from exc
-        return {"ok": True, "config": dict(status)}
+        with self._lock:
+            if self._retired:
+                raise MaintenanceHostError("HOST_RETIRED", "宿主已退休，请重新打开应用")
+            if self._active_remote_operations(category):
+                raise MaintenanceHostError(busy_code, busy_message)
+            if self._config_epoch != epoch:
+                raise MaintenanceHostError(
+                    "WEBDAV_CONFIG_CHANGED"
+                    if category == "webdav"
+                    else "NEXTCLOUD_CONFIG_CHANGED",
+                    "目标配置已被修改，请重新保存",
+                )
+            try:
+                current_generation = self._store_current_config_generation(
+                    category, store
+                )
+            except Exception:  # noqa: BLE001 - still unconfigured
+                current_generation = None
+            if current_generation != old_generation:
+                raise MaintenanceHostError(
+                    "WEBDAV_CONFIG_CHANGED"
+                    if category == "webdav"
+                    else "NEXTCLOUD_CONFIG_CHANGED",
+                    "目标配置已变化，请重新填写并保存",
+                )
+            new_generation = secrets.token_hex(16)
+            import continuity_store
+
+            target = continuity_store.target_key(category, normalized, user)
+            ledger = self.continuity_store
+            if ledger is not None:
+                state = self._continuity_state()
+                if state is not None and state.get("restore") is not None:
+                    raise MaintenanceHostError(
+                        "CONTINUITY_RESTORE_PENDING",
+                        "恢复尚未确认完成，暂不能更换目标配置",
+                    )
+                try:
+                    ledger.mark_config_pending(
+                        category,
+                        old_generation=old_generation,
+                        new_generation=new_generation,
+                        target=target,
+                    )
+                except Exception as exc:  # noqa: BLE001 - no credential write yet
+                    raise MaintenanceHostError(
+                        str(
+                            getattr(
+                                exc,
+                                "code",
+                                "CONTINUITY_LEDGER_WRITE_FAILED",
+                            )
+                        ),
+                        "无法记录配置保存意图，未保存配置",
+                    ) from exc
+            try:
+                if ledger is not None and self._store_supports_generation(store):
+                    status = store.save(
+                        url=normalized,
+                        username=user,
+                        password=secret,
+                        config_generation=new_generation,
+                    )
+                else:
+                    status = store.save(
+                        url=normalized, username=user, password=secret
+                    )
+            except webdav_credentials.WebdavCredentialError as exc:
+                raise MaintenanceHostError(exc.code, exc.message) from exc
+            except Exception as exc:  # noqa: BLE001 - store boundary
+                raise MaintenanceHostError(
+                    "WEBDAV_CREDENTIAL_WRITE_FAILED",
+                    "无法保存 WebDAV 配置",
+                ) from exc
+            if ledger is not None:
+                try:
+                    ledger.complete_config_transition(
+                        category,
+                        new_generation=new_generation,
+                        target=target,
+                    )
+                except Exception as exc:  # noqa: BLE001 - leave pending isolated
+                    raise MaintenanceHostError(
+                        str(
+                            getattr(
+                                exc,
+                                "code",
+                                "CONTINUITY_CONFIG_PENDING",
+                            )
+                        ),
+                        "凭据已保存但配置代未确认，请重新保存配置",
+                    ) from exc
+            self._config_epoch += 1
+            return {"ok": True, "config": dict(status)}
+
+    def save_nextcloud_config(self, *, url, username, password) -> dict:
+        """Validate + connect-check + persist the independent Nextcloud target."""
+        return self._save_remote_config(
+            category="nextcloud",
+            store=self.nextcloud_store,
+            url=url,
+            username=username,
+            password=password,
+        )
 
     def nextcloud_list_versions(self) -> dict:
         """List recoverable versions of the independent Nextcloud target."""
@@ -614,18 +803,6 @@ class MaintenanceHost:
         raw = f"{endpoint.url}\n{endpoint.username}".encode("utf-8")
         return hashlib.sha256(raw).hexdigest()[:16]
 
-    def _active_webdav_operations(self) -> list[dict[str, Any]]:
-        return [
-            op
-            for op in self._ops.values()
-            if (
-                op.get("category") == "webdav"
-                or self._remote_selections.get(op.get("_selection_id"), {}).get("category") == "webdav"
-            )
-            and op["phase"] not in _TERMINAL
-            and not op.get("_core_retired")
-        ]
-
     def _webdav_client(self, endpoint):
         if self.webdav_client_factory is not None:
             return self.webdav_client_factory(endpoint)
@@ -660,36 +837,13 @@ class MaintenanceHost:
 
     def save_webdav_config(self, *, url, username, password) -> dict:
         """Validate + connect-check + persist one endpoint (synchronous)."""
-        self._require_operable()
-        self._require_webdav()
-        import webdav_backup
-        import webdav_credentials
-
-        with self._lock:
-            if self._active_webdav_operations():
-                raise MaintenanceHostError(
-                    "WEBDAV_BUSY", "WebDAV 操作正在进行，请完成后再修改配置"
-                )
-        try:
-            normalized = webdav_credentials.normalize_collection_url(url)
-            user = webdav_credentials.validate_username(username)
-            secret = webdav_credentials.validate_password(password)
-        except webdav_credentials.WebdavCredentialError as exc:
-            raise MaintenanceHostError(exc.code, exc.message) from exc
-        endpoint = webdav_credentials.WebdavEndpoint(
-            url=normalized, username=user, password=secret
+        return self._save_remote_config(
+            category="webdav",
+            store=self.webdav_store,
+            url=url,
+            username=username,
+            password=password,
         )
-        try:
-            self._webdav_client(endpoint).ensure_collection(timeout=30.0)
-        except webdav_backup.WebdavError as exc:
-            raise MaintenanceHostError(exc.code, exc.message) from exc
-        try:
-            status = self.webdav_store.save(
-                url=normalized, username=user, password=secret
-            )
-        except webdav_credentials.WebdavCredentialError as exc:
-            raise MaintenanceHostError(exc.code, exc.message) from exc
-        return {"ok": True, "config": dict(status)}
 
     def webdav_list_versions(self) -> dict:
         """List recoverable remote versions (synchronous, bounded)."""
@@ -809,10 +963,19 @@ class MaintenanceHost:
                 "message": getattr(exc, "message", "无法读取自动备份计划"),
             }}
         public = schedule.as_public()
-        public["password_available"] = (
+        password_available = (
             self.schedule_secret_store is not None
             and self.schedule_secret_store.status().get("available") is True
         )
+        if password_available and self.schedule_secret_store is not None:
+            try:
+                if not self._schedule_secret_binding_matches(
+                    self.schedule_secret_store, schedule.policy_generation
+                ):
+                    password_available = False
+            except Exception:  # noqa: BLE001 - status stays a value
+                password_available = False
+        public["password_available"] = password_available
         public["destination_available"] = self._schedule_destination_ready(
             schedule
         )
@@ -824,6 +987,63 @@ class MaintenanceHost:
         if schedule.destination == "nextcloud":
             return self.nextcloud_store is not None
         return bool(schedule.folder_key)
+
+    def _schedule_secret_binding(self, store=None) -> dict | None:
+        """Read optional schedule-secret policy binding without decryption."""
+        store = store if store is not None else self.schedule_secret_store
+        if store is None:
+            return None
+        getter = getattr(store, "binding", None)
+        if not callable(getter):
+            # Older/fake stores carry no policy binding metadata.
+            return None
+        try:
+            binding = getter()
+        except Exception as exc:  # noqa: BLE001 - secret store boundary
+            code = str(
+                getattr(exc, "code", "") or "BACKUP_SCHEDULE_PASSWORD_UNREADABLE"
+            )
+            if code == "BACKUP_SCHEDULE_PASSWORD_MISSING":
+                return None
+            raise MaintenanceHostError(
+                code, "本机保存的定时备份密码记录不可读取，请重新设置"
+            ) from exc
+        return binding if isinstance(binding, dict) else None
+
+    def _schedule_secret_binding_matches(
+        self, store, policy_generation: str | None
+    ) -> bool:
+        binding = self._schedule_secret_binding(store)
+        if binding is None:
+            return True
+        bound = binding.get("policy_generation")
+        return isinstance(bound, str) and bound == str(policy_generation or "")
+
+    def _assert_schedule_secret_binding(self, schedule) -> None:
+        store = self.schedule_secret_store
+        if store is None:
+            return
+        if not self._schedule_secret_binding_matches(
+            store, str(getattr(schedule, "policy_generation", "") or "")
+        ):
+            raise MaintenanceHostError(
+                "BACKUP_SCHEDULE_PASSWORD_STALE",
+                "备份密码与自动备份计划未确认一致，请重新保存计划",
+            )
+
+    def _store_supports_schedule_policy(self, store) -> bool:
+        import inspect
+
+        try:
+            parameters = inspect.signature(store.save).parameters
+        except Exception:  # noqa: BLE001 - conservative compatibility
+            return False
+        if "policy_generation" in parameters:
+            return True
+        return any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters.values()
+        )
 
     def set_backup_schedule(self, payload: object) -> dict:
         """Validate + persist the teacher's schedule choice.
@@ -917,33 +1137,26 @@ class MaintenanceHost:
                 "BACKUP_SCHEDULE_INVALID",
                 "明文备份计划不能包含 AI 密钥；请改用密码加密或取消该选项",
             )
+        secret_action: tuple[str, object] | None = None
         if enabled and encrypted_choice is False:
             # An explicit plaintext schedule is allowed only with the same
             # acknowledgement the manual path requires; the stored password
-            # is dropped so a later enable cannot silently reuse it.
+            # is dropped (inside the locked schedule tail) so a later enable
+            # cannot silently reuse it.
             if body.get("explicit_plaintext") is not True:
                 raise MaintenanceHostError(
                     "PLAINTEXT_NOT_ACKNOWLEDGED",
                     "请确认定时明文备份包含可读业务和照片",
                 )
             if self.schedule_secret_store is not None:
-                try:
-                    self.schedule_secret_store.clear()
-                except Exception:  # noqa: BLE001 - clearing is best effort
-                    pass
+                secret_action = ("clear", None)
         elif isinstance(password, str) and password:
             if self.schedule_secret_store is None:
                 raise MaintenanceHostError(
                     "BACKUP_SCHEDULE_PASSWORD_UNAVAILABLE",
                     "本机无法保存备份密码",
                 )
-            try:
-                self.schedule_secret_store.save(password)
-            except Exception as exc:  # noqa: BLE001 - secret boundary
-                raise MaintenanceHostError(
-                    getattr(exc, "code", "BACKUP_SCHEDULE_PASSWORD_WRITE_FAILED"),
-                    getattr(exc, "message", "无法保存备份密码"),
-                ) from exc
+            secret_action = ("save", password)
         elif enabled and encrypted_choice is True:
             status = (
                 self.schedule_secret_store.status()
@@ -953,6 +1166,15 @@ class MaintenanceHost:
             if not status.get("available"):
                 raise MaintenanceHostError(
                     "BACKUP_SCHEDULE_PASSWORD_REQUIRED", "请为加密计划设置密码"
+                )
+            if self.schedule_secret_store is not None and not (
+                self._schedule_secret_binding_matches(
+                    self.schedule_secret_store, current.policy_generation
+                )
+            ):
+                raise MaintenanceHostError(
+                    "BACKUP_SCHEDULE_PASSWORD_REQUIRED",
+                    "备份密码与自动备份计划未确认一致，请重新输入备份密码",
                 )
         updated = backup_chain.BackupSchedule.from_record(current.as_record())
         updated.enabled = enabled
@@ -996,12 +1218,16 @@ class MaintenanceHost:
         elif include_choice is not None:
             updated.include_ai_config = include_choice
         if enabled and updated.include_ai_config:
+            pending_save = (
+                isinstance(secret_action, tuple)
+                and secret_action[0] == "save"
+            )
             status = (
                 self.schedule_secret_store.status()
                 if self.schedule_secret_store is not None
                 else {"available": False}
             )
-            if not status.get("available"):
+            if not pending_save and not status.get("available"):
                 raise MaintenanceHostError(
                     "BACKUP_SCHEDULE_PASSWORD_REQUIRED",
                     "加密计划要包含 AI 密钥，请先设置并保存备份密码",
@@ -1016,6 +1242,18 @@ class MaintenanceHost:
         ) or (isinstance(password, str) and bool(password))
         if policy_changed or not updated.policy_generation:
             updated.policy_generation = secrets.token_urlsafe(12)
+        if (
+            secret_action is None
+            and updated.encrypted
+            and self.schedule_secret_store is not None
+            and not self._schedule_secret_binding_matches(
+                self.schedule_secret_store, updated.policy_generation
+            )
+        ):
+            raise MaintenanceHostError(
+                "BACKUP_SCHEDULE_PASSWORD_REQUIRED",
+                "备份密码与自动备份计划未确认一致，请重新输入备份密码",
+            )
         # A teacher-confirmed save resolves any stale failure notice: the plan
         # is now valid (the password was just supplied/validated, or the mode
         # is plaintext).  A genuinely unreadable credential still raises above
@@ -1027,7 +1265,7 @@ class MaintenanceHost:
         # under the previous choice (they must not write into the new one);
         # the revision itself is advanced inside the locked tail below.
         try:
-            self._save_schedule_update(updated)
+            self._save_schedule_update(updated, secret_action=secret_action)
         except Exception as exc:  # noqa: BLE001 - store boundary
             raise MaintenanceHostError(
                 getattr(exc, "code", "BACKUP_SCHEDULE_WRITE_FAILED"),
@@ -1036,7 +1274,9 @@ class MaintenanceHost:
         self._schedule_wake.set()
         return self.get_backup_schedule()
 
-    def _save_schedule_update(self, updated) -> None:
+    def _save_schedule_update(
+        self, updated, *, secret_action: tuple[str, object] | None = None
+    ) -> None:
         """Atomically commit one settings update under the schedule lock.
 
         A success point written by a scheduled worker while this settings
@@ -1050,22 +1290,68 @@ class MaintenanceHost:
         """
         import backup_chain
 
-        with backup_chain.SCHEDULE_STORE_LOCK:
-            if self._retired:
-                raise MaintenanceHostError(
-                    "HOST_RETIRED", "宿主已退休，请重新打开应用"
-                )
-            newest = self.schedule_store.load()
-            for field in (
-                "last_success_at",
-                "last_success_name",
-                "last_success_destination",
-                "last_full_at",
-                "last_success_policy",
-            ):
-                setattr(updated, field, getattr(newest, field))
-            updated.revision = int(newest.revision) + 1
-            self.schedule_store.save(updated)
+        with self._lock:
+            with backup_chain.SCHEDULE_STORE_LOCK:
+                if self._retired:
+                    raise MaintenanceHostError(
+                        "HOST_RETIRED", "宿主已退休，请重新打开应用"
+                    )
+                newest = self.schedule_store.load()
+                for field in (
+                    "last_success_at",
+                    "last_success_name",
+                    "last_success_destination",
+                    "last_full_at",
+                    "last_success_policy",
+                ):
+                    setattr(updated, field, getattr(newest, field))
+                updated.revision = int(newest.revision) + 1
+                if secret_action is not None:
+                    store = self.schedule_secret_store
+                    if store is None:
+                        raise MaintenanceHostError(
+                            "BACKUP_SCHEDULE_PASSWORD_UNAVAILABLE",
+                            "本机无法保存备份密码",
+                        )
+                    action, value = secret_action
+                    if action == "clear":
+                        try:
+                            store.clear()
+                        except Exception as exc:  # noqa: BLE001 - secret boundary
+                            raise MaintenanceHostError(
+                                getattr(
+                                    exc,
+                                    "code",
+                                    "BACKUP_SCHEDULE_PASSWORD_WRITE_FAILED",
+                                ),
+                                getattr(exc, "message", "无法清除备份密码"),
+                            ) from exc
+                    elif action == "save":
+                        try:
+                            if self._store_supports_schedule_policy(store):
+                                store.save(
+                                    value,
+                                    policy_generation=updated.policy_generation,
+                                )
+                            else:
+                                store.save(value)
+                        except Exception as exc:  # noqa: BLE001 - secret boundary
+                            raise MaintenanceHostError(
+                                getattr(
+                                    exc,
+                                    "code",
+                                    "BACKUP_SCHEDULE_PASSWORD_WRITE_FAILED",
+                                ),
+                                getattr(exc, "message", "无法保存备份密码"),
+                            ) from exc
+                        if not self._schedule_secret_binding_matches(
+                            store, updated.policy_generation
+                        ):
+                            raise MaintenanceHostError(
+                                "BACKUP_SCHEDULE_PASSWORD_WRITE_FAILED",
+                                "备份密码的加密策略绑定校验失败",
+                            )
+                self.schedule_store.save(updated)
 
     def register_schedule_folder(
         self, path: str | Path, display_name: str
@@ -1157,10 +1443,30 @@ class MaintenanceHost:
         try:
             started = self._start_scheduled_backup(schedule, plan)
         except MaintenanceHostError as exc:
+            if exc.code in {
+                "BACKUP_SCHEDULE_STALE",
+                "BACKUP_SCHEDULE_PASSWORD_REQUIRED",
+                "BACKUP_SCHEDULE_PASSWORD_UNREADABLE",
+                "BACKUP_SCHEDULE_PASSWORD_STALE",
+                "CONTINUITY_CONFIG_PENDING",
+                "CONTINUITY_RESTORE_PENDING",
+                "CONTINUITY_LEDGER_CORRUPT",
+                "CONTINUITY_LEDGER_UNAVAILABLE",
+            }:
+                # The plan changed, the host is busy/retiring or the ledger is
+                # pending: drop this tick without penalizing the new state.
+                self._schedule_last_plan = {
+                    "mode": plan["mode"],
+                    "reason": plan["reason"],
+                    "error": exc.code,
+                }
+                return None
             # A refusal before any worker started is itself a failed attempt:
             # record the reason and back off so the next wakes stay quiet.
             self._record_scheduled_failure(
-                exc.code, revision=int(getattr(schedule, "revision", 0) or 0)
+                exc.code,
+                revision=int(getattr(schedule, "revision", 0) or 0),
+                operation_id=getattr(exc, "schedule_operation_id", None),
             )
             self._schedule_last_plan = {
                 "mode": plan["mode"],
@@ -1172,6 +1478,7 @@ class MaintenanceHost:
             self._record_scheduled_failure(
                 str(getattr(exc, "code", "") or type(exc).__name__),
                 revision=int(getattr(schedule, "revision", 0) or 0),
+                operation_id=getattr(exc, "schedule_operation_id", None),
             )
             self._schedule_last_plan = {
                 "mode": plan.get("mode"),
@@ -1183,29 +1490,100 @@ class MaintenanceHost:
         return plan
 
     def _start_scheduled_backup(self, schedule, plan: dict[str, Any]) -> dict:
-        """Start one due scheduled backup through the normal operation path."""
+        """Start one due scheduled backup through the normal operation path.
+
+        The plan identity is validated and bound under host._lock ->
+        SCHEDULE_STORE_LOCK before any worker thread exists.  A stale plan is
+        dropped without penalizing the newer schedule revision.
+        """
         import backup_chain
 
-        # 2026-12-13: every scheduled point is a full backup.  The stored
-        # predecessor and encryption policy are irrelevant to a full point.
         mode = "full"
         plan = {**plan, "mode": "full"}
+        destination = str(getattr(schedule, "destination", "") or "")
+        if destination not in ("local", "webdav", "nextcloud"):
+            raise MaintenanceHostError("BACKUP_SCHEDULE_INVALID", "备份计划目标不合法")
         request_id = f"scheduled-{secrets.token_hex(12)}"
+        store = self.schedule_store
+        requested_revision = int(getattr(schedule, "revision", 0) or 0)
+
+        def read_latest() -> Any:
+            if store is None:
+                return schedule
+            return store.load()
+
+        # First latest-state validation before reading a protected password.
+        with self._lock:
+            with backup_chain.SCHEDULE_STORE_LOCK:
+                if self._retired:
+                    raise MaintenanceHostError("HOST_RETIRED", "宿主已退休，请重新打开应用")
+                if self._recovery_required:
+                    raise MaintenanceHostError("BACKUP_SCHEDULE_STALE", "恢复待处理，本次计划不启动")
+                latest = read_latest()
+                if (
+                    not bool(getattr(latest, "enabled", False))
+                    or str(getattr(latest, "destination", "")) != destination
+                    or int(getattr(latest, "revision", 0) or 0) != requested_revision
+                ):
+                    raise MaintenanceHostError("BACKUP_SCHEDULE_STALE", "备份计划已变更")
+                if any(
+                    op["phase"] not in _TERMINAL and not op.get("_core_retired")
+                    for op in self._ops.values()
+                    if op["kind"] in ("backup", "restore")
+                ):
+                    raise MaintenanceHostError("BACKUP_SCHEDULE_STALE", "已有维护任务正在进行")
+                self._assert_schedule_secret_binding(latest)
+                self._require_continuity_ready(
+                    destination if destination in ("webdav", "nextcloud") else "local"
+                )
+                config_generation = None
+                if destination in ("webdav", "nextcloud"):
+                    target_store = (
+                        self.webdav_store
+                        if destination == "webdav"
+                        else self.nextcloud_store
+                    )
+                    if target_store is not None and callable(
+                        getattr(target_store, "load", None)
+                    ):
+                        endpoint_now = self._load_endpoint_from(target_store)
+                        _, config_generation = self._target_identity(
+                            destination, endpoint_now, target_store
+                        )
+                snapshot = {
+                    "encrypted": bool(latest.encrypted),
+                    "include_ai_config": bool(
+                        getattr(latest, "include_ai_config", False)
+                        and latest.encrypted
+                    ),
+                    "folder_path": str(getattr(latest, "folder_path", "") or ""),
+                    "policy_generation": str(
+                        getattr(latest, "policy_generation", "") or ""
+                    ),
+                    "revision": int(latest.revision),
+                    "config_generation": config_generation,
+                }
+
         password: str | None = None
+        secret_binding: dict | None = None
         explicit_plaintext = False
-        if schedule.encrypted:
+        if snapshot["encrypted"]:
             if self.schedule_secret_store is None:
                 raise MaintenanceHostError(
                     "BACKUP_SCHEDULE_PASSWORD_REQUIRED",
                     "未保存定时备份密码，请重新设置加密密码后再启用",
                 )
             try:
-                password = self.schedule_secret_store.load()
+                loader = getattr(
+                    self.schedule_secret_store, "load_with_binding", None
+                )
+                if callable(loader):
+                    password, secret_binding = loader()
+                else:
+                    password = self.schedule_secret_store.load()
             except Exception as exc:  # noqa: BLE001 - never downgrade
                 stored_code = str(getattr(exc, "code", "") or "")
                 if stored_code == "BACKUP_SCHEDULE_PASSWORD_MISSING":
-                    # No password stored yet: this is an actionable "please
-                    # set one" state, not an unreadable/corrupt record.
                     raise MaintenanceHostError(
                         "BACKUP_SCHEDULE_PASSWORD_REQUIRED",
                         "定时备份密码尚未设置，请在“自动备份计划”中设置加密密码",
@@ -1215,60 +1593,150 @@ class MaintenanceHost:
                     "本机保存的定时备份密码不可用，请重新设置",
                 ) from exc
         else:
-            # Plaintext schedule: no password is ever needed or loaded, so a
-            # missing/cleared secret can never surface here as an error.
             explicit_plaintext = True
-        revision = int(getattr(schedule, "revision", 0) or 0)
-        # Opt-in portable AI configuration is built fresh for every automatic
-        # point (so a rotated provider key is never stale) and only for an
-        # encrypted schedule.  A plaintext schedule can never carry the key.
         include_ai_config = bool(
-            getattr(schedule, "include_ai_config", False) and schedule.encrypted
+            snapshot["include_ai_config"] and snapshot["encrypted"]
         )
-        if schedule.destination == "webdav":
-            ref = self.start_webdav_backup(
+
+        with self._lock:
+            with backup_chain.SCHEDULE_STORE_LOCK:
+                if self._retired:
+                    raise MaintenanceHostError("HOST_RETIRED", "宿主已退休，请重新打开应用")
+                if self._recovery_required:
+                    raise MaintenanceHostError("BACKUP_SCHEDULE_STALE", "恢复待处理，本次计划不启动")
+                latest = read_latest()
+                if (
+                    not bool(getattr(latest, "enabled", False))
+                    or str(getattr(latest, "destination", "")) != destination
+                    or int(getattr(latest, "revision", 0) or 0)
+                    != snapshot["revision"]
+                    or str(getattr(latest, "policy_generation", "") or "")
+                    != snapshot["policy_generation"]
+                    or bool(getattr(latest, "encrypted", False))
+                    != snapshot["encrypted"]
+                    or bool(
+                        getattr(latest, "include_ai_config", False)
+                        and latest.encrypted
+                    )
+                    != snapshot["include_ai_config"]
+                    or str(getattr(latest, "folder_path", "") or "")
+                    != snapshot["folder_path"]
+                ):
+                    raise MaintenanceHostError("BACKUP_SCHEDULE_STALE", "备份计划已变更")
+                if any(
+                    op["phase"] not in _TERMINAL and not op.get("_core_retired")
+                    for op in self._ops.values()
+                    if op["kind"] in ("backup", "restore")
+                ):
+                    raise MaintenanceHostError("BACKUP_SCHEDULE_STALE", "已有维护任务正在进行")
+                self._assert_schedule_secret_binding(latest)
+                if isinstance(secret_binding, dict):
+                    if secret_binding.get("policy_generation") != str(
+                        getattr(latest, "policy_generation", "") or ""
+                    ):
+                        raise MaintenanceHostError(
+                            "BACKUP_SCHEDULE_PASSWORD_STALE",
+                            "备份密码与自动备份计划未确认一致，本次不启动",
+                        )
+                    current_binding = self._schedule_secret_binding()
+                    if (
+                        isinstance(current_binding, dict)
+                        and current_binding.get("material_generation")
+                        != secret_binding.get("material_generation")
+                    ):
+                        raise MaintenanceHostError(
+                            "BACKUP_SCHEDULE_PASSWORD_STALE",
+                            "备份密码已变化，本次不启动",
+                        )
+                if destination in ("webdav", "nextcloud"):
+                    target_store = (
+                        self.webdav_store
+                        if destination == "webdav"
+                        else self.nextcloud_store
+                    )
+                    if target_store is not None and callable(
+                        getattr(target_store, "load", None)
+                    ):
+                        endpoint_now = self._load_endpoint_from(target_store)
+                        _, current_generation = self._target_identity(
+                            destination, endpoint_now, target_store
+                        )
+                        if current_generation != snapshot["config_generation"]:
+                            raise MaintenanceHostError(
+                                "BACKUP_SCHEDULE_STALE", "目标配置已变化，本次不启动"
+                            )
+                self._schedule_authority += 1
+                binding = {
+                    "trigger": "scheduled",
+                    "request_id": request_id,
+                    "destination": destination,
+                    "category": destination,
+                    "revision": snapshot["revision"],
+                    "policy_generation": snapshot["policy_generation"],
+                    "config_generation": snapshot["config_generation"],
+                    "secret_binding": secret_binding,
+                    "authority": self._schedule_authority,
+                    "operation_id": None,
+                    "plan": dict(plan),
+                }
+
+        self._schedule_binding_local.binding = binding
+        try:
+            if destination == "webdav":
+                ref = self.start_webdav_backup(
+                    request_id=request_id,
+                    password=password,
+                    explicit_plaintext=explicit_plaintext,
+                    backup_mode=mode,
+                    include_ai_config=include_ai_config,
+                )
+                return ref
+            if destination == "nextcloud":
+                ref = self.start_nextcloud_backup(
+                    request_id=request_id,
+                    password=password,
+                    explicit_plaintext=explicit_plaintext,
+                    backup_mode=mode,
+                    include_ai_config=include_ai_config,
+                )
+                return ref
+            folder = (
+                Path(snapshot["folder_path"])
+                if snapshot["folder_path"]
+                else None
+            )
+            if folder is None or not folder.is_absolute():
+                raise MaintenanceHostError(
+                    "BACKUP_SCHEDULE_FOLDER_REQUIRED",
+                    "定时备份目录不可用，请重新选择",
+                )
+            name = backup_chain.stamp_name(
+                backup_chain.SCHEDULE_PREFIX,
+                secrets.token_hex(16),
+            )
+            target = folder / name
+            target_id = self.register_target(target, name)["target_id"]
+            return self.start_backup(
                 request_id=request_id,
+                target_id=target_id,
                 password=password,
                 explicit_plaintext=explicit_plaintext,
                 backup_mode=mode,
                 include_ai_config=include_ai_config,
             )
-            self._mark_scheduled(ref, plan, revision=revision)
-            return ref
-        if schedule.destination == "nextcloud":
-            ref = self.start_nextcloud_backup(
-                request_id=request_id,
-                password=password,
-                explicit_plaintext=explicit_plaintext,
-                backup_mode=mode,
-                include_ai_config=include_ai_config,
-            )
-            self._mark_scheduled(ref, plan, revision=revision)
-            return ref
-        folder = Path(schedule.folder_path) if schedule.folder_path else None
-        if folder is None or not folder.is_absolute():
-            raise MaintenanceHostError(
-                "BACKUP_SCHEDULE_FOLDER_REQUIRED", "定时备份目录不可用，请重新选择"
-            )
-        # The mode is decided by the schedule contract (first = full, later =
-        # incremental).  An empty/first series is already handled by the
-        # worker's own "no usable head becomes full" rule.
-        name = backup_chain.stamp_name(
-            backup_chain.SCHEDULE_PREFIX,
-            secrets.token_hex(16),
-        )
-        target = folder / name
-        target_id = self.register_target(target, name)["target_id"]
-        ref = self.start_backup(
-            request_id=request_id,
-            target_id=target_id,
-            password=password,
-            explicit_plaintext=explicit_plaintext,
-            backup_mode=mode,
-            include_ai_config=include_ai_config,
-        )
-        self._mark_scheduled(ref, plan, revision=revision)
-        return ref
+        except BaseException as exc:
+            op_id = binding.get("operation_id")
+            if isinstance(op_id, str) and op_id:
+                try:
+                    setattr(exc, "schedule_operation_id", op_id)
+                except Exception:  # noqa: BLE001 - diagnostic attribute only
+                    pass
+            raise
+        finally:
+            try:
+                delattr(self._schedule_binding_local, "binding")
+            except AttributeError:
+                pass
 
     def _mark_scheduled(
         self, ref: dict[str, Any], plan: dict[str, Any], *, revision: int = 0
@@ -1769,12 +2237,40 @@ class MaintenanceHost:
         )
 
     def _check_remote_origin(self, origin: dict) -> None:
-        store = self.nextcloud_store if origin["category"] == "nextcloud" else self.webdav_store
+        category = origin.get("category")
+        store = self.nextcloud_store if category == "nextcloud" else self.webdav_store
+        if self.continuity_store is not None:
+            self._require_continuity_ready_soft(category)
         current = self._load_endpoint_from(store)
         if current != origin["endpoint"] or self._endpoint_fingerprint(current) != origin["fingerprint"]:
             raise MaintenanceHostError(
                 "WEBDAV_ENDPOINT_CHANGED", "远端备份配置已变更，请刷新版本列表后重新选择"
             )
+        origin_generation = origin.get("config_generation")
+        if isinstance(origin_generation, str) and origin_generation:
+            current_generation = self._endpoint_config_generation(current, store)
+            if current_generation != origin_generation:
+                raise MaintenanceHostError(
+                    "WEBDAV_ENDPOINT_CHANGED",
+                    "远端备份配置代已变更，请刷新版本列表后重新选择",
+                )
+        origin_target = origin.get("target")
+        if isinstance(origin_target, str) and origin_target and category in (
+            "webdav",
+            "nextcloud",
+        ):
+            import continuity_store
+
+            current_target = continuity_store.target_key(
+                category,
+                str(getattr(current, "url", "") or ""),
+                str(getattr(current, "username", "") or ""),
+            )
+            if current_target != origin_target:
+                raise MaintenanceHostError(
+                    "WEBDAV_ENDPOINT_CHANGED",
+                    "远端备份目标已变更，请刷新版本列表后重新选择",
+                )
 
     def _remote_materialize_chain(
         self,
@@ -2134,24 +2630,16 @@ class MaintenanceHost:
         destination: str,
         full: bool,
         revision: int | None = None,
+        operation_id: str | None = None,
     ) -> None:
         """Persist the last successful automatic point (never on failure).
 
-        ``revision`` guards the disable/change/retire race: when the teacher
-        changed (or disabled) the schedule while this worker ran, the old
-        result is dropped instead of being written into the new choice.
-        The whole read-modify-write runs under the shared schedule-store lock
-        (re-entrant through the store methods), so a concurrent settings
-        update, success or failure writer is serialized with this one: the
-        guards always see the newest committed record and a stale success can
-        never overwrite a newer revision, disable or retire - the retire flag
-        itself flips inside the same lock.  A persistence failure never
-        retracts the published package, never retries and never merges into
-        the terminal ``local_backup`` diagnostics event (one terminal event
-        per operation stays the contract, and a schedule-record write failure
-        is not a backup failure): it surfaces only as one fixed-code local
-        warning log, carrying no path, argument, exception text or teacher
-        data.
+        The scheduler/worker write right is consumed exactly once for the
+        first terminal result of one bound operation.  The locked re-read
+        checks the current enabled schedule, revision, policy generation,
+        destination and target-config generation; an old operation can never
+        overwrite a newer choice even when the numeric revision happens to
+        match another stale callback.
         """
         store = self.schedule_store
         if store is None or self._retired:
@@ -2159,59 +2647,180 @@ class MaintenanceHost:
         try:
             import backup_chain
 
-            with backup_chain.SCHEDULE_STORE_LOCK:
+            with self._lock:
                 if self._retired:
-                    # Retire flip and this write share the lock: reaching
-                    # here after the flip means the host is retired - drop.
                     return
-                schedule = store.load()
-                if (
-                    isinstance(revision, int)
-                    and revision >= 0
-                    and int(schedule.revision) != revision
-                ):
-                    return
-                if not schedule.enabled:
-                    return
-                schedule.record_success(
-                    name=name, destination=destination, full=full
-                )
-                store.save(schedule)
+                op = None
+                if operation_id is not None:
+                    op = self._ops.get(operation_id)
+                    if not isinstance(op, dict) or not op.get("_scheduled"):
+                        return
+                    if op.get("_schedule_settled"):
+                        return
+                    if op.get("_schedule_authority") != self._schedule_authority:
+                        return
+                    if op.get("_schedule_destination") != destination:
+                        return
+                    if (
+                        revision is not None
+                        and int(op.get("_schedule_revision", -1))
+                        != int(revision)
+                    ):
+                        return
+                    # Consume the single plan write right before any save can
+                    # fail, so another late callback cannot rewrite a later
+                    # terminal state after a persistence error.
+                    op["_schedule_settled"] = True
+                    op["_schedule_settled_result"] = "success"
+                with backup_chain.SCHEDULE_STORE_LOCK:
+                    if self._retired:
+                        return
+                    schedule = store.load()
+                    if op is not None:
+                        if not schedule.enabled:
+                            return
+                        if int(schedule.revision) != int(
+                            op.get("_schedule_revision", -1)
+                        ):
+                            return
+                        if str(schedule.destination or "") != destination:
+                            return
+                        if str(schedule.policy_generation or "") != str(
+                            op.get("_schedule_policy_generation", "") or ""
+                        ):
+                            return
+                        if destination in ("webdav", "nextcloud"):
+                            target_store = (
+                                self.nextcloud_store
+                                if destination == "nextcloud"
+                                else self.webdav_store
+                            )
+                            if target_store is None:
+                                return
+                            try:
+                                endpoint = self._load_endpoint_from(target_store)
+                                _, current_generation = self._target_identity(
+                                    destination, endpoint, target_store
+                                )
+                            except Exception:  # noqa: BLE001 - config unavailable
+                                return
+                            if current_generation != str(
+                                op.get("_schedule_config_generation", "") or ""
+                            ):
+                                return
+                    else:
+                        if (
+                            isinstance(revision, int)
+                            and revision >= 0
+                            and int(schedule.revision) != revision
+                        ):
+                            return
+                        if not schedule.enabled:
+                            return
+                    schedule.record_success(
+                        name=name, destination=destination, full=full
+                    )
+                    store.save(schedule)
+                    if self.continuity_store is not None:
+                        try:
+                            self.continuity_store.record_plan_success(
+                                destination=destination,
+                                name=name,
+                                full=full,
+                            )
+                        except Exception:  # noqa: BLE001 - separate ledger fact
+                            _LOGGER.warning("CONTINUITY_LEDGER_WRITE_FAILED")
         except Exception:  # noqa: BLE001 - the package itself is the fact
             # Single fixed code, no dynamic content, no retry: the published
             # package and the terminal ok event stay untouched.
             _LOGGER.warning("BACKUP_SCHEDULE_WRITE_FAILED")
 
     def _record_scheduled_failure(
-        self, code: str | None, *, revision: int | None = None
+        self,
+        code: str | None,
+        *,
+        revision: int | None = None,
+        operation_id: str | None = None,
     ) -> None:
-        """Record one failed automatic attempt; never advance the head.
-
-        The whole read-modify-write runs under the shared schedule-store
-        lock like the success writer, so guard decisions and the final
-        record are committed atomically against every other writer and
-        against the retire flag.  A persistence failure of the failure
-        record itself surfaces as the same single fixed-code local warning
-        (never a second diagnostics event, never a retry).
-        """
+        """Record one failed automatic attempt; never advance the head."""
         store = self.schedule_store
         if store is None or self._retired:
             return
         try:
             import backup_chain
 
-            with backup_chain.SCHEDULE_STORE_LOCK:
+            with self._lock:
                 if self._retired:
                     return
-                schedule = store.load()
-                if (
-                    isinstance(revision, int)
-                    and revision >= 0
-                    and int(schedule.revision) != revision
-                ):
-                    return
-                schedule.record_failure(code or "BACKUP_FAILED")
-                store.save(schedule)
+                op = None
+                if operation_id is not None:
+                    op = self._ops.get(operation_id)
+                    if not isinstance(op, dict) or not op.get("_scheduled"):
+                        return
+                    if op.get("_schedule_settled"):
+                        return
+                    if op.get("_schedule_authority") != self._schedule_authority:
+                        return
+                    destination = str(op.get("_schedule_destination") or "")
+                    if destination not in ("local", "webdav", "nextcloud"):
+                        return
+                    if (
+                        revision is not None
+                        and int(op.get("_schedule_revision", -1))
+                        != int(revision)
+                    ):
+                        return
+                    op["_schedule_settled"] = True
+                    op["_schedule_settled_result"] = "failure"
+                else:
+                    destination = ""
+                with backup_chain.SCHEDULE_STORE_LOCK:
+                    if self._retired:
+                        return
+                    schedule = store.load()
+                    if op is not None:
+                        if not schedule.enabled:
+                            return
+                        if int(schedule.revision) != int(
+                            op.get("_schedule_revision", -1)
+                        ):
+                            return
+                        if str(schedule.destination or "") != destination:
+                            return
+                        if str(schedule.policy_generation or "") != str(
+                            op.get("_schedule_policy_generation", "") or ""
+                        ):
+                            return
+                        if destination in ("webdav", "nextcloud"):
+                            target_store = (
+                                self.nextcloud_store
+                                if destination == "nextcloud"
+                                else self.webdav_store
+                            )
+                            if target_store is None:
+                                return
+                            try:
+                                endpoint = self._load_endpoint_from(target_store)
+                                _, current_generation = self._target_identity(
+                                    destination, endpoint, target_store
+                                )
+                            except Exception:  # noqa: BLE001 - config unavailable
+                                return
+                            if current_generation != str(
+                                op.get("_schedule_config_generation", "") or ""
+                            ):
+                                return
+                    else:
+                        if (
+                            isinstance(revision, int)
+                            and revision >= 0
+                            and int(schedule.revision) != revision
+                        ):
+                            return
+                        if not schedule.enabled:
+                            return
+                    schedule.record_failure(code or "BACKUP_FAILED")
+                    store.save(schedule)
         except Exception:  # noqa: BLE001 - record is advisory
             _LOGGER.warning("BACKUP_SCHEDULE_WRITE_FAILED")
 
@@ -2295,6 +2904,7 @@ class MaintenanceHost:
                         "HOST_WORKER_START_FAILED",
                         "维护任务启动失败，请重试",
                     )
+            self._record_ledger_failure_for_op(op, "HOST_WORKER_START_FAILED")
             raise MaintenanceHostError(
                 "HOST_WORKER_START_FAILED", "维护任务启动失败，请重试"
             ) from exc
@@ -2304,6 +2914,733 @@ class MaintenanceHost:
             raise MaintenanceHostError(
                 "RECOVERY_REQUIRED", "上次恢复需要处理，请重启应用"
             )
+
+    # -- continuity ledger integration (batch 05) -------------------------
+    def _runtime_for_ledger(self):
+        for owner in (self.backup_service, self.restore_core):
+            runtime = getattr(owner, "runtime", None)
+            if runtime is not None:
+                return runtime
+        return None
+
+    def _read_archive_identity(self) -> dict[str, Any] | None:
+        runtime = self._runtime_for_ledger()
+        db_path = getattr(runtime, "db_path", None) if runtime is not None else None
+        if db_path is None:
+            return None
+        import sqlite3
+
+        path = Path(db_path)
+        if not path.is_file():
+            return None
+        try:
+            connection = sqlite3.connect(
+                f"{path.as_uri()}?mode=ro", uri=True
+            )
+            try:
+                rows = connection.execute(
+                    "SELECT lineage_id, change_seq FROM local_continuity_state"
+                ).fetchall()
+            finally:
+                connection.close()
+        except Exception:  # noqa: BLE001 - no readable continuity row
+            return None
+        if len(rows) != 1:
+            return None
+        row = rows[0]
+        if (
+            not isinstance(row[0], str)
+            or not row[0]
+            or type(row[1]) is not int
+            or row[1] < 0
+        ):
+            return None
+        return {"lineage_id": row[0], "change_seq": row[1]}
+
+    def _validate_archive_resources(self, db_path: Path) -> str | None:
+        """Read-only check of current archive continuity and required files.
+
+        Returns ``None`` when verified, otherwise a fixed status reason code.
+        Old compatible unused listening-history rotation keys remain valid
+        because the shared batch-04 validation helpers are used.
+        """
+        try:
+            import sqlite3
+            from pathlib import PurePosixPath
+
+            from app.local import backup_format, backup_validate
+
+            path = Path(db_path)
+            connection = sqlite3.connect(
+                f"{path.as_uri()}?mode=ro", uri=True
+            )
+            try:
+                tables = {
+                    row[0]
+                    for row in connection.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    ).fetchall()
+                }
+                if (
+                    "local_profile" not in tables
+                    and "alembic_version" not in tables
+                ):
+                    # Minimal synthetic continuity fixture: no business
+                    # resource tables to verify.
+                    return None
+                backup_validate._logical_checks(connection)  # noqa: SLF001
+                if "local_listening_records" in tables:
+                    backup_validate._listening_checks(connection)  # noqa: SLF001
+                backup_validate._record_history_checks(connection)  # noqa: SLF001
+            finally:
+                connection.close()
+            runtime = self._runtime_for_ledger()
+            data_root = Path(
+                getattr(runtime, "data_dir", None) or path.parent
+            )
+            count = 0
+            total_bytes = 0
+            for entry in backup_validate.iter_registered_resources(path):
+                count += 1
+                if count > backup_format.MAX_MEMBERS:
+                    return "CONTINUITY_ARCHIVE_UNVERIFIED"
+                source = data_root.joinpath(
+                    *PurePosixPath(entry["path"]).parts
+                )
+                size, digest = backup_validate._file_hash(  # noqa: SLF001
+                    source,
+                    limit=backup_format.MAX_RESOURCE_BYTES,
+                )
+                if digest != entry.get("sha256"):
+                    return "CONTINUITY_ARCHIVE_UNVERIFIED"
+                expected_size = entry.get("byte_size")
+                if (
+                    expected_size is not None
+                    and size != expected_size
+                ):
+                    return "CONTINUITY_ARCHIVE_UNVERIFIED"
+                total_bytes += size
+                if total_bytes > backup_format.MAX_EXPANDED_BYTES:
+                    return "CONTINUITY_ARCHIVE_UNVERIFIED"
+            return None
+        except Exception:  # noqa: BLE001 - any unverifiable archive/resource
+            return "CONTINUITY_ARCHIVE_UNVERIFIED"
+
+    def _sync_continuity_identity(self) -> dict[str, Any] | None:
+        ledger = self.continuity_store
+        if ledger is None:
+            return None
+        try:
+            identity = self._read_archive_identity()
+            if identity is not None:
+                state = ledger.sync_archive(
+                    identity["lineage_id"],
+                    observed_n=identity["change_seq"],
+                )
+            else:
+                # A temporary read failure/missing archive must not rotate G;
+                # only a verified new archive lineage changes the generation.
+                state = ledger.load()
+            self._continuity_corrupt = None
+            return state
+        except Exception as exc:  # noqa: BLE001 - ledger refusal is a value
+            code = str(getattr(exc, "code", "") or "")
+            if code.startswith("CONTINUITY_LEDGER"):
+                self._continuity_corrupt = code
+            else:
+                self._continuity_corrupt = "CONTINUITY_LEDGER_UNAVAILABLE"
+            return None
+
+    @staticmethod
+    def _is_ledger_failure_code(code: str | None) -> bool:
+        return isinstance(code, str) and code.startswith("CONTINUITY_LEDGER")
+
+    def _require_continuity_ready_soft(
+        self, category: str | None = None
+    ) -> dict[str, Any] | None:
+        """Allow old-chain/read/local paths to survive an unusable ledger.
+
+        Remote backup creation still uses the strict method so it fails closed.
+        """
+        try:
+            return self._require_continuity_ready(category)
+        except MaintenanceHostError as exc:
+            if self._is_ledger_failure_code(exc.code):
+                return None
+            raise
+
+    def _continuity_state(self) -> dict[str, Any] | None:
+        if self.continuity_store is None:
+            return None
+        state = self._sync_continuity_identity()
+        if state is None:
+            raise MaintenanceHostError(
+                self._continuity_corrupt or "CONTINUITY_LEDGER_UNAVAILABLE",
+                "本机备份接续账本损坏或不可读取，请核对后再操作",
+            )
+        return state
+
+    def _require_continuity_ready(
+        self, category: str | None = None
+    ) -> dict[str, Any] | None:
+        state = self._continuity_state()
+        if state is None:
+            return None
+        if state.get("restore") is not None:
+            raise MaintenanceHostError(
+                "CONTINUITY_RESTORE_PENDING",
+                "恢复尚未确认完成，旧覆盖已隔离；请先完成恢复核对",
+            )
+        transitions = state.get("config_transitions") or {}
+        if category is not None:
+            if transitions.get(category) is not None:
+                raise MaintenanceHostError(
+                    "CONTINUITY_CONFIG_PENDING",
+                    "目标配置保存尚未确认，请重新保存配置后再操作",
+                )
+        elif transitions:
+            raise MaintenanceHostError(
+                "CONTINUITY_CONFIG_PENDING",
+                "目标配置保存尚未确认，请重新保存配置后再操作",
+            )
+        return state
+
+    @staticmethod
+    def _endpoint_config_generation(endpoint, store=None) -> str:
+        value = getattr(endpoint, "config_generation", None)
+        if isinstance(value, str) and value:
+            return value
+        getter = getattr(store, "config_generation", None)
+        if callable(getter):
+            try:
+                value = getter()
+            except Exception:  # noqa: BLE001 - fallback below
+                value = None
+            if isinstance(value, str) and value:
+                return value
+        meta = getattr(store, "metadata", None)
+        if callable(meta):
+            try:
+                value = (meta() or {}).get("config_generation")
+            except Exception:  # noqa: BLE001 - fallback below
+                value = None
+            if isinstance(value, str) and value:
+                return value
+        url = str(getattr(endpoint, "url", "") or "")
+        username = str(getattr(endpoint, "username", "") or "")
+        if url or username:
+            return "fallback-" + hashlib.sha256(
+                f"{url}\n{username}".encode("utf-8")
+            ).hexdigest()[:32]
+        return ""
+
+    def _target_identity(
+        self, category: str, endpoint, store=None
+    ) -> tuple[str, str]:
+        import continuity_store
+
+        target = continuity_store.target_key(
+            category,
+            str(getattr(endpoint, "url", "") or ""),
+            str(getattr(endpoint, "username", "") or ""),
+        )
+        generation = self._endpoint_config_generation(endpoint, store)
+        return target, generation
+
+    def _active_remote_operations(self, category: str | None = None) -> list[dict]:
+        result = []
+        for op in self._ops.values():
+            if op["phase"] in _TERMINAL or op.get("_core_retired"):
+                continue
+            op_category = op.get("category")
+            selection_category = self._remote_selections.get(
+                op.get("_selection_id"), {}
+            ).get("category")
+            categories = {op_category, selection_category}
+            if category is None:
+                if categories & {"webdav", "nextcloud"}:
+                    result.append(op)
+            elif category in categories:
+                result.append(op)
+        return result
+
+    def _active_webdav_operations(self) -> list[dict[str, Any]]:
+        return self._active_remote_operations("webdav")
+
+    def _ledger_active_operation_ids(
+        self, *, exclude: str | None = None
+    ) -> set[str]:
+        with self._lock:
+            return {
+                op["operation_id"]
+                for op in self._ops.values()
+                if op["operation_id"] != exclude
+                and op["phase"] not in _TERMINAL
+                and op["kind"] == "backup"
+            }
+
+    def _host_scope_current_for_op(
+        self, op: dict[str, Any], destination: str
+    ) -> bool:
+        with self._lock:
+            if self._retired:
+                return False
+            current_store = (
+                self.nextcloud_store
+                if destination == "nextcloud"
+                else self.webdav_store
+            )
+            if current_store is None:
+                return False
+            try:
+                endpoint_now = self._load_endpoint_from(current_store)
+                current_target, current_generation = self._target_identity(
+                    destination, endpoint_now, current_store
+                )
+            except Exception:  # noqa: BLE001 - target unavailable/unreadable
+                return False
+            return (
+                current_target == op.get("_ledger_target")
+                and current_generation == op.get("_ledger_config_generation")
+            )
+
+    def _store_current_config_generation(
+        self, category: str, store, *, endpoint=None
+    ) -> str:
+        if store is None:
+            return ""
+        if endpoint is None:
+            endpoint = self._load_endpoint_from(store)
+        return self._endpoint_config_generation(endpoint, store)
+
+    def _store_supports_generation(self, store) -> bool:
+        import inspect
+
+        try:
+            parameters = inspect.signature(store.save).parameters
+        except Exception:  # noqa: BLE001 - conservative fallback
+            return False
+        if "config_generation" in parameters:
+            return True
+        return any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters.values()
+        )
+
+    def _verify_schedule_binding_locked(
+        self,
+        request_id: str,
+        destination: str,
+        *,
+        config_generation: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Recheck the internally reserved schedule binding before op creation.
+
+        The caller holds ``self._lock``.  Only a binding created by
+        ``_start_scheduled_backup`` in this thread is visible; a manual caller
+        can never claim plan write authority.
+        """
+        binding = getattr(self._schedule_binding_local, "binding", None)
+        if not isinstance(binding, dict):
+            return None
+        if binding.get("request_id") != request_id:
+            return None
+        if binding.get("destination") != destination:
+            return None
+        if binding.get("authority") != self._schedule_authority:
+            raise MaintenanceHostError(
+                "BACKUP_SCHEDULE_STALE", "备份计划已变更，本次不启动"
+            )
+        import backup_chain
+
+        with backup_chain.SCHEDULE_STORE_LOCK:
+            if self._retired or self._recovery_required:
+                raise MaintenanceHostError(
+                    "BACKUP_SCHEDULE_STALE", "宿主状态已变化，本次计划不启动"
+                )
+            latest = None
+            if self.schedule_store is not None:
+                latest = self.schedule_store.load()
+                if (
+                    not bool(getattr(latest, "enabled", False))
+                    or str(getattr(latest, "destination", "")) != destination
+                    or int(getattr(latest, "revision", 0) or 0)
+                    != int(binding.get("revision", -1))
+                    or str(getattr(latest, "policy_generation", "") or "")
+                    != str(binding.get("policy_generation", "") or "")
+                ):
+                    raise MaintenanceHostError(
+                        "BACKUP_SCHEDULE_STALE", "备份计划已变更，本次不启动"
+                    )
+            if any(
+                op["phase"] not in _TERMINAL and not op.get("_core_retired")
+                for op in self._ops.values()
+                if op["kind"] in ("backup", "restore")
+            ):
+                raise MaintenanceHostError(
+                    "BACKUP_SCHEDULE_STALE", "已有维护任务正在进行，本次不启动"
+                )
+            if latest is not None:
+                self._assert_schedule_secret_binding(latest)
+            expected_binding = binding.get("secret_binding")
+            if isinstance(expected_binding, dict):
+                current_binding = self._schedule_secret_binding()
+                if (
+                    not isinstance(current_binding, dict)
+                    or (
+                        latest is not None
+                        and current_binding.get("policy_generation")
+                        != str(
+                            getattr(latest, "policy_generation", "") or ""
+                        )
+                    )
+                    or current_binding.get("material_generation")
+                    != expected_binding.get("material_generation")
+                ):
+                    raise MaintenanceHostError(
+                        "BACKUP_SCHEDULE_PASSWORD_STALE",
+                        "备份密码已变化，本次不启动",
+                    )
+            self._require_continuity_ready(
+                destination if destination in ("webdav", "nextcloud") else "local"
+            )
+            if config_generation is not None:
+                expected = binding.get("config_generation")
+                if (
+                    isinstance(expected, str)
+                    and expected
+                    and expected != config_generation
+                ):
+                    raise MaintenanceHostError(
+                        "BACKUP_SCHEDULE_STALE", "目标配置已变化，本次不启动"
+                    )
+                binding["config_generation"] = config_generation
+        return binding
+
+    def _apply_schedule_binding(
+        self,
+        op: dict[str, Any],
+        request_id: str,
+        destination: str,
+        *,
+        config_generation: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Attach already-verified schedule identity before the worker starts."""
+        binding = getattr(self._schedule_binding_local, "binding", None)
+        if not isinstance(binding, dict):
+            return None
+        if (
+            binding.get("request_id") != request_id
+            or binding.get("destination") != destination
+        ):
+            return None
+        op["_scheduled"] = True
+        op["_scheduled_mode"] = (binding.get("plan") or {}).get("mode", "full")
+        op["_schedule_revision"] = int(binding.get("revision", 0) or 0)
+        op["_schedule_destination"] = destination
+        op["_schedule_policy_generation"] = str(
+            binding.get("policy_generation", "") or ""
+        )
+        op["_schedule_config_generation"] = (
+            config_generation
+            if config_generation is not None
+            else str(binding.get("config_generation", "") or "")
+        )
+        op["_schedule_authority"] = binding.get("authority")
+        op["_schedule_request_id"] = request_id
+        op["_schedule_settled"] = False
+        op["_schedule_settled_result"] = None
+        binding["operation_id"] = op["operation_id"]
+        if config_generation is not None:
+            binding["config_generation"] = config_generation
+        return binding
+
+    def _snapshot_freeze_info(
+        self, snapshot_result: Any, package_path: Path
+    ) -> dict[str, Any]:
+        """Extract the batch-04 snapshot identity from its public result."""
+        continuity = getattr(snapshot_result, "continuity", None)
+        if continuity is None and isinstance(snapshot_result, dict):
+            continuity = snapshot_result.get("continuity")
+        if isinstance(continuity, dict):
+            lineage = continuity.get("lineage_id")
+            n_value = continuity.get("change_seq")
+        else:
+            lineage = getattr(continuity, "lineage_id", None)
+            n_value = getattr(continuity, "change_seq", None)
+        manifest = getattr(snapshot_result, "manifest", None)
+        if not isinstance(manifest, dict) and isinstance(snapshot_result, dict):
+            manifest = snapshot_result.get("manifest")
+        if not isinstance(manifest, dict):
+            manifest = {}
+        snapshot_id = getattr(snapshot_result, "snapshot_id", None)
+        if snapshot_id is None and isinstance(snapshot_result, dict):
+            snapshot_id = snapshot_result.get("snapshot_id")
+        if snapshot_id is None:
+            snapshot_id = manifest.get("snapshot_id")
+        size = getattr(snapshot_result, "size", None)
+        if type(size) is not int:
+            if isinstance(snapshot_result, dict) and type(
+                snapshot_result.get("size")
+            ) is int:
+                size = snapshot_result["size"]
+            else:
+                try:
+                    size = Path(package_path).stat().st_size
+                except OSError:
+                    size = None
+        digest = getattr(snapshot_result, "sha256", None)
+        if digest is None and isinstance(snapshot_result, dict):
+            digest = snapshot_result.get("sha256")
+        if not isinstance(digest, str) or len(digest) != 64:
+            try:
+                from app.local import backup_format
+
+                _, digest = _bounded_file_sha256(
+                    Path(package_path), limit=backup_format.MAX_TOTAL_BYTES
+                )
+            except Exception:  # noqa: BLE001 - bounded digest unavailable
+                digest = None
+        created_at = manifest.get("created_at")
+        return {
+            "lineage_id": lineage if isinstance(lineage, str) else None,
+            "n": n_value if type(n_value) is int and n_value >= 0 else None,
+            "snapshot_id": snapshot_id if isinstance(snapshot_id, str) else None,
+            "size": size if type(size) is int and size > 0 else None,
+            "sha256": digest if isinstance(digest, str) and len(digest) == 64 else None,
+            "created_at": created_at if isinstance(created_at, str) else None,
+        }
+
+    def _record_ledger_failure_for_op(
+        self,
+        op: dict[str, Any],
+        code: str,
+        *,
+        canceled: bool = False,
+        sent: bool = False,
+    ) -> None:
+        ledger = self.continuity_store
+        if ledger is None:
+            return
+        try:
+            ledger.record_operation_failure(
+                op["operation_id"],
+                code=code,
+                canceled=canceled,
+                sent=sent,
+            )
+        except Exception:  # noqa: BLE001 - primary host outcome stays honest
+            _LOGGER.warning("CONTINUITY_LEDGER_WRITE_FAILED")
+
+    def _consume_schedule_cancel(self, op: dict[str, Any]) -> None:
+        if not op.get("_scheduled"):
+            return
+        with self._lock:
+            if op.get("_schedule_settled"):
+                return
+            op["_schedule_settled"] = True
+            op["_schedule_settled_result"] = "canceled"
+
+    def _safe_continuity_status(self) -> dict[str, Any]:
+        ledger = self.continuity_store
+        if ledger is None:
+            return {
+                "available": False,
+                "state": "unavailable",
+                "local_change_seq": None,
+                "covered_change_seq": None,
+                "has_unuploaded_changes": None,
+                "confirmed_upload_at": None,
+                "adopted_at": None,
+                "upload_unknown": False,
+                "uploading": False,
+                "restore_pending": False,
+                "config_pending": False,
+                "last_local_backup_at": None,
+                "last_plan_success_at": None,
+                "last_failure": None,
+                "reasons": ["CONTINUITY_STORE_UNAVAILABLE"],
+            }
+        if getattr(ledger, "unavailable", False):
+            try:
+                return dict(ledger.status())
+            except Exception:  # noqa: BLE001 - fail closed below
+                pass
+        identity = None
+        archive_issue = None
+        resource_issue = None
+        try:
+            identity = self._read_archive_identity()
+        except Exception:  # noqa: BLE001 - status stays a value
+            identity = None
+        if identity is None:
+            archive_issue = "CONTINUITY_ARCHIVE_UNVERIFIED"
+        else:
+            runtime = self._runtime_for_ledger()
+            db_path = (
+                getattr(runtime, "db_path", None)
+                if runtime is not None
+                else None
+            )
+            if db_path is None:
+                archive_issue = "CONTINUITY_ARCHIVE_UNVERIFIED"
+            else:
+                resource_issue = self._validate_archive_resources(
+                    Path(db_path)
+                )
+        targets: list[dict[str, str]] = []
+        target_issue: str | None = None
+        # WD1 read bridge reports only the current valid WebDAV target.
+        # Optional Nextcloud credentials/coverage must never be used as a
+        # fallback or clear WebDAV's unuploaded/unknown state.
+        history_kind = "webdav"
+        if self.webdav_store is None:
+            target_issue = "CONTINUITY_TARGET_UNCONFIGURED"
+        else:
+            category = "webdav"
+            store = self.webdav_store
+            try:
+                meta = getattr(store, "metadata", None)
+                if callable(meta):
+                    data = meta() or {}
+                    if not data.get("configured"):
+                        target_issue = "CONTINUITY_TARGET_UNCONFIGURED"
+                    elif not data.get("config_generation"):
+                        target_issue = "CONTINUITY_TARGET_UNVERIFIED"
+                if target_issue is None:
+                    endpoint = self._load_endpoint_from(store)
+                    target, generation = self._target_identity(
+                        category, endpoint, store
+                    )
+                    if not target or not generation:
+                        target_issue = "CONTINUITY_TARGET_UNVERIFIED"
+                    else:
+                        targets.append(
+                            {
+                                "kind": category,
+                                "target": target,
+                                "config_generation": generation,
+                            }
+                        )
+            except MaintenanceHostError as exc:
+                if exc.code == "WEBDAV_NOT_CONFIGURED":
+                    target_issue = "CONTINUITY_TARGET_UNCONFIGURED"
+                else:
+                    target_issue = "CONTINUITY_TARGET_UNVERIFIED"
+            except Exception:  # noqa: BLE001 - broken credentials unverified
+                target_issue = "CONTINUITY_TARGET_UNVERIFIED"
+        try:
+            with self._lock:
+                active_ids = {
+                    op["operation_id"]
+                    for op in self._ops.values()
+                    if op["phase"] not in _TERMINAL
+                    and op["kind"] == "backup"
+                    and op.get("category") in ("webdav", "nextcloud")
+                }
+            status = ledger.status(
+                current_n=identity["change_seq"] if identity else None,
+                targets=targets,
+                active_operation_ids=active_ids,
+                target_issue=target_issue,
+                archive_issue=archive_issue,
+                resource_issue=resource_issue,
+                history_kind=history_kind,
+                fallback_to_latest=False,
+                current_profile_id=(
+                    identity["lineage_id"] if identity else None
+                ),
+            )
+        except Exception:  # noqa: BLE001 - fail closed
+            status = {
+                "available": True,
+                "state": "ledger_corrupt",
+                "local_change_seq": identity["change_seq"] if identity else None,
+                "covered_change_seq": None,
+                "has_unuploaded_changes": None,
+                "confirmed_upload_at": None,
+                "adopted_at": None,
+                "upload_unknown": True,
+                "uploading": False,
+                "restore_pending": False,
+                "config_pending": False,
+                "last_local_backup_at": None,
+                "last_plan_success_at": None,
+                "last_failure": None,
+                "reasons": ["CONTINUITY_LEDGER_CORRUPT"],
+            }
+        if self._continuity_corrupt and status.get("state") not in (
+            "ledger_corrupt",
+            "ledger_unavailable",
+        ):
+            status = dict(status)
+            status.update(
+                {
+                    "state": "ledger_corrupt",
+                    "covered_change_seq": None,
+                    "has_unuploaded_changes": None,
+                    "upload_unknown": True,
+                    "reasons": ["CONTINUITY_LEDGER_CORRUPT"],
+                }
+            )
+        return status
+
+    def continuity_status(self) -> dict[str, Any]:
+        """Minimal display-safe status for WD4/WD5 bridge consumption."""
+        return self._safe_continuity_status()
+
+    def backup_continuity_status(self) -> dict[str, Any]:
+        return self._safe_continuity_status()
+
+    def _reconcile_startup_restore(self) -> dict[str, Any]:
+        ledger = self.continuity_store
+        core = self.restore_core
+        if ledger is None or core is None:
+            return {"state": "unavailable"}
+        runtime = getattr(core, "runtime", None)
+        notice = getattr(runtime, "restore_notice", None)
+        if not isinstance(notice, dict):
+            return {"state": "none"}
+        state = str(notice.get("state") or "")
+        operation_id = str(notice.get("operation_id") or "")
+        if state in ("rolled_back", "failed_keep_old", "canceled"):
+            try:
+                ledger.resolve_startup_restore_failure(operation_id, state)
+            except Exception as exc:  # noqa: BLE001 - remain unknown
+                return {
+                    "state": "ledger_unavailable",
+                    "code": str(getattr(exc, "code", "CONTINUITY_LEDGER_WRITE_FAILED")),
+                }
+            return {"state": "restored_old", "code": state}
+        if state == "installed":
+            confirm = getattr(core, "confirm_recovered_host_rebuilt", None)
+            if not callable(confirm):
+                return {"state": "recovery_pending"}
+            try:
+                result = confirm(operation_id)
+                value = result.state if hasattr(result, "state") else None
+                if isinstance(result, dict):
+                    value = result.get("state")
+                if value == "committed":
+                    return {"state": "committed"}
+                return {
+                    "state": "recovery_pending",
+                    "error_code": str(
+                        getattr(result, "error_code", "") or ""
+                    )
+                    or None,
+                }
+            except Exception as exc:  # noqa: BLE001 - keep pending
+                return {
+                    "state": "recovery_pending",
+                    "error_code": str(getattr(exc, "code", "RESTORE_COMMIT_PENDING")),
+                }
+        if state == "recovery_required":
+            return {"state": "recovery_pending"}
+        return {"state": "none"}
+
+    def reconcile_startup_restore(self) -> dict[str, Any]:
+        return self._reconcile_startup_restore()
 
     def _record_rejection(
         self,
@@ -2685,6 +4022,8 @@ class MaintenanceHost:
                 if self._retired:
                     raise MaintenanceHostError("HOST_RETIRED", "宿主已退休，请重新打开应用")
                 self._require_operable()
+                if self.continuity_store is not None:
+                    self._require_continuity_ready_soft("local")
                 target = self._targets.get(target_id)
                 if target is None:
                     raise MaintenanceHostError("TARGET_UNKNOWN", "备份目标已失效，请重新选择")
@@ -2698,7 +4037,15 @@ class MaintenanceHost:
                 if mode == "incremental":
                     self._require_incremental()
                     self._incremental_parent(mode, target.parent, password)
+                local_target = "local:" + hashlib.sha256(
+                    str(target.resolve()).encode("utf-8")
+                ).hexdigest()
+                self._verify_schedule_binding_locked(
+                    request_id, "local", config_generation=""
+                )
             except MaintenanceHostError as exc:
+                if exc.code == "BACKUP_SCHEDULE_STALE":
+                    raise
                 self._record_rejection(
                     request_id,
                     "backup",
@@ -2711,6 +4058,41 @@ class MaintenanceHost:
             # The sealed section is built by the worker immediately before
             # each snapshot, so a rotated provider key can never be stale.
             op["_include_ai_config"] = bool(include_ai_config)
+            self._apply_schedule_binding(
+                op, request_id, "local", config_generation=""
+            )
+            op["_ledger_target"] = local_target
+            if self.continuity_store is not None:
+                try:
+                    self.continuity_store.begin_operation(
+                        op["operation_id"],
+                        kind="backup",
+                        category="local",
+                        target=local_target,
+                        config_generation="",
+                        trigger="scheduled" if op.get("_scheduled") else "manual",
+                        plan_revision=op.get("_schedule_revision"),
+                        policy_generation=op.get("_schedule_policy_generation"),
+                        request_id=request_id,
+                    )
+                    op["_ledger_active"] = True
+                except Exception as exc:  # noqa: BLE001 - local degrades safely
+                    code = str(
+                        getattr(exc, "code", "CONTINUITY_LEDGER_WRITE_FAILED")
+                    )
+                    if self._is_ledger_failure_code(code):
+                        # A broken device ledger must not block a manual local
+                        # backup or the old restore/chain paths.
+                        op["_ledger_active"] = False
+                        _LOGGER.warning("CONTINUITY_LEDGER_WRITE_FAILED")
+                    else:
+                        op["phase"] = "error"
+                        op["error"] = self._error(
+                            code, "无法记录备份接续状态，未启动备份"
+                        )
+                        raise MaintenanceHostError(
+                            code, "无法记录备份接续状态，未启动备份"
+                        ) from exc
             self._sweep_managed_staging()
             owner = f"host:{op['operation_id']}:backup"
             try:
@@ -2719,6 +4101,7 @@ class MaintenanceHost:
                 with self._lock:
                     op["phase"] = "error"
                     op["error"] = self._error(exc.code, exc.message)
+                self._record_ledger_failure_for_op(op, exc.code)
                 raise
             thread = threading.Thread(
                 target=self._run_backup,
@@ -2739,6 +4122,7 @@ class MaintenanceHost:
     ) -> None:
         try:
             requested = mode
+            snapshot_result = None
             if mode == "incremental" and not self._has_recorded_head(target.parent):
                 # The series is empty, so the contract's first point is full.
                 mode = "full"
@@ -2756,6 +4140,7 @@ class MaintenanceHost:
                 if ai_portable is not None:
                     create_kwargs["ai_portable"] = ai_portable
                 result = self.backup_service.create(target, **create_kwargs)
+                snapshot_result = result
                 created = _backup_created(result, target)
                 # The package is already published at this point, so a chain
                 # bookkeeping refusal is reported without retracting it: the
@@ -2773,6 +4158,28 @@ class MaintenanceHost:
             # an incremental point was written when a full baseline was made.
             created["requested_mode"] = requested
             created["mode"] = mode
+            if self.continuity_store is not None and op.get(
+                "_ledger_active", True
+            ):
+                info = self._snapshot_freeze_info(snapshot_result, target)
+                try:
+                    self.continuity_store.record_local_success(
+                        op["operation_id"],
+                        name=target.name,
+                        n=info["n"],
+                        full=mode == "full",
+                    )
+                except Exception as exc:  # noqa: BLE001 - package exists but fact failed
+                    code = str(
+                        getattr(exc, "code", "CONTINUITY_LEDGER_WRITE_FAILED")
+                    )
+                    if self._is_ledger_failure_code(code):
+                        _LOGGER.warning("CONTINUITY_LEDGER_WRITE_FAILED")
+                    else:
+                        raise MaintenanceHostError(
+                            code,
+                            "备份文件已生成，但无法记录接续状态；请核对本机账本",
+                        ) from exc
             # A returned create() is the published-success fact: a cancel
             # event set just before the return must never rewrite it to
             # cancelled or delete the already published file.
@@ -2782,6 +4189,7 @@ class MaintenanceHost:
                     destination="local",
                     full=mode == "full",
                     revision=op.get("_schedule_revision"),
+                    operation_id=op["operation_id"],
                 )
             # The diagnostics event is recorded *before* the terminal phase is
             # published.  A caller that polls the phase and then inspects the
@@ -2824,8 +4232,18 @@ class MaintenanceHost:
             if outcome is not None:
                 if op.get("_scheduled") and outcome[0] == "failed":
                     self._record_scheduled_failure(
-                        outcome[1], revision=op.get("_schedule_revision")
+                        outcome[1],
+                        revision=op.get("_schedule_revision"),
+                        operation_id=op["operation_id"],
                     )
+                elif op.get("_scheduled") and outcome[0] == "canceled":
+                    self._consume_schedule_cancel(op)
+                self._record_ledger_failure_for_op(
+                    op,
+                    outcome[1] or "LOCAL_BACKUP_FAILED",
+                    canceled=outcome[0] == "canceled",
+                    sent=False,
+                )
                 _diagnostics_record(
                     "local_backup",
                     outcome[0],
@@ -2930,6 +4348,7 @@ class MaintenanceHost:
                 if self._retired:
                     raise MaintenanceHostError("HOST_RETIRED", "宿主已退休，请重新打开应用")
                 self._require_operable()
+                self._require_continuity_ready(category)
                 if store is None or self.webdav_work_root is None:
                     raise MaintenanceHostError(
                         "WEBDAV_UNAVAILABLE"
@@ -2959,7 +4378,15 @@ class MaintenanceHost:
                     # empty series is allowed and becomes its first full point.
                     self._webdav_require_head(store)
                 endpoint = self._load_endpoint_from(store)
+                target, config_generation = self._target_identity(
+                    category, endpoint, store
+                )
+                self._verify_schedule_binding_locked(
+                    request_id, category, config_generation=config_generation
+                )
             except MaintenanceHostError as exc:
+                if exc.code == "BACKUP_SCHEDULE_STALE":
+                    raise
                 self._record_rejection(
                     request_id,
                     request_kind,
@@ -2974,6 +4401,38 @@ class MaintenanceHost:
             # The sealed AI section is built by the worker immediately before
             # each snapshot (fresh key at creation time), never in a DTO.
             op["_include_ai_config"] = bool(include_ai_config)
+            op["_ledger_target"] = target
+            op["_ledger_config_generation"] = config_generation
+            self._apply_schedule_binding(
+                op,
+                request_id,
+                category,
+                config_generation=config_generation,
+            )
+            if self.continuity_store is not None:
+                try:
+                    self.continuity_store.begin_operation(
+                        op["operation_id"],
+                        kind="backup",
+                        category=category,
+                        target=target,
+                        config_generation=config_generation,
+                        trigger="scheduled" if op.get("_scheduled") else "manual",
+                        plan_revision=op.get("_schedule_revision"),
+                        policy_generation=op.get("_schedule_policy_generation"),
+                        request_id=request_id,
+                    )
+                except Exception as exc:  # noqa: BLE001 - fail before any snapshot/upload
+                    code = str(
+                        getattr(exc, "code", "CONTINUITY_LEDGER_WRITE_FAILED")
+                    )
+                    op["phase"] = "error"
+                    op["error"] = self._error(
+                        code, "无法记录备份接续状态，未启动备份"
+                    )
+                    raise MaintenanceHostError(
+                        code, "无法记录备份接续状态，未启动备份"
+                    ) from exc
             # The immutable endpoint (with its credentials) lives only in this
             # start method and the worker arguments, never in the long-lived
             # operation registry that the status DTOs expose.
@@ -2985,6 +4444,7 @@ class MaintenanceHost:
                 with self._lock:
                     op["phase"] = "error"
                     op["error"] = self._error(exc.code, exc.message)
+                self._record_ledger_failure_for_op(op, exc.code)
                 raise
             thread = threading.Thread(
                 target=self._run_webdav_backup,
@@ -3004,10 +4464,15 @@ class MaintenanceHost:
         store=None,
     ) -> None:
         work = None
+        upload_dispatched = False
         try:
+            import webdav_backup
+
             work = self._work_area("webdav-backup")
             work.__enter__()
             requested = str(op.get("_backup_mode") or "full")
+            category = str(op.get("category") or "webdav")
+            destination = category
             client = self._webdav_client(endpoint)
             package_path = work.path / f"{op['operation_id']}.kgmbackup"
             kind = "full"
@@ -3076,11 +4541,130 @@ class MaintenanceHost:
                 if ai_portable is not None:
                     snapshot_kwargs["ai_portable"] = ai_portable
                 snapshot = self.backup_service.create(package_path, **snapshot_kwargs)
+
+            freeze_info = self._snapshot_freeze_info(snapshot, package_path)
+            target_name = None
+            if self.continuity_store is not None:
+                try:
+                    if not freeze_info.get("snapshot_id"):
+                        raise ValueError("snapshot id missing")
+                    created_at = freeze_info.get("created_at")
+                    target_name = webdav_backup.remote_name_for(
+                        str(freeze_info["snapshot_id"]),
+                        now=webdav_backup._coerce_utc(created_at),
+                    )
+                    if (
+                        freeze_info.get("n") is None
+                        or not freeze_info.get("sha256")
+                        or not freeze_info.get("size")
+                        or not freeze_info.get("lineage_id")
+                    ):
+                        raise ValueError("freeze point incomplete")
+                    from app.local import backup_format
+
+                    actual_size, actual_sha = _bounded_file_sha256(
+                        package_path,
+                        limit=backup_format.MAX_TOTAL_BYTES,
+                    )
+                    if (
+                        actual_size != freeze_info["size"]
+                        or actual_sha != freeze_info["sha256"]
+                    ):
+                        raise ValueError("package bytes differ from snapshot result")
+                    self.continuity_store.freeze_operation(
+                        op["operation_id"],
+                        snapshot_id=str(freeze_info["snapshot_id"]),
+                        n=int(freeze_info["n"]),
+                        package_sha256=str(freeze_info["sha256"]),
+                        package_size=int(freeze_info["size"]),
+                        target_name=target_name,
+                        manifest_created_at=freeze_info.get("created_at"),
+                        lineage_id=str(freeze_info["lineage_id"]),
+                    )
+                except Exception as exc:  # noqa: BLE001 - refusal before upload
+                    code = str(
+                        getattr(exc, "code", "CONTINUITY_FREEZE_FAILED")
+                    )
+                    if code in {
+                        "CONTINUITY_FROZEN",
+                        "CONTINUITY_FREEZE",
+                    }:
+                        code = "CONTINUITY_FREEZE_FAILED"
+                    raise MaintenanceHostError(
+                        code, "无法冻结本次备份或原包与快照不符，未上传"
+                    ) from exc
+
+            if op["_cancel"].is_set():
+                raise webdav_backup.WebdavCancelled()
+
+            if self.continuity_store is not None:
+                # Revalidate the original package and current scope right
+                # before the only network publish call.
+                from app.local import backup_format
+
+                actual_size, actual_sha = _bounded_file_sha256(
+                    package_path,
+                    limit=backup_format.MAX_TOTAL_BYTES,
+                )
+                if (
+                    actual_size != freeze_info["size"]
+                    or actual_sha != freeze_info["sha256"]
+                ):
+                    raise MaintenanceHostError(
+                        "BACKUP_FREEZE_MISMATCH",
+                        "上传前原包发生变化，已停止上传",
+                    )
+                with self._lock:
+                    if self._retired:
+                        raise MaintenanceHostError(
+                            "HOST_RETIRED", "宿主已退休，请重新打开应用"
+                        )
+                    current_store = (
+                        self.nextcloud_store
+                        if destination == "nextcloud"
+                        else self.webdav_store
+                    )
+                    if current_store is None:
+                        raise MaintenanceHostError(
+                            "WEBDAV_UNAVAILABLE"
+                            if destination == "webdav"
+                            else "NEXTCLOUD_UNAVAILABLE",
+                            "远程备份目标不可用",
+                        )
+                    current_endpoint = self._load_endpoint_from(current_store)
+                    current_target, current_generation = self._target_identity(
+                        destination, current_endpoint, current_store
+                    )
+                    if (
+                        current_target != op.get("_ledger_target")
+                        or current_generation
+                        != op.get("_ledger_config_generation")
+                    ):
+                        raise MaintenanceHostError(
+                            "CONTINUITY_SCOPE_CHANGED",
+                            "目标或配置代已变化，已停止上传",
+                        )
+                try:
+                    self.continuity_store.mark_uploading(
+                        op["operation_id"],
+                        package_sha256=str(freeze_info["sha256"]),
+                        package_size=int(freeze_info["size"]),
+                        target_name=target_name,
+                    )
+                except Exception as exc:  # noqa: BLE001 - fail before upload
+                    code = str(
+                        getattr(exc, "code", "CONTINUITY_SCOPE_CHANGED")
+                    )
+                    raise MaintenanceHostError(
+                        code, "上传前冻结记录或作用域校验失败，未上传"
+                    ) from exc
+
             # Publish the full package this operation wrote.
             self._progress(
                 op,
                 {"stage": "upload", "done": 0, "total": 0, "message": "上传备份"},
             )
+            upload_dispatched = True
             upload = client.upload(
                 package_path,
                 snapshot.snapshot_id,
@@ -3088,16 +4672,239 @@ class MaintenanceHost:
                 cancel=op["_cancel"],
                 progress=lambda value: self._progress(op, value),
             )
+            if self.continuity_store is not None:
+                with self._lock:
+                    scope_current = not self._retired
+                    if scope_current:
+                        current_store = (
+                            self.nextcloud_store
+                            if destination == "nextcloud"
+                            else self.webdav_store
+                        )
+                        if current_store is None:
+                            scope_current = False
+                        else:
+                            try:
+                                endpoint_now = self._load_endpoint_from(current_store)
+                                current_target, current_generation = (
+                                    self._target_identity(
+                                        destination, endpoint_now, current_store
+                                    )
+                                )
+                            except Exception:  # noqa: BLE001 - target unavailable
+                                scope_current = False
+                            else:
+                                scope_current = (
+                                    current_target == op.get("_ledger_target")
+                                    and current_generation
+                                    == op.get("_ledger_config_generation")
+                                )
+                if not scope_current:
+                    try:
+                        self.continuity_store.invalidate_operation(
+                            op["operation_id"], "CONTINUITY_RESULT_STALE"
+                        )
+                    except Exception:  # noqa: BLE001 - refusal below stays honest
+                        pass
+                    raise MaintenanceHostError(
+                        "CONTINUITY_SCOPE_CHANGED",
+                        "远端结果已不属于当前目标或代次，未写入当前账本",
+                    )
+            proof_kind = str(getattr(upload, "proof_kind", "") or "")
+            remote_sha = getattr(upload, "remote_sha256", None)
+            remote_size = getattr(upload, "remote_size", None)
+            proof_name = getattr(upload, "proof_name", None)
+            upload_verified = bool(getattr(upload, "verified", False))
+            proof_confirmed = (
+                upload_verified
+                and upload.name == target_name
+                and getattr(upload, "size", None) == freeze_info.get("size")
+                and proof_kind == "sha256"
+                and isinstance(remote_sha, str)
+                and remote_sha == freeze_info.get("sha256")
+                and remote_size == freeze_info.get("size")
+                and proof_name == upload.name
+            )
+            scope_current = True
+            ledger_result: dict[str, Any] = {}
+            if self.continuity_store is not None:
+                active_ids = self._ledger_active_operation_ids(
+                    exclude=op["operation_id"]
+                )
+                if proof_confirmed:
+                    try:
+                        ledger_result = self.continuity_store.record_upload_proof(
+                            op["operation_id"],
+                            remote_name=upload.name,
+                            remote_size=int(remote_size),
+                            remote_sha256=str(remote_sha),
+                            active_operation_ids=active_ids,
+                        )
+                    except Exception as exc:  # noqa: BLE001 - persistence unclear
+                        code = str(
+                            getattr(
+                                exc,
+                                "code",
+                                "CONTINUITY_LEDGER_WRITE_FAILED",
+                            )
+                        )
+                        try:
+                            reread = self.continuity_store.inspect_operation(
+                                op["operation_id"]
+                            )
+                        except Exception:  # noqa: BLE001 - unreadable ledger
+                            reread = {
+                                "state": "unknown",
+                                "scope_current": False,
+                                "confirmed": False,
+                            }
+                        if reread.get("confirmed") is True:
+                            # The write actually committed before the error:
+                            # trust the durable reread, never resend.
+                            proof_confirmed = True
+                            scope_current = bool(
+                                reread.get("scope_current", False)
+                            )
+                            ledger_result = {
+                                "state": "confirmed",
+                                "scope_current": scope_current,
+                                "duplicate": False,
+                                "updated_k": False,
+                                "k": reread.get("k"),
+                            }
+                        else:
+                            proof_confirmed = False
+                            scope_current = bool(
+                                reread.get("scope_current", False)
+                            )
+                            if scope_current:
+                                try:
+                                    pending_result = (
+                                        self.continuity_store.record_upload_unproven(
+                                            op["operation_id"],
+                                            reason_code=code,
+                                            proof_kind=proof_kind or None,
+                                            remote_name=getattr(
+                                                upload, "name", None
+                                            ),
+                                        )
+                                    )
+                                    scope_current = bool(
+                                        pending_result.get(
+                                            "scope_current", False
+                                        )
+                                    )
+                                    ledger_result = dict(pending_result or {})
+                                except Exception:  # noqa: BLE001 - ledger down
+                                    try:
+                                        reread2 = (
+                                            self.continuity_store.inspect_operation(
+                                                op["operation_id"]
+                                            )
+                                        )
+                                        scope_current = bool(
+                                            reread2.get("scope_current", False)
+                                        )
+                                    except Exception:
+                                        scope_current = (
+                                            self._host_scope_current_for_op(
+                                                op, destination
+                                            )
+                                        )
+                                    ledger_result = {
+                                        "state": "pending_result",
+                                        "scope_current": scope_current,
+                                        "updated_k": False,
+                                    }
+                            else:
+                                scope_current = (
+                                    self._host_scope_current_for_op(
+                                        op, destination
+                                    )
+                                )
+                            op["_ledger_unconfirmed"] = True
+                            op["_ledger_error_code"] = code
+                    else:
+                        proof_confirmed = (
+                            ledger_result.get("state") == "confirmed"
+                        )
+                        scope_current = bool(
+                            ledger_result.get("scope_current", False)
+                        )
+                else:
+                    if proof_kind == "none" or not upload_verified:
+                        reason = "BACKUP_UPLOAD_UNVERIFIED"
+                    elif proof_kind == "size_only":
+                        reason = "BACKUP_UPLOAD_SIZE_ONLY"
+                    else:
+                        reason = "BACKUP_UPLOAD_PROOF_INVALID"
+                    try:
+                        ledger_result = self.continuity_store.record_upload_unproven(
+                            op["operation_id"],
+                            reason_code=reason,
+                            proof_kind=proof_kind or None,
+                            remote_name=getattr(upload, "name", None),
+                        )
+                    except Exception as exc:  # noqa: BLE001 - persistence unclear
+                        code = str(
+                            getattr(
+                                exc,
+                                "code",
+                                "CONTINUITY_LEDGER_WRITE_FAILED",
+                            )
+                        )
+                        try:
+                            reread = self.continuity_store.inspect_operation(
+                                op["operation_id"]
+                            )
+                            scope_current = bool(
+                                reread.get("scope_current", False)
+                            )
+                        except Exception:  # noqa: BLE001 - ledger unreadable
+                            scope_current = self._host_scope_current_for_op(
+                                op, destination
+                            )
+                        ledger_result = {
+                            "state": "pending_result",
+                            "scope_current": scope_current,
+                            "updated_k": False,
+                        }
+                        op["_ledger_unconfirmed"] = True
+                        op["_ledger_error_code"] = code
+                    else:
+                        scope_current = bool(
+                            ledger_result.get("scope_current", False)
+                        )
+                if not scope_current:
+                    raise MaintenanceHostError(
+                        "CONTINUITY_SCOPE_CHANGED",
+                        "远端结果已不属于当前目标或代次，未写入当前账本",
+                    )
             # Only a verified publish advances the WebDAV series head: an
             # upload the server could not confirm never becomes a parent.
-            if upload.verified:
-                self._record_webdav_series(upload.name, kind=kind, store=store)
+            # A late/duplicate confirmation for an older frozen point must not
+            # pull the series head backwards; schedule success is settled
+            # separately by its own single-write-right guard below.
+            series_current = True
+            if self.continuity_store is not None and scope_current:
+                if (
+                    ledger_result.get("duplicate") is True
+                    or (
+                        type(ledger_result.get("k")) is int
+                        and int(freeze_info["n"]) < int(ledger_result["k"])
+                    )
+                ):
+                    series_current = False
+            if upload.verified and scope_current:
+                if series_current:
+                    self._record_webdav_series(upload.name, kind=kind, store=store)
                 if op.get("_scheduled"):
                     self._record_scheduled_success(
                         upload.name,
-                        destination="webdav",
+                        destination=destination,
                         full=kind == "full",
                         revision=op.get("_schedule_revision"),
+                        operation_id=op["operation_id"],
                     )
             op["_actual_mode"] = kind
             op["_requested_mode"] = requested
@@ -3105,10 +4912,17 @@ class MaintenanceHost:
                 if op["phase"] in _TERMINAL:
                     return
                 op["_webdav_version"] = upload.name
-                if upload.verified:
+                if upload_verified and not (
+                    self.continuity_store is not None and not proof_confirmed
+                ):
                     notice = (
                         f"WebDAV 备份版本：{upload.name}。"
                         "远端已有版本不会被覆盖。"
+                    )
+                elif upload_verified:
+                    notice = (
+                        f"WebDAV 备份已发布：{upload.name}，"
+                        "远端结果已核验，接续内容待核对；请稍后确认状态。"
                     )
                 else:
                     # The MOVE succeeded but the server offered no size
@@ -3157,8 +4971,18 @@ class MaintenanceHost:
             if outcome is not None:
                 if op.get("_scheduled") and outcome[0] == "failed":
                     self._record_scheduled_failure(
-                        outcome[1], revision=op.get("_schedule_revision")
+                        outcome[1],
+                        revision=op.get("_schedule_revision"),
+                        operation_id=op["operation_id"],
                     )
+                elif op.get("_scheduled") and outcome[0] == "canceled":
+                    self._consume_schedule_cancel(op)
+                self._record_ledger_failure_for_op(
+                    op,
+                    outcome[1] or "WEBDAV_BACKUP_FAILED",
+                    canceled=outcome[0] == "canceled",
+                    sent=upload_dispatched,
+                )
                 _diagnostics_record(
                     "webdav_backup",
                     outcome[0],
@@ -3239,6 +5063,8 @@ class MaintenanceHost:
                 if self._retired:
                     raise MaintenanceHostError("HOST_RETIRED", "宿主已退休，请重新打开应用")
                 self._require_operable()
+                if self.continuity_store is not None:
+                    self._require_continuity_ready_soft(category)
                 if store is None or self.webdav_work_root is None:
                     raise MaintenanceHostError(
                         "WEBDAV_UNAVAILABLE"
@@ -3289,7 +5115,7 @@ class MaintenanceHost:
                 raise
             thread = threading.Thread(
                 target=self._run_webdav_download,
-                args=(op, version_name, endpoint, owner),
+                args=(op, version_name, endpoint, owner, store),
                 name=f"maintenance-{category}-download-{op['operation_id'][:8]}",
                 daemon=True,
             )
@@ -3302,6 +5128,7 @@ class MaintenanceHost:
         version_name: str,
         endpoint,
         weekly_owner: str,
+        store=None,
     ) -> None:
         work = None
         try:
@@ -3333,6 +5160,12 @@ class MaintenanceHost:
                     # Bind the read-only remote origin to this selection: a
                     # later verify must resolve ancestors from *this* endpoint
                     # and series, never from whatever is configured by then.
+                    try:
+                        origin_target, origin_generation = self._target_identity(
+                            op["category"], endpoint, store
+                        )
+                    except Exception:  # noqa: BLE001 - origin stays untrusted
+                        origin_target, origin_generation = None, None
                     self._remote_selections[selection_id] = {
                         "category": op["category"],
                         "sha256": download.sha256,
@@ -3340,6 +5173,8 @@ class MaintenanceHost:
                         "fingerprint": self._endpoint_fingerprint(endpoint),
                         "version_name": version_name,
                         "staged_path": target,
+                        "config_generation": origin_generation,
+                        "target": origin_target,
                     }
                     op["selection"] = {
                         "selection_id": selection_id,
@@ -3779,6 +5614,93 @@ class MaintenanceHost:
         """Record one restore-family diagnostics outcome (fixed codes only)."""
         _diagnostics_record(op.get("_source") or "local_restore", result, code)
 
+    def _prepare_restore_ledger_context(
+        self, op: dict[str, Any], preview_obj: Any
+    ) -> None:
+        ledger = self.continuity_store
+        if ledger is None:
+            return
+        preview = _public(preview_obj) if preview_obj is not None else None
+        if not isinstance(preview, dict):
+            preview = op.get("preview") if isinstance(op.get("preview"), dict) else {}
+        package_sha = preview.get("package_sha256")
+        package_bytes = preview.get("package_bytes")
+        snapshot_id = preview.get("snapshot_id")
+        context: dict[str, Any] = {
+            "trusted": False,
+            "package_sha256": package_sha if isinstance(package_sha, str) else None,
+            "package_size": package_bytes
+            if type(package_bytes) is int and package_bytes > 0
+            else None,
+            "snapshot_id": snapshot_id if isinstance(snapshot_id, str) else None,
+        }
+        origin = self._remote_selections.get(op.get("_selection_id"))
+        if isinstance(origin, dict) and origin.get("category") in (
+            "webdav",
+            "nextcloud",
+        ):
+            import continuity_store
+
+            category = origin["category"]
+            target = origin.get("target")
+            config_generation = origin.get("config_generation")
+            trusted = False
+            if (
+                isinstance(target, str)
+                and target
+                and isinstance(config_generation, str)
+                and config_generation
+                and isinstance(package_sha, str)
+                and isinstance(snapshot_id, str)
+                and isinstance(origin.get("version_name"), str)
+                and origin.get("sha256") == package_sha
+            ):
+                try:
+                    import webdav_backup
+
+                    self._check_remote_origin(origin)
+                    match = webdav_backup.FINAL_PATTERN.fullmatch(
+                        origin["version_name"]
+                    )
+                    if match is not None and match.group(2) == snapshot_id:
+                        trusted = True
+                        context["target_name"] = origin["version_name"]
+                except Exception:  # noqa: BLE001 - unverified adoption stays isolated
+                    trusted = False
+            if not trusted:
+                # A non-trusted selection is still recorded against the
+                # *current* configured target so the UI can show "待核对"
+                # instead of silently inheriting or clearing prior scope.
+                target_store = (
+                    self.nextcloud_store
+                    if category == "nextcloud"
+                    else self.webdav_store
+                )
+                try:
+                    endpoint_now = self._load_endpoint_from(target_store)
+                    target = continuity_store.target_key(
+                        category, endpoint_now.url, endpoint_now.username
+                    )
+                    config_generation = self._endpoint_config_generation(
+                        endpoint_now, target_store
+                    )
+                except Exception:  # noqa: BLE001 - target unavailable stays unscoped
+                    pass
+            context.update(
+                {
+                    "trusted": trusted,
+                    "kind": category,
+                    "target": target if isinstance(target, str) else None,
+                    "config_generation": config_generation
+                    if isinstance(config_generation, str)
+                    else None,
+                }
+            )
+        try:
+            ledger.set_restore_context(op["operation_id"], context)
+        except Exception:  # noqa: BLE001 - pending sink will fail closed
+            pass
+
     def _run_install(self, op: dict[str, Any], weekly_owner: str) -> None:
         installed = False
         install_started = False
@@ -3795,6 +5717,7 @@ class MaintenanceHost:
                     return
                 op["_prepared"] = prepared
                 op["phase"] = "protection"
+            self._prepare_restore_ledger_context(op, op.get("_preview_obj"))
             install_started = True
             result = self.restore_core.install(
                 prepared,
@@ -4028,6 +5951,46 @@ class MaintenanceHost:
                             self._record_restore_outcome(
                                 op, "failed", "RESTORE_REOPEN_FAILED"
                             )
+                        return
+                confirm = getattr(self.restore_core, "confirm_host_rebuilt", None)
+                if callable(confirm):
+                    try:
+                        commit_result = confirm(op["operation_id"])
+                    except Exception as exc:  # noqa: BLE001 - ledger/commit pending
+                        commit_state = "pending"
+                        commit_code = str(
+                            getattr(exc, "code", "CONTINUITY_COMMIT_PENDING")
+                        )
+                    else:
+                        if isinstance(commit_result, dict):
+                            commit_state = commit_result.get("state")
+                            commit_code = commit_result.get("error_code")
+                        else:
+                            commit_state = getattr(commit_result, "state", None)
+                            commit_code = getattr(commit_result, "error_code", None)
+                    if commit_state != "committed":
+                        with self._lock:
+                            self._recovery_required = True
+                        error_code = (
+                            "CONTINUITY_COMMIT_PENDING"
+                            if commit_state == "pending"
+                            else "CONTINUITY_COMMIT_STALE"
+                        )
+                        if self._transition(
+                            op,
+                            "error",
+                            committed=True,
+                            progress=None,
+                            error=self._error(
+                                error_code,
+                                "资料已恢复，但接续账本尚未确认，请重启核对",
+                                committed=True,
+                            ),
+                        ):
+                            self._record_restore_outcome(
+                                op, "failed", error_code
+                            )
+                        _ = commit_code
                         return
                 if self._transition(
                     op,

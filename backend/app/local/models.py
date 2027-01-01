@@ -4263,6 +4263,48 @@ class LocalCurriculumDeliberationVersion(LocalBase):
     )
 
 
+class LocalContinuityState(LocalBase):
+    """Per-archive random lineage F and monotonic effective-change sequence N.
+
+    Only identity and sequence metadata live here; the device/target ledger
+    and confirmed coverage K stay in the separate protected device store.
+    """
+
+    __tablename__ = "local_continuity_state"
+    __table_args__ = (
+        CheckConstraint(
+            "length(lineage_id) BETWEEN 16 AND 64",
+            name="ck_local_continuity_state_lineage",
+        ),
+        CheckConstraint(
+            "typeof(change_seq) = 'integer' AND change_seq >= 0",
+            name="ck_local_continuity_state_seq",
+        ),
+        UniqueConstraint(
+            "lineage_id", name="uq_local_continuity_state_lineage"
+        ),
+    )
+
+    profile_id: Mapped[str] = mapped_column(
+        String(32),
+        ForeignKey(
+            "local_profile.id", name="fk_local_continuity_state_profile"
+        ),
+        primary_key=True,
+    )
+    lineage_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    change_seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    last_change_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=False), nullable=True
+    )
+    changed_modules_json: Mapped[list[str] | None] = mapped_column(
+        JSON(none_as_null=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=False), default=utc_now, nullable=False
+    )
+
+
 # Personal todo tables live in their own module but join the shared local
 # metadata so the single migration chain and backup fingerprints see them.
 from app.local import todo_models as _todo_models  # noqa: E402,F401

@@ -104,6 +104,7 @@ from app.local import (
 )
 from app.local.weekly_plan_tokens import scope_hash
 from app.local.base import LocalBase, utc_now
+from app.local.tx import begin_immediate
 from app.local.desktop_preferences_api import (
     DesktopPreferencesOut,
     write_preferences,
@@ -1995,18 +1996,23 @@ def seed_existing_runtime(
         # choices, autosave/sync intervals, completed-todo visibility).  Seed a
         # non-default row so every fingerprint and restore comparison exercises
         # the real 0026 table rather than an empty migration artefact.
-        write_preferences(
-            session,
-            profile_id,
-            DesktopPreferencesOut(
-                autoSaveMinutes=10,
-                todoSyncMinutes=30,
-                firstRunGuideSeen=True,
-                dailyShareChoice="enabled",
-                showCompletedTodos=True,
-            ),
-        )
-        session.commit()
+        begin_immediate(session)
+        try:
+            write_preferences(
+                session,
+                profile_id,
+                DesktopPreferencesOut(
+                    autoSaveMinutes=10,
+                    todoSyncMinutes=30,
+                    firstRunGuideSeen=True,
+                    dailyShareChoice="enabled",
+                    showCompletedTodos=True,
+                ),
+            )
+            session.commit()
+        except BaseException:
+            session.rollback()
+            raise
 
         evidence = _build_evidence(
             session,

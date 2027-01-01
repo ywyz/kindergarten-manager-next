@@ -862,4 +862,579 @@ function baseStatus(overrides = {}) {
   ok('backup version/preview dates use zh-CN month, weekday and local time')
 }
 
+// --- WD1 batch 06 read-only backup continuity bridge -----------------------
+{
+  const calls = []
+  const raw = {
+    available: true,
+    state: 'uncovered',
+    local_change_seq: 7,
+    covered_change_seq: null,
+    has_unuploaded_changes: true,
+    confirmed_upload_at: null,
+    adopted_at: null,
+    upload_unknown: false,
+    uploading: false,
+    restore_pending: false,
+    config_pending: false,
+    last_local_backup_at: null,
+    last_plan_success_at: null,
+    last_failure: null,
+    reasons: ['CONTINUITY_LEDGER_MISSING'],
+  }
+  installApi({
+    async get_backup_continuity_status() {
+      calls.push('primary')
+      return raw
+    },
+    async get_continuity_status() {
+      calls.push('legacy')
+      return { ...raw, state: 'unknown' }
+    },
+    async start_backup() {
+      calls.push('start_backup')
+      return {}
+    },
+    async start_webdav_backup() {
+      calls.push('start_webdav_backup')
+      return {}
+    },
+    async save_webdav_config() {
+      calls.push('save_webdav_config')
+      return {}
+    },
+    async webdav_list_versions() {
+      calls.push('webdav_list_versions')
+      return { versions: [] }
+    },
+  })
+  const host = createBackupRestoreHost()
+  assert.equal(typeof host.getBackupContinuityStatus, 'function')
+  assert.equal(await host.getBackupContinuityStatus(), raw)
+  assert.deepEqual(calls, ['primary'], 'only the primary read method is called')
+
+  const legacyCalls = []
+  installApi({
+    async get_continuity_status() {
+      legacyCalls.push('legacy')
+      return { ...raw, state: 'uncovered' }
+    },
+    async start_backup() {
+      legacyCalls.push('write')
+      return {}
+    },
+  })
+  const legacyHost = createBackupRestoreHost()
+  const legacy = await legacyHost.getBackupContinuityStatus()
+  assert.equal(legacy.state, 'uncovered')
+  assert.deepEqual(legacyCalls, ['legacy'], 'legacy read name is a read-only fallback')
+
+  const oldCalls = []
+  installApi({
+    async start_backup(payload) {
+      oldCalls.push('start_backup')
+      return { request_id: payload.request_id, operation_id: 'op-old', generation: 1 }
+    },
+  })
+  const oldHost = createBackupRestoreHost()
+  const missing = await oldHost.getBackupContinuityStatus()
+  assert.equal(missing.available, false)
+  assert.equal(missing.state, 'unavailable')
+  assert.deepEqual(missing.reasons, ['CONTINUITY_BRIDGE_UNAVAILABLE'])
+  const started = await oldHost.startBackup({
+    requestId: 'req-old',
+    targetId: 'target-1',
+    password: null,
+    explicitPlaintext: true,
+  })
+  assert.equal(started.operationId, 'op-old')
+  assert.deepEqual(oldCalls, ['start_backup'], 'old host original backup path stays usable')
+  ok('continuity read bridge is read-only, allowlisted and preserves old-host backup/restore')
+}
+
+// --- WD1 batch 06-R1 continuity normalization and presentation -------------
+{
+  const {
+    BACKUP_UNSAVED_INPUT_NOTICE,
+    createBackupContinuityHost,
+    describeBackupContinuity,
+    formatBackupDisplayDate,
+    normalizeBackupContinuityStatus,
+    resolveBackupContinuityHost,
+  } = await import('./backupMaintenance.ts')
+  const longText = 'LONG_SENTINEL_' + 'x'.repeat(12000)
+  const sentinels = [
+    'SENTINEL_DEVICE',
+    'SENTINEL_GENERATION',
+    'SENTINEL_TARGET',
+    'SENTINEL_ACCOUNT',
+    'SENTINEL_PATH',
+    'SENTINEL_RAW_ERROR',
+    'LONG_SENTINEL_',
+  ]
+  const coveredRaw = () => ({
+    available: true,
+    state: 'covered',
+    local_change_seq: 7,
+    covered_change_seq: 7,
+    has_unuploaded_changes: false,
+    confirmed_upload_at: '2026-12-31T12:00:00Z',
+    adopted_at: '2026-12-30T08:30:00Z',
+    upload_unknown: false,
+    uploading: false,
+    restore_pending: false,
+    config_pending: false,
+    last_local_backup_at: '2026-12-31T11:00:00Z',
+    last_plan_success_at: '2026-12-31T02:00:00+00:00',
+    last_failure: null,
+    reasons: [],
+    device_id: 'SENTINEL_DEVICE',
+    generation: 'SENTINEL_GENERATION',
+    target: 'SENTINEL_TARGET',
+    account: 'SENTINEL_ACCOUNT',
+    path: 'C:/SENTINEL_PATH',
+    raw_error: 'SENTINEL_RAW_ERROR ' + longText,
+  })
+  const view = normalizeBackupContinuityStatus(coveredRaw())
+  assert.equal(view.available, true)
+  assert.equal(view.state, 'covered')
+  assert.equal(view.targetProofCurrent, true)
+  assert.equal(view.localChangeSeq, 7)
+  assert.equal(view.coveredChangeSeq, 7)
+  assert.equal(view.hasUnuploadedChanges, false)
+  assert.equal(view.confirmedUploadAt, formatBackupDisplayDate('2026-12-31T12:00:00Z'))
+  assert.equal(view.adoptedAt, formatBackupDisplayDate('2026-12-30T08:30:00Z'))
+  assert.equal(view.lastLocalBackupAt, formatBackupDisplayDate('2026-12-31T11:00:00Z'))
+  assert.equal(view.lastPlanSuccessAt, formatBackupDisplayDate('2026-12-31T02:00:00+00:00'))
+  assert.equal(view.historicalConfirmedUploadAt, null)
+  assert.equal(view.historicalAdoptedAt, null)
+  const presented = describeBackupContinuity(view)
+  assert.equal(presented.tone, 'success')
+  assert.equal(presented.headline, '本机已保存内容已备份到此 WebDAV 目标')
+  const presentedText = [presented.headline, presented.detail, ...presented.facts].join(' ')
+  assert.doesNotMatch(presentedText, /同步|远端最新/)
+  assert.match(presented.facts.join('\n'), /本机保存位置：7；目标确认位置：7/)
+  assert.match(presented.facts.join('\n'), /最近确认上传：/)
+  assert.match(presented.facts.join('\n'), /可信采用：/)
+  assert.match(presented.facts.join('\n'), /本地备份成功：/)
+  assert.match(presented.facts.join('\n'), /自动计划成功：/)
+  assert.equal(presented.facts.join('\n').includes('2026-12-31T12:00:00Z'), false)
+  assert.equal(presented.facts.join('\n').includes('GMT'), false)
+  assert.doesNotMatch(BACKUP_UNSAVED_INPUT_NOTICE, /已上传|已覆盖/)
+  assert.match(BACKUP_UNSAVED_INPUT_NOTICE, /未保存输入不会进入备份/)
+  assert.match(BACKUP_UNSAVED_INPUT_NOTICE, /未保存保护/)
+  assert.equal(presented.unsavedNotice, BACKUP_UNSAVED_INPUT_NOTICE)
+  const renderedRaw = JSON.stringify({ view, presented })
+  for (const sentinel of sentinels) {
+    assert.equal(renderedRaw.includes(sentinel), false, `sentinels must be dropped: ${sentinel}`)
+  }
+
+  // Adoption-only success is allowed; adoption is never labelled as an upload.
+  const adoptedOnlyView = normalizeBackupContinuityStatus({
+    ...coveredRaw(),
+    confirmed_upload_at: null,
+    adopted_at: '2026-12-30T08:30:00Z',
+  })
+  assert.equal(adoptedOnlyView.state, 'covered')
+  assert.equal(adoptedOnlyView.targetProofCurrent, true)
+  const adoptedOnly = describeBackupContinuity(adoptedOnlyView)
+  assert.equal(adoptedOnly.tone, 'success')
+  assert.match(adoptedOnly.facts.join('\n'), /可信采用：/)
+  assert.equal(adoptedOnly.facts.join('\n').includes('最近确认上传'), false)
+  assert.equal(adoptedOnly.headline.includes('采用'), false)
+
+  // Valid timezone formats work; missing timezone/invalid date drop the time
+  // and therefore cannot support covered success.
+  const noTimezone = normalizeBackupContinuityStatus({
+    ...coveredRaw(),
+    confirmed_upload_at: '2026-12-31 12:00:00',
+    adopted_at: null,
+  })
+  assert.equal(noTimezone.state, 'unknown')
+  assert.equal(noTimezone.targetProofCurrent, false)
+  assert.equal(noTimezone.confirmedUploadAt, null)
+  assert.notEqual(describeBackupContinuity(noTimezone).tone, 'success')
+
+  // Local folder + plan success do not clear unconfirmed saved changes; times
+  // remain distinct and N/K are save positions.
+  const unuploaded = normalizeBackupContinuityStatus({
+    ...coveredRaw(),
+    state: 'unuploaded',
+    local_change_seq: 8,
+    covered_change_seq: 7,
+    has_unuploaded_changes: true,
+    confirmed_upload_at: '2026-12-31T12:05:00Z',
+    adopted_at: '2026-12-31T12:06:00Z',
+    last_local_backup_at: '2026-12-31T12:07:00Z',
+    last_plan_success_at: '2026-12-31T12:08:00+00:00',
+  })
+  assert.equal(unuploaded.state, 'unuploaded')
+  assert.equal(unuploaded.targetProofCurrent, true)
+  assert.equal(unuploaded.coveredChangeSeq, 7)
+  const unuploadedView = describeBackupContinuity(unuploaded)
+  assert.equal(unuploadedView.tone, 'warning')
+  assert.equal(unuploadedView.headline, '有已保存修改未获确认')
+  const unuploadedText = [unuploadedView.headline, unuploadedView.detail, ...unuploadedView.facts].join(' ')
+  assert.equal(unuploadedText.includes('未上传'), false)
+  assert.equal(unuploadedText.includes('尚未上传'), false)
+  assert.match(unuploadedView.facts.join('\n'), /本机保存位置：8；目标确认位置：7/)
+  assert.match(unuploadedView.facts.join('\n'), /最近确认上传：/)
+  assert.match(unuploadedView.facts.join('\n'), /可信采用：/)
+  assert.match(unuploadedView.facts.join('\n'), /本地备份成功：/)
+  assert.match(unuploadedView.facts.join('\n'), /自动计划成功：/)
+  assert.notEqual(
+    formatBackupDisplayDate('2026-12-31T12:05:00Z'),
+    formatBackupDisplayDate('2026-12-31T12:06:00Z'),
+  )
+
+  // Plain uncovered target: no confirmed position/current upload claim.
+  const uncoveredView = normalizeBackupContinuityStatus({
+    ...coveredRaw(),
+    state: 'uncovered',
+    local_change_seq: 6,
+    covered_change_seq: null,
+    has_unuploaded_changes: true,
+    confirmed_upload_at: null,
+    adopted_at: null,
+    last_local_backup_at: null,
+    last_plan_success_at: null,
+  })
+  assert.equal(uncoveredView.state, 'uncovered')
+  assert.equal(uncoveredView.targetProofCurrent, true)
+  assert.equal(uncoveredView.coveredChangeSeq, null)
+  const uncoveredText = describeBackupContinuity(uncoveredView)
+  assert.equal(uncoveredText.tone, 'warning')
+  assert.equal(uncoveredText.headline, '当前 WebDAV 目标尚无确认覆盖')
+  assert.equal(uncoveredText.facts.join('\n').includes('目标确认位置'), false)
+  assert.match(uncoveredText.facts.join('\n'), /本机保存位置：6/)
+
+  // Size-only / unknown upload: pending is not "definitely unuploaded"; the
+  // last confirmed baseline stays a fact, without any covered success claim.
+  const plainView = normalizeBackupContinuityStatus({
+    ...coveredRaw(),
+    state: 'unknown',
+    local_change_seq: 7,
+    covered_change_seq: 6,
+    has_unuploaded_changes: true,
+    upload_unknown: true,
+    last_failure: {
+      at: '2026-12-31T12:10:00Z',
+      code: 'BACKUP_UPLOAD_SIZE_ONLY',
+    },
+    reasons: ['UPLOAD_RESULT_UNKNOWN'],
+  })
+  assert.equal(plainView.state, 'unknown')
+  assert.equal(plainView.targetProofCurrent, true)
+  assert.equal(plainView.coveredChangeSeq, 6)
+  assert.equal(plainView.confirmedUploadAt, formatBackupDisplayDate('2026-12-31T12:00:00Z'))
+  const plain = describeBackupContinuity(plainView)
+  assert.equal(plain.tone, 'warning')
+  assert.match(plain.headline, /待核对/)
+  assert.match(plain.detail, /有已保存修改未获确认/)
+  assert.match(plain.detail, /上传结果待核对/)
+  const plainText = [plain.headline, plain.detail, ...plain.facts].join(' ')
+  assert.equal(plainText.includes('未上传'), false)
+  assert.equal(plainText.includes('尚未上传'), false)
+  assert.equal(plainText.includes('已备份到'), false)
+  assert.match(plain.facts.join('\n'), /本机保存位置：7；目标确认位置：6/)
+  assert.match(plain.facts.join('\n'), /最近确认上传：/)
+  assert.match(plain.facts.join('\n'), /仅确认文件大小/)
+  assert.equal(JSON.stringify(plain).includes('BACKUP_UPLOAD_SIZE_ONLY'), false)
+
+  // Adapter resolver only reads the allowlisted status endpoints.
+  const readCalls = []
+  installApi({
+    async get_continuity_status() {
+      readCalls.push('read')
+      return coveredRaw()
+    },
+    async start_webdav_backup() {
+      readCalls.push('write')
+      return {}
+    },
+  })
+  const adapter = createBackupContinuityHost()
+  assert.equal((await adapter.getBackupContinuityStatus()).state, 'covered')
+  assert.deepEqual(readCalls, ['read'])
+  const fakeHost = {
+    async getBackupContinuityStatus() {
+      return { available: true, state: 'unconfigured' }
+    },
+  }
+  assert.equal(resolveBackupContinuityHost(fakeHost), fakeHost)
+  const resolvedFromBridge = resolveBackupContinuityHost({
+    getStartupMaintenanceState: async () => ({ state: 'ready' }),
+  })
+  assert.ok(resolvedFromBridge)
+  globalThis.window = {}
+  assert.equal(resolveBackupContinuityHost({}), null)
+  const missingAdapter = await createBackupContinuityHost().getBackupContinuityStatus()
+  assert.equal(missingAdapter.available, false)
+  assert.deepEqual(missingAdapter.reasons, ['CONTINUITY_BRIDGE_UNAVAILABLE'])
+  ok('status view requires complete proof, localizes times, separates facts and drops raw fields')
+}
+
+// --- WD1 batch 06-R1 conservative states, historical attribution, faults ----
+{
+  const {
+    describeBackupContinuity,
+    formatBackupDisplayDate,
+    normalizeBackupContinuityStatus,
+  } = await import('./backupMaintenance.ts')
+  const base = () => ({
+    available: true,
+    state: 'covered',
+    local_change_seq: 8,
+    covered_change_seq: 8,
+    has_unuploaded_changes: false,
+    confirmed_upload_at: '2026-12-31T12:00:00Z',
+    adopted_at: null,
+    upload_unknown: false,
+    uploading: false,
+    restore_pending: false,
+    config_pending: false,
+    last_local_backup_at: '2026-12-31T11:00:00Z',
+    last_plan_success_at: '2026-12-31T02:00:00Z',
+    last_failure: null,
+    reasons: [],
+  })
+  const longText = 'UNKNOWN_' + 'z'.repeat(20000)
+  const positiveHeadline = '本机已保存内容已备份到当前 WebDAV 目标'
+  const assertNotSuccess = (raw, expected, label) => {
+    const view = normalizeBackupContinuityStatus(raw)
+    const p = describeBackupContinuity(view)
+    assert.notEqual(p.tone, 'success', `${label}: no success tone`)
+    assert.notEqual(p.headline, positiveHeadline, `${label}: no covered headline`)
+    const text = [p.headline, p.detail, ...p.facts].join(' ')
+    assert.equal(text.includes('已备份到'), false, `${label}: no covered claim`)
+    assert.equal(text.includes('已覆盖'), false, `${label}: no covered phrase`)
+    assert.doesNotMatch(text, /同步|远端最新/, label)
+    if (expected.state) assert.equal(view.state, expected.state, label)
+    if (expected.targetProof !== undefined) {
+      assert.equal(view.targetProofCurrent, expected.targetProof, label)
+    }
+    if (expected.coveredSeq !== undefined) {
+      assert.equal(view.coveredChangeSeq, expected.coveredSeq, label)
+    }
+    if (expected.headline) assert.match(p.headline, expected.headline, label)
+    if (expected.detail) assert.match(p.detail, expected.detail, label)
+    if (expected.fact) assert.match(p.facts.join('\n'), expected.fact, label)
+    if (expected.notFact) {
+      assert.equal(p.facts.join('\n').includes(expected.notFact), false, label)
+    }
+    const serialized = JSON.stringify({ view, p })
+    assert.equal(serialized.includes(longText), false, `${label}: long text dropped`)
+    assert.equal(serialized.includes('CONTINUITY_RAW_'), false, `${label}: raw code dropped`)
+    return { view, p, text }
+  }
+
+  // Missing proof/timestamps/bad flags/failure/error/inconsistent fields/K>N
+  // must never show success or carry a current confirmed position.
+  assertNotSuccess(
+    { ...base(), confirmed_upload_at: null, adopted_at: null },
+    { state: 'unknown', targetProof: false, coveredSeq: null, headline: /待核对/, detail: /缺少有效的确认时间/ },
+    'missing proof',
+  )
+  assertNotSuccess(
+    { ...base(), confirmed_upload_at: undefined, adopted_at: undefined },
+    { state: 'unknown', targetProof: false, coveredSeq: null, headline: /待核对/, detail: /缺少有效的确认时间/ },
+    'missing dates',
+  )
+  assertNotSuccess(
+    { ...base(), confirmed_upload_at: '2026-02-29T25:54:09+08:00' },
+    { state: 'unknown', targetProof: false, coveredSeq: null, headline: /待核对/, detail: /确认时间无效/ },
+    'corrupt proof time',
+  )
+  assertNotSuccess(
+    { ...base(), upload_unknown: undefined },
+    { state: 'unknown', targetProof: false, coveredSeq: null, headline: /待核对/, detail: /不完整/ },
+    'missing boolean',
+  )
+  assertNotSuccess(
+    { ...base(), last_failure: { at: '2026-12-31T12:10:00Z', code: 'CONTINUITY_RAW_SECRET' } },
+    { state: 'unknown', targetProof: false, coveredSeq: null, headline: /待核对/, fact: /最近失败：/ },
+    'non-empty failure',
+  )
+  assertNotSuccess(
+    { ...base(), error: { code: 'CONTINUITY_LEDGER_UNAVAILABLE', message: longText } },
+    { state: 'ledger_unavailable', targetProof: false, coveredSeq: null, headline: /覆盖记录不可读/ },
+    'error object',
+  )
+  assertNotSuccess(
+    { ...base(), reasons: ['CONTINUITY_LEDGER_CORRUPT'] },
+    { state: 'ledger_corrupt', targetProof: false, coveredSeq: null, headline: /覆盖记录损坏/ },
+    'corrupt reason among success fields',
+  )
+  const kGreater = assertNotSuccess(
+    { ...base(), local_change_seq: 6, covered_change_seq: 8 },
+    { state: 'unknown', targetProof: false, coveredSeq: null, headline: /待核对/, detail: /不一致/ },
+    'K greater than local',
+  )
+  assert.equal(kGreater.p.facts.join('\n').includes('目标确认位置'), false)
+  assert.equal(kGreater.p.facts.join('\n').includes('确认位置：8'), false)
+  assertNotSuccess(
+    { ...base(), last_failure: { at: longText, code: longText }, reasons: [longText] },
+    { state: 'unknown', targetProof: false, coveredSeq: null, headline: /待核对/, fact: /最近失败：/ },
+    'garbage failure and reason',
+  )
+  assertNotSuccess(
+    { ...base(), state: longText },
+    { state: 'unknown', targetProof: false, coveredSeq: null, headline: /待核对/ },
+    'garbage state',
+  )
+  assertNotSuccess(
+    { ...base(), state: 'covered', local_change_seq: 7, covered_change_seq: 7, has_unuploaded_changes: true },
+    { state: 'unknown', targetProof: false, coveredSeq: null, headline: /待核对/, detail: /不完整/ },
+    'contradictory covered booleans',
+  )
+  assertNotSuccess(
+    { ...base(), state: 'unuploaded', local_change_seq: 8, covered_change_seq: 7, has_unuploaded_changes: true, upload_unknown: true },
+    { state: 'unknown', targetProof: false, coveredSeq: null, headline: /待核对/ },
+    'contradictory unuploaded unknown upload',
+  )
+
+  // Real cleared/absent-like history: old time is historical, never current;
+  // unrelated local/plan success stays visible; no affirmative unuploaded copy.
+  const unconfigured = assertNotSuccess(
+    {
+      ...base(),
+      state: 'unconfigured',
+      covered_change_seq: null,
+      has_unuploaded_changes: true,
+      confirmed_upload_at: '2026-12-31T12:04:59Z',
+      last_local_backup_at: '2026-12-31T11:00:00Z',
+      last_plan_success_at: '2026-12-31T02:00:00Z',
+      reasons: ['CONTINUITY_TARGET_UNCONFIGURED'],
+    },
+    {
+      state: 'unconfigured',
+      targetProof: false,
+      coveredSeq: null,
+      headline: /尚未配置 WebDAV 目标/,
+      fact: /此前记录：确认上传 /,
+      notFact: '最近确认上传',
+    },
+    'cleared/unconfigured historical time',
+  )
+  assert.equal(unconfigured.view.confirmedUploadAt, null)
+  assert.equal(
+    unconfigured.view.historicalConfirmedUploadAt,
+    formatBackupDisplayDate('2026-12-31T12:04:59Z'),
+  )
+  const unconfiguredFacts = unconfigured.p.facts.join('\n')
+  assert.equal(unconfiguredFacts.includes('目标确认位置'), false)
+  assert.match(unconfiguredFacts, /本机保存位置：8/)
+  assert.match(unconfiguredFacts, /本地备份成功：/)
+  assert.match(unconfiguredFacts, /自动计划成功：/)
+  assert.equal(unconfigured.text.includes('未上传'), false)
+  assert.equal(unconfigured.text.includes('尚未上传'), false)
+
+  const unreadable = assertNotSuccess(
+    {
+      ...base(),
+      state: 'unknown',
+      covered_change_seq: null,
+      has_unuploaded_changes: true,
+      confirmed_upload_at: '2026-12-31T12:04:59Z',
+      reasons: ['CONTINUITY_TARGET_UNVERIFIED'],
+    },
+    {
+      state: 'unknown',
+      targetProof: false,
+      coveredSeq: null,
+      headline: /待核对/,
+      fact: /此前记录：确认上传 /,
+      notFact: '最近确认上传',
+    },
+    'unreadable target historical time',
+  )
+  assert.equal(unreadable.p.facts.join('\n').includes('目标确认位置'), false)
+  assert.match(unreadable.p.detail, /目标尚未核对/)
+  assert.equal(unreadable.text.includes('未上传'), false)
+
+  const configuration = assertNotSuccess(
+    {
+      ...base(),
+      config_pending: true,
+      confirmed_upload_at: '2026-12-31T12:07:00Z',
+      adopted_at: '2026-12-31T12:07:00Z',
+    },
+    {
+      state: 'config_pending',
+      targetProof: false,
+      coveredSeq: null,
+      headline: /配置保存尚未确认/,
+      fact: /此前记录：确认上传 /,
+      notFact: '目标确认位置',
+    },
+    'config pending isolates old proof',
+  )
+  assert.equal(configuration.view.confirmedUploadAt, null)
+  assert.equal(configuration.view.adoptedAt, null)
+  assert.match(configuration.p.facts.join('\n'), /本地备份成功：/)
+  assert.match(configuration.p.facts.join('\n'), /自动计划成功：/)
+
+  const restorePending = assertNotSuccess(
+    {
+      ...base(),
+      restore_pending: true,
+      covered_change_seq: null,
+      has_unuploaded_changes: null,
+      confirmed_upload_at: null,
+    },
+    { state: 'restore_pending', targetProof: false, coveredSeq: null, headline: /恢复尚未确认完成/ },
+    'restore pending',
+  )
+  assert.equal(restorePending.p.facts.join('\n').includes('目标确认位置'), false)
+
+  const archiveUnverified = assertNotSuccess(
+    {
+      ...base(),
+      state: 'unknown',
+      covered_change_seq: null,
+      confirmed_upload_at: '2026-12-31T12:04:59Z',
+      reasons: ['CONTINUITY_ARCHIVE_UNVERIFIED'],
+    },
+    {
+      state: 'unknown',
+      targetProof: false,
+      coveredSeq: null,
+      headline: /待核对/,
+      detail: /档案或资源尚未核对完整/,
+      notFact: '最近确认上传',
+    },
+    'archive unverified historical time',
+  )
+  assert.match(archiveUnverified.p.facts.join('\n'), /此前记录：确认上传 /)
+
+  // A failed refresh only keeps explicitly historical facts; it never keeps
+  // the old green state, current K or covered wording.
+  const goodView = normalizeBackupContinuityStatus({
+    ...base(),
+    confirmed_upload_at: '2026-12-31T12:07:00Z',
+    last_local_backup_at: '2026-12-31T12:06:00Z',
+    last_plan_success_at: '2026-12-31T12:07:05Z',
+  })
+  const failedRefresh = describeBackupContinuity(goodView, { readFailed: true })
+  assert.equal(failedRefresh.tone, 'warning')
+  assert.equal(failedRefresh.headline, '状态读取失败，当前待核对')
+  const failedText = [failedRefresh.headline, failedRefresh.detail, ...failedRefresh.facts].join(' ')
+  assert.equal(failedText.includes('已备份到'), false)
+  assert.equal(failedText.includes('已覆盖'), false)
+  assert.equal(failedText.includes('目标确认位置'), false)
+  assert.equal(failedText.includes('本机保存位置'), false)
+  assert.match(failedRefresh.facts.join('\n'), /^上次读取：/)
+  assert.match(failedRefresh.facts.join('\n'), /确认上传 /)
+  assert.match(failedRefresh.facts.join('\n'), /本地备份成功 /)
+  assert.match(failedRefresh.facts.join('\n'), /自动计划成功 /)
+  const failedInitial = describeBackupContinuity(
+    normalizeBackupContinuityStatus(null),
+    { readFailed: true },
+  )
+  assert.equal(failedInitial.tone, 'warning')
+  assert.equal(failedInitial.headline, '暂时无法读取备份状态')
+  assert.equal(failedInitial.facts.length, 0)
+  ok('historical/fault/pending/contradictory states never inherit current proof or green')
+}
+
 console.log(`OK B2 backup host adapter (${passed} groups)`)

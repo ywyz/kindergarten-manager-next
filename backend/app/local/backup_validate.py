@@ -96,6 +96,23 @@ def _known_revisions() -> set[str]:
     }
 
 
+def _revision_is_upgrade_target(target: str, source: str) -> bool:
+    """True only when target is the source revision or its descendant."""
+    from alembic.script import ScriptDirectory
+
+    script = ScriptDirectory.from_config(alembic_config())
+    revisions = {revision.revision: revision for revision in script.walk_revisions()}
+    current = revisions.get(target)
+    while current is not None:
+        if current.revision == source:
+            return True
+        down = current.down_revision
+        if down is None or isinstance(down, tuple):
+            return False
+        current = revisions.get(down)
+    return False
+
+
 def _revision(connection: sqlite3.Connection) -> str | None:
     try:
         rows = connection.execute(
@@ -498,6 +515,89 @@ def _count(connection: sqlite3.Connection, sql: str) -> int:
             "BACKUP_DB_LOGICAL_INVALID", "备份数据库业务校验无法执行"
         ) from exc
     return int(row[0] if row is not None else 0)
+
+
+def _continuity_checks(connection: sqlite3.Connection) -> None:
+    from app.local import continuity
+
+    try:
+        continuity.validate_continuity_connection(
+            connection, require_table=False
+        )
+    except continuity.ContinuityStateError as exc:
+        raise BackupValidationError(
+            "BACKUP_DB_LOGICAL_INVALID", "备份数据库连续性状态不一致"
+        ) from exc
+    except sqlite3.Error as exc:
+        raise BackupValidationError(
+            "BACKUP_DB_LOGICAL_INVALID", "备份数据库连续性状态无法核对"
+        ) from exc
+
+
+def _continuity_point(connection: sqlite3.Connection) -> dict[str, Any]:
+    """Read F/N and the archive determination from an already checked DB."""
+    tables = {
+        row[0]
+        for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()
+    }
+    profiles = connection.execute(
+        "SELECT id FROM local_profile"
+    ).fetchall()
+    if len(profiles) > 1:
+        raise BackupValidationError(
+            "BACKUP_DB_LOGICAL_INVALID", "备份数据库档案数量异常"
+        )
+    profile_id = str(profiles[0][0]) if profiles else None
+    if "local_continuity_state" not in tables:
+        return {
+            "state": "legacy_archive" if profiles else "legacy_empty",
+            "has_profile": bool(profiles),
+            "profile_id": profile_id,
+            "lineage_id": None,
+            "change_seq": None,
+        }
+    rows = connection.execute(
+        "SELECT profile_id, lineage_id, change_seq "
+        "FROM local_continuity_state"
+    ).fetchall()
+    if not profiles:
+        return {
+            "state": "empty",
+            "has_profile": False,
+            "profile_id": None,
+            "lineage_id": None,
+            "change_seq": None,
+        }
+    if len(rows) != 1:
+        raise BackupValidationError(
+            "BACKUP_DB_LOGICAL_INVALID", "备份数据库连续性状态缺失或重复"
+        )
+    return {
+        "state": "archive",
+        "has_profile": True,
+        "profile_id": str(rows[0][0]),
+        "lineage_id": str(rows[0][1]),
+        "change_seq": int(rows[0][2]),
+    }
+
+
+def inspect_continuity_state(db_path: Path) -> dict[str, Any]:
+    """Read-only strict continuity point from one database file."""
+    connection = _connect_readonly(db_path)
+    try:
+        tables = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        if "local_continuity_state" in tables:
+            _continuity_checks(connection)
+        return _continuity_point(connection)
+    finally:
+        connection.close()
 
 
 def _logical_checks(connection: sqlite3.Connection) -> None:
@@ -4656,33 +4756,110 @@ def _record_history_checks(connection: sqlite3.Connection) -> None:
         ).fetchall()
     }
     if "local_listening_record_versions" in tables:
+        asset_ids: dict[str, set[str]] = {}
+        asset_owners: dict[str, str] = {}
+        if "local_listening_assets" in tables:
+            for asset_record_id, asset_id in connection.execute(
+                "SELECT record_id, id FROM local_listening_assets"
+            ):
+                owner = str(asset_record_id)
+                key = str(asset_id)
+                asset_ids.setdefault(owner, set()).add(key)
+                asset_owners[key] = owner
         rows = connection.execute(
             "SELECT record_id, version, content_json, content_hash "
             "FROM local_listening_record_versions"
         )
-        for record_id, version, content_json, content_hash in rows:
-            try:
-                content = json.loads(content_json)
-                parsed_hash = _history_content_hash(content)
-            except (TypeError, ValueError):
-                raise BackupValidationError(
-                    "BACKUP_DB_LOGICAL_INVALID",
-                    "备份数据库倾听历史内容不可解析",
-                ) from None
-            if (
-                not isinstance(content, dict)
-                or not isinstance(version, int)
-                or version < 1
-                or content.get("record_id") != record_id
-                or content.get("revision") != version
-                or not isinstance(content_hash, str)
-                or not _HEX64.match(content_hash)
-                or parsed_hash != content_hash
-            ):
-                raise BackupValidationError(
-                    "BACKUP_DB_LOGICAL_INVALID",
-                    "备份数据库倾听历史版本内容不合法",
-                )
+        try:
+            for record_id, version, content_json, content_hash in rows:
+                try:
+                    content = json.loads(content_json)
+                    parsed_hash = _history_content_hash(content)
+                except (TypeError, ValueError):
+                    raise BackupValidationError(
+                        "BACKUP_DB_LOGICAL_INVALID",
+                        "备份数据库倾听历史内容不可解析",
+                    ) from None
+                if (
+                    not isinstance(content, dict)
+                    or not isinstance(version, int)
+                    or version < 1
+                    or content.get("record_id") != record_id
+                    or content.get("revision") != version
+                    or not isinstance(content_hash, str)
+                    or not _HEX64.match(content_hash)
+                    or parsed_hash != content_hash
+                ):
+                    raise BackupValidationError(
+                        "BACKUP_DB_LOGICAL_INVALID",
+                        "备份数据库倾听历史版本内容不合法",
+                    )
+                record_key = str(record_id)
+                record_assets = asset_ids.get(record_key, set())
+                domains = content.get("domains")
+                rotations = content.get("rotations")
+                if not isinstance(domains, list) or not isinstance(rotations, dict):
+                    raise BackupValidationError(
+                        "BACKUP_DB_LOGICAL_INVALID",
+                        "备份数据库倾听历史资源引用不合法",
+                    )
+                for domain in domains:
+                    if not isinstance(domain, dict):
+                        raise BackupValidationError(
+                            "BACKUP_DB_LOGICAL_INVALID",
+                            "备份数据库倾听历史资源引用不合法",
+                        )
+                    groups = domain.get("groups")
+                    if not isinstance(groups, list):
+                        raise BackupValidationError(
+                            "BACKUP_DB_LOGICAL_INVALID",
+                            "备份数据库倾听历史资源引用不合法",
+                        )
+                    for group in groups:
+                        if not isinstance(group, dict):
+                            raise BackupValidationError(
+                                "BACKUP_DB_LOGICAL_INVALID",
+                                "备份数据库倾听历史资源引用不合法",
+                            )
+                        asset_id = group.get("asset_id")
+                        if asset_id is not None and (
+                            not isinstance(asset_id, str)
+                            or asset_id not in record_assets
+                        ):
+                            raise BackupValidationError(
+                                "BACKUP_DB_LOGICAL_INVALID",
+                                "备份数据库倾听历史照片引用缺失",
+                            )
+                for asset_id, quarter in rotations.items():
+                    if (
+                        not isinstance(asset_id, str)
+                        or type(quarter) is not int
+                        or quarter not in (0, 1, 2, 3)
+                    ):
+                        raise BackupValidationError(
+                            "BACKUP_DB_LOGICAL_INVALID",
+                            "备份数据库倾听历史旋转引用不合法",
+                        )
+                    if asset_id in record_assets:
+                        continue
+                    # ``rotations`` snapshots every asset row present at that
+                    # revision, not only photos currently bound to a group.
+                    # Historical rows may retain a valid unused direction key
+                    # after a legacy writer removed that unreferenced asset.
+                    # Real group bindings were checked above and must still
+                    # resolve to this record's live assets; unused keys must
+                    # be structurally valid and must never name another
+                    # record's asset.
+                    if (
+                        _OPAQUE_ID.fullmatch(asset_id) is None
+                        or asset_owners.get(asset_id, record_key) != record_key
+                    ):
+                        raise BackupValidationError(
+                            "BACKUP_DB_LOGICAL_INVALID",
+                            "备份数据库倾听历史旋转引用不合法",
+                        )
+        finally:
+            rows.close()
     if "local_curriculum_deliberation_versions" in tables:
         from app.local import curriculum_content
 
@@ -4690,45 +4867,48 @@ def _record_history_checks(connection: sqlite3.Connection) -> None:
             "SELECT record_id, version, content_json, content_hash, "
             "document_json FROM local_curriculum_deliberation_versions"
         )
-        for (
-            record_id,
-            version,
-            content_json,
-            content_hash,
-            document_json,
-        ) in rows:
-            try:
-                content = json.loads(content_json)
-                parsed_hash = _history_content_hash(content)
-            except (TypeError, ValueError):
-                raise BackupValidationError(
-                    "BACKUP_DB_LOGICAL_INVALID",
-                    "备份数据库课程审议历史内容不可解析",
-                ) from None
-            if (
-                not isinstance(content, dict)
-                or not isinstance(version, int)
-                or version < 1
-                or not isinstance(content_hash, str)
-                or not _HEX64.match(content_hash)
-                or parsed_hash != content_hash
-            ):
-                raise BackupValidationError(
-                    "BACKUP_DB_LOGICAL_INVALID",
-                    "备份数据库课程审议历史版本内容不合法",
-                )
-            if document_json is not None:
-                # The linkage document is part of the full read-only
-                # snapshot: an unparsable or non-object retained document is
-                # not a readable full version and refuses the backup.
+        try:
+            for (
+                record_id,
+                version,
+                content_json,
+                content_hash,
+                document_json,
+            ) in rows:
                 try:
-                    document = json.loads(document_json)
-                    curriculum_content.normalize_document(document)
-                except (LocalError, TypeError, ValueError):
+                    content = json.loads(content_json)
+                    parsed_hash = _history_content_hash(content)
+                except (TypeError, ValueError):
                     raise BackupValidationError(
                         "BACKUP_DB_LOGICAL_INVALID",
-                        "备份数据库课程审议历史文档不合法",
+                        "备份数据库课程审议历史内容不可解析",
                     ) from None
+                if (
+                    not isinstance(content, dict)
+                    or not isinstance(version, int)
+                    or version < 1
+                    or not isinstance(content_hash, str)
+                    or not _HEX64.match(content_hash)
+                    or parsed_hash != content_hash
+                ):
+                    raise BackupValidationError(
+                        "BACKUP_DB_LOGICAL_INVALID",
+                        "备份数据库课程审议历史版本内容不合法",
+                    )
+                if document_json is not None:
+                    # The linkage document is part of the full read-only
+                    # snapshot: an unparsable or non-object retained document
+                    # is not a readable full version and refuses the backup.
+                    try:
+                        document = json.loads(document_json)
+                        curriculum_content.normalize_document(document)
+                    except (LocalError, TypeError, ValueError):
+                        raise BackupValidationError(
+                            "BACKUP_DB_LOGICAL_INVALID",
+                            "备份数据库课程审议历史文档不合法",
+                        ) from None
+        finally:
+            rows.close()
 
 
 def _listening_checks(connection: sqlite3.Connection) -> None:
@@ -5881,6 +6061,8 @@ def _inspect_source_database(
                 "BACKUP_DB_REVISION_UNSUPPORTED", "备份数据库版本未知"
             )
         _validate_schema(connection, revision, scratch_dir)
+        _continuity_checks(connection)
+        source_continuity = _continuity_point(connection)
         contracts = _ai_contracts(connection)
     finally:
         connection.close()
@@ -5892,6 +6074,7 @@ def _inspect_source_database(
         "source_bytes": size,
         "source_sha256": digest,
         "source_ai_contracts": contracts,
+        "source_continuity": source_continuity,
     }
 
 
@@ -5940,6 +6123,8 @@ def inspect_protection_source_database(
             raise BackupValidationError(
                 "BACKUP_DB_SCHEMA_UNTRUSTED", "备份数据库结构与可信版本不一致"
             )
+        _continuity_checks(connection)
+        source_continuity = _continuity_point(connection)
         if "local_prompt_bundles" in expected["tables"]:
             contracts = _ai_contracts(connection)
         else:
@@ -5954,6 +6139,7 @@ def inspect_protection_source_database(
         "source_bytes": size,
         "source_sha256": digest,
         "source_ai_contracts": contracts,
+        "source_continuity": source_continuity,
     }
 
 
@@ -5963,11 +6149,32 @@ def validate_database(
     migrate_old: bool,
     require_current: bool = False,
     scratch_dir: Path | None = None,
+    target_revision: str | None = None,
 ) -> dict[str, Any]:
     facts = _inspect_source_database(path, scratch_dir=scratch_dir)
     source_revision = facts["source_revision"]
     head = head_revision()
-    if source_revision != head:
+    if target_revision is None:
+        target = head
+    else:
+        if not isinstance(target_revision, str) or target_revision not in _known_revisions():
+            raise BackupValidationError(
+                "BACKUP_DB_REVISION_UNSUPPORTED", "目标数据库版本未知"
+            )
+        if not _revision_is_upgrade_target(target_revision, source_revision):
+            raise BackupValidationError(
+                "BACKUP_DB_REVISION_UNSUPPORTED", "目标数据库版本不是源版本的升级路径"
+            )
+        target = target_revision
+    if require_current and target != head:
+        raise BackupValidationError(
+            "BACKUP_DB_REVISION_UNSUPPORTED", "快照数据库不是当前版本"
+        )
+    if target != head and not migrate_old:
+        raise BackupValidationError(
+            "BACKUP_DB_REVISION_UNSUPPORTED", "备份数据库版本不是当前版本"
+        )
+    if source_revision != target:
         if require_current:
             raise BackupValidationError(
                 "BACKUP_DB_REVISION_UNSUPPORTED", "快照数据库不是当前版本"
@@ -5977,7 +6184,7 @@ def validate_database(
                 "BACKUP_DB_REVISION_UNSUPPORTED", "备份数据库版本不是当前版本"
             )
         try:
-            command.upgrade(alembic_config(path), "head")
+            command.upgrade(alembic_config(path), target)
         except Exception as exc:  # noqa: BLE001 - isolated copy migration refusal
             raise BackupValidationError(
                 "BACKUP_DB_MIGRATION_FAILED", "旧备份数据库迁移失败"
@@ -6003,11 +6210,13 @@ def validate_database(
             raise BackupValidationError(
                 "BACKUP_DB_FOREIGN_KEY", "迁移后数据库外键失败"
             )
-        if _revision(connection) != head:
+        if _revision(connection) != target:
             raise BackupValidationError(
                 "BACKUP_DB_REVISION_UNSUPPORTED", "迁移后数据库版本不匹配"
             )
-        _validate_schema(connection, head, scratch_dir)
+        _validate_schema(connection, target, scratch_dir)
+        _continuity_checks(connection)
+        target_continuity = _continuity_point(connection)
         _logical_checks(connection)
         _listening_checks(connection)
         _weekly_checks(connection)
@@ -6019,10 +6228,11 @@ def validate_database(
     )
     facts.update(
         {
-            "revision": head,
+            "revision": target,
             "head_revision": head,
             "database_bytes": target_size,
             "database_sha256": target_digest,
+            "target_continuity": target_continuity,
         }
     )
     return facts

@@ -33,6 +33,7 @@ from app.local.models import (
     LocalProfile,
 )
 from app.local.normalize import normalize_initialization
+from app.local.tx import begin_immediate
 from tests.local.support import LocalTestCase, initialize_body, query_rows
 
 
@@ -47,6 +48,7 @@ class ObservationModelTests(LocalTestCase):
         self.session.commit()
         self.profile = self.session.scalars(select(LocalProfile)).one()
         self.now = datetime(2026, 10, 26, 9, 0, 0)
+        begin_immediate(self.session)
         self.session.add(
             LocalAIConfigVersion(
                 profile_id=self.profile.id,
@@ -150,6 +152,7 @@ class ObservationModelTests(LocalTestCase):
         return input_row
 
     def _chain(self, suffix: str = "1") -> dict:
+        begin_immediate(self.session)
         record_id = f"obs-{suffix}"
         asset_id = f"asset-{suffix}"
         derivative_id = f"deriv-{suffix}"
@@ -410,8 +413,10 @@ class ObservationModelTests(LocalTestCase):
 
     def test_cross_record_input_and_task_are_rejected(self):
         ids = self._chain("1")
+        begin_immediate(self.session)
         self._record("obs-2")
         self.session.commit()
+        begin_immediate(self.session)
         try:
             self.session.add(
                 LocalAIInput(
@@ -439,6 +444,7 @@ class ObservationModelTests(LocalTestCase):
         except IntegrityError:
             self.session.rollback()
 
+        begin_immediate(self.session)
         try:
             self.session.add(
                 LocalAITask(
@@ -467,6 +473,7 @@ class ObservationModelTests(LocalTestCase):
     def test_wrong_derivative_for_asset_is_rejected(self):
         self._chain("1")
         self._chain("2")
+        begin_immediate(self.session)
         try:
             self.session.add(
                 LocalObservationAIInputPhoto(
@@ -491,6 +498,7 @@ class ObservationModelTests(LocalTestCase):
 
     def test_duplicate_photo_order_is_rejected(self):
         self._chain("1")
+        begin_immediate(self.session)
         self._asset("asset-extra", "obs-1")
         self.session.flush()
         try:
@@ -508,6 +516,7 @@ class ObservationModelTests(LocalTestCase):
             self.session.rollback()
 
     def test_daily_null_grade_and_observation_daily_fields_are_rejected(self):
+        begin_immediate(self.session)
         try:
             self.session.add(
                 LocalAIInput(
@@ -537,6 +546,7 @@ class ObservationModelTests(LocalTestCase):
 
     def test_record_pointer_must_reference_existing_version(self):
         self._chain("1")
+        begin_immediate(self.session)
         try:
             self.session.execute(
                 text(
@@ -567,6 +577,7 @@ class ObservationModelTests(LocalTestCase):
         )
         for sql, label in cases:
             with self.subTest(label=label):
+                begin_immediate(self.session)
                 try:
                     self.session.execute(text(sql))
                     self.session.commit()
@@ -602,10 +613,12 @@ class ObservationModelTests(LocalTestCase):
 
     def test_two_active_observation_tasks_for_same_source_type_are_rejected(self):
         self._chain("1")
+        begin_immediate(self.session)
         self.session.execute(
             text("UPDATE local_ai_tasks SET status='pending' WHERE id='task-1'")
         )
         self.session.commit()
+        begin_immediate(self.session)
         try:
             self.session.add(
                 LocalAITask(

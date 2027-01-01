@@ -21,6 +21,7 @@ from sqlalchemy import select
 from app.local import ai_config_service, ai_executor, profile_service
 from app.local.models import LocalAIExecution, LocalProfile, LocalTerm
 from app.local.normalize import normalize_initialization
+from app.local.tx import begin_immediate
 from tests.local.obs_ai_workers import observation_worker_entry
 from tests.local.support import LocalTestCase, initialize_body, query_scalar
 
@@ -528,6 +529,7 @@ class ObservationApiCase(LocalTestCase):
         )
         self.assertEqual(status, 200, history)
         oldest = history[-1]["version"]
+        begin_immediate(self.session)
         term = self.session.scalars(select(LocalTerm)).one()
         term.name = "HTTP 新名"
         self.session.commit()

@@ -20,6 +20,7 @@ from app.local.base import utc_now
 from app.local.migrate import head_revision
 from app.local.models import LocalClass, LocalCurriculumDeliberation
 from app.local.runtime import LocalRuntime
+from app.local.tx import begin_immediate, rollback
 from app.services.word_export_curriculum import render_curriculum_docx
 from tests.local.support import LocalTestCase, query_rows, query_scalar
 
@@ -836,34 +837,39 @@ class CurriculumApiTests(LocalTestCase):
         other_class_id = "class-other-curriculum-01"
         session = self.runtime.session()
         try:
-            session.add(
-                LocalClass(
-                    id=other_class_id,
-                    name="另一个班",
-                    grade="small",
-                    header_teacher_names=[],
-                    caregiver_name=None,
-                    created_at=utc_now(),
-                    updated_at=utc_now(),
+            begin_immediate(session)
+            try:
+                session.add(
+                    LocalClass(
+                        id=other_class_id,
+                        name="另一个班",
+                        grade="small",
+                        header_teacher_names=[],
+                        caregiver_name=None,
+                        created_at=utc_now(),
+                        updated_at=utc_now(),
+                    )
                 )
-            )
-            session.add(
-                LocalCurriculumDeliberation(
-                    id=str(uuid.uuid4()),
-                    profile_id=self.profile_id,
-                    class_id=other_class_id,
-                    version=1,
-                    activity_name="别班活动",
-                    activity_date=date(2026, 11, 9),
-                    content_json=_content(activity_name="别班活动"),
-                    content_hash=curriculum_content.content_hash(
-                        _content(activity_name="别班活动")
-                    ),
-                    created_at=utc_now(),
-                    updated_at=utc_now(),
+                session.add(
+                    LocalCurriculumDeliberation(
+                        id=str(uuid.uuid4()),
+                        profile_id=self.profile_id,
+                        class_id=other_class_id,
+                        version=1,
+                        activity_name="别班活动",
+                        activity_date=date(2026, 11, 9),
+                        content_json=_content(activity_name="别班活动"),
+                        content_hash=curriculum_content.content_hash(
+                            _content(activity_name="别班活动")
+                        ),
+                        created_at=utc_now(),
+                        updated_at=utc_now(),
+                    )
                 )
-            )
-            session.commit()
+                session.commit()
+            except BaseException:
+                rollback(session)
+                raise
             other_id = session.query(LocalCurriculumDeliberation).filter_by(
                 class_id=other_class_id
             ).one().id

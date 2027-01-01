@@ -47,6 +47,10 @@ _DB_NAME = backup_format.DATABASE_NAME
 _DB_PAGES = "db/pages"
 _PAGE_SIZE_DEFAULT = 4096
 _DB_PAGE_DIFF_MAX = 8192
+_LEGACY_O_COMMIT = "e4e3cda98b0d69048f89131956403251a1499143"
+_LEGACY_V_COMMIT = "505051094fd878ccd34d48835631b3f65908cb6b"
+_LEGACY_SOURCE_REVISION = "20261129_0029_local_collaboration_hint"
+_LEGACY_TARGET_REVISION = "20261201_0030_local_weekly_domain"
 _CHUNK = 1024 * 1024
 _ZIP_DATE = (1980, 1, 1, 0, 0, 0)
 _DEVICE_NAMES = {
@@ -1057,17 +1061,18 @@ def _reconstruction_parent(parent, zip_path: Path, metadata: dict[str, Any], wor
     delta = metadata["database_delta"]
     # This writer compared the upgraded verification copy with the new
     # snapshot, but recorded the *original* parent's identity and digest.
+    # The target is pinned to the exact historical 0030 revision, never read
+    # from an arbitrary remote/newer revision; current head only needs to be
+    # able to reconstruct that historical target before normal endpoint
+    # verification/upgrade to the current head.
     if (
         delta.get("kind") != "sqlite-pages"
-        or parent.source_revision != "20261129_0029_local_collaboration_hint"
-        or manifest["database_revision"] != "20261201_0030_local_weekly_domain"
-        or parent.manifest["source_identity"].get("commit")
-        != "e4e3cda98b0d69048f89131956403251a1499143"
-        or manifest["source_identity"].get("commit")
-        != "505051094fd878ccd34d48835631b3f65908cb6b"
+        or parent.source_revision != _LEGACY_SOURCE_REVISION
+        or manifest["database_revision"] != _LEGACY_TARGET_REVISION
+        or parent.manifest["source_identity"].get("commit") != _LEGACY_O_COMMIT
+        or manifest["source_identity"].get("commit") != _LEGACY_V_COMMIT
         or delta.get("page_size") != _PAGE_SIZE_DEFAULT
         or metadata["database"]["bytes"] <= parent.source_bytes
-        or backup_validate.head_revision() != manifest["database_revision"]
     ):
         return original
 
@@ -1085,14 +1090,19 @@ def _reconstruction_parent(parent, zip_path: Path, metadata: dict[str, Any], wor
     os.close(work.create_file(baseline))
     _copy_stream(original, baseline, cancel=cancel)
     facts = backup_validate.validate_database(
-        baseline, migrate_old=True, scratch_dir=work.subdir("legacy-schema")
+        baseline,
+        migrate_old=True,
+        scratch_dir=work.subdir("legacy-schema"),
+        target_revision=_LEGACY_TARGET_REVISION,
     )
     _check_cancel(cancel)
     if (
         facts["source_revision"] != parent.source_revision
         or facts["source_bytes"] != parent.source_bytes
         or facts["source_sha256"] != parent.source_sha256
+        or facts["revision"] != _LEGACY_TARGET_REVISION
         or facts["revision"] != manifest["database_revision"]
+        or facts["head_revision"] != backup_validate.head_revision()
     ):
         raise _error("BACKUP_PARENT_MISMATCH", "旧版增量基线与原始父包不一致")
     return baseline

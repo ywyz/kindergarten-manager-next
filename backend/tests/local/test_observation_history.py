@@ -41,6 +41,7 @@ from app.local.models import (
 )
 from app.local.normalize import normalize_initialization
 from app.local.observation_validation import aggregate_hash
+from app.local.tx import begin_immediate
 from tests.local.support import LocalTestCase, initialize_body
 
 
@@ -393,6 +394,7 @@ class ObservationHistoryServiceTests(LocalTestCase):
             observation_id=observation_id,
             version=first["current_version"],
         )
+        begin_immediate(self.session)
         term = self.session.scalars(select(LocalTerm)).one()
         term.name = "新学期名称"
         self.session.commit()
@@ -540,6 +542,7 @@ class ObservationHistoryServiceTests(LocalTestCase):
             selected_term_id=original_term.id,
             now=self.now,
         )
+        begin_immediate(self.session)
         source_term = self.session.get(LocalTerm, source_term_id)
         source_term.name = "来源新学期"
         self.session.commit()
@@ -618,6 +621,7 @@ class ObservationHistoryServiceTests(LocalTestCase):
             "use_current_term_name_requires_keep_history",
         )
 
+        begin_immediate(self.session)
         term = self.session.scalars(select(LocalTerm)).one()
         term.name = "第一新名"
         self.session.commit()
@@ -653,6 +657,7 @@ class ObservationHistoryServiceTests(LocalTestCase):
                 now=self.now,
             )
         # A later rename before commit invalidates the bound current name.
+        begin_immediate(self.session)
         term.name = "第二新名"
         self.session.commit()
         with self.assertRaises(
@@ -770,6 +775,7 @@ class ObservationHistoryServiceTests(LocalTestCase):
                     + 1
                 ),
             )
+        begin_immediate(self.session)
         record = self.session.get(
             __import__("app.local.models", fromlist=["LocalObservationRecord"]).LocalObservationRecord,
             observation_id,
@@ -846,6 +852,7 @@ class ObservationHistoryServiceTests(LocalTestCase):
         self._save(observation_id, {"observation_goal": "B"}, reason="manual")
         current = self._current(observation_id)
         self.assertEqual(current["current_version"], 2)
+        begin_immediate(self.session)
         record = self.session.get(LocalObservationRecord, observation_id)
         original_class = record.class_name
         original_term = record.term_id
@@ -853,23 +860,28 @@ class ObservationHistoryServiceTests(LocalTestCase):
         self.session.commit()
         with self.assertRaises(observation_service.ObservationProjectionMismatch):
             self._current(observation_id)
+        begin_immediate(self.session)
         record.class_name = original_class
         record.term_id = None
         self.session.commit()
         with self.assertRaises(observation_service.ObservationProjectionMismatch):
             self._current(observation_id)
+        begin_immediate(self.session)
         record.term_id = original_term
         record.subjects_json = [{"name": "被篡改"}]
         self.session.commit()
         with self.assertRaises(observation_service.ObservationProjectionMismatch):
             self._current(observation_id)
+        begin_immediate(self.session)
         record.subjects_json = []
         record.current_version = 1
         self.session.commit()
         with self.assertRaises(observation_service.ObservationProjectionMismatch):
             self._current(observation_id)
+        begin_immediate(self.session)
         record.current_version = 2
         self.session.commit()
+        begin_immediate(self.session)
         version = self.session.scalars(
             select(LocalObservationVersion).where(
                 LocalObservationVersion.observation_id == observation_id,
@@ -1451,6 +1463,7 @@ class ObservationHistoryServiceTests(LocalTestCase):
 
         def verify_then_change_db(*args, **kwargs):
             snapshots = real_verify(*args, **kwargs)
+            begin_immediate(self.session)
             asset = self.session.get(LocalObservationAsset, asset_id)
             asset.relative_path = "observations/assets/other/asset/original.jpg"
             self.session.commit()
@@ -1493,6 +1506,7 @@ class ObservationHistoryServiceTests(LocalTestCase):
             now=self.now,
         )
         term_id = current["payload"]["term_id"]
+        begin_immediate(self.session)
         term = self.session.get(LocalTerm, term_id)
         term.end_date = term.end_date + timedelta(days=1)
         self.session.commit()
@@ -1866,6 +1880,7 @@ class ObservationHistoryServiceTests(LocalTestCase):
                 LocalObservationVersion.version == version["current_version"],
             )
         ).one().payload_json["term_id"]
+        begin_immediate(self.session)
         term = self.session.get(LocalTerm, source_term_id)
         term.end_date = term.end_date - timedelta(days=20)
         self.session.commit()
@@ -2328,9 +2343,10 @@ class ObservationHistoryServiceTests(LocalTestCase):
             "audits": len([row for row in self.session.scalars(select(LocalOperationRecord)).all()
                            if row.action.startswith("observation_")]),
         }
-        self.session.execute(text("CREATE TABLE e0508_fault (id INTEGER PRIMARY KEY, note TEXT)"))
         self.session.execute(text(
-            "CREATE TRIGGER e0508_fault_abort BEFORE INSERT ON e0508_fault "
+            "CREATE TRIGGER e0508_late_abort "
+            "BEFORE UPDATE ON local_profile "
+            "WHEN NEW.display_name = '__E0508_LATE_FAULT__' "
             "BEGIN SELECT RAISE(ABORT, 'synthetic late all-flush'); END"))
         self.session.commit()
         marker = {}
@@ -2359,7 +2375,9 @@ class ObservationHistoryServiceTests(LocalTestCase):
             path = Path(evidence) / "r08-late-stage-marker.json" if evidence else self.tmp_root / "r08-late-stage-marker.json"
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps(marker, ensure_ascii=False, indent=2), encoding="utf-8")
-            self.session.execute(text("INSERT INTO e0508_fault (note) VALUES ('late-fault')"))
+            self.session.execute(text(
+                "UPDATE local_profile SET display_name = '__E0508_LATE_FAULT__' "
+                "WHERE singleton = 1"))
 
         try:
             with mock.patch.object(self.session, "commit", side_effect=late_fault_commit):
@@ -2376,8 +2394,7 @@ class ObservationHistoryServiceTests(LocalTestCase):
                         now=self.now,
                     )
         finally:
-            self.session.execute(text("DROP TRIGGER e0508_fault_abort"))
-            self.session.execute(text("DROP TABLE e0508_fault"))
+            self.session.execute(text("DROP TRIGGER IF EXISTS e0508_late_abort"))
             self.session.commit()
         self.assertEqual(marker["draft_revision"], current["revision"] + 1)
         self.assertEqual(marker["version_count"], before["versions"] + 1)

@@ -8331,6 +8331,11 @@ def _build_maintenance_host(args, runtime, lifecycle, bundle):
         source_identity=source,
         weekly_export_manager=weekly_export_manager,
     )
+    # Protected device-side continuity ledger (batch 05).  It lives beside the
+    # credentials under the injected credential root and is independent from
+    # snapshots and the business database.  When present, RestoreCore reports
+    # pending/installed/reopened/committed/failed through the ledger sink.
+    continuity_store = None
     # WebDAV endpoint storage shares the injected credential root but lives in
     # its own child directory, so different explicit roots never share a
     # store and a restore never replaces it.  The private transport staging
@@ -8389,6 +8394,40 @@ def _build_maintenance_host(args, runtime, lifecycle, bundle):
             incremental_module = backup_incremental
         except Exception:  # noqa: BLE001 - incremental degrades to unavailable
             incremental_module = None
+        try:
+            import continuity_store as continuity_store_module
+
+            continuity_store = continuity_store_module.ContinuityStore(
+                credential_root
+            )
+        except Exception:  # noqa: BLE001 - fail closed for remote accounting
+            try:
+                import continuity_store as continuity_store_module
+
+                continuity_store = (
+                    continuity_store_module.UnavailableContinuityStore(
+                        credential_root
+                    )
+                )
+            except Exception:  # noqa: BLE001 - retain a blocking marker
+                continuity_store = None
+        if continuity_store is not None and not getattr(
+            continuity_store, "unavailable", False
+        ):
+            sink_usable = False
+            try:
+                # Missing ledger is created on first host sync; a corrupt or
+                # unreadable one keeps old-chain restore usable without a
+                # broken sink blocking install.
+                continuity_store.load()
+                sink_usable = True
+            except Exception:  # noqa: BLE001 - corrupt ledger: no restore sink
+                sink_usable = False
+            if sink_usable:
+                try:
+                    restore_core.continuity_sink = continuity_store
+                except Exception:  # noqa: BLE001 - keep RestoreCore unchanged
+                    pass
     host = maintenance_host.MaintenanceHost(
         backup_service=backup_service,
         restore_core=restore_core,
@@ -8404,7 +8443,15 @@ def _build_maintenance_host(args, runtime, lifecycle, bundle):
         schedule_secret_store=schedule_secret_store,
         incremental_module=incremental_module,
         nextcloud_store=nextcloud_store,
+        continuity_store=continuity_store,
     )
+    # Resolve a crash-interrupted restore only after the new host/window has
+    # been constructed, before any scheduler or network work can begin.  A
+    # normal startup has no notice and this is a no-op.
+    try:
+        host.reconcile_startup_restore()
+    except Exception:  # noqa: BLE001 - pending ledger keeps old coverage isolated
+        pass
     # The scheduler thread belongs to this host and this runtime only.  A
     # disabled or unconfigured schedule starts nothing; an enabled one wakes
     # on its poll interval and merges a missed slot into one catch-up run.

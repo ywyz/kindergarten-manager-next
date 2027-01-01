@@ -19,6 +19,7 @@ from app.local import (
     weekly_ai_service,
     weekly_plan_service,
 )
+from app.local.tx import begin_immediate
 from app.local.errors import (
     LocalStorageError,
     LocalValidationError,
@@ -965,6 +966,7 @@ class WeeklyAIAdoptionTests(WeeklyAIServiceFixture):
         # new adoption must be obsolete. The synthetic new archive has no
         # historical v1 bundle row until we add the fixture row.
         self._ensure_bundle_version("weekly_games_select", 1, 1)
+        begin_immediate(self.session)
         candidate.contract_version = 1
         execution.contract_version = 1
         self.session.commit()
@@ -1007,6 +1009,7 @@ class WeeklyAIAdoptionTests(WeeklyAIServiceFixture):
             ),
             "contract_obsolete",
         )
+        begin_immediate(self.session)
         candidate.contract_version = 2
         execution.contract_version = 2
         self.session.commit()
@@ -1142,6 +1145,7 @@ class WeeklyAIAdoptionTests(WeeklyAIServiceFixture):
             launch_id=self.runtime.launch_id,
             session_scope_hash="scope",
         )
+        begin_immediate(self.session)
         candidate = self.session.get(LocalAICandidate, candidate_id)
         candidate.raw_candidate_json = {"outdoor_game_slots": {}, "focus_area": None}
         self.session.commit()

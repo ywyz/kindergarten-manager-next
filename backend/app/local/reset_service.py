@@ -451,6 +451,9 @@ def reset_teacher_data(
         except Exception:  # noqa: BLE001 - best effort, never blocks
             summary.forgotten["diagnostics"] = 0
     begin_immediate(session)
+    from app.local import business_continuity
+
+    business_continuity.suppress_capture(session)
     try:
         # A full self-reset deletes a web of mutually referencing rows in one
         # transaction (a child of a table that is also removed, e.g. a plan's
@@ -482,6 +485,13 @@ def reset_teacher_data(
         if "local_ai_state" in present:
             result = session.execute(text("DELETE FROM local_ai_state"))
             summary.cleared["local_ai_state"] = int(result.rowcount or 0)
+        if "local_continuity_state" in present:
+            result = session.execute(
+                text("DELETE FROM local_continuity_state")
+            )
+            summary.cleared["local_continuity_state"] = int(
+                result.rowcount or 0
+            )
         if "local_todo_sync_settings" in present:
             # The row is bound to the profile by a NOT NULL foreign key, so it is
             # removed with the profile; the teacher's own Nextcloud tasks and the

@@ -68,6 +68,7 @@ from app.local.models import (
     LocalWeeklyPlanContent,
 )
 from app.local.normalize import normalize_initialization
+from app.local.tx import begin_immediate
 from tests.local.support import LocalTestCase
 from tests.local.weekly_ai_workers import weekly_fake_worker
 
@@ -284,6 +285,7 @@ class WeeklyAIServiceFixture(LocalTestCase):
             LocalCalendarRevision, term.current_calendar_revision_id
         )
         self.assertIsNotNone(current)
+        begin_immediate(self.session)
         revision = LocalCalendarRevision(
             id=uuid.uuid4().hex,
             term_id=term.id,
@@ -1343,6 +1345,7 @@ class WeeklyAIServiceTests(WeeklyAIServiceFixture):
 
     def test_corrupt_stored_candidate_is_storage_error_not_source_changed(self):
         _task_id, candidate_id = self._succeed_games()
+        begin_immediate(self.session)
         candidate = self.session.get(LocalAICandidate, candidate_id)
         candidate.raw_candidate_json = {"outdoor_game_slots": {}, "focus_area": None}
         self.session.commit()
@@ -1407,6 +1410,7 @@ class WeeklyAIServiceTests(WeeklyAIServiceFixture):
             dict(operation.result_json),
         )
         for name in ("candidate", "dependency", "target", "operation"):
+            begin_immediate(self.session)
             if name == "candidate":
                 candidate.candidate_hash = "0" * 64
             elif name == "dependency":
@@ -1432,6 +1436,7 @@ class WeeklyAIServiceTests(WeeklyAIServiceFixture):
             candidate = self.session.get(LocalAICandidate, candidate_id)
             input_row = self.session.get(LocalAIInput, candidate.input_id)
             operation = self.session.get(LocalAIOperation, input_row.create_operation_id)
+            begin_immediate(self.session)
             candidate.candidate_hash = original[0]
             input_row.dependency_hash = original[1]
             input_row.target_hashes_json = original[2]
@@ -1627,6 +1632,7 @@ class WeeklyAIServiceTests(WeeklyAIServiceFixture):
 
     def test_existing_personal_head_is_not_automatically_promoted(self):
         task_type = "weekly_games_select"
+        begin_immediate(self.session)
         head = self.session.get(LocalPersonalPromptHead, (self.profile.id, task_type))
         version = self.session.get(
             LocalPersonalPromptVersion,
@@ -1761,6 +1767,7 @@ class WeeklyAIServiceTests(WeeklyAIServiceFixture):
             basis["config"][0]["guidance"] = "tampered"
             mutations.append(("basis_guidance", original_payload, basis))
         for name, payload, deps in mutations:
+            begin_immediate(self.session)
             input_row.payload_json = payload
             input_row.dependencies_json = deps
             self.session.commit()
@@ -1791,6 +1798,7 @@ class WeeklyAIServiceTests(WeeklyAIServiceFixture):
                     )
             self.session.rollback()
             input_row = self.session.get(LocalAIInput, candidate.input_id)
+            begin_immediate(self.session)
             input_row.payload_json = original_payload
             input_row.dependencies_json = original_deps
             self.session.commit()
@@ -1805,6 +1813,7 @@ class WeeklyAIServiceTests(WeeklyAIServiceFixture):
             session_scope_hash="scope",
         )
         input_row = self.session.get(LocalAIInput, candidate.input_id)
+        begin_immediate(self.session)
         input_row.payload_json = payload_value
         self.session.commit()
         with self.assertRaises(LocalStorageError):
@@ -1837,6 +1846,7 @@ class WeeklyAIServiceTests(WeeklyAIServiceFixture):
             [weekly_ai_service.WeeklyTaskSpec("weekly_games_select", "games")],
         )
         task_id = result["tasks"][0]["task_id"]
+        begin_immediate(self.session)
         task = self.session.get(LocalAITask, task_id)
         input_row = self.session.get(LocalAIInput, task.input_id)
         input_row.payload_json = {**dict(input_row.payload_json), "grade": "tampered"}
@@ -1860,6 +1870,7 @@ class WeeklyAIServiceTests(WeeklyAIServiceFixture):
 
     def test_operation_task_mapping_is_part_of_the_candidate_chain(self):
         _task_id, candidate_id = self._succeed_games()
+        begin_immediate(self.session)
         candidate = self.session.get(LocalAICandidate, candidate_id)
         input_row = self.session.get(LocalAIInput, candidate.input_id)
         operation = self.session.get(LocalAIOperation, input_row.create_operation_id)
@@ -2195,6 +2206,7 @@ class WeeklyAIExecutorTests(WeeklyAIServiceFixture):
     def _make_due(self, task_id: str, executor: AiExecutor) -> None:
         session = self.runtime.session()
         try:
+            begin_immediate(session)
             task = session.get(LocalAITask, task_id, populate_existing=True)
             meta = dict(task.runtime_meta_json or {})
             next_at = datetime.fromisoformat(meta["next_attempt_at"])
@@ -2742,6 +2754,7 @@ class WeeklyAIExecutorTests(WeeklyAIServiceFixture):
             [weekly_ai_service.WeeklyTaskSpec("weekly_games_select", "games")],
         )
         task_id = result["tasks"][0]["task_id"]
+        begin_immediate(self.session)
         task = self.session.get(LocalAITask, task_id)
         input_row = self.session.get(LocalAIInput, task.input_id)
         input_row.payload_json = {**dict(input_row.payload_json), "grade": "tampered"}
@@ -2766,6 +2779,7 @@ class WeeklyAIExecutorTests(WeeklyAIServiceFixture):
             [weekly_ai_service.WeeklyTaskSpec("weekly_games_select", "games")],
         )
         task_id = result["tasks"][0]["task_id"]
+        begin_immediate(self.session)
         task = self.session.get(LocalAITask, task_id)
         input_row = self.session.get(LocalAIInput, task.input_id)
         original_schema = input_row.input_schema_version
@@ -2787,6 +2801,7 @@ class WeeklyAIExecutorTests(WeeklyAIServiceFixture):
             ),
         ):
             self.session.rollback()
+            begin_immediate(self.session)
             input_row = self.session.get(LocalAIInput, task.input_id)
             mutate(input_row)
             self.session.commit()
@@ -2822,6 +2837,7 @@ class WeeklyAIExecutorTests(WeeklyAIServiceFixture):
                     0,
                 )
             self.session.rollback()
+            begin_immediate(self.session)
             input_row = self.session.get(LocalAIInput, task.input_id)
             restore(input_row)
             self.session.commit()
@@ -2838,6 +2854,7 @@ class WeeklyAIExecutorTests(WeeklyAIServiceFixture):
         }
         for field in ("payload_json", "dependencies_json", "target_hashes_json"):
             for bad in ([], 7, None):
+                begin_immediate(self.session)
                 input_row = self.session.get(LocalAIInput, candidate.input_id)
                 setattr(input_row, field, bad)
                 self.session.commit()
@@ -2856,10 +2873,12 @@ class WeeklyAIExecutorTests(WeeklyAIServiceFixture):
                             candidate_id=candidate_id,
                         )
                 self.session.rollback()
+                begin_immediate(self.session)
                 input_row = self.session.get(LocalAIInput, candidate.input_id)
                 setattr(input_row, field, originals[field])
                 self.session.commit()
         for bad in ([], 7, None):
+            begin_immediate(self.session)
             candidate = self.session.get(LocalAICandidate, candidate_id)
             candidate.raw_candidate_json = bad
             self.session.commit()
@@ -2878,6 +2897,7 @@ class WeeklyAIExecutorTests(WeeklyAIServiceFixture):
                         candidate_id=candidate_id,
                     )
             self.session.rollback()
+            begin_immediate(self.session)
             candidate = self.session.get(LocalAICandidate, candidate_id)
             candidate.raw_candidate_json = originals["raw_candidate_json"]
             self.session.commit()

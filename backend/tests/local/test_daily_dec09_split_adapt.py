@@ -44,6 +44,7 @@ from app.local.prompt_bundles import (
     canonical_json,
     initial_prompt_seed,
 )
+from app.local.tx import begin_immediate
 from tests.local.support import LocalTestCase, initialize_body, query_scalar
 
 RAW_LESSON = """拾叶
@@ -537,6 +538,7 @@ class Dec09Case(LocalTestCase):
                 utc_now(),
             )
         )
+        begin_immediate(self.session)
         status, reason = self.session.execute(
             __import__("sqlalchemy").text(
                 "SELECT status, reason FROM local_ai_tasks WHERE id = :id"
@@ -612,6 +614,7 @@ class SplitReviewFlowTests(Dec09Case):
         )
 
         profile_id = query_scalar(self.db, "SELECT id FROM local_profile")
+        begin_immediate(self.session)
         head = self.session.get(
             LocalPersonalPromptHead, (profile_id, "daily_lesson_split")
         )
@@ -692,6 +695,7 @@ class SplitReviewFlowTests(Dec09Case):
             "SELECT input_id FROM local_ai_tasks WHERE id = ?",
             (result["id"],),
         )
+        begin_immediate(self.session)
         input_row = self.session.get(LocalAIInput, input_id)
         self.assertEqual(
             input_row.dependencies_json["split_boundary_revision"], 7
@@ -744,6 +748,7 @@ class SplitReviewFlowTests(Dec09Case):
             "SELECT input_id FROM local_ai_tasks WHERE id = ?",
             (result["id"],),
         )
+        begin_immediate(self.session)
         input_row = self.session.get(LocalAIInput, input_id)
         payload = dict(input_row.payload_json)
         dependencies = dict(input_row.dependencies_json)
@@ -788,6 +793,7 @@ class SplitReviewFlowTests(Dec09Case):
             "SELECT input_id FROM local_ai_tasks WHERE id = ?",
             (result["id"],),
         )
+        begin_immediate(self.session)
         input_row = self.session.get(LocalAIInput, input_id)
         payload = dict(input_row.payload_json)
         dependencies = dict(input_row.dependencies_json)
@@ -1318,6 +1324,7 @@ class AdaptStageFlowTests(Dec09Case):
             "SELECT input_id FROM local_ai_tasks WHERE id = ?",
             (result["id"],),
         )
+        begin_immediate(self.session)
         input_row = self.session.get(LocalAIInput, input_id)
         payload = dict(input_row.payload_json)
         dependencies = dict(input_row.dependencies_json)
@@ -1516,6 +1523,7 @@ class AdaptStageFlowTests(Dec09Case):
             },
         )
         self.session.expire_all()
+        begin_immediate(self.session)
         candidate = self.session.get(LocalAICandidate, candidate_id)
         self.assertIsNotNone(candidate)
         old_candidate = {
@@ -1671,6 +1679,7 @@ class AdaptStageFlowTests(Dec09Case):
             },
         )
         old_candidate = {"process": SAVED_PROCESS + "\n师：谢谢树叶。"}
+        begin_immediate(self.session)
         self.session.expire_all()
         candidate = self.session.get(LocalAICandidate, candidate_id)
         self.assertIsNotNone(candidate)

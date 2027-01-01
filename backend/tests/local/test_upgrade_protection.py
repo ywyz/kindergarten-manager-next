@@ -76,7 +76,7 @@ from tests.local.support import initialize_body
 
 
 OLD_HEAD = "20261129_0029_local_collaboration_hint"
-CURRENT_HEAD = "20261201_0030_local_weekly_domain"
+CURRENT_HEAD = "20261231_0031_local_continuity"
 PROMPT_SEED_TABLES = frozenset(
     {
         "local_personal_prompt_heads",
@@ -103,7 +103,7 @@ CORE_BUSINESS_TABLES = (
 FIXED_UTC = datetime(2026, 12, 29, 12, 0, 0, tzinfo=timezone.utc)
 FIXED_STAMP = "20261229T120000Z"
 EXPECTED_OLD_TABLES = 72
-EXPECTED_NEW_TABLES = 73
+EXPECTED_NEW_TABLES = 74
 
 
 class _FixedDateTime(datetime):

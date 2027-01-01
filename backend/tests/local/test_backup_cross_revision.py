@@ -52,6 +52,7 @@ import sys
 import threading
 import time
 import uuid
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -94,6 +95,7 @@ PROMPT_TABLES = frozenset(
         "local_prompt_bundles",
     }
 )
+IDENTITY_TABLES = frozenset({"local_continuity_state"})
 
 
 def sha256_file(path: Path) -> str:
@@ -463,28 +465,29 @@ def runtime_proof(runtime) -> dict:
         integrity = connection.execute("PRAGMA integrity_check").fetchone()[0]
         foreign_keys = connection.execute("PRAGMA foreign_key_check").fetchall()
         tables = {}
-        for (table,) in connection.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
-        ):
+        table_names = [
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+            )
+        ]
+        for table in table_names:
             columns = [
                 row[1]
                 for row in connection.execute('PRAGMA table_info("' + table + '")')
             ]
             rows = sorted(connection.execute("SELECT * FROM " + table).fetchall(), key=repr)
             raw_hash = hashlib.sha256(repr(rows).encode("utf-8")).hexdigest()
-            masked_columns = (
-                {
+            if table in PROMPT_TABLES:
+                masked_columns = {
                     index
                     for index, name in enumerate(columns)
                     if name.lower() in {"created_at", "updated_at"}
                 }
-                if table in PROMPT_TABLES
-                else set()
-            )
-            if masked_columns:
+                placeholder = "<PROMPT_TIMESTAMP>"
                 masked = [
                     tuple(
-                        "<PROMPT_TIMESTAMP>" if index in masked_columns else value
+                        placeholder if index in masked_columns else value
                         for index, value in enumerate(row)
                     )
                     for row in rows
@@ -499,6 +502,37 @@ def runtime_proof(runtime) -> dict:
                 "raw": raw_hash,
                 "masked": masked_hash,
             }
+        continuity = []
+        if "local_continuity_state" in table_names:
+            for (
+                profile_id,
+                lineage_id,
+                change_seq,
+                last_change_at,
+                modules,
+                created_at,
+            ) in (
+                connection.execute(
+                    "SELECT profile_id, lineage_id, change_seq, "
+                    "last_change_at, changed_modules_json, created_at "
+                    "FROM local_continuity_state ORDER BY profile_id"
+                ).fetchall()
+            ):
+                continuity.append(
+                    {
+                        "profile_id": profile_id,
+                        "lineage_id": lineage_id,
+                        "lineage_len": (
+                            len(lineage_id)
+                            if isinstance(lineage_id, str)
+                            else None
+                        ),
+                        "change_seq": change_seq,
+                        "last_change_at": last_change_at,
+                        "changed_modules_json": modules,
+                        "created_at": created_at,
+                    }
+                )
         head = dg.single_revision(connection)
     resources = []
     for item in bv.iter_registered_resources(db_path):
@@ -515,7 +549,12 @@ def runtime_proof(runtime) -> dict:
     resources.sort()
     assert integrity == "ok"
     assert not foreign_keys
-    return {"head": head, "tables": tables, "resources": resources}
+    return {
+        "head": head,
+        "tables": tables,
+        "resources": resources,
+        "continuity": continuity,
+    }
 
 
 def todo_titles(db_path: Path) -> list[str]:
@@ -661,14 +700,46 @@ def _assert_materialize_observation(observed: dict, fixture: dict, rebuilt: Path
     assert result["sha256"] == sha256_file(rebuilt)
 
 
+def assert_upgraded_continuity_baseline(proof: dict) -> None:
+    """Old-head restores upgrade independently: F is random, N starts at 0."""
+    continuity_rows = proof.get("continuity")
+    assert isinstance(continuity_rows, list) and len(continuity_rows) == 1
+    item = continuity_rows[0]
+    assert isinstance(item["profile_id"], str) and item["profile_id"]
+    lineage_id = item["lineage_id"]
+    assert isinstance(lineage_id, str) and 16 <= len(lineage_id) <= 64
+    assert item["lineage_len"] == len(lineage_id)
+    assert item["change_seq"] == 0
+    assert item["last_change_at"] is None
+    assert item["changed_modules_json"] is None
+    datetime.strptime(item["created_at"], "%Y-%m-%d %H:%M:%S.%f")
+
+
+def assert_independent_upgraded_continuity(
+    actual: dict, reference: dict
+) -> None:
+    """Each independent old-archive upgrade gets its own F and N=0 baseline."""
+    assert_upgraded_continuity_baseline(actual)
+    assert_upgraded_continuity_baseline(reference)
+    left = actual["continuity"][0]
+    right = reference["continuity"][0]
+    assert left["profile_id"] == right["profile_id"]
+    assert left["lineage_id"] != right["lineage_id"]
+
+
 def _assert_proofs_business_equal(actual: dict, reference: dict, fixture_entry: dict | None = None) -> None:
     comparison = compare_proofs(actual, reference)
     assert comparison["table_sets_equal"] is True
     assert comparison["row_diffs"] == []
-    assert comparison["masked_diffs"] == []
-    assert set(comparison["raw_diffs"]) <= PROMPT_TABLES
+    # The only permitted non-prompt hash difference is the explicitly
+    # validated independent-upgrade continuity table; every other business
+    # table must match exactly.
+    assert comparison["masked_diffs"] == ["local_continuity_state"]
+    assert set(comparison["raw_diffs"]) <= PROMPT_TABLES | IDENTITY_TABLES
+    assert "local_continuity_state" in comparison["raw_diffs"]
     assert comparison["resources_equal"] is True
     assert comparison["head_equal"] is True
+    assert_independent_upgraded_continuity(actual, reference)
     if fixture_entry is not None:
         assert_resource_inventory(actual, fixture_entry)
         assert_resource_inventory(reference, fixture_entry)

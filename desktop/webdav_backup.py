@@ -107,6 +107,10 @@ class UploadResult:
     size: int
     already_published: bool
     verified: bool = True
+    proof_kind: str = "none"
+    remote_sha256: str | None = None
+    remote_size: int | None = None
+    proof_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -678,12 +682,20 @@ class WebdavClient:
             # or another device with the same snapshot id).  Never replace or
             # delete it: confirm the bytes or report the unverified state.
             local_sha = backup_format.sha256_file(package)
-            remote_sha = self._remote_sha256(final_name, cancel=cancel)
-            if remote_sha is not None and remote_sha == local_sha:
-                return UploadResult(
-                    name=final_name, size=size, already_published=True
-                )
-            if remote_sha is not None:
+            remote_proof = self._remote_content_proof(final_name, cancel=cancel)
+            if remote_proof is not None:
+                remote_size, remote_sha = remote_proof
+                if remote_sha == local_sha and remote_size == size:
+                    return UploadResult(
+                        name=final_name,
+                        size=size,
+                        already_published=True,
+                        verified=True,
+                        proof_kind="sha256",
+                        remote_sha256=remote_sha,
+                        remote_size=remote_size,
+                        proof_name=final_name,
+                    )
                 raise WebdavError(
                     "WEBDAV_VERSION_COLLISION",
                     "远端已存在同名备份且内容不一致，已保留原版本，未覆盖",
@@ -701,6 +713,10 @@ class WebdavClient:
                 size=size,
                 already_published=False,
                 verified=False,
+                proof_kind="none",
+                remote_sha256=None,
+                remote_size=None,
+                proof_name=final_name,
             )
         if remote_size != size:
             # Never delete the published final name here: another answer may
@@ -709,7 +725,16 @@ class WebdavClient:
                 "WEBDAV_VERIFY_FAILED",
                 "上传已提交，但未能核对远端备份大小；请刷新版本列表确认",
             )
-        return UploadResult(name=final_name, size=size, already_published=False)
+        return UploadResult(
+            name=final_name,
+            size=size,
+            already_published=False,
+            verified=True,
+            proof_kind="size_only",
+            remote_sha256=None,
+            remote_size=remote_size,
+            proof_name=final_name,
+        )
 
     def _remote_size(
         self, name: str, *, cancel: threading.Event | None = None
@@ -755,10 +780,14 @@ class WebdavClient:
                 return entry.size
         return None
 
-    def _remote_sha256(
+    def _remote_content_proof(
         self, name: str, *, cancel: threading.Event | None = None
-    ) -> str | None:
-        """Hash one remote final file; ``None`` means "could not verify"."""
+    ) -> tuple[int, str] | None:
+        """Return actual remote size and SHA-256, or ``None`` if unverified.
+
+        This is intentionally only called by the same-name repeat branch that
+        already used GET.  Ordinary MOVE success never triggers an extra GET.
+        """
         _check_cancel(cancel)
         try:
             connection, _path, guard = self._open("GET", name)
@@ -793,7 +822,14 @@ class WebdavClient:
             return None
         finally:
             self._finish(connection, response, guard)
-        return hasher.hexdigest()
+        return total, hasher.hexdigest()
+
+    def _remote_sha256(
+        self, name: str, *, cancel: threading.Event | None = None
+    ) -> str | None:
+        """Hash one remote final file; ``None`` means "could not verify"."""
+        proof = self._remote_content_proof(name, cancel=cancel)
+        return None if proof is None else proof[1]
 
     def _put_file(
         self,

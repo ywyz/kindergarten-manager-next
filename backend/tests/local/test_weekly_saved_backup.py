@@ -33,6 +33,7 @@ from app.local.models import (
 from app.local.restore_service import RestoreCore
 from app.local.restore_types import MaintenanceHooks
 from app.local.runtime import LocalRuntime
+from app.local.tx import begin_immediate
 from tests.local.backup_fixture_support import database_fingerprint
 from tests.local.test_weekly_ai_service import WeeklyAIServiceFixture
 
@@ -150,6 +151,7 @@ def _seed_candidate(
     case: WeeklyAIServiceFixture, task: LocalAITask, raw: dict
 ) -> LocalAICandidate:
     session = case.session
+    begin_immediate(session)
     inp = session.get(LocalAIInput, task.input_id)
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     contract_version = weekly_ai_contracts.prompt_contract_version(task.task_type)
@@ -361,6 +363,7 @@ def _build_saved_fixture(case: WeeklyAIServiceFixture) -> dict:
     # Historical pending rows are terminal for this synthetic backup snapshot:
     # a real snapshot waits for active AI work to finish first.
     now = datetime.now(timezone.utc).replace(tzinfo=None)
+    begin_immediate(session)
     for legacy_task in (legacy_env_task, legacy_mat_task):
         legacy_task.status = "cancelled"
         legacy_task.updated_at = now

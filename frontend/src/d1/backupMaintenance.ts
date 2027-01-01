@@ -253,6 +253,8 @@ export interface BackupRestoreHost {
     state: 'ready' | 'recovery_required'
     detail?: string
   }>
+  /** Read-only continuity status; old hosts may omit this method. */
+  getBackupContinuityStatus?(): Promise<unknown>
   chooseBackupTarget(): Promise<
     { ok: true; target: BackupTargetSelection } | { ok: false; canceled: true }
   >
@@ -971,5 +973,790 @@ export function resolveBackupScheduleHost(
   ) {
     return createBackupScheduleHost()
   }
+  return null
+}
+
+// ---------------------------------------------------------------------------
+// Read-only backup continuity status (WD1)
+// ---------------------------------------------------------------------------
+
+export const BACKUP_UNSAVED_INPUT_NOTICE =
+  '未保存输入不会进入备份；离开时仍按原有未保存保护提示。'
+
+export type BackupContinuityState =
+  | 'covered'
+  | 'unuploaded'
+  | 'uncovered'
+  | 'unknown'
+  | 'unconfigured'
+  | 'restore_pending'
+  | 'config_pending'
+  | 'ledger_corrupt'
+  | 'ledger_unavailable'
+  | 'unavailable'
+
+const BACKUP_CONTINUITY_STATES: ReadonlySet<string> = new Set<BackupContinuityState>([
+  'covered',
+  'unuploaded',
+  'uncovered',
+  'unknown',
+  'unconfigured',
+  'restore_pending',
+  'config_pending',
+  'ledger_corrupt',
+  'ledger_unavailable',
+  'unavailable',
+])
+
+export interface BackupContinuityFailure {
+  /** Localized display time; null when the host time was missing/invalid. */
+  at: string | null
+  /** Fixed short teacher-facing text; never a raw host code or error payload. */
+  message: string
+}
+
+/** Display-safe view of the 05 read bridge DTO (no IDs, accounts, paths or raw errors). */
+export interface BackupContinuityView {
+  available: boolean
+  state: BackupContinuityState
+  localChangeSeq: number | null
+  /** Current target confirmed position only when target/archive evidence is current. */
+  coveredChangeSeq: number | null
+  /** True only for current-target verified baselines (never for corrupt/pending/unconfigured). */
+  targetProofCurrent: boolean
+  hasUnuploadedChanges: boolean | null
+  /** Current-target timestamps only; historical/other-target times are kept separately. */
+  confirmedUploadAt: string | null
+  adoptedAt: string | null
+  /** Clearly historical records when target/current proof cannot be attributed. */
+  historicalConfirmedUploadAt: string | null
+  historicalAdoptedAt: string | null
+  uploadUnknown: boolean
+  uploading: boolean
+  restorePending: boolean
+  configPending: boolean
+  lastLocalBackupAt: string | null
+  lastPlanSuccessAt: string | null
+  lastFailure: BackupContinuityFailure | null
+  /** Fixed short reason hints (never raw codes or host strings). */
+  notices: string[]
+}
+
+export interface BackupContinuityHost {
+  getBackupContinuityStatus(): Promise<unknown>
+}
+
+export interface BackupContinuityPresentation {
+  tone: 'success' | 'warning' | 'info' | 'error'
+  headline: string
+  detail: string
+  facts: string[]
+  unsavedNotice: string
+}
+
+const BACKUP_REASON_MESSAGES: Readonly<Record<string, string>> = {
+  CONTINUITY_STORE_UNAVAILABLE: '本机接续记录不可用。',
+  CONTINUITY_LEDGER_UNAVAILABLE: '本机覆盖记录不可读。',
+  CONTINUITY_LEDGER_CORRUPT: '本机覆盖记录损坏。',
+  CONTINUITY_LEDGER_MISSING: '当前目标尚无确认记录。',
+  CONTINUITY_ARCHIVE_UNVERIFIED: '当前档案或资源尚未核对完整。',
+  CONTINUITY_ARCHIVE_CHANGED: '当前档案与覆盖记录不一致。',
+  CONTINUITY_TARGET_UNCONFIGURED: '尚未配置 WebDAV 目标。',
+  CONTINUITY_TARGET_UNVERIFIED: '当前 WebDAV 目标尚未核对。',
+  CONTINUITY_RESTORE_PENDING: '恢复尚未确认完成。',
+  CONTINUITY_CONFIG_PENDING: '目标配置保存尚未确认。',
+  UPLOAD_RESULT_UNKNOWN: '上次上传结果待核对。',
+  CONTINUITY_ADOPTION_UNVERIFIED: '恢复采用尚未核实。',
+  COVERAGE_CURRENT_N_UNKNOWN: '本机保存位置尚未确认。',
+  COVERAGE_AHEAD_OF_LOCAL: '目标确认位置超出现有本机保存位置。',
+  CONTINUITY_STATUS_UNAVAILABLE: '暂时无法读取本机状态。',
+  CONTINUITY_BRIDGE_UNAVAILABLE: '本机尚未提供备份状态。',
+  HOST_CORE_UNAVAILABLE: '本机维护服务尚未就绪。',
+  HOST_RETIRED: '本机维护服务已退休。',
+}
+const BACKUP_DEFAULT_REASON_MESSAGE = '状态待核对。'
+
+const BACKUP_FAILURE_MESSAGES: Readonly<Record<string, string>> = {
+  CONTINUITY_PROOF_MISMATCH: '上传内容核对不一致',
+  CONTINUITY_ADOPTION_UNVERIFIED: '恢复采用尚未核实',
+  CONTINUITY_SCOPE_CHANGED: '目标已变化，本次未计入',
+  CONTINUITY_RESULT_STALE: '结果已过期，未计入',
+  CONTINUITY_LEDGER_WRITE_FAILED: '覆盖记录未保存',
+  BACKUP_UPLOAD_UNKNOWN: '上传结果待核对',
+  BACKUP_UPLOAD_UNVERIFIED: '上传结果待核对',
+  BACKUP_UPLOAD_SIZE_ONLY: '仅确认文件大小，结果待核对',
+  WEBDAV_VERSION_COLLISION: '远端版本冲突，结果待核对',
+  HOST_RETIRED: '维护服务已退休，本次未计入',
+}
+
+const BACKUP_CONTINUITY_TIMESTAMP =
+  /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|[+-]\d{2}:\d{2})$/
+
+function backupContinuityDisplayTime(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const text = value.trim()
+  if (!text || text.length > 40) return null
+  const match = BACKUP_CONTINUITY_TIMESTAMP.exec(text)
+  if (!match) return null
+  const year = Number(match[1])
+  const month = Number(match[2])
+  const day = Number(match[3])
+  const hour = Number(match[4])
+  const minute = Number(match[5])
+  const second = Number(match[6] ?? '0')
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31 ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59
+  ) {
+    return null
+  }
+  const zone = match[8]
+  if (zone && zone !== 'Z') {
+    const offsetHour = Number(zone.slice(1, 3))
+    const offsetMinute = Number(zone.slice(4, 6))
+    if (offsetHour > 23 || offsetMinute > 59) return null
+  }
+  const probe = new Date(Date.UTC(year, month - 1, day, hour, minute, second))
+  if (
+    probe.getUTCFullYear() !== year ||
+    probe.getUTCMonth() !== month - 1 ||
+    probe.getUTCDate() !== day ||
+    probe.getUTCHours() !== hour ||
+    probe.getUTCMinutes() !== minute ||
+    probe.getUTCSeconds() !== second
+  ) {
+    return null
+  }
+  const instant = parseBackupInstant(text)
+  if (!instant || Number.isNaN(instant.getTime())) return null
+  return BACKUP_DATE_FORMATTER.format(instant)
+}
+
+function continuitySeq(value: unknown): number | null {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+    ? value
+    : null
+}
+
+function continuityBool(value: unknown): boolean | null {
+  return typeof value === 'boolean' ? value : null
+}
+
+function backupFailureMessage(code: string): string {
+  const key = code.slice(0, 80)
+  const known = BACKUP_FAILURE_MESSAGES[key]
+  if (known) return known
+  if (key.startsWith('CONTINUITY_')) return '接续操作未确认成功'
+  if (
+    key.startsWith('WEBDAV_') ||
+    key.startsWith('NEXTCLOUD_') ||
+    key.startsWith('BACKUP_')
+  ) {
+    return '远端备份未确认成功'
+  }
+  return '操作未确认成功'
+}
+
+function backupContinuityFailure(value: unknown): BackupContinuityFailure | null {
+  if (value === null || value === undefined) return null
+  let at: string | null = null
+  let code = ''
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    const record = value as Record<string, unknown>
+    at = backupContinuityDisplayTime(record.at)
+    code = typeof record.code === 'string' ? record.code : ''
+  }
+  return { at, message: backupFailureMessage(code) }
+}
+
+function backupContinuityNotices(value: unknown): string[] {
+  if (!Array.isArray(value)) return []
+  const result: string[] = []
+  for (const item of value.slice(0, 16)) {
+    if (typeof item !== 'string') continue
+    const code = item.slice(0, 80)
+    const message =
+      BACKUP_REASON_MESSAGES[code] ?? BACKUP_DEFAULT_REASON_MESSAGE
+    if (!result.includes(message)) result.push(message)
+    if (result.length >= 4) break
+  }
+  return result
+}
+
+/**
+ * Normalize the 05 safe read bridge DTO conservatively. Unknown/malformed fields
+ * never become a positive coverage claim; target-specific times/positions are
+ * only attributed to the current target when the evidence is actually current.
+ */
+export function normalizeBackupContinuityStatus(
+  raw: unknown,
+): BackupContinuityView {
+  const isRecord = raw !== null && typeof raw === 'object' && !Array.isArray(raw)
+  const value = isRecord ? (raw as Record<string, unknown>) : {}
+  const available = isRecord && value.available === true
+  const rawStateText =
+    isRecord && typeof value.state === 'string' ? value.state.slice(0, 80) : ''
+  const rawStateValid = BACKUP_CONTINUITY_STATES.has(rawStateText)
+  const rawState: BackupContinuityState = rawStateValid
+    ? (rawStateText as BackupContinuityState)
+    : 'unknown'
+  const rawReasons =
+    isRecord && Array.isArray(value.reasons) ? value.reasons : null
+  const reasonCodes: string[] = []
+  if (rawReasons) {
+    for (const item of rawReasons.slice(0, 16)) {
+      if (typeof item === 'string') reasonCodes.push(item.slice(0, 80))
+    }
+  }
+  const notices = backupContinuityNotices(rawReasons)
+  const addNotice = (message: string) => {
+    if (message && !notices.includes(message) && notices.length < 4) {
+      notices.push(message)
+    }
+  }
+  const hasReason = (code: string) => reasonCodes.includes(code)
+
+  const hasErrorField =
+    isRecord &&
+    Object.prototype.hasOwnProperty.call(value, 'error') &&
+    value.error !== null &&
+    value.error !== undefined
+  let errorState: BackupContinuityState | null = null
+  if (hasErrorField) {
+    let errorCode = ''
+    if (
+      value.error &&
+      typeof value.error === 'object' &&
+      !Array.isArray(value.error)
+    ) {
+      const record = value.error as Record<string, unknown>
+      if (typeof record.code === 'string') {
+        errorCode = record.code.slice(0, 80)
+      }
+    }
+    if (errorCode === 'CONTINUITY_LEDGER_CORRUPT') errorState = 'ledger_corrupt'
+    else if (
+      errorCode === 'CONTINUITY_LEDGER_UNAVAILABLE' ||
+      errorCode === 'CONTINUITY_STORE_UNAVAILABLE'
+    ) {
+      errorState = 'ledger_unavailable'
+    } else {
+      errorState = 'unknown'
+    }
+  }
+  if (hasErrorField && errorState === 'unknown') {
+    addNotice('状态异常，待核对。')
+  }
+
+  const rawHasUnuploaded = available
+    ? continuityBool(value.has_unuploaded_changes)
+    : null
+  const rawUploadUnknown = available ? continuityBool(value.upload_unknown) : null
+  const rawUploading = available ? continuityBool(value.uploading) : null
+  const rawRestorePending = available
+    ? continuityBool(value.restore_pending)
+    : null
+  const rawConfigPending = available
+    ? continuityBool(value.config_pending)
+    : null
+
+  const restorePending =
+    isRecord &&
+    (rawRestorePending === true ||
+      rawState === 'restore_pending' ||
+      hasReason('CONTINUITY_RESTORE_PENDING'))
+  const configPending =
+    isRecord &&
+    (rawConfigPending === true ||
+      rawState === 'config_pending' ||
+      hasReason('CONTINUITY_CONFIG_PENDING'))
+  const targetUnconfigured =
+    available &&
+    (rawState === 'unconfigured' ||
+      hasReason('CONTINUITY_TARGET_UNCONFIGURED'))
+  const targetUnverified =
+    available &&
+    (hasReason('CONTINUITY_TARGET_UNVERIFIED') ||
+      hasReason('CONTINUITY_ARCHIVE_UNVERIFIED') ||
+      hasReason('CONTINUITY_ARCHIVE_CHANGED') ||
+      hasReason('CONTINUITY_ADOPTION_UNVERIFIED'))
+  const coverageIssue =
+    available &&
+    (hasReason('COVERAGE_AHEAD_OF_LOCAL') ||
+      hasReason('COVERAGE_CURRENT_N_UNKNOWN'))
+  const corruptReason = available && hasReason('CONTINUITY_LEDGER_CORRUPT')
+  const unavailableReason =
+    available &&
+    (hasReason('CONTINUITY_LEDGER_UNAVAILABLE') ||
+      hasReason('CONTINUITY_STORE_UNAVAILABLE'))
+
+  let state: BackupContinuityState = !isRecord
+    ? 'unavailable'
+    : available
+      ? rawStateValid
+        ? rawState
+        : 'unknown'
+      : 'unavailable'
+  if (!isRecord) {
+    state = 'unavailable'
+  } else if (
+    errorState === 'ledger_corrupt' ||
+    corruptReason ||
+    rawState === 'ledger_corrupt'
+  ) {
+    state = 'ledger_corrupt'
+  } else if (
+    errorState === 'ledger_unavailable' ||
+    unavailableReason ||
+    rawState === 'ledger_unavailable'
+  ) {
+    state = 'ledger_unavailable'
+  } else if (errorState === 'unknown') {
+    state = 'unknown'
+  } else if (restorePending) {
+    state = 'restore_pending'
+  } else if (configPending) {
+    state = 'config_pending'
+  } else if (!available) {
+    state = 'unavailable'
+  } else if (targetUnconfigured) {
+    state = 'unconfigured'
+  } else if (targetUnverified || coverageIssue) {
+    state = 'unknown'
+  } else if (rawStateValid) {
+    state = rawState
+  } else {
+    state = 'unknown'
+  }
+
+  const localChangeSeq = available
+    ? continuitySeq(value.local_change_seq)
+    : null
+  const coveredRawSeq = available
+    ? continuitySeq(value.covered_change_seq)
+    : null
+  const hasUnuploadedChanges = available ? rawHasUnuploaded : null
+  const uploadUnknown = available ? rawUploadUnknown !== false : true
+  const uploading = rawUploading === true
+  const confirmedParsed = isRecord
+    ? backupContinuityDisplayTime(value.confirmed_upload_at)
+    : null
+  const adoptedParsed = isRecord
+    ? backupContinuityDisplayTime(value.adopted_at)
+    : null
+  const lastLocalBackupAt = isRecord
+    ? backupContinuityDisplayTime(value.last_local_backup_at)
+    : null
+  const lastPlanSuccessAt = isRecord
+    ? backupContinuityDisplayTime(value.last_plan_success_at)
+    : null
+  const lastFailure = isRecord
+    ? backupContinuityFailure(value.last_failure)
+    : null
+  const hasLastFailureField =
+    isRecord && Object.prototype.hasOwnProperty.call(value, 'last_failure')
+  const rawReasonsEmpty = rawReasons !== null && rawReasons.length === 0
+
+  const strictCovered =
+    available &&
+    isRecord &&
+    rawStateValid &&
+    rawState === 'covered' &&
+    state === 'covered' &&
+    !hasErrorField &&
+    rawReasonsEmpty &&
+    hasLastFailureField &&
+    lastFailure === null &&
+    rawHasUnuploaded === false &&
+    rawUploadUnknown === false &&
+    rawUploading === false &&
+    rawRestorePending === false &&
+    rawConfigPending === false &&
+    localChangeSeq !== null &&
+    coveredRawSeq !== null &&
+    localChangeSeq === coveredRawSeq &&
+    (confirmedParsed !== null || adoptedParsed !== null) &&
+    !restorePending &&
+    !configPending &&
+    !targetUnverified &&
+    !coverageIssue &&
+    !targetUnconfigured
+
+  const strictUnuploaded =
+    available &&
+    rawStateValid &&
+    rawState === 'unuploaded' &&
+    state === 'unuploaded' &&
+    !hasErrorField &&
+    rawReasonsEmpty &&
+    hasLastFailureField &&
+    lastFailure === null &&
+    rawHasUnuploaded === true &&
+    rawUploadUnknown === false &&
+    rawUploading === false &&
+    rawRestorePending === false &&
+    rawConfigPending === false &&
+    localChangeSeq !== null &&
+    coveredRawSeq !== null &&
+    localChangeSeq > coveredRawSeq &&
+    !restorePending &&
+    !configPending &&
+    !targetUnverified &&
+    !coverageIssue &&
+    !targetUnconfigured
+
+  const strictUncovered =
+    available &&
+    rawStateValid &&
+    rawState === 'uncovered' &&
+    state === 'uncovered' &&
+    !hasErrorField &&
+    rawReasonsEmpty &&
+    hasLastFailureField &&
+    lastFailure === null &&
+    rawHasUnuploaded !== null &&
+    rawUploadUnknown === false &&
+    rawUploading === false &&
+    rawRestorePending === false &&
+    rawConfigPending === false &&
+    localChangeSeq !== null &&
+    coveredRawSeq === null &&
+    confirmedParsed === null &&
+    adoptedParsed === null &&
+    !restorePending &&
+    !configPending &&
+    !targetUnverified &&
+    !coverageIssue &&
+    !targetUnconfigured
+
+  const onlyUploadUnknownReason =
+    reasonCodes.length > 0 &&
+    reasonCodes.every((code) => code === 'UPLOAD_RESULT_UNKNOWN')
+  const coveredWithinLocal =
+    coveredRawSeq === null ||
+    (localChangeSeq !== null && coveredRawSeq <= localChangeSeq)
+  const unuploadedConsistent =
+    rawHasUnuploaded === null
+      ? false
+      : coveredRawSeq !== null && localChangeSeq !== null
+        ? rawHasUnuploaded === (localChangeSeq > coveredRawSeq)
+        : localChangeSeq !== null && localChangeSeq > 0
+          ? rawHasUnuploaded === true
+          : true
+  const strictUnknownUpload =
+    available &&
+    rawStateValid &&
+    rawState === 'unknown' &&
+    state === 'unknown' &&
+    !hasErrorField &&
+    onlyUploadUnknownReason &&
+    rawUploadUnknown === true &&
+    (rawUploading === true || rawUploading === false) &&
+    rawRestorePending === false &&
+    rawConfigPending === false &&
+    !targetUnverified &&
+    !coverageIssue &&
+    !targetUnconfigured &&
+    rawHasUnuploaded !== null &&
+    coveredWithinLocal &&
+    unuploadedConsistent
+
+  let targetProofCurrent = false
+  let coveredChangeSeq: number | null = null
+  let confirmedUploadAt: string | null = null
+  let adoptedAt: string | null = null
+  let historicalConfirmedUploadAt: string | null = null
+  let historicalAdoptedAt: string | null = null
+
+  if (strictCovered) {
+    state = 'covered'
+    targetProofCurrent = true
+    coveredChangeSeq = coveredRawSeq
+    confirmedUploadAt = confirmedParsed
+    adoptedAt = adoptedParsed
+  } else if (strictUnuploaded) {
+    state = 'unuploaded'
+    targetProofCurrent = true
+    coveredChangeSeq = coveredRawSeq
+    confirmedUploadAt = confirmedParsed
+    adoptedAt = adoptedParsed
+  } else if (strictUncovered) {
+    state = 'uncovered'
+    targetProofCurrent = true
+  } else if (strictUnknownUpload) {
+    state = 'unknown'
+    targetProofCurrent = true
+    coveredChangeSeq = coveredRawSeq
+    confirmedUploadAt = confirmedParsed
+    adoptedAt = adoptedParsed
+  } else {
+    if (state === 'covered' || state === 'unuploaded' || state === 'uncovered') {
+      state = 'unknown'
+    }
+    targetProofCurrent = false
+    historicalConfirmedUploadAt = confirmedParsed
+    historicalAdoptedAt = adoptedParsed
+    if (available && rawStateValid && rawState === 'covered') {
+      if (
+        localChangeSeq !== null &&
+        coveredRawSeq !== null &&
+        coveredRawSeq > localChangeSeq
+      ) {
+        addNotice('确认位置与本机保存位置不一致，待核对。')
+      } else if (confirmedParsed === null && adoptedParsed === null) {
+        const hasRawTime =
+          (typeof value.confirmed_upload_at === 'string' &&
+            value.confirmed_upload_at.trim() !== '') ||
+          (typeof value.adopted_at === 'string' &&
+            value.adopted_at.trim() !== '')
+        addNotice(
+          hasRawTime ? '确认时间无效，待核对。' : '缺少有效的确认时间，待核对。',
+        )
+      } else if (
+        reasonCodes.length === 0 &&
+        lastFailure === null &&
+        !hasErrorField
+      ) {
+        addNotice('覆盖依据不完整，待核对。')
+      }
+    } else if (
+      available &&
+      rawStateValid &&
+      (rawState === 'unuploaded' || rawState === 'uncovered') &&
+      notices.length === 0
+    ) {
+      addNotice('覆盖依据不完整，待核对。')
+    }
+  }
+
+  return {
+    available,
+    state,
+    localChangeSeq,
+    coveredChangeSeq,
+    targetProofCurrent,
+    hasUnuploadedChanges,
+    confirmedUploadAt,
+    adoptedAt,
+    historicalConfirmedUploadAt,
+    historicalAdoptedAt,
+    uploadUnknown,
+    uploading,
+    restorePending,
+    configPending,
+    lastLocalBackupAt,
+    lastPlanSuccessAt,
+    lastFailure,
+    notices: notices.slice(0, 4),
+  }
+}
+
+function verifiedBackupContinuityCovered(view: BackupContinuityView): boolean {
+  return (
+    view.available &&
+    view.state === 'covered' &&
+    view.targetProofCurrent &&
+    view.hasUnuploadedChanges === false &&
+    view.uploadUnknown === false &&
+    !view.uploading &&
+    !view.restorePending &&
+    !view.configPending &&
+    view.localChangeSeq !== null &&
+    view.coveredChangeSeq !== null &&
+    view.localChangeSeq === view.coveredChangeSeq &&
+    (view.confirmedUploadAt !== null || view.adoptedAt !== null) &&
+    view.lastFailure === null
+  )
+}
+
+export function describeBackupContinuity(
+  view: BackupContinuityView,
+  options: { readFailed?: boolean } = {},
+): BackupContinuityPresentation {
+  const facts: string[] = []
+  const unsavedNotice = BACKUP_UNSAVED_INPUT_NOTICE
+
+  if (options.readFailed === true) {
+    const history: string[] = []
+    const confirmed =
+      view.confirmedUploadAt ?? view.historicalConfirmedUploadAt
+    const adopted = view.adoptedAt ?? view.historicalAdoptedAt
+    if (confirmed) history.push(`确认上传 ${confirmed}`)
+    if (adopted) history.push(`可信采用 ${adopted}`)
+    if (view.lastLocalBackupAt) {
+      history.push(`本地备份成功 ${view.lastLocalBackupAt}`)
+    }
+    if (view.lastPlanSuccessAt) {
+      history.push(`自动计划成功 ${view.lastPlanSuccessAt}`)
+    }
+    if (history.length > 0) facts.push(`上次读取：${history.join('；')}`)
+    return {
+      tone: 'warning',
+      headline: view.available
+        ? '状态读取失败，当前待核对'
+        : '暂时无法读取备份状态',
+      detail: '当前覆盖情况尚未确认，本机备份与恢复仍可用。',
+      facts,
+      unsavedNotice,
+    }
+  }
+
+  const verified = verifiedBackupContinuityCovered(view)
+  let tone: BackupContinuityPresentation['tone'] = 'warning'
+  let headline = '覆盖状态待核对'
+  let detail = ''
+
+  if (!view.available || view.state === 'unavailable') {
+    tone = 'info'
+    headline = '暂时无法读取备份状态'
+    detail = '当前覆盖情况尚未确认，本机备份与恢复仍可用。'
+  } else if (view.restorePending || view.state === 'restore_pending') {
+    headline = '恢复尚未确认完成，覆盖待核对'
+    detail = '请先完成恢复核对。'
+  } else if (view.configPending || view.state === 'config_pending') {
+    headline = '配置保存尚未确认，覆盖待核对'
+    detail = '请重新保存 WebDAV 配置后再核对。'
+  } else if (view.state === 'ledger_corrupt') {
+    tone = 'error'
+    headline = '覆盖记录损坏，覆盖待核对'
+    detail = '不会自动重试上传或覆盖。'
+  } else if (view.state === 'ledger_unavailable') {
+    headline = '覆盖记录不可读，覆盖待核对'
+    detail = '本机备份与恢复仍可用。'
+  } else if (view.state === 'unconfigured') {
+    tone = 'info'
+    headline = '尚未配置 WebDAV 目标'
+    detail = '仅本机备份仍可使用。'
+  } else if (view.state === 'uncovered' && view.targetProofCurrent) {
+    headline = '当前 WebDAV 目标尚无确认覆盖'
+    detail = '尚无经核实的上传记录。'
+  } else if (view.state === 'unuploaded' && view.targetProofCurrent) {
+    headline = '有已保存修改未获确认'
+  } else if (view.state === 'unknown' && view.targetProofCurrent) {
+    const hasUnconfirmed =
+      view.hasUnuploadedChanges === true ||
+      (view.localChangeSeq !== null &&
+        view.coveredChangeSeq !== null &&
+        view.localChangeSeq > view.coveredChangeSeq)
+    if (view.uploading) {
+      detail = hasUnconfirmed
+        ? '有已保存修改未获确认；正在上传，结果待核对。'
+        : '正在上传，结果待核对。'
+    } else {
+      detail = hasUnconfirmed
+        ? '有已保存修改未获确认；上传结果待核对。'
+        : '上传结果待核对。'
+    }
+  } else if (verified) {
+    tone = 'success'
+    headline = '本机已保存内容已备份到此 WebDAV 目标'
+  } else {
+    tone = 'warning'
+    headline = '覆盖状态待核对'
+    detail = view.notices[0] ?? '覆盖依据不足，待核对。'
+  }
+
+  if (view.lastFailure) {
+    const at = view.lastFailure.at
+    const failureText = `${at ? `${at} · ` : ''}${view.lastFailure.message}`
+    if (!detail.includes(view.lastFailure.message)) {
+      facts.push(`最近失败：${failureText}`)
+    }
+  }
+
+  const positions: string[] = []
+  if (view.localChangeSeq !== null) {
+    positions.push(`本机保存位置：${view.localChangeSeq}`)
+  }
+  if (view.targetProofCurrent && view.coveredChangeSeq !== null) {
+    positions.push(`目标确认位置：${view.coveredChangeSeq}`)
+  }
+  if (positions.length > 0) facts.push(positions.join('；'))
+
+  if (view.targetProofCurrent) {
+    if (view.confirmedUploadAt) {
+      facts.push(`最近确认上传：${view.confirmedUploadAt}`)
+    }
+    if (view.adoptedAt) {
+      facts.push(`可信采用：${view.adoptedAt}`)
+    }
+  } else {
+    const history: string[] = []
+    if (view.historicalConfirmedUploadAt) {
+      history.push(`确认上传 ${view.historicalConfirmedUploadAt}`)
+    }
+    if (view.historicalAdoptedAt) {
+      history.push(`可信采用 ${view.historicalAdoptedAt}`)
+    }
+    if (history.length > 0) facts.push(`此前记录：${history.join('；')}`)
+  }
+
+  if (view.lastLocalBackupAt) {
+    facts.push(`本地备份成功：${view.lastLocalBackupAt}`)
+  }
+  if (view.lastPlanSuccessAt) {
+    facts.push(`自动计划成功：${view.lastPlanSuccessAt}`)
+  }
+
+  return { tone, headline, detail, facts, unsavedNotice }
+}
+
+function continuityBridgeApi(): Record<string, unknown> | null {
+  const candidate = (globalThis as { window?: { pywebview?: { api?: unknown } } })
+    .window?.pywebview?.api
+  return candidate && typeof candidate === 'object'
+    ? (candidate as Record<string, unknown>)
+    : null
+}
+
+function continuityBridgeReader(
+  api: Record<string, unknown>,
+): (() => unknown) | null {
+  if (typeof api.get_backup_continuity_status === 'function') {
+    return () =>
+      (
+        api.get_backup_continuity_status as () => unknown
+      ).call(api)
+  }
+  if (typeof api.get_continuity_status === 'function') {
+    return () =>
+      (
+        api.get_continuity_status as () => unknown
+      ).call(api)
+  }
+  return null
+}
+
+export function createBackupContinuityHost(): BackupContinuityHost {
+  return {
+    async getBackupContinuityStatus() {
+      const api = continuityBridgeApi()
+      const read = api ? continuityBridgeReader(api) : null
+      if (!read) {
+        return {
+          available: false,
+          state: 'unavailable',
+          reasons: ['CONTINUITY_BRIDGE_UNAVAILABLE'],
+        }
+      }
+      return await read()
+    },
+  }
+}
+
+export function resolveBackupContinuityHost(
+  host: BackupRestoreHost,
+): BackupContinuityHost | null {
+  const candidate = host as unknown as Partial<BackupContinuityHost>
+  if (typeof candidate.getBackupContinuityStatus === 'function') {
+    return candidate as BackupContinuityHost
+  }
+  const api = continuityBridgeApi()
+  if (api && continuityBridgeReader(api)) return createBackupContinuityHost()
   return null
 }

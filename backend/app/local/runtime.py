@@ -37,6 +37,7 @@ import sqlite3
 import threading
 import weakref
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -178,6 +179,28 @@ ERROR_LOCK_VIOLATION = 33
 _lock_handle_by_root: dict[str, wtypes.HANDLE] = {}
 
 
+@dataclass
+class _ContinuityCommitCandidate:
+    operation_id: str
+    transition_key: str
+    capability: object | None
+    engine_token: object | None
+    recovered: bool
+    state: str = "pending"
+    in_flight_thread: int | None = None
+    last_error: str | None = None
+
+
+def _continuity_transition_key(transition: Any) -> str:
+    raw = transition.as_dict() if hasattr(transition, "as_dict") else transition
+    if not isinstance(raw, dict):
+        raise ValueError("continuity transition object invalid")
+    canonical = json.dumps(
+        raw, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def _is_reparse_point(path: Path) -> bool:
     """True if ``path`` itself is a reparse point (junction/symlink).
 
@@ -270,6 +293,23 @@ def _backup_timestamp() -> str:
 def _unique_token() -> str:
     """Random name suffix so two backups in the same second never collide."""
     return os.urandom(8).hex()
+
+
+def _verify_continuity_state(db_path: Path) -> None:
+    from app.local import continuity as continuity_service
+
+    try:
+        continuity_service.validate_database_state(db_path)
+    except continuity_service.ContinuityStateError as exc:
+        raise LocalDatabaseStateError(
+            "LOCAL_CONTINUITY_STATE_INVALID",
+            "本地档案连续性状态不一致；已暂停写入",
+        ) from exc
+    except Exception as exc:  # noqa: BLE001 - unreadable state must refuse
+        raise LocalDatabaseStateError(
+            "LOCAL_CONTINUITY_STATE_INVALID",
+            "无法核验本地档案连续性状态；已暂停写入",
+        ) from exc
 
 
 def _write_fd(handle: int, data) -> int:
@@ -447,6 +487,17 @@ class LocalRuntime:
         # moved.  They never carry business state into the new generation.
         self._session_lock = threading.RLock()
         self._live_sessions: weakref.WeakSet[Session] = weakref.WeakSet()
+        # Runtime-level continuity commit lifecycle.  Engine generation
+        # tokens are real objects replaced on every prepare/close/reopen/
+        # dispose; a transition is valid only for the exact live engine
+        # generation and operation that staged it.  Commit callbacks are
+        # serialized with retirement/replacement under the commit gate.
+        self._continuity_condition = threading.Condition(threading.RLock())
+        self._continuity_commit_gate = threading.RLock()
+        self._engine_generation = 0
+        self._engine_generation_token: object | None = None
+        self._continuity_pending_stage: _ContinuityCommitCandidate | None = None
+        self._continuity_candidate: _ContinuityCommitCandidate | None = None
         # Set when the package prompt-bundle sync fails at startup: only the AI
         # prompt endpoints consult it, so the manual path stays fully usable.
         self.prompt_sync_error: str | None = None
@@ -464,6 +515,9 @@ class LocalRuntime:
         self.prompt_package_builtin_only: bool = True
         # Set by the startup restore resolver before migrations/prompt sync.
         self.restore_notice: dict | None = None
+        # Safe continuity-switch metadata read from an active restore journal.
+        # It contains no package path or device ledger data.
+        self.restore_continuity: dict | None = None
         # Fixed per-app weekly export manager and its (launch, scope) binding.
         self.weekly_export_manager: object | None = None
         self._weekly_export_binding: tuple[str, str] | None = None
@@ -1037,11 +1091,29 @@ class LocalRuntime:
                 upgrade_protection as upgrade_prot,
             )
 
+            self.restore_continuity = None
             restore_preflight = restore_recovery.inspect_startup_restore(self)
             if restore_preflight is not None:
                 upgrade_prot.preflight_restore_upgrade_same_group(
                     self, restore_preflight
                 )
+                journal = restore_preflight.get("journal")
+                continuity = (
+                    journal.get("continuity")
+                    if isinstance(journal, dict)
+                    else None
+                )
+                if isinstance(continuity, dict):
+                    self.restore_continuity = dict(continuity)
+                else:
+                    receipt = restore_preflight.get("receipt")
+                    continuity = (
+                        receipt.get("continuity")
+                        if isinstance(receipt, dict)
+                        else None
+                    )
+                    if isinstance(continuity, dict):
+                        self.restore_continuity = dict(continuity)
             self.restore_notice = restore_recovery.resolve_startup_restore(self)
             # Preserve the raw backup-directory junction refusal before any
             # upgrade state scan or write.
@@ -1163,19 +1235,32 @@ class LocalRuntime:
                     upgrade_operation_dir, self, guard, config
                 )
                 upgrade_finalized = True
-            engine = create_local_engine(self.db_path)
-            self._session_factory = sessionmaker(
-                bind=engine,
-                autocommit=False,
-                autoflush=False,
-                expire_on_commit=False,
-            )
-            self._engine = engine
-            self._inspection = inspection
-            self._repair_calendar_2027_best_effort()
-            self._invalidate_weekly_attempts()
-            self._sync_prompt_bundles_best_effort()
-            return inspection
+            with self._continuity_commit_gate:
+                _verify_continuity_state(self.db_path)
+                engine = create_local_engine(self.db_path)
+                self._session_factory = sessionmaker(
+                    bind=engine,
+                    autocommit=False,
+                    autoflush=False,
+                    expire_on_commit=False,
+                )
+                self._engine = engine
+                self._inspection = inspection
+                self._repair_calendar_2027_best_effort()
+                self._invalidate_weekly_attempts()
+                self._sync_prompt_bundles_best_effort()
+                with self._continuity_condition:
+                    self._engine_generation += 1
+                    engine_token = object()
+                    self._engine_generation_token = engine_token
+                    self._continuity_pending_stage = None
+                    self._continuity_candidate = (
+                        self._recovered_continuity_candidate_locked(
+                            engine_token
+                        )
+                    )
+                    self._continuity_condition.notify_all()
+                return inspection
         except BaseException as exc:
             # Preserve the original exception type/message/cause while carrying
             # truthful upgrade-maintenance context to the host UI.
@@ -1226,6 +1311,9 @@ class LocalRuntime:
             self._engine = None
             self._session_factory = None
             self._inspection = None
+            with self._continuity_commit_gate:
+                with self._continuity_condition:
+                    self._invalidate_continuity_locked()
             self._release_lock()
             raise
 
@@ -1251,11 +1339,17 @@ class LocalRuntime:
     def _invalidate_weekly_attempts(self) -> None:
         """New launch: interrupted native attempts become indeterminate."""
         from app.local import weekly_plan_operations
+        from app.local.tx import begin_immediate, rollback
 
         session = self.session()
         try:
-            weekly_plan_operations.invalidate_in_progress(session)
-            session.commit()
+            begin_immediate(session)
+            try:
+                weekly_plan_operations.invalidate_in_progress(session)
+                session.commit()
+            except BaseException:
+                rollback(session)
+                raise
         finally:
             session.close()
 
@@ -1325,6 +1419,221 @@ class LocalRuntime:
                 pass
         engine.dispose()
 
+    def _invalidate_continuity_locked(self) -> None:
+        """Invalidate every staged/active continuity commit (caller holds lock)."""
+        self._engine_generation += 1
+        self._engine_generation_token = None
+        self._continuity_pending_stage = None
+        self._continuity_candidate = None
+        self._continuity_condition.notify_all()
+
+    def _recovered_continuity_candidate_locked(
+        self, engine_token: object
+    ) -> _ContinuityCommitCandidate | None:
+        notice = self.restore_notice
+        raw = self.restore_continuity
+        if not isinstance(notice, dict) or notice.get("state") != "installed":
+            return None
+        if not isinstance(raw, dict):
+            return None
+        operation_id = raw.get("operation_id")
+        if not isinstance(operation_id, str) or not operation_id:
+            return None
+        notice_operation = notice.get("operation_id")
+        if (
+            isinstance(notice_operation, str)
+            and notice_operation
+            and notice_operation != operation_id
+        ):
+            return None
+        try:
+            transition_key = _continuity_transition_key(raw)
+        except (TypeError, ValueError):
+            return None
+        return _ContinuityCommitCandidate(
+            operation_id=operation_id,
+            transition_key=transition_key,
+            capability=None,
+            engine_token=engine_token,
+            recovered=True,
+        )
+
+    def _continuity_candidate_matches_locked(
+        self,
+        candidate: _ContinuityCommitCandidate | None,
+        operation_id: str,
+        transition_key: str,
+        capability: object | None,
+        recovered: bool,
+    ) -> bool:
+        if (
+            candidate is None
+            or candidate is not self._continuity_candidate
+            or self._engine is None
+            or self._engine_generation_token is None
+            or candidate.engine_token is not self._engine_generation_token
+            or candidate.operation_id != operation_id
+            or candidate.transition_key != transition_key
+            or candidate.recovered is not recovered
+        ):
+            return False
+        if recovered:
+            return candidate.capability is None and capability is None
+        return capability is not None and candidate.capability is capability
+
+    def stage_restore_continuity(
+        self, operation_id: str, transition: Any
+    ) -> object:
+        """Bind one installed restore operation to the next engine generation."""
+        if not isinstance(operation_id, str) or not operation_id:
+            raise ValueError("restore operation id invalid")
+        transition_key = _continuity_transition_key(transition)
+        with self._continuity_commit_gate:
+            with self._continuity_condition:
+                if self._engine is not None:
+                    raise RuntimeError(
+                        "runtime engine must be closed before staging continuity"
+                    )
+                self._engine_generation += 1
+                self._engine_generation_token = None
+                self._continuity_candidate = None
+                capability = object()
+                self._continuity_pending_stage = _ContinuityCommitCandidate(
+                    operation_id=operation_id,
+                    transition_key=transition_key,
+                    capability=capability,
+                    engine_token=None,
+                    recovered=False,
+                )
+                self._continuity_condition.notify_all()
+                return capability
+
+    def discard_restore_continuity(self, capability: object | None) -> None:
+        if capability is None:
+            return
+        with self._continuity_commit_gate:
+            with self._continuity_condition:
+                changed = False
+                pending = self._continuity_pending_stage
+                if pending is not None and pending.capability is capability:
+                    self._continuity_pending_stage = None
+                    changed = True
+                candidate = self._continuity_candidate
+                if candidate is not None and candidate.capability is capability:
+                    self._continuity_candidate = None
+                    changed = True
+                if changed:
+                    self._engine_generation += 1
+                    self._engine_generation_token = None
+                    self._continuity_condition.notify_all()
+
+    def consume_restore_commit(
+        self,
+        operation_id: str,
+        transition: Any,
+        capability: object | None,
+        *,
+        recovered: bool,
+        callback: Any,
+    ) -> tuple[str, str | None]:
+        """Serialize one commit callback against retirement/replacement and peers.
+
+        Validation, callback reservation, callback execution and result
+        recording are ordered so a retirement/replacement either wins before
+        the callback (returning stale without side effects) or waits for the
+        in-flight callback to finish.  Concurrent same-operation callers wait
+        for the first result; only an explicit later call retries a failed
+        first ledger write.
+        """
+        try:
+            transition_key = _continuity_transition_key(transition)
+        except (TypeError, ValueError):
+            return "stale", "RESTORE_CONTINUITY_INVALID"
+        ident = threading.get_ident()
+        with self._continuity_condition:
+            candidate = self._continuity_candidate
+            if not self._continuity_candidate_matches_locked(
+                candidate, operation_id, transition_key, capability, recovered
+            ):
+                return "stale", "RESTORE_RUNTIME_CHANGED"
+            if candidate.state == "committed":
+                return "committed", None
+            if candidate.in_flight_thread is not None:
+                if candidate.in_flight_thread == ident:
+                    return "pending", "RESTORE_CONTINUITY_COMMIT_IN_PROGRESS"
+                while (
+                    self._continuity_candidate is candidate
+                    and candidate.in_flight_thread is not None
+                ):
+                    self._continuity_condition.wait()
+                if not self._continuity_candidate_matches_locked(
+                    candidate, operation_id, transition_key, capability, recovered
+                ):
+                    return "stale", "RESTORE_RUNTIME_CHANGED"
+                if candidate.state == "committed":
+                    return "committed", None
+                return (
+                    "pending",
+                    candidate.last_error
+                    or "RESTORE_CONTINUITY_COMMIT_FAILED",
+                )
+            candidate.in_flight_thread = ident
+        error_code: str | None = None
+        raised: BaseException | None = None
+        result: tuple[str, str | None]
+        with self._continuity_commit_gate:
+            with self._continuity_condition:
+                if (
+                    not self._continuity_candidate_matches_locked(
+                        candidate,
+                        operation_id,
+                        transition_key,
+                        capability,
+                        recovered,
+                    )
+                    or candidate.in_flight_thread != ident
+                ):
+                    if candidate.in_flight_thread == ident:
+                        candidate.in_flight_thread = None
+                    self._continuity_condition.notify_all()
+                    return "stale", "RESTORE_RUNTIME_CHANGED"
+            try:
+                if callback is not None:
+                    callback()
+            except Exception as exc:  # noqa: BLE001 - ledger boundary
+                error_code = str(getattr(exc, "code", type(exc).__name__))[:64]
+            except BaseException as exc:
+                raised = exc
+                error_code = str(getattr(exc, "code", type(exc).__name__))[:64]
+            with self._continuity_condition:
+                if (
+                    self._continuity_candidate_matches_locked(
+                        candidate,
+                        operation_id,
+                        transition_key,
+                        capability,
+                        recovered,
+                    )
+                    and candidate.in_flight_thread == ident
+                ):
+                    candidate.in_flight_thread = None
+                    if error_code is None:
+                        candidate.state = "committed"
+                        candidate.last_error = None
+                        result = ("committed", None)
+                    else:
+                        candidate.last_error = error_code
+                        result = ("pending", error_code)
+                    self._continuity_condition.notify_all()
+                else:
+                    if candidate.in_flight_thread == ident:
+                        candidate.in_flight_thread = None
+                    self._continuity_condition.notify_all()
+                    result = ("stale", "RESTORE_RUNTIME_CHANGED")
+        if raised is not None:
+            raise raised
+        return result
+
     def close_engine_keep_lock(self) -> None:
         """Retire the current engine while retaining the data-root lock.
 
@@ -1332,20 +1641,25 @@ class LocalRuntime:
         and ``.app-runtime.lock`` handle stay alive; only the engine family is
         invalidated.  ``reopen_after_restore()`` creates the next generation.
         """
-        self._pause_weekly_exports_for_retire()
-        self._retire_listening_exports()
-        with self._session_lock:
-            engine = self._engine
-        if engine is None:
-            return
-        self._rotate_weekly_tokens()
-        self._retire_engine(engine)
-        with self._session_lock:
-            self._engine = None
-            self._session_factory = None
-            self._inspection = None
+        with self._continuity_commit_gate:
+            with self._continuity_condition:
+                self._invalidate_continuity_locked()
+            self._pause_weekly_exports_for_retire()
+            self._retire_listening_exports()
+            with self._session_lock:
+                engine = self._engine
+            if engine is None:
+                return
+            self._rotate_weekly_tokens()
+            self._retire_engine(engine)
+            with self._session_lock:
+                self._engine = None
+                self._session_factory = None
+                self._inspection = None
 
-    def reopen_after_restore(self) -> DatabaseInspection:
+    def reopen_after_restore(
+        self, *, continuity_capability: object | None = None
+    ) -> DatabaseInspection:
         """Create a new engine generation after a committed restore.
 
         The caller must still own the same runtime lock.  This is a normal
@@ -1353,54 +1667,95 @@ class LocalRuntime:
         rollback authority remains, and prompt-bundle sync is the ordinary
         startup write.  A non-current schema is refused rather than silently
         migrated after a committed switch.
+
+        When ``continuity_capability`` is supplied, only the exact staged
+        restore token may promote continuity onto this generation.  A stale
+        core therefore cannot steal a newer core's pending stage or open the
+        engine ahead of it.
         """
         if not self._owns_lock:
             raise RuntimeError("runtime lock is not held by this instance")
-        if self._engine is not None:
-            raise RuntimeError("runtime engine must be closed before reopen")
-        self.weekly_export_manager = None
-        self._weekly_export_binding = None
-        self.listening_export_manager = None
-        self._check_managed_paths()
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-        config = alembic_config(self.db_path)
-        inspection = inspect_database(self.db_path, config)
-        if inspection.state != "current":
-            raise LocalDatabaseStateError(
-                "LOCAL_RESTORE_REOPEN_FAILED",
-                "恢复后的数据库缺失、为空或不是当前受管版本，拒绝打开",
-            )
-        engine = create_local_engine(self.db_path)
-        try:
-            session_factory = sessionmaker(
-                bind=engine,
-                autocommit=False,
-                autoflush=False,
-                expire_on_commit=False,
-            )
-            self._session_factory = session_factory
-            self._engine = engine
-            self._inspection = inspection
-            # A new executor must build a new launch identity; never inherit
-            # the old generation's launch_id.
-            self.launch_id = None
-            self._rotate_weekly_tokens()
-            self._repair_calendar_2027_best_effort()
-            self._invalidate_weekly_attempts()
-            self._sync_prompt_bundles_best_effort()
-            hook = self.prompt_package_restore_hook
-            if callable(hook):
-                try:
-                    hook()
-                except Exception:  # noqa: BLE001 - package failure never blocks reopen
-                    pass
-            return inspection
-        except BaseException:
-            self._session_factory = None
-            self._engine = None
-            self._inspection = None
-            self._retire_engine(engine)
-            raise
+        engine: Engine | None = None
+        with self._continuity_commit_gate:
+            if self._engine is not None:
+                raise RuntimeError("runtime engine must be closed before reopen")
+            if continuity_capability is not None:
+                pending = self._continuity_pending_stage
+                if (
+                    pending is None
+                    or pending.capability is not continuity_capability
+                    or pending.recovered
+                    or pending.engine_token is not None
+                ):
+                    raise RuntimeError("restore continuity capability is stale")
+            try:
+                self.weekly_export_manager = None
+                self._weekly_export_binding = None
+                self.listening_export_manager = None
+                self._check_managed_paths()
+                self.data_dir.mkdir(parents=True, exist_ok=True)
+                config = alembic_config(self.db_path)
+                inspection = inspect_database(self.db_path, config)
+                if inspection.state != "current":
+                    raise LocalDatabaseStateError(
+                        "LOCAL_RESTORE_REOPEN_FAILED",
+                        "恢复后的数据库缺失、为空或不是当前受管版本，拒绝打开",
+                    )
+                _verify_continuity_state(self.db_path)
+                engine = create_local_engine(self.db_path)
+                session_factory = sessionmaker(
+                    bind=engine,
+                    autocommit=False,
+                    autoflush=False,
+                    expire_on_commit=False,
+                )
+                self._session_factory = session_factory
+                self._engine = engine
+                self._inspection = inspection
+                # A new executor must build a new launch identity; never inherit
+                # the old generation's launch_id.
+                self.launch_id = None
+                self._rotate_weekly_tokens()
+                self._repair_calendar_2027_best_effort()
+                self._invalidate_weekly_attempts()
+                self._sync_prompt_bundles_best_effort()
+                hook = self.prompt_package_restore_hook
+                if callable(hook):
+                    try:
+                        hook()
+                    except Exception:  # noqa: BLE001 - package failure never blocks reopen
+                        pass
+                with self._continuity_condition:
+                    self._engine_generation += 1
+                    engine_token = object()
+                    self._engine_generation_token = engine_token
+                    pending = self._continuity_pending_stage
+                    self._continuity_pending_stage = None
+                    if (
+                        continuity_capability is not None
+                        and pending is not None
+                        and pending.capability is continuity_capability
+                        and not pending.recovered
+                        and pending.engine_token is None
+                    ):
+                        pending.engine_token = engine_token
+                        pending.state = "pending"
+                        pending.in_flight_thread = None
+                        pending.last_error = None
+                        self._continuity_candidate = pending
+                    else:
+                        self._continuity_candidate = None
+                    self._continuity_condition.notify_all()
+                return inspection
+            except BaseException:
+                self._session_factory = None
+                self._engine = None
+                self._inspection = None
+                if engine is not None:
+                    self._retire_engine(engine)
+                with self._continuity_condition:
+                    self._invalidate_continuity_locked()
+                raise
 
     def dispose(self) -> None:
         """Close the engine generation and release this runtime's own lock.
@@ -1410,16 +1765,19 @@ class LocalRuntime:
         when engine retirement raises, so the exclusive handle is never
         leaked; a real dispose error still propagates.
         """
-        self._pause_weekly_exports_for_retire()
-        self._retire_listening_exports()
-        with self._session_lock:
-            engine = self._engine
-            self._engine = None
-            self._session_factory = None
-            self._inspection = None
-        self._rotate_weekly_tokens()
-        try:
-            self._retire_engine(engine)
-        finally:
-            if self._owns_lock:
-                self._release_lock()
+        with self._continuity_commit_gate:
+            with self._continuity_condition:
+                self._invalidate_continuity_locked()
+            self._pause_weekly_exports_for_retire()
+            self._retire_listening_exports()
+            with self._session_lock:
+                engine = self._engine
+                self._engine = None
+                self._session_factory = None
+                self._inspection = None
+            self._rotate_weekly_tokens()
+            try:
+                self._retire_engine(engine)
+            finally:
+                if self._owns_lock:
+                    self._release_lock()

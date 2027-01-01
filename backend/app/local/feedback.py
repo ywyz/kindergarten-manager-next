@@ -58,6 +58,7 @@ from app.local.diagnostics import (
     RESULTS,
 )
 from app.local.errors import LocalError
+from app.local.tx import begin_immediate, rollback
 
 FEEDBACK_TIMEOUT_SECONDS = 15.0
 FEEDBACK_MAX_RESPONSE_BYTES = 65_536
@@ -567,9 +568,11 @@ def feedback_submit(
         session = runtime.session()
     except Exception:  # noqa: BLE001 - no writable store: refuse, never guess
         raise _history_unavailable() from None
+    expected_archive = None
+    expected_generation = None
     try:
-        # Step 1: atomic pre-send write (receipt + frozen body + content).
-        session.rollback()
+        # Step 1: explicit real write transaction + barrier for the pre-send
+        # freeze.  The transaction/session is fully released before network I/O.
         incoming = json.loads(frozen_body)
         incoming_diagnostics = json.dumps(
             incoming.get("diagnostics"),
@@ -578,14 +581,10 @@ def feedback_submit(
             separators=(",", ":"),
         )
         try:
-            with session.begin():
+            begin_immediate(session)
+            try:
                 existing = feedback_history.get_intent(session, request_text)
                 if existing is not None:
-                    receipt = existing.receipt
-                    # Same request id must resend the same intent.  Compare
-                    # against the stored frozen body when present, and always
-                    # against the stored content/contact/diagnostics columns so
-                    # a row without a usable body still cannot be edited.
                     stored_diagnostics = existing.diagnostics_json
                     if stored_diagnostics is None:
                         stored_diagnostics = "null"
@@ -595,10 +594,13 @@ def feedback_submit(
                         or stored_diagnostics != incoming_diagnostics
                     ):
                         raise _intent_conflict()
-                    if existing.frozen_body is not None:
-                        frozen_body = existing.frozen_body
-                    else:
-                        existing.frozen_body = frozen_body
+                    if (
+                        existing.frozen_body is None
+                        or not feedback_history.valid_frozen_intent(existing)
+                    ):
+                        raise _intent_conflict()
+                    receipt = existing.receipt
+                    frozen_body = existing.frozen_body
                 else:
                     feedback_history.freeze_intent(
                         session,
@@ -610,14 +612,25 @@ def feedback_submit(
                         contact=data.contact,
                         app_version=app_version or None,
                     )
+                expected_archive = feedback_history.current_archive_identity(
+                    session
+                )
+                expected_generation = (
+                    feedback_history.current_runtime_generation(
+                        runtime, session=session
+                    )
+                )
+                session.commit()
+            except BaseException:
+                rollback(session)
+                raise
         except LocalError:
-            session.rollback()
             raise
         except Exception as exc:  # noqa: BLE001 - a failed intent is a refusal
-            session.rollback()
             raise _history_unavailable() from exc
-        # Step 2: release the SQLite transaction before the network call.
-        session.rollback()
+        session.close()
+
+        # Step 2: network I/O outside every transaction and barrier.
         try:
             receipt_out = client.submit_json(frozen_body)
         except LocalError as exc:
@@ -628,14 +641,29 @@ def feedback_submit(
                 "FEEDBACK_UPSTREAM_REDIRECT",
             ):
                 # Unknown outcome: keep the same receipt for a safe retry.
-                session.rollback()
+                note_session = None
                 try:
-                    with session.begin():
+                    note_session = runtime.session()
+                    begin_immediate(note_session)
+                    try:
                         feedback_history.mark_result_unknown(
-                            session, request_text, exc.code
+                            note_session,
+                            request_text,
+                            exc.code,
+                            expected_receipt=receipt,
+                            expected_archive=expected_archive,
+                            runtime=runtime,
+                            expected_generation=expected_generation,
                         )
+                        note_session.commit()
+                    except BaseException:
+                        rollback(note_session)
+                        raise
                 except Exception:  # noqa: BLE001 - state note is advisory
-                    session.rollback()
+                    pass
+                finally:
+                    if note_session is not None:
+                        note_session.close()
             raise
         submission_id = receipt_out.get("submission_id")
         request_id = receipt_out.get("request_id")
@@ -648,18 +676,34 @@ def feedback_submit(
             or not isinstance(replayed, bool)
         ):
             raise _upstream_invalid()
-        # Step 3: record the confirmed receipt on the same intent.
-        session.rollback()
+        if request_id != request_text:
+            raise _upstream_invalid()
+        # Step 3: explicit transaction for confirmation; mismatch/invalid
+        # rows are not written and duplicate confirmation is a no-op.
+        confirm_session = None
         try:
-            with session.begin():
+            confirm_session = runtime.session()
+            begin_immediate(confirm_session)
+            try:
                 feedback_history.mark_confirmed(
-                    session,
+                    confirm_session,
                     request_text,
                     server_submission_id=submission_id,
                     received_at=received_at,
+                    expected_receipt=receipt,
+                    expected_archive=expected_archive,
+                    runtime=runtime,
+                    expected_generation=expected_generation,
                 )
+                confirm_session.commit()
+            except BaseException:
+                rollback(confirm_session)
+                raise
         except Exception:  # noqa: BLE001 - confirmation note is advisory
-            session.rollback()
+            pass
+        finally:
+            if confirm_session is not None:
+                confirm_session.close()
         return FeedbackReceiptOut(
             submission_id=submission_id,
             request_id=request_id,

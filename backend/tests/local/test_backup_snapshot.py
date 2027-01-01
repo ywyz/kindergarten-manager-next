@@ -180,6 +180,7 @@ class BackupSnapshotCase(LocalTestCase):
         relative = f"observations/assets/{observation_id}/{asset_id}/original.jpg"
         path = self.runtime.data_dir.joinpath(*relative.split("/"))
         path.write_bytes(data)
+        begin_immediate(self.session)
         self.session.add(
             LocalObservationAsset(
                 id=asset_id,
@@ -1370,6 +1371,7 @@ def test_bad_current_photo_rejected_without_touching_original():
     try:
         observation_id = case.create_observation()
         asset_id = case.import_photo(observation_id)
+        begin_immediate(case.session)
         row = case.session.execute(
             text(
                 "SELECT relative_path FROM local_observation_assets WHERE id = :id"
@@ -1928,6 +1930,7 @@ def test_capture_maintenance_rejects_queued_ai_even_if_executor_idle():
     case.setUp()
     try:
         _seed_ai_material(case)
+        begin_immediate(case.session)
         task_id = case.session.execute(
             text("SELECT id FROM local_ai_tasks ORDER BY created_at LIMIT 1")
         ).scalar()
@@ -2098,6 +2101,7 @@ def test_capture_maintenance_bad_image_does_not_release_lease():
     try:
         observation_id = case.create_observation()
         asset_id = case.import_photo(observation_id)
+        begin_immediate(case.session)
         row = case.session.execute(
             text(
                 "SELECT relative_path FROM local_observation_assets WHERE id = :id"

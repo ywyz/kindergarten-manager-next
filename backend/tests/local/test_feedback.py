@@ -809,19 +809,26 @@ class FeedbackEndToEndTests(LocalTestCase):
 
         from app.local import feedback_history
         from app.local.models import LocalFeedbackHistory
+        from app.local.tx import begin_immediate, rollback
 
         # 1. Submit normally so the upstream genuinely committed the row.
         request_id = uuid4()
         status, receipt = self.submit_feedback(request_id=request_id, code=None)
         self.assertEqual(status, 200, receipt)
-        # 2. Force the local intent into the lost-response state.
+        # 2. Force the local row into the lost-response state without
+        # downgrading a confirmed row (late failure may not do that).
         session = self.runtime.session()
         try:
-            with session.begin():
-                feedback_history.mark_result_unknown(
-                    session, str(request_id), "FEEDBACK_NETWORK_UNAVAILABLE"
-                )
-            row = feedback_history.get_intent(session, str(request_id))
+            begin_immediate(session)
+            try:
+                row = session.scalars(select(LocalFeedbackHistory)).one()
+                row.delivery_state = "result_unknown"
+                row.last_error = "FEEDBACK_NETWORK_UNAVAILABLE"
+                session.commit()
+            except BaseException:
+                rollback(session)
+                raise
+            session.refresh(row)
         finally:
             session.close()
         self.assertEqual(row.delivery_state, "result_unknown")
@@ -864,6 +871,7 @@ class FeedbackEndToEndTests(LocalTestCase):
 
         from app.local import feedback_history
         from app.local.models import LocalFeedbackHistory
+        from app.local.tx import begin_immediate, rollback
 
         request_id = uuid4()
         content = "恢复后重试的反馈"
@@ -881,7 +889,8 @@ class FeedbackEndToEndTests(LocalTestCase):
         )
         session = self.runtime.session()
         try:
-            with session.begin():
+            begin_immediate(session)
+            try:
                 feedback_history.freeze_intent(
                     session,
                     request_id=str(request_id),
@@ -892,6 +901,10 @@ class FeedbackEndToEndTests(LocalTestCase):
                     app_version=APP_VERSION,
                     diagnostics_json="null",
                 )
+                session.commit()
+            except BaseException:
+                rollback(session)
+                raise
         finally:
             session.close()
 

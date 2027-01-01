@@ -28,7 +28,7 @@ import warnings
 import zipfile
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
@@ -65,6 +65,147 @@ class SnapshotProgress:
 
 
 @dataclass(frozen=True)
+class SnapshotContinuity:
+    """Archive lineage F, change sequence N and determination from one DB copy."""
+
+    state: str = "unknown"
+    has_profile: bool = False
+    profile_id: str | None = None
+    lineage_id: str | None = None
+    change_seq: int | None = None
+
+    def __post_init__(self) -> None:
+        allowed = {
+            "unknown",
+            "archive",
+            "empty",
+            "legacy_archive",
+            "legacy_empty",
+        }
+        if self.state not in allowed:
+            raise ValueError("snapshot continuity state invalid")
+        if type(self.has_profile) is not bool:
+            raise ValueError("snapshot continuity profile flag invalid")
+        if self.profile_id is not None and (
+            not isinstance(self.profile_id, str)
+            or not 1 <= len(self.profile_id) <= 32
+        ):
+            raise ValueError("snapshot continuity profile invalid")
+        if self.lineage_id is not None and (
+            not isinstance(self.lineage_id, str)
+            or not 16 <= len(self.lineage_id) <= 64
+        ):
+            raise ValueError("snapshot continuity lineage invalid")
+        if self.change_seq is not None and (
+            type(self.change_seq) is not int or self.change_seq < 0
+        ):
+            raise ValueError("snapshot continuity sequence invalid")
+        if self.state == "archive":
+            if (
+                not self.has_profile
+                or self.profile_id is None
+                or self.lineage_id is None
+                or self.change_seq is None
+            ):
+                raise ValueError("snapshot archive continuity incomplete")
+        elif self.state == "empty":
+            if (
+                self.has_profile
+                or self.profile_id is not None
+                or self.lineage_id is not None
+                or self.change_seq is not None
+            ):
+                raise ValueError("snapshot empty continuity inconsistent")
+        elif self.state == "legacy_archive":
+            if (
+                not self.has_profile
+                or self.profile_id is None
+                or self.lineage_id is not None
+                or self.change_seq is not None
+            ):
+                raise ValueError("snapshot legacy archive continuity invalid")
+        elif self.state == "legacy_empty":
+            if (
+                self.has_profile
+                or self.profile_id is not None
+                or self.lineage_id is not None
+                or self.change_seq is not None
+            ):
+                raise ValueError("snapshot legacy empty continuity invalid")
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> "SnapshotContinuity":
+        if not isinstance(raw, dict):
+            raise ValueError("snapshot continuity object invalid")
+        required = {
+            "state",
+            "has_profile",
+            "profile_id",
+            "lineage_id",
+            "change_seq",
+        }
+        if set(raw) != required:
+            raise ValueError("snapshot continuity keys invalid")
+        return cls(
+            state=raw["state"],
+            has_profile=raw["has_profile"],
+            profile_id=raw["profile_id"],
+            lineage_id=raw["lineage_id"],
+            change_seq=raw["change_seq"],
+        )
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "state": self.state,
+            "has_profile": self.has_profile,
+            "profile_id": self.profile_id,
+            "lineage_id": self.lineage_id,
+            "change_seq": self.change_seq,
+        }
+
+
+def _continuity_from_facts(facts: dict[str, Any]) -> SnapshotContinuity:
+    raw = facts.get("target_continuity")
+    if raw is None:
+        raw = facts.get("source_continuity")
+    if raw is None:
+        return SnapshotContinuity()
+    if isinstance(raw, SnapshotContinuity):
+        return raw
+    return SnapshotContinuity.from_dict(raw)
+
+
+@dataclass(frozen=True)
+class SnapshotFreezeRecord:
+    """Immutable package identity plus source point after the package exists."""
+
+    snapshot_id: str
+    size: int
+    sha256: str
+    continuity: SnapshotContinuity
+    source_identity: dict[str, Any]
+    database_revision: str
+    database_sha256: str
+    created_at: str
+
+    @property
+    def profile_id(self) -> str | None:
+        return self.continuity.profile_id
+
+    @property
+    def lineage_id(self) -> str | None:
+        return self.continuity.lineage_id
+
+    @property
+    def change_seq(self) -> int | None:
+        return self.continuity.change_seq
+
+    @property
+    def has_profile(self) -> bool:
+        return self.continuity.has_profile
+
+
+@dataclass(frozen=True)
 class SnapshotResult:
     path: Path
     snapshot_id: str
@@ -72,6 +213,42 @@ class SnapshotResult:
     sha256: str
     manifest: dict[str, Any]
     verified: bool
+    continuity: SnapshotContinuity = field(
+        default_factory=lambda: SnapshotContinuity()
+    )
+
+    @property
+    def profile_id(self) -> str | None:
+        return self.continuity.profile_id
+
+    @property
+    def lineage_id(self) -> str | None:
+        return self.continuity.lineage_id
+
+    @property
+    def change_seq(self) -> int | None:
+        return self.continuity.change_seq
+
+    @property
+    def has_profile(self) -> bool:
+        return self.continuity.has_profile
+
+    @property
+    def source_identity(self) -> dict[str, Any]:
+        value = self.manifest.get("source_identity")
+        return dict(value) if isinstance(value, dict) else {}
+
+    def freeze_record(self) -> SnapshotFreezeRecord:
+        return SnapshotFreezeRecord(
+            snapshot_id=self.snapshot_id,
+            size=self.size,
+            sha256=self.sha256,
+            continuity=self.continuity,
+            source_identity=self.source_identity,
+            database_revision=str(self.manifest["database_revision"]),
+            database_sha256=str(self.manifest["database"]["sha256"]),
+            created_at=str(self.manifest["created_at"]),
+        )
 
 
 @dataclass(frozen=True)
@@ -87,6 +264,28 @@ class VerifiedSnapshot:
     source_revision: str
     target_revision: str
     staging_identity: tuple[int, int] | None = None
+    source_continuity: SnapshotContinuity = field(
+        default_factory=lambda: SnapshotContinuity()
+    )
+    target_continuity: SnapshotContinuity = field(
+        default_factory=lambda: SnapshotContinuity()
+    )
+
+    @property
+    def continuity(self) -> SnapshotContinuity:
+        return self.target_continuity
+
+    @property
+    def profile_id(self) -> str | None:
+        return self.target_continuity.profile_id
+
+    @property
+    def lineage_id(self) -> str | None:
+        return self.target_continuity.lineage_id
+
+    @property
+    def change_seq(self) -> int | None:
+        return self.target_continuity.change_seq
 
 
 @dataclass(frozen=True)
@@ -101,6 +300,9 @@ class _VerifiedSource:
     resources_root: Path
     staging_root: Path
     staging_identity: tuple[int, int] | None
+    source_continuity: SnapshotContinuity = field(
+        default_factory=lambda: SnapshotContinuity()
+    )
 
 
 @dataclass(frozen=True)
@@ -483,6 +685,7 @@ class SnapshotService:
                 require_current=True,
                 scratch_dir=schema_dir,
             )
+            continuity = _continuity_from_facts(facts)
             self._progress(progress, "db", 1, 1, "数据库快照完成")
             self._check_cancel(cancel)
 
@@ -531,6 +734,7 @@ class SnapshotService:
                 sha256=digest,
                 manifest=verified.manifest,
                 verified=True,
+                continuity=continuity,
             )
             try:
                 self._progress(progress, "commit", 1, 1, "备份完成")
@@ -727,6 +931,8 @@ class SnapshotService:
                     source_revision=source.source_revision,
                     target_revision=facts["revision"],
                     staging_identity=source.staging_identity,
+                    source_continuity=source.source_continuity,
+                    target_continuity=_continuity_from_facts(facts),
                 )
             # Close both leases before transferring ownership of the staging tree.
             work.detach()
@@ -949,6 +1155,7 @@ class SnapshotService:
                     resources_root=extracted,
                     staging_root=work.path,
                     staging_identity=work.path_identity,
+                    source_continuity=_continuity_from_facts(source_facts),
                 )
 
     @staticmethod

@@ -30,6 +30,7 @@ from app.local.models import (
 )
 from app.local.migrate import head_revision
 from app.local.normalize import normalize_initialization
+from app.local.tx import begin_immediate
 from app.local.weekly_plan_tokens import scope_hash
 from sqlalchemy import select
 from tests.local.support import LocalTestCase
@@ -338,6 +339,7 @@ class WeeklyPlanServiceTests(LocalTestCase):
             self.session, profile_id=self.profile.id, plan_id=plan_id
         )["draft"]
 
+        begin_immediate(self.session)
         self.term.name = "新学期"
         self.session.commit()
         preview = weekly_plan_service.confirmation_preview(
@@ -452,6 +454,7 @@ class WeeklyPlanServiceTests(LocalTestCase):
         plan_id = result["weekly_plan_id"]
         first = self._confirm(plan_id, 1)
         other = self._confirm(plan_id, 1)
+        begin_immediate(self.session)
         self.term.name = "新学期"
         self.session.commit()
         preview = weekly_plan_service.confirmation_preview(
@@ -564,6 +567,7 @@ class WeeklyPlanServiceTests(LocalTestCase):
             expected_draft_version=2,
             source_confirmation_id=first["confirmation"]["id"],
         )
+        begin_immediate(self.session)
         self.term.name = "更新学期"
         self.session.commit()
         with self.assertRaises(LocalWeeklyPreviewStale):
@@ -589,6 +593,7 @@ class WeeklyPlanServiceTests(LocalTestCase):
         )
         tampered = copy.deepcopy(source_row.snapshot_json)
         tampered["weekly_plan_id"] = "z" * 22
+        begin_immediate(self.session)
         source_row.snapshot_json = tampered
         source_row.snapshot_hash = snapshots.snapshot_hash(tampered)
         self.session.commit()

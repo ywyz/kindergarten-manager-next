@@ -52,6 +52,7 @@ from app.local.models import (
     LocalProfile,
 )
 from app.local.normalize import normalize_initialization
+from app.local.tx import begin_immediate
 from tests.local import w3_tls
 from tests.local.obs_ai_workers import GENERATE, observation_worker_entry
 from tests.local.support import LocalTestCase, initialize_body, query_scalar
@@ -647,6 +648,7 @@ class ObservationAiReviewTests(ObservationAiCase):
         candidate_id, _task, _executor = self._run_generate(observation_id)
         goal = self._preview(observation_id, candidate_id, ["observation_goal"])
         self._adopt(observation_id, candidate_id, ["observation_goal"], goal)
+        begin_immediate(self.session)
         provenance = self.session.scalars(
             select(LocalObservationAIProvenance).where(
                 LocalObservationAIProvenance.observation_id == observation_id
@@ -712,6 +714,7 @@ class ObservationAiReviewTests(ObservationAiCase):
         observation_id, _asset_id = self._ready_observation()
         candidate_id, _task, _executor = self._run_generate(observation_id)
         preview = self._preview(observation_id, candidate_id, ["observation_goal"])
+        begin_immediate(self.session)
         candidate = self.session.get(LocalAICandidate, candidate_id)
         raw = dict(candidate.raw_candidate_json)
         raw["observation_goal"] = "另一个候选"
@@ -1056,6 +1059,7 @@ class ObservationAiPinnedConfigTests(ObservationAiCase):
 
         observation_id, asset_id = self._ready_observation()
         candidate_id, _task, _executor = self._run_generate(observation_id)
+        begin_immediate(self.session)
         self.session.expire_all()
         old = self.session.scalars(
             select(LocalObservationAssetDerivative).where(
@@ -1118,6 +1122,7 @@ class ObservationAiPinnedConfigTests(ObservationAiCase):
             result = real_inspect(*args, **kwargs)
             other = self.runtime.session()
             try:
+                begin_immediate(other)
                 row = other.get(LocalAICandidate, candidate_id)
                 changed = dict(row.raw_candidate_json)
                 changed["support_strategy"] = "另一 session 改的未选栏"
@@ -1165,6 +1170,7 @@ class ObservationAiPinnedConfigTests(ObservationAiCase):
             before_versions,
         )
         self.session.expire_all()
+        begin_immediate(self.session)
         row = self.session.get(LocalAICandidate, candidate_id)
         row.raw_candidate_json = original_raw
         row.candidate_hash = original_hash
@@ -1503,10 +1509,11 @@ class ObservationAiRealTransportTests(ObservationAiCase):
                 "SELECT count(*) FROM local_operation_records WHERE action LIKE 'observation_%'",
             ),
         }
-        self.session.execute(text("CREATE TABLE e0607_fault (id INTEGER PRIMARY KEY)"))
         self.session.execute(
             text(
-                "CREATE TRIGGER e0607_fault_abort BEFORE INSERT ON e0607_fault "
+                "CREATE TRIGGER e0607_late_abort "
+                "BEFORE UPDATE ON local_profile "
+                "WHEN NEW.display_name = '__E0607_LATE_FAULT__' "
                 "BEGIN SELECT RAISE(ABORT, 'late adopt fault'); END"
             )
         )
@@ -1543,7 +1550,9 @@ class ObservationAiRealTransportTests(ObservationAiCase):
                     ]["reserved_by"],
                 }
             )
-            self.session.execute(text("INSERT INTO e0607_fault DEFAULT VALUES"))
+            self.session.execute(text(
+                "UPDATE local_profile SET display_name = '__E0607_LATE_FAULT__' "
+                "WHERE singleton = 1"))
 
         try:
             with mock.patch.object(
@@ -1563,8 +1572,7 @@ class ObservationAiRealTransportTests(ObservationAiCase):
                         request_id=rid,
                     )
         finally:
-            self.session.execute(text("DROP TRIGGER e0607_fault_abort"))
-            self.session.execute(text("DROP TABLE e0607_fault"))
+            self.session.execute(text("DROP TRIGGER IF EXISTS e0607_late_abort"))
             self.session.commit()
         self.assertEqual(marker["revision"], current["revision"] + 1)
         self.assertEqual(marker["versions"], before["versions"] + 1)
@@ -1835,6 +1843,7 @@ class ObservationAiRealTransportTests(ObservationAiCase):
         )
         # Remove retained history while keeping the current draft, then make a
         # candidate whose selected goal already equals the current value.
+        begin_immediate(self.session)
         self.session.execute(
             text("UPDATE local_observation_records SET current_version = NULL")
         )

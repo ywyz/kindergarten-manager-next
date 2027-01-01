@@ -11,6 +11,7 @@ from app.local.migrate import alembic_config, head_revision
 from app.local.restore_service import RestoreCore
 from app.local.restore_types import MaintenanceHooks
 from app.local.runtime import LocalRuntime
+from app.local.tx import begin_immediate
 from tests.local.backup_fixture_support import (
     OLD_0007_TABLE_COLUMNS, create_old_0007_fixture, migration_rows,
     resource_fingerprint,
@@ -825,6 +826,7 @@ def _seed_real_adoption(runtime: LocalRuntime) -> dict:
             task_specs=[weekly_ai_service.WeeklyTaskSpec(
                 "weekly_key_week_focus", "key_week_focus")],
         )
+        begin_immediate(session)
         task = session.get(LocalAITask, result["tasks"][0]["task_id"])
         input_row = session.get(LocalAIInput, task.input_id)
         now = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -1128,6 +1130,7 @@ def _seed_materials_adoption(runtime: LocalRuntime, *, contract_version: int = 2
             task_specs=[weekly_ai_service.WeeklyTaskSpec(
                 "weekly_materials_generate", "materials")],
         )
+        begin_immediate(session)
         task = session.get(LocalAITask, result["tasks"][0]["task_id"])
         input_row = session.get(LocalAIInput, task.input_id)
         now = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -1254,6 +1257,7 @@ def _seed_games_adoption(runtime: LocalRuntime, *, contract_version: int = 2) ->
             task_specs=[weekly_ai_service.WeeklyTaskSpec(
                 "weekly_games_select", "games")],
         )
+        begin_immediate(session)
         task = session.get(LocalAITask, result["tasks"][0]["task_id"])
         input_row = session.get(LocalAIInput, task.input_id)
         now = datetime.now(timezone.utc).replace(tzinfo=None)

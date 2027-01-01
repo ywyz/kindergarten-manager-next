@@ -81,20 +81,67 @@ class ScheduleSecretStore:
             }
         return {"available": True}
 
+    @staticmethod
+    def _binding_from_data(data: dict) -> dict | None:
+        policy = data.get("policy_generation")
+        if policy is None:
+            # A legacy secret written before policy binding has no marker and
+            # remains usable by legacy/current schedules.
+            return None
+        if (
+            not isinstance(policy, str)
+            or not 1 <= len(policy) <= 128
+            or not isinstance(data.get("material_generation"), str)
+            or not data.get("material_generation")
+        ):
+            raise ScheduleSecretError(
+                "BACKUP_SCHEDULE_PASSWORD_UNREADABLE",
+                "备份密码记录的策略绑定不合法",
+            )
+        return {
+            "policy_generation": policy,
+            "material_generation": str(data["material_generation"]),
+        }
+
+    def binding(self) -> dict | None:
+        """Read-only policy binding metadata without decrypting the password."""
+        return self._binding_from_data(self._read())
+
+    def load_with_binding(self) -> tuple[str, dict | None]:
+        """Return the protected password and its optional policy binding."""
+        data = self._read()
+        return self._decode(data), self._binding_from_data(data)
+
     def load(self) -> str:
         """Return the protected password or a controlled refusal."""
         return self._decode(self._read())
 
-    def save(self, password: object) -> dict:
+    def save(
+        self,
+        password: object,
+        *,
+        policy_generation: str | None = None,
+    ) -> dict:
         secret = _validate_password(password)
+        if policy_generation is not None and (
+            not isinstance(policy_generation, str)
+            or not 1 <= len(policy_generation) <= 128
+        ):
+            raise ScheduleSecretError(
+                "BACKUP_SCHEDULE_INVALID", "备份计划策略代不合法"
+            )
         protected = credentials._dpapi_protect(  # noqa: SLF001 - shared primitive
             secret.encode("utf-8"), DPAPI_DESCRIPTION
         )
+        record = {
+            "version": SECRET_VERSION,
+            "secret": base64.b64encode(protected).decode("ascii"),
+        }
+        if policy_generation is not None:
+            record["policy_generation"] = policy_generation
+            record["material_generation"] = secrets.token_hex(16)
         payload = json.dumps(
-            {
-                "version": SECRET_VERSION,
-                "secret": base64.b64encode(protected).decode("ascii"),
-            },
+            record,
             ensure_ascii=False,
             sort_keys=True,
             separators=(",", ":"),
@@ -108,7 +155,14 @@ class ScheduleSecretStore:
             raise ScheduleSecretError(
                 "BACKUP_SCHEDULE_PASSWORD_WRITE_FAILED", "无法保存备份密码"
             ) from exc
-        if self.load() != secret:
+        loaded, loaded_binding = self.load_with_binding()
+        if loaded != secret or (
+            policy_generation is not None
+            and (
+                not isinstance(loaded_binding, dict)
+                or loaded_binding.get("policy_generation") != policy_generation
+            )
+        ):
             raise ScheduleSecretError(
                 "BACKUP_SCHEDULE_PASSWORD_WRITE_FAILED", "备份密码读回校验失败"
             )
@@ -243,4 +297,5 @@ class ScheduleSecretStore:
 __all__ = [
     "ScheduleSecretError",
     "ScheduleSecretStore",
+    "SECRET_VERSION",
 ]

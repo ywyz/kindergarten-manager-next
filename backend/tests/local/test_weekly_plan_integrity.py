@@ -47,6 +47,7 @@ from app.local.models import (
     LocalWeeklyPlan,
 )
 from app.local.normalize import normalize_initialization
+from app.local.tx import begin_immediate
 from app.local.schemas import (
     WeeklyConfirmIn,
     WeeklyCreateIn,
@@ -739,6 +740,7 @@ class LiveCalendarComparisonTests(_WeeklyBase):
             self.session, profile_id=self.profile.id, plan_id=plan_id
         )
         self.assertEqual(detail["draft"]["content"]["calendar_basis"]["term_end"], "2026-10-30")
+        begin_immediate(self.session)
         self.term.end_date = date(2026, 9, 9)
         self.session.commit()
         self.session.expire_all()

@@ -9,22 +9,27 @@
  */
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
+  BACKUP_UNSAVED_INPUT_NOTICE,
   canCancelPhase,
   canClosePhase,
+  describeBackupContinuity,
   errorText,
   formatBackupDisplayDate,
   isActivePhase,
   isPhaseRegression,
   isTerminalPhase,
   newRequestId,
+  normalizeBackupContinuityStatus,
   operationRefOf,
   phaseText,
   progressLabel,
   progressPercent,
   REOPEN_FAILED_MESSAGE,
+  resolveBackupContinuityHost,
   resolveBackupScheduleHost,
   resolveWebdavHost,
   statusMatchesRef,
+  type BackupContinuityView,
   type BackupRestoreHost,
   type BackupScheduleHost,
   type BackupScheduleView,
@@ -85,12 +90,14 @@ const POLL_MS = 350
 
 const webdav = resolveWebdavHost(props.host)
 const scheduleHost: BackupScheduleHost | null = resolveBackupScheduleHost(props.host)
+const continuityHost = resolveBackupContinuityHost(props.host)
 
 let disposed = false
 let epoch = 0
 let pollTimer: ReturnType<typeof setTimeout> | null = null
 let polling = false
 let cancelInFlight: Promise<void> | null = null
+let continuityEpoch = 0
 
 const phase = ref<MaintenancePhase>('idle')
 const kind = ref<MaintenanceKind>('backup')
@@ -169,7 +176,19 @@ const scheduleTouched = ref(false)
 /** Honest completion notice (e.g. a legacy package without the AI key). */
 const completionWarning = ref('')
 
-
+// WD1 read-only backup continuity state. Display only the 05 safe bridge DTO;
+// no device/archive/target identifiers, accounts, paths or raw errors.
+const continuityStatus = ref<BackupContinuityView | null>(null)
+const continuityLoading = ref(false)
+const continuityReadFailed = ref(false)
+const continuityPresentation = computed(() =>
+  continuityStatus.value
+    ? describeBackupContinuity(continuityStatus.value, {
+        readFailed: continuityReadFailed.value,
+      })
+    : null,
+)
+const continuityUnsavedNotice = BACKUP_UNSAVED_INPUT_NOTICE
 
 const webdavConfigured = computed(
   () =>
@@ -382,6 +401,7 @@ watch(
   () => {
     if (phase.value === 'idle') {
       resetWebdavView()
+      if (props.open && props.mode === 'settings') void reloadContinuityStatus()
     }
   },
 )
@@ -389,6 +409,8 @@ watch(
 onBeforeUnmount(() => {
   disposed = true
   epoch += 1
+  continuityEpoch += 1
+  continuityLoading.value = false
   clearPoll()
   cancelInFlight = null
   password.value = ''
@@ -453,12 +475,70 @@ function resetLocal(): void {
   webdavPlaintextNotice.value = ''
   completionWarning.value = ''
   resetWebdavView()
+  resetContinuityState()
+}
+
+function resetContinuityState(): void {
+  continuityEpoch += 1
+  continuityStatus.value = null
+  continuityLoading.value = false
+  continuityReadFailed.value = false
+}
+
+function continuityActive(myEpoch: number): boolean {
+  return !disposed && props.open && myEpoch === continuityEpoch
+}
+
+async function reloadContinuityStatus(
+  options: { invalidate?: boolean } = {},
+): Promise<void> {
+  if (disposed || !props.open || props.mode === 'setup') return
+  const myEpoch = ++continuityEpoch
+  if (options.invalidate === true) {
+    // A target/config or archive generation change must never reuse the
+    // previous target's status if the next read fails.
+    continuityStatus.value = null
+    continuityReadFailed.value = false
+  }
+  if (!continuityHost) {
+    continuityStatus.value = normalizeBackupContinuityStatus({
+      available: false,
+      state: 'unavailable',
+      reasons: ['CONTINUITY_BRIDGE_UNAVAILABLE'],
+    })
+    continuityLoading.value = false
+    return
+  }
+  continuityLoading.value = true
+  try {
+    const raw = await continuityHost.getBackupContinuityStatus()
+    if (!continuityActive(myEpoch)) return
+    continuityStatus.value = normalizeBackupContinuityStatus(raw)
+    // Only an applicable latest successful read may clear a failed state.
+    continuityReadFailed.value = false
+  } catch {
+    if (!continuityActive(myEpoch)) return
+    // A read failure must not erase trusted success history. Keep the last
+    // successful view visible with a stale notice; only when no history exists
+    // show the conservative unavailable state.
+    continuityReadFailed.value = true
+    if (!continuityStatus.value) {
+      continuityStatus.value = normalizeBackupContinuityStatus({
+        available: false,
+        state: 'unavailable',
+        reasons: ['CONTINUITY_STATUS_UNAVAILABLE'],
+      })
+    }
+  } finally {
+    if (continuityActive(myEpoch)) continuityLoading.value = false
+  }
 }
 
 async function initialize(): Promise<void> {
   resetLocal()
   const myEpoch = epoch
   kind.value = props.mode === 'setup' ? 'restore' : 'backup'
+  if (props.mode === 'settings') void reloadContinuityStatus()
   try {
     const state = await props.host.getStartupMaintenanceState()
     if (!active(myEpoch)) return
@@ -655,6 +735,9 @@ async function saveWebdavConfigAction(): Promise<void> {
     webdavPassword.value = ''
     webdavNotice.value = 'WebDAV 已连接并保存到本机'
     webdavView.value = 'none'
+    // Saving config rotates the config generation even for identical values;
+    // never keep showing the old target's coverage while re-reading.
+    void reloadContinuityStatus({ invalidate: true })
   } catch (err) {
     if (!active(myEpoch)) return
     webdavError.value = webdavErrorMessage(err)
@@ -1183,11 +1266,13 @@ function adoptStatus(status: MaintenanceStatus): void {
     password.value = ''
     operation.value = null
     pendingRequestId.value = ''
+    void reloadContinuityStatus()
     return
   }
   if (status.phase === 'error') {
     clearPoll()
     password.value = ''
+    void reloadContinuityStatus()
     return
   }
 }
@@ -1242,6 +1327,7 @@ function complete(status: MaintenanceStatus): void {
       committed: true,
       nextAction: 'restart_app',
     }
+    void reloadContinuityStatus({ invalidate: true })
     return
   }
   phase.value = 'completed'
@@ -1261,6 +1347,9 @@ function complete(status: MaintenanceStatus): void {
   if (completion.kind === 'restore' && completion.reopened) {
     emit('recovered')
   }
+  void reloadContinuityStatus({
+    invalidate: completion.kind === 'restore',
+  })
 }
 
 async function confirmRestoreAction(): Promise<void> {
@@ -1521,6 +1610,41 @@ function onDialogValue(value: boolean): void {
                 </tbody>
               </table>
             </div>
+          </div>
+
+          <div
+            v-if="props.mode !== 'setup'"
+            class="kgm-sheet"
+            data-d1="backup-continuity"
+          >
+            <div class="kgm-sheet-header">备份状态（只读）</div>
+            <p
+              v-if="continuityLoading && !continuityPresentation"
+              class="muted"
+              data-d1="backup-continuity-loading"
+            >
+              正在读取备份状态…
+            </p>
+            <template v-if="continuityPresentation">
+              <el-alert
+                :type="continuityPresentation.tone"
+                :closable="false"
+                data-d1="backup-continuity-state"
+                :title="continuityPresentation.headline"
+                :description="continuityPresentation.detail || undefined"
+              />
+              <p
+                v-for="(fact, index) in continuityPresentation.facts"
+                :key="index"
+                class="muted"
+                :data-d1="`backup-continuity-fact-${index}`"
+              >
+                {{ fact }}
+              </p>
+            </template>
+            <p class="muted" data-d1="backup-unsaved-notice">
+              {{ continuityUnsavedNotice }}
+            </p>
           </div>
 
           <el-alert

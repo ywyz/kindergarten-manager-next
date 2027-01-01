@@ -19,6 +19,7 @@ from app.local.observation_terms import (
     snapshot_from_history,
 )
 from app.local.observation_validation import ObservationValidationError
+from app.local.tx import begin_immediate
 from tests.local.support import LocalTestCase, initialize_body
 
 
@@ -262,6 +263,7 @@ class ObservationTermsTests(LocalTestCase):
 
     def test_term_range_shrink_does_not_rewrite_old_snapshot(self):
         old = self.term_snapshot
+        begin_immediate(self.session)
         self.term.end_date = date(2026, 9, 5)
         self.session.commit()
         result = resolve_edit(

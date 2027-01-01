@@ -16,6 +16,7 @@ from app.local.models import (
     LocalAIInput,
     LocalAITask,
 )
+from app.local.tx import begin_immediate
 from tests.local.support import LocalTestCase
 from tests.local.test_weekly_ai_service import WeeklyAIServiceFixture
 
@@ -164,6 +165,7 @@ class WeeklyAIApiTests(WeeklyAIServiceFixture):
 
     def test_corrupt_stored_candidate_is_503_for_candidate_and_preview(self):
         _task_id, candidate_id = self._succeed_games()
+        begin_immediate(self.session)
         candidate = self.session.get(LocalAICandidate, candidate_id)
         candidate.raw_candidate_json = {"outdoor_game_slots": {}, "focus_area": None}
         self.session.commit()
@@ -234,6 +236,7 @@ class WeeklyAIApiTests(WeeklyAIServiceFixture):
         candidate = self.session.get(LocalAICandidate, candidate_id)
         execution = self.session.get(LocalAIExecution, candidate.execution_id)
         self._ensure_bundle_version("weekly_games_select", 1, 1)
+        begin_immediate(self.session)
         candidate.contract_version = 1
         execution.contract_version = 1
         self.session.commit()
@@ -343,6 +346,7 @@ class WeeklyAIApiTests(WeeklyAIServiceFixture):
 
     def test_corrupt_stored_input_fails_list_and_detail_with_503(self):
         _task_id, candidate_id = self._succeed_games()
+        begin_immediate(self.session)
         candidate = self.session.get(LocalAICandidate, candidate_id)
         input_row = self.session.get(LocalAIInput, candidate.input_id)
         input_row.payload_json = {
@@ -359,6 +363,7 @@ class WeeklyAIApiTests(WeeklyAIServiceFixture):
 
     def test_bad_json_row_shape_fails_candidate_list_and_detail_with_503(self):
         _task_id, candidate_id = self._succeed_games()
+        begin_immediate(self.session)
         candidate = self.session.get(LocalAICandidate, candidate_id)
         input_row = self.session.get(LocalAIInput, candidate.input_id)
         input_row.target_hashes_json = ["not-a-map"]

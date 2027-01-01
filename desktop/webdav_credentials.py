@@ -25,6 +25,7 @@ from __future__ import annotations
 import base64
 import binascii
 import ctypes
+import hashlib
 import json
 import re
 import secrets
@@ -46,6 +47,7 @@ MAX_URL_LENGTH = 2048
 MAX_USERNAME_LENGTH = 256
 MAX_PASSWORD_LENGTH = 1024
 MAX_CONFIG_BYTES = 64 * 1024
+CONFIG_GENERATION_MAX_LENGTH = 64
 DPAPI_DESCRIPTION = "KindergartenManager WebDAV credential"
 
 MOVE_REPLACE_EXISTING = 0x00000001
@@ -81,6 +83,31 @@ class WebdavEndpoint:
     username: str
     # Never render the connection password in repr/log/debug output.
     password: str = field(repr=False)
+    config_generation: str = ""
+
+    @property
+    def generation(self) -> str:
+        """Compatibility alias for the persisted target-config epoch C."""
+        return self.config_generation
+
+
+def _config_generation_of(data: dict) -> str:
+    stored = data.get("config_generation")
+    if isinstance(stored, str) and 1 <= len(stored) <= CONFIG_GENERATION_MAX_LENGTH:
+        return stored
+    # Backward-compatible legacy config without a persisted generation: derive
+    # a stable opaque value from its own protected fields without decrypting.
+    raw = json.dumps(
+        {
+            "url": data.get("url"),
+            "username": data.get("username"),
+            "secret": data.get("secret"),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return "legacy-" + hashlib.sha256(raw).hexdigest()[:32]
 
 
 def normalize_collection_url(raw: object) -> str:
@@ -282,7 +309,33 @@ class WebdavCredentialStore:
         url = normalize_collection_url(data.get("url"))
         username = _validate_username(data.get("username"))
         password = self._decode_password(data)
-        return WebdavEndpoint(url=url, username=username, password=password)
+        return WebdavEndpoint(
+            url=url,
+            username=username,
+            password=password,
+            config_generation=_config_generation_of(data),
+        )
+
+    def metadata(self) -> dict:
+        """Display-safe config metadata including the durable generation C."""
+        try:
+            data = self._read_config()
+        except WebdavCredentialError as exc:
+            if exc.code == "WEBDAV_NOT_CONFIGURED":
+                return {"configured": False, "config_generation": None}
+            return {
+                "configured": True,
+                "config_generation": None,
+                "reason": exc.code,
+            }
+        return {
+            "configured": True,
+            "config_generation": _config_generation_of(data),
+        }
+
+    def config_generation(self) -> str | None:
+        generation = self.metadata().get("config_generation")
+        return generation if isinstance(generation, str) and generation else None
 
     def _read_config(self) -> dict:
         path = self.config_path
@@ -358,11 +411,34 @@ class WebdavCredentialStore:
             ) from exc
 
     # -- writing ---------------------------------------------------------
-    def save(self, *, url: object, username: object, password: object) -> dict:
-        """Validate, protect and persist one endpoint, then verify the readback."""
+    def save(
+        self,
+        *,
+        url: object,
+        username: object,
+        password: object,
+        config_generation: str | None = None,
+    ) -> dict:
+        """Validate, protect and persist one endpoint, then verify the readback.
+
+        ``config_generation`` is an optional host-supplied epoch C written in
+        the same atomic JSON replacement as the endpoint.  Every save rotates
+        C even when the URL/user/password are identical.
+        """
         normalized = normalize_collection_url(url)
         user = _validate_username(username)
         secret = _validate_password(password)
+        if config_generation is None:
+            generation = secrets.token_hex(16)
+        elif (
+            not isinstance(config_generation, str)
+            or not 1 <= len(config_generation) <= CONFIG_GENERATION_MAX_LENGTH
+        ):
+            raise WebdavCredentialError(
+                "WEBDAV_CREDENTIAL_WRITE_FAILED", "WebDAV 配置代不合法"
+            )
+        else:
+            generation = config_generation
         protected = credentials._dpapi_protect(  # noqa: SLF001
             secret.encode("utf-8"), self.dpapi_description
         )
@@ -372,6 +448,7 @@ class WebdavCredentialStore:
                 "url": normalized,
                 "username": user,
                 "secret": base64.b64encode(protected).decode("ascii"),
+                "config_generation": generation,
             },
             ensure_ascii=False,
             sort_keys=True,
@@ -383,6 +460,7 @@ class WebdavCredentialStore:
             endpoint.url != normalized
             or endpoint.username != user
             or endpoint.password != secret
+            or endpoint.config_generation != generation
         ):
             raise WebdavCredentialError(
                 "WEBDAV_CREDENTIAL_WRITE_FAILED", "WebDAV 配置读回校验失败，请重试"

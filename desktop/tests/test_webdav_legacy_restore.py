@@ -23,9 +23,11 @@ import uuid
 from pathlib import Path
 
 from tests.local.test_backup_cross_revision import (
+    IDENTITY_TABLES,
     PROMPT_TABLES,
     TODO_FIRST,
     TODO_SECOND,
+    assert_independent_upgraded_continuity,
     assert_resource_inventory,
     compare_proofs,
     install_memory_dpapi,
@@ -185,12 +187,30 @@ def _copy_chain(fixture: dict, folder: Path) -> tuple[Path, Path]:
     return parent, head
 
 
-def _assert_group_preserved(restored_proof: dict, old_proof: dict) -> None:
+def _assert_group_preserved(
+    restored_proof: dict,
+    old_proof: dict,
+    *,
+    allow_upgraded_identity: bool = False,
+) -> None:
     comparison = compare_proofs(restored_proof, old_proof)
     assert comparison["table_sets_equal"] is True
     assert comparison["row_diffs"] == []
-    assert comparison["masked_diffs"] == []
-    assert set(comparison["raw_diffs"]) <= PROMPT_TABLES
+    if allow_upgraded_identity:
+        # Independent old-archive upgrades: only the explicitly checked
+        # continuity table may differ (different random F, N=0); same-head
+        # and protected-group comparisons below use the strict path.
+        assert comparison["masked_diffs"] == ["local_continuity_state"]
+        assert set(comparison["raw_diffs"]) <= (
+            PROMPT_TABLES | IDENTITY_TABLES
+        )
+        assert "local_continuity_state" in comparison["raw_diffs"]
+        assert_independent_upgraded_continuity(
+            restored_proof, old_proof
+        )
+    else:
+        assert comparison["masked_diffs"] == []
+        assert set(comparison["raw_diffs"]) <= PROMPT_TABLES
     assert comparison["resources_equal"] is True
     assert comparison["head_equal"] is True
 
@@ -201,7 +221,9 @@ def _assert_restored_matches_fixture(
     fixture: dict,
     cold_todos: list[str],
 ) -> None:
-    _assert_group_preserved(cold_proof, reference_proof)
+    _assert_group_preserved(
+        cold_proof, reference_proof, allow_upgraded_identity=True
+    )
     assert_resource_inventory(cold_proof, fixture["manifest"]["manifests"]["B1"])
     assert_resource_inventory(reference_proof, fixture["manifest"]["manifests"]["B1"])
     assert cold_todos == sorted([TODO_FIRST, TODO_SECOND])

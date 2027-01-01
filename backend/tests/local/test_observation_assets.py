@@ -38,6 +38,7 @@ from app.local.models import (
 )
 from app.local.normalize import normalize_initialization
 from app.local.observation_validation import aggregate_hash, normalize_payload
+from app.local.tx import begin_immediate
 from tests.local.support import LocalTestCase, initialize_body
 
 
@@ -61,6 +62,7 @@ class ObservationAssetTests(LocalTestCase):
         super().tearDown()
 
     def _make_record(self, observation_id: str) -> None:
+        begin_immediate(self.session)
         record = LocalObservationRecord(
             id=observation_id,
             creator_profile_id=self.profile.id,
@@ -496,6 +498,7 @@ class ObservationAssetTests(LocalTestCase):
             ),
             source,
         )
+        begin_immediate(self.session)
         version = LocalObservationVersion(
             id="ver-external",
             observation_id="obs-1",
@@ -623,6 +626,7 @@ class ObservationAssetTests(LocalTestCase):
             caption="新说明",
         )
         self.assertFalse(noop_caption["changed"])
+        begin_immediate(self.session)
         version = LocalObservationVersion(
             id="ver-1",
             observation_id="obs-1",
@@ -700,6 +704,7 @@ class ObservationAssetTests(LocalTestCase):
                     target = order[remove_index]
                     target_result = results[asset_ids.index(target)]
                     input_id = uuid.uuid4().hex
+                    begin_immediate(self.session)
                     ai_derivative = self.session.scalars(
                         select(LocalObservationAssetDerivative).where(
                             LocalObservationAssetDerivative.asset_id == target,
@@ -802,6 +807,7 @@ class ObservationAssetTests(LocalTestCase):
                     )
 
                     version_id = f"ver-{observation_id}"
+                    begin_immediate(self.session)
                     self.session.add(
                         LocalObservationVersion(
                             id=version_id,
@@ -1560,6 +1566,7 @@ class ObservationAssetTests(LocalTestCase):
     def test_cross_record_path_tamper_is_rejected(self):
         one = self._import(self._jpeg(), name="a.jpg")
         two = self._import(self._jpeg(), name="b.jpg", expected=2)
+        begin_immediate(self.session)
         asset = self.session.get(LocalObservationAsset, one["asset_id"])
         other = self.session.get(LocalObservationAsset, two["asset_id"])
         asset.relative_path = other.relative_path

@@ -31,6 +31,7 @@ from app.local.models import (
     LocalDailyPlanAIProvenance,
 )
 from app.local.normalize import normalize_initialization
+from app.local.tx import begin_immediate
 from tests.local.support import LocalTestCase, initialize_body, query_rows, query_scalar
 
 SPLIT_CANDIDATE = {
@@ -214,6 +215,7 @@ class SubmissionTests(TaskCase):
             bundle_hash="c" * 64,
             created_at=_now(),
         )
+        begin_immediate(self.session)
         self.session.add(bundle)
         self.session.flush()
         head = self.session.get(
@@ -319,6 +321,7 @@ class ProjectionTests(TaskCase):
             self.db, "SELECT current_content_id FROM local_daily_plans WHERE id = ?",
             (plan["id"],),
         )
+        begin_immediate(self.session)
         plan_row = self.session.get(LocalDailyPlan, plan["id"])
         content_row = self.session.get(LocalDailyPlanContent, content)
         # The baseline is exactly the *model* split process of the referenced
@@ -629,6 +632,7 @@ class ClaimAndFinalizeTests(TaskCase):
                     (row.runtime_meta_json or {}).get("processing_certainty"),
                     "response_received",
                 )
+                begin_immediate(self.session)
                 row.runtime_meta_json = dict(row.runtime_meta_json or {})
                 row.runtime_meta_json["next_attempt_at"] = utc_now().isoformat()
                 self.session.commit()
@@ -662,6 +666,7 @@ class ClaimAndFinalizeTests(TaskCase):
             if attempt == 1:
                 self.assertEqual(row.status, "retry_wait")
                 # Make the wait due now.
+                begin_immediate(self.session)
                 row.runtime_meta_json = dict(row.runtime_meta_json or {})
                 row.runtime_meta_json["next_attempt_at"] = utc_now().isoformat()
                 self.session.commit()

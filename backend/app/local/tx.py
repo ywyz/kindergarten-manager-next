@@ -19,7 +19,7 @@ from typing import Iterator
 from sqlalchemy.exc import DatabaseError, IntegrityError
 from sqlalchemy.orm import Session
 
-from app.local import backup_barrier
+from app.local import backup_barrier, business_continuity, continuity
 from app.local.errors import LocalDatabaseBusy, LocalError, LocalStorageError
 
 _BUSY_PRIMARY_CODES = {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
@@ -45,10 +45,40 @@ def begin_immediate(session: Session) -> None:
         session.connection().exec_driver_sql("BEGIN IMMEDIATE")
         return
     barrier = backup_barrier.begin_db_write(session)
+    continuity.start_explicit_write(session)
+    connection = None
+    began = False
     try:
-        session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        connection = session.connection()
+        captured = business_continuity.ensure_connection_capture(connection)
+        if (
+            not captured
+            and business_continuity.capture_archive_present(connection)
+        ):
+            raise continuity.ContinuityStateError("连续性捕获不可用或缺失")
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
+        began = True
+        business_continuity.begin_explicit_transaction(session)
     except BaseException:
-        backup_barrier.abort_db_write(session, barrier)
+        try:
+            if began and connection is not None:
+                try:
+                    connection.exec_driver_sql("ROLLBACK")
+                except Exception:  # noqa: BLE001 - fallback to driver rollback
+                    try:
+                        raw = connection.connection.driver_connection
+                        if raw.in_transaction:
+                            raw.rollback()
+                    except Exception:  # noqa: BLE001 - best effort unlock
+                        pass
+            try:
+                session.rollback()
+            except Exception:  # noqa: BLE001 - preserve original failure
+                pass
+        finally:
+            business_continuity.abort_explicit_transaction(session)
+            continuity.cancel_explicit_write(session)
+            backup_barrier.abort_db_write(session, barrier)
         raise
     if barrier is not None:
         session.info["_kgm_backup_barrier"] = barrier
@@ -78,6 +108,13 @@ def read_scope(session: Session) -> Iterator[None]:
         yield
     finally:
         end_read(session)
+
+
+@contextmanager
+def savepoint(session: Session) -> Iterator[None]:
+    """Nested SQLite savepoint; continuity change markers follow its outcome."""
+    with session.begin_nested():
+        yield
 
 
 def _sqlite_origin(exc: BaseException) -> sqlite3.Error | None:

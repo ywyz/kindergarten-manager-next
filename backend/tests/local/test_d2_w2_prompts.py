@@ -25,6 +25,7 @@ from app.local.errors import LocalError, LocalStorageError
 from app.local.models import LocalPersonalPromptHead, LocalPromptBundle
 from app.local.prompt_bundles import PROMPT_BUNDLE_MANIFEST, REGISTERED_TASK_TYPES
 from app.local.runtime import LocalRuntime
+from app.local.tx import begin_immediate
 from tests.local.support import (
     LocalTestCase,
     initialize_body,
@@ -191,6 +192,7 @@ class PromptReadTests(PromptCase):
         profile_id = query_scalar(self.db, "SELECT id FROM local_profile")
         session = self.session()
         try:
+            begin_immediate(session)
             optional = session.get(
                 LocalPersonalPromptHead, (profile_id, "weekly_games_select")
             )
@@ -201,6 +203,7 @@ class PromptReadTests(PromptCase):
             self.assertNotIn("weekly_games_select", task_types)
             self.assertIn("daily_reflection_generate", task_types)
             self.assertIn("listening_goal_suggest", task_types)
+            begin_immediate(session)
             daily = session.get(
                 LocalPersonalPromptHead, (profile_id, "daily_lesson_split")
             )

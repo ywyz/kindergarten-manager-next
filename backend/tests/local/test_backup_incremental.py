@@ -15,6 +15,7 @@ import unittest
 import uuid
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from sqlalchemy import select, text
@@ -23,12 +24,14 @@ from app.local import (
     backup_format,
     backup_incremental,
     backup_snapshot,
+    backup_validate,
     observation_assets,
     observation_service,
     profile_service,
 )
 from app.local.models import LocalObservationAsset, LocalProfile
 from app.local.normalize import normalize_initialization
+from app.local.tx import begin_immediate
 from tests.local.support import LocalTestCase, initialize_body
 
 
@@ -307,6 +310,7 @@ class IncrementalBackupTests(IncrementalBackupCase):
         )
         self.session.commit()
         first = self.full("large-1.kgmbackup")
+        begin_immediate(self.session)
         self.session.execute(
             text("UPDATE local_profile SET display_name = :name WHERE id = :id"),
             {"name": "小改后的教师名", "id": self.profile.id},
@@ -496,20 +500,23 @@ class IncrementalBackupTests(IncrementalBackupCase):
         path = self.runtime.data_dir.joinpath(*row.relative_path.split("/"))
         path.unlink()
         self.session.execute(text("PRAGMA foreign_keys=OFF"))
-        self.session.execute(
-            text("DELETE FROM local_observation_draft_photos WHERE asset_id = :id"),
-            {"id": remove},
-        )
-        self.session.execute(
-            text("DELETE FROM local_observation_asset_derivatives WHERE asset_id = :id"),
-            {"id": remove},
-        )
-        self.session.execute(
-            text("DELETE FROM local_observation_assets WHERE id = :id"),
-            {"id": remove},
-        )
-        self.session.commit()
-        self.session.execute(text("PRAGMA foreign_keys=ON"))
+        try:
+            begin_immediate(self.session)
+            self.session.execute(
+                text("DELETE FROM local_observation_draft_photos WHERE asset_id = :id"),
+                {"id": remove},
+            )
+            self.session.execute(
+                text("DELETE FROM local_observation_asset_derivatives WHERE asset_id = :id"),
+                {"id": remove},
+            )
+            self.session.execute(
+                text("DELETE FROM local_observation_assets WHERE id = :id"),
+                {"id": remove},
+            )
+            self.session.commit()
+        finally:
+            self.session.execute(text("PRAGMA foreign_keys=ON"))
         second = self.full("del-2.kgmbackup")
         delta = self.tmp_root / "del-d.kgmbackup"
         backup_incremental.create_incremental(
@@ -691,6 +698,74 @@ class IncrementalBackupTests(IncrementalBackupCase):
         corrupt.write_bytes(raw)
         with self.assertRaises(backup_format.BackupFormatError):
             backup_incremental.inspect_incremental(corrupt)
+
+    def test_legacy_fixed_sample_keeps_raw_path_when_pin_does_not_match(self):
+        raw_path = self.tmp_root / "raw-parent.db"
+        raw_path.write_bytes(b"raw-parent-bytes")
+        parent = SimpleNamespace(
+            source_revision=backup_incremental._LEGACY_SOURCE_REVISION,
+            source_database_path=raw_path,
+            source_bytes=16,
+            manifest={
+                "source_identity": {
+                    "commit": backup_incremental._LEGACY_O_COMMIT
+                }
+            },
+        )
+        base_manifest = {
+            "database_revision": backup_incremental._LEGACY_TARGET_REVISION,
+            "source_identity": {
+                "commit": backup_incremental._LEGACY_V_COMMIT
+            },
+        }
+        cases = (
+            (
+                "wrong_source_revision",
+                "20261201_0030_local_weekly_domain",
+                base_manifest,
+            ),
+            (
+                "wrong_target_revision",
+                backup_incremental._LEGACY_SOURCE_REVISION,
+                {
+                    **base_manifest,
+                    "database_revision": "20261231_0031_local_continuity",
+                },
+            ),
+            (
+                "wrong_v_commit",
+                backup_incremental._LEGACY_SOURCE_REVISION,
+                {
+                    **base_manifest,
+                    "source_identity": {"commit": "not-the-fixed-v"},
+                },
+            ),
+        )
+        metadata_delta = {
+            "kind": "sqlite-pages",
+            "page_size": backup_incremental._PAGE_SIZE_DEFAULT,
+        }
+        with mock.patch.object(
+            backup_validate,
+            "validate_database",
+            side_effect=AssertionError("non-fixed path must not migrate"),
+        ):
+            for name, source_revision, manifest in cases:
+                with self.subTest(name=name):
+                    parent.source_revision = source_revision
+                    metadata = {
+                        "current_manifest": manifest,
+                        "database_delta": dict(metadata_delta),
+                        "database": {"bytes": 32},
+                    }
+                    result = backup_incremental._reconstruction_parent(
+                        parent,
+                        self.tmp_root / "never-read.kgmbackup",
+                        metadata,
+                        work=None,
+                        cancel=None,
+                    )
+                    self.assertIs(result, raw_path)
 
 
 if __name__ == "__main__":

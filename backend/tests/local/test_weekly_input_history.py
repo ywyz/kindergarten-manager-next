@@ -39,6 +39,7 @@ from app.local.models import (
     LocalWeeklyPlanContent,
 )
 from app.local.normalize import normalize_initialization
+from app.local.tx import begin_immediate
 from tests.local.support import LocalTestCase
 from tests.local.test_weekly_saved_backup import (
     WeeklyAIServiceFixture,
@@ -1365,6 +1366,7 @@ class WeeklyInputHistoryOrmTests(LocalTestCase):
     def test_orm_validate_input_row_and_claim_reject_tampered_history_input(self):
         task_ids = self._create_tasks(legacy_v1=True)
         plan = self.session.get(LocalWeeklyPlan, self.plan_id, populate_existing=True)
+        begin_immediate(self.session)
         for task_id in task_ids:
             _task, inp = self._task_input(task_id)
             deps = copy.deepcopy(inp.dependencies_json)
@@ -1593,6 +1595,7 @@ class WeeklyInputHistoryOrmTests(LocalTestCase):
 
         # A row with no execution or a cancelled task is not exempt from
         # validating every daily original still bound to the input.
+        begin_immediate(self.session)
         deps = copy.deepcopy(inp.dependencies_json)
         second_day = next(
             item
@@ -1613,6 +1616,7 @@ class WeeklyInputHistoryOrmTests(LocalTestCase):
             weekly_ai_candidates.validate_input_row(
                 self.session, plan=plan, input_row=inp
             )
+        begin_immediate(self.session)
         task.status = "cancelled"
         self.session.commit()
         with self.assertRaises(LocalStorageError):
@@ -1891,6 +1895,7 @@ def test_orm_v2_materials_unrefreshed_second_day_basis_and_tamper(tmp_path):
             base, tmp_path / "unrefreshed-second-day-scratch"
         )
 
+        begin_immediate(case.session)
         deps = copy.deepcopy(inp.dependencies_json)
         second_day = next(
             item

@@ -55,37 +55,49 @@ def record_hint(
 ) -> None:
     """Record the link after a successful connect/redeem (idempotent upsert).
 
-    Failures are swallowed: a hint is an aid, never a requirement for using the
-    application, and the bearer itself remains memory-only regardless.
+    The raw sqlite3 connection is opened under the data root's file scope and
+    uses an explicit BEGIN IMMEDIATE/COMMIT (or ROLLBACK).  A refused barrier or
+    failed write leaves the hint untouched; failures are swallowed because the
+    hint is an aid, never a requirement for using the application.
     """
     try:
-        connection = sqlite3.connect(str(Path(db_path)))
-    except (sqlite3.Error, ValueError, OSError):
+        from app.local import backup_barrier
+
+        path = Path(db_path).resolve()
+        with backup_barrier.file_scope(path.parent):
+            connection = sqlite3.connect(
+                str(path), isolation_level=None, timeout=5.0
+            )
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                try:
+                    connection.execute(
+                        f"DELETE FROM {_TABLE} WHERE profile_id = ?",
+                        (profile_id,),
+                    )
+                    connection.execute(
+                        f"INSERT INTO {_TABLE} "
+                        "(profile_id, school_id, teacher_id, linked_at) "
+                        "VALUES (?, ?, ?, ?)",
+                        (
+                            profile_id,
+                            school_id,
+                            teacher_id,
+                            datetime.now(timezone.utc)
+                            .replace(tzinfo=None)
+                            .isoformat(sep=" "),
+                        ),
+                    )
+                    connection.commit()
+                except sqlite3.Error:
+                    try:
+                        connection.rollback()
+                    except sqlite3.Error:
+                        pass
+            finally:
+                connection.close()
+    except Exception:  # noqa: BLE001 - barrier or filesystem refusal
         return
-    try:
-        connection.execute(
-            f"DELETE FROM {_TABLE} WHERE profile_id = ?", (profile_id,)
-        )
-        connection.execute(
-            f"INSERT INTO {_TABLE} (profile_id, school_id, teacher_id, linked_at) "
-            "VALUES (?, ?, ?, ?)",
-            (
-                profile_id,
-                school_id,
-                teacher_id,
-                datetime.now(timezone.utc).replace(tzinfo=None).isoformat(
-                    sep=" "
-                ),
-            ),
-        )
-        connection.commit()
-    except sqlite3.Error:
-        try:
-            connection.rollback()
-        except sqlite3.Error:
-            pass
-    finally:
-        connection.close()
 
 
 __all__ = ["read_hint", "record_hint"]

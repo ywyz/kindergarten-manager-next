@@ -48,6 +48,7 @@ from app.local.models import (
 )
 from app.local.normalize import normalize_initialization
 from app.local.prompt_bundles import canonical_json
+from app.local.tx import begin_immediate
 from tests.local.support import (
     LocalTestCase,
     execute_sql,
@@ -1161,6 +1162,7 @@ class AdoptFlowTests(W4Case):
             bundle_hash="c" * 64,
             created_at=utc_now(),
         )
+        begin_immediate(self.session)
         self.session.add(bundle)
         self.session.flush()
         profile_id = query_scalar(self.db, "SELECT id FROM local_profile")

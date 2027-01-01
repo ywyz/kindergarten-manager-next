@@ -33,6 +33,7 @@ from app.local.models import (
 from app.local.migrate import head_revision
 from app.local.normalize import normalize_initialization
 from app.local.runtime import LocalRuntime
+from app.local.tx import begin_immediate
 from app.local.weekly_plan_tokens import scope_hash
 from tests.local.support import LocalTestCase
 
@@ -970,6 +971,7 @@ class WeeklyBackupTests(LocalTestCase):
         self.assertIs(fixed.weekly_export_manager, marker)
 
     def test_reissued_confirmation_relation_is_backup_validated(self) -> None:
+        begin_immediate(self.session)
         source = self.session.scalars(
             select(LocalWeeklyPlanConfirmation).where(
                 LocalWeeklyPlanConfirmation.weekly_plan_id == self.plan_id

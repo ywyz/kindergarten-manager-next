@@ -14,10 +14,11 @@ import shutil
 import sqlite3
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import re
 from pathlib import Path, PurePosixPath
 from datetime import datetime, timezone
-from typing import Any, Callable
+from typing import Any, Callable, Protocol, runtime_checkable
 
 from app.local import (
     ai_adoption,
@@ -31,7 +32,11 @@ from app.local import (
     observation_ai_service,
     weekly_plan_tokens,
 )
-from app.local.backup_snapshot import SnapshotService, VerifiedSnapshot
+from app.local.backup_snapshot import (
+    SnapshotContinuity,
+    SnapshotService,
+    VerifiedSnapshot,
+)
 from app.local.restore_fs import (
     RestorePathSet,
     cleanup_own_operation,
@@ -89,6 +94,180 @@ class _PreparedRecord:
     # key under this machine's credential root.  Neither is ever returned.
     ai_portable: dict[str, Any] | None = None
     package_password: str | None = None
+    package_bytes: int = 0
+    source_revision: str = ""
+    target_revision: str = ""
+    source_continuity: SnapshotContinuity = SnapshotContinuity()
+    target_continuity: SnapshotContinuity = SnapshotContinuity()
+    source_identity: dict[str, Any] = field(default_factory=dict)
+
+
+_OP_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+@dataclass(frozen=True)
+class RestoreContinuityTransition:
+    """Safe immutable facts for batch 05's device-side continuity ledger.
+
+    The record deliberately has no mutable paths and does not live in either
+    the backup package or the business database.  A ledger must still bind it
+    to its own device / target / configuration generation and must never turn
+    F/N or a package path alone into upload coverage.
+    """
+
+    operation_id: str
+    snapshot_id: str
+    package_sha256: str
+    package_bytes: int
+    source_revision: str
+    target_revision: str
+    source_continuity: SnapshotContinuity
+    old_continuity: SnapshotContinuity
+    target_continuity: SnapshotContinuity
+    source_identity: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.operation_id, str) or not _OP_ID_RE.fullmatch(
+            self.operation_id
+        ):
+            raise ValueError("restore continuity operation invalid")
+        if not isinstance(self.snapshot_id, str) or not _OP_ID_RE.fullmatch(
+            self.snapshot_id
+        ):
+            raise ValueError("restore continuity snapshot invalid")
+        if not isinstance(self.package_sha256, str) or not _HEX64_RE.fullmatch(
+            self.package_sha256
+        ):
+            raise ValueError("restore continuity package digest invalid")
+        if type(self.package_bytes) is not int or self.package_bytes <= 0:
+            raise ValueError("restore continuity package size invalid")
+        for value, label in (
+            (self.source_revision, "source revision"),
+            (self.target_revision, "target revision"),
+        ):
+            if (
+                not isinstance(value, str)
+                or not value
+                or len(value) > 128
+            ):
+                raise ValueError(f"restore continuity {label} invalid")
+        if not isinstance(self.source_continuity, SnapshotContinuity):
+            raise ValueError("restore continuity source point invalid")
+        if not isinstance(self.old_continuity, SnapshotContinuity):
+            raise ValueError("restore continuity old point invalid")
+        if not isinstance(self.target_continuity, SnapshotContinuity):
+            raise ValueError("restore continuity target point invalid")
+        identity = self.source_identity
+        if not isinstance(identity, dict) or len(identity) > 32:
+            raise ValueError("restore continuity source identity invalid")
+        checked_identity: dict[str, Any] = {}
+        for key, value in identity.items():
+            if (
+                not isinstance(key, str)
+                or not key
+                or len(key) > 64
+                or not (
+                    type(value) is bool
+                    or type(value) is int
+                    or (isinstance(value, str) and len(value) <= 256)
+                )
+            ):
+                raise ValueError("restore continuity source identity invalid")
+            checked_identity[key] = value
+        object.__setattr__(self, "source_identity", checked_identity)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "operation_id": self.operation_id,
+            "snapshot_id": self.snapshot_id,
+            "package_sha256": self.package_sha256,
+            "package_bytes": self.package_bytes,
+            "source_revision": self.source_revision,
+            "target_revision": self.target_revision,
+            "source_continuity": self.source_continuity.as_dict(),
+            "old_continuity": self.old_continuity.as_dict(),
+            "target_continuity": self.target_continuity.as_dict(),
+            "source_identity": dict(self.source_identity),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> "RestoreContinuityTransition":
+        if not isinstance(raw, dict):
+            raise ValueError("restore continuity object invalid")
+        required = {
+            "operation_id",
+            "snapshot_id",
+            "package_sha256",
+            "package_bytes",
+            "source_revision",
+            "target_revision",
+            "source_continuity",
+            "old_continuity",
+            "target_continuity",
+            "source_identity",
+        }
+        if set(raw) != required:
+            raise ValueError("restore continuity keys invalid")
+        return cls(
+            operation_id=raw["operation_id"],
+            snapshot_id=raw["snapshot_id"],
+            package_sha256=raw["package_sha256"],
+            package_bytes=raw["package_bytes"],
+            source_revision=raw["source_revision"],
+            target_revision=raw["target_revision"],
+            source_continuity=SnapshotContinuity.from_dict(
+                raw["source_continuity"]
+            ),
+            old_continuity=SnapshotContinuity.from_dict(raw["old_continuity"]),
+            target_continuity=SnapshotContinuity.from_dict(
+                raw["target_continuity"]
+            ),
+            source_identity=raw["source_identity"],
+        )
+
+
+@runtime_checkable
+class ContinuitySwitchSink(Protocol):
+    """Batch 05 device-ledger integration seam (outside package/business DB).
+
+    ``restore_pending`` is durable before the first live rename and must
+    quarantine old coverage without writing business data.  ``installed``
+    and ``reopened`` are observations only.  ``committed`` is the sole point
+    where the host may switch generation G and record a trusted adopted
+    point after the host rebuild succeeded; it must not create upload
+    coverage from F/N or a package path.  ``failed`` reconciles canceled,
+    keep-old or rolled-back operations to the old facts; recovery-required
+    and reopen_failed outcomes stay pending/quarantined.
+    """
+
+    def restore_pending(self, transition: RestoreContinuityTransition) -> None:
+        ...
+
+    def restore_installed(
+        self, transition: RestoreContinuityTransition
+    ) -> None:
+        ...
+
+    def restore_reopened(self, transition: RestoreContinuityTransition) -> None:
+        ...
+
+    def restore_committed(
+        self, transition: RestoreContinuityTransition
+    ) -> None:
+        ...
+
+    def restore_failed(
+        self, transition: RestoreContinuityTransition, outcome: str
+    ) -> None:
+        ...
+
+
+@dataclass(frozen=True)
+class RestoreContinuityCommitResult:
+    operation_id: str
+    state: str
+    error_code: str | None = None
 
 
 def _utc_text() -> str:
@@ -315,6 +494,7 @@ class RestoreCore:
         source_identity: dict[str, Any] | None = None,
         fault_injector: Callable[[str], None] | None = None,
         weekly_export_manager: Any = None,
+        continuity_sink: ContinuitySwitchSink | None = None,
     ):
         self.runtime = runtime
         self.app_version = str(app_version or "")
@@ -331,6 +511,272 @@ class RestoreCore:
         self._active_phase = "idle"
         self._first_live_change = False
         self._install_lock = threading.Lock()
+        self.continuity_sink = continuity_sink
+        if continuity_sink is not None:
+            for method_name in (
+                "restore_pending",
+                "restore_installed",
+                "restore_reopened",
+                "restore_committed",
+                "restore_failed",
+            ):
+                if not callable(getattr(continuity_sink, method_name, None)):
+                    raise TypeError(
+                        f"continuity_sink missing {method_name}"
+                    )
+        self._continuity_transitions: dict[
+            str, RestoreContinuityTransition
+        ] = {}
+        self._continuity_capabilities: dict[str, object] = {}
+        self._continuity_phases: dict[str, str] = {}
+        self._continuity_errors: dict[str, str] = {}
+        self._reopened_operation: str | None = None
+        self._committed_operation: str | None = None
+
+    # -- continuity lifecycle interface ---------------------------------
+    def continuity_phase(self, operation_id: str) -> str | None:
+        return self._continuity_phases.get(operation_id)
+
+    def continuity_error(self, operation_id: str) -> str | None:
+        return self._continuity_errors.get(operation_id)
+
+    def continuity_transition(
+        self, operation_id: str
+    ) -> RestoreContinuityTransition | None:
+        return self._continuity_transitions.get(operation_id)
+
+    def startup_continuity_transition(
+        self,
+    ) -> RestoreContinuityTransition | None:
+        raw = getattr(self.runtime, "restore_continuity", None)
+        if raw is None:
+            return None
+        try:
+            return RestoreContinuityTransition.from_dict(raw)
+        except (TypeError, ValueError):
+            return None
+
+    def _supersede_reopened(self, operation_id: str) -> None:
+        if (
+            self._reopened_operation is not None
+            and self._reopened_operation != operation_id
+        ):
+            self._reopened_operation = None
+
+    def _continuity_event(
+        self,
+        method_name: str,
+        transition: RestoreContinuityTransition,
+        *extra: Any,
+        critical: bool = False,
+    ) -> bool:
+        if self.continuity_sink is None:
+            return True
+        try:
+            getattr(self.continuity_sink, method_name)(transition, *extra)
+            return True
+        except Exception as exc:  # noqa: BLE001 - ledger boundary
+            code = str(getattr(exc, "code", type(exc).__name__))[:64]
+            self._continuity_errors[transition.operation_id] = code
+            if critical:
+                raise RestoreFailure(
+                    "RESTORE_CONTINUITY_PENDING_FAILED",
+                    "protection",
+                    "无法记录恢复接续状态，当前档案未更改",
+                ) from exc
+            return False
+
+    def _consume_restore_commit(
+        self,
+        transition: RestoreContinuityTransition,
+        *,
+        capability: object | None,
+        recovered: bool,
+    ) -> tuple[str, str | None]:
+        operation_id = transition.operation_id
+        consume = getattr(self.runtime, "consume_restore_commit", None)
+        if not callable(consume):
+            # Compatibility for a non-LocalRuntime test double: keep the
+            # single-core seam without inventing a runtime generation.
+            with self._lock:
+                if self._committed_operation == operation_id:
+                    return "committed", None
+            ok = self._continuity_event("restore_committed", transition)
+            return (
+                ("committed", None)
+                if ok
+                else (
+                    "pending",
+                    self._continuity_errors.get(
+                        operation_id,
+                        "RESTORE_CONTINUITY_COMMIT_FAILED",
+                    ),
+                )
+            )
+
+        def callback() -> None:
+            if self.continuity_sink is not None:
+                self.continuity_sink.restore_committed(transition)
+
+        return consume(
+            operation_id,
+            transition,
+            capability,
+            recovered=recovered,
+            callback=callback,
+        )
+
+    def confirm_recovered_host_rebuilt(
+        self, operation_id: str
+    ) -> RestoreContinuityCommitResult:
+        """Commit a crash-recovered installed restore after host rebuild.
+
+        Runtime generation/operation identity is authoritative across all
+        RestoreCore instances and engine retire/reopen cycles.  Concurrent
+        same-operation calls share one commit side effect; a failed first
+        ledger write stays pending for an explicit retry.
+        """
+        transition = self.startup_continuity_transition()
+        if transition is None or transition.operation_id != operation_id:
+            return RestoreContinuityCommitResult(
+                operation_id,
+                "stale",
+                "RESTORE_RECOVERY_TRANSITION_UNAVAILABLE",
+            )
+        notice = getattr(self.runtime, "restore_notice", None)
+        state = (
+            str(notice.get("state") or "")
+            if isinstance(notice, dict)
+            else ""
+        )
+        if state != "installed":
+            return RestoreContinuityCommitResult(
+                operation_id,
+                "stale",
+                "RESTORE_RECOVERY_NOT_INSTALLED",
+            )
+        if not bool(getattr(self.runtime, "prepared", False)):
+            return RestoreContinuityCommitResult(
+                operation_id, "stale", "RESTORE_NOT_REOPENED"
+            )
+        try:
+            actual = SnapshotContinuity.from_dict(
+                backup_validate.inspect_continuity_state(
+                    Path(self.runtime.db_path)
+                )
+            )
+        except (TypeError, ValueError):
+            return RestoreContinuityCommitResult(
+                operation_id,
+                "stale",
+                "RESTORE_CONTINUITY_INVALID",
+            )
+        if actual != transition.target_continuity:
+            return RestoreContinuityCommitResult(
+                operation_id,
+                "stale",
+                "RESTORE_CONTINUITY_INVALID",
+            )
+        with self._lock:
+            self._continuity_transitions[operation_id] = transition
+            self._continuity_capabilities.pop(operation_id, None)
+        result_state, error = self._consume_restore_commit(
+            transition, capability=None, recovered=True
+        )
+        if result_state == "committed":
+            with self._lock:
+                self._committed_operation = operation_id
+                self._reopened_operation = None
+                self._continuity_phases[operation_id] = "committed_recovered"
+            return RestoreContinuityCommitResult(operation_id, "committed")
+        if result_state == "pending":
+            code = error or "RESTORE_CONTINUITY_COMMIT_FAILED"
+            with self._lock:
+                if code != "RESTORE_CONTINUITY_COMMIT_IN_PROGRESS":
+                    self._continuity_errors[operation_id] = code
+                self._continuity_phases[operation_id] = (
+                    "recovered_pending_ledger"
+                )
+            return RestoreContinuityCommitResult(
+                operation_id,
+                "pending",
+                "RESTORE_CONTINUITY_COMMIT_FAILED",
+            )
+        with self._lock:
+            if self._committed_operation == operation_id:
+                self._committed_operation = None
+            if self._reopened_operation == operation_id:
+                self._reopened_operation = None
+            self._continuity_phases[operation_id] = "stale"
+        return RestoreContinuityCommitResult(
+            operation_id, "stale", error or "RESTORE_RUNTIME_CHANGED"
+        )
+
+    def confirm_host_rebuilt(
+        self, operation_id: str
+    ) -> RestoreContinuityCommitResult:
+        """Commit generation/adoption only after core reopen and host rebuild."""
+        with self._lock:
+            transition = self._continuity_transitions.get(operation_id)
+            if transition is None:
+                return RestoreContinuityCommitResult(
+                    operation_id, "stale", "RESTORE_OPERATION_UNKNOWN"
+                )
+            capability = self._continuity_capabilities.get(operation_id)
+            if capability is None:
+                return RestoreContinuityCommitResult(
+                    operation_id, "stale", "RESTORE_NOT_REOPENED"
+                )
+            phase = self._continuity_phases.get(operation_id)
+            if not (
+                (
+                    self._reopened_operation == operation_id
+                    and phase
+                    in (
+                        "reopened",
+                        "reopened_pending_ledger",
+                        "committed",
+                    )
+                )
+                or (
+                    self._committed_operation == operation_id
+                    and phase == "committed"
+                )
+            ):
+                return RestoreContinuityCommitResult(
+                    operation_id, "stale", "RESTORE_NOT_REOPENED"
+                )
+        result_state, error = self._consume_restore_commit(
+            transition, capability=capability, recovered=False
+        )
+        if result_state == "committed":
+            with self._lock:
+                self._committed_operation = operation_id
+                self._reopened_operation = None
+                self._continuity_phases[operation_id] = "committed"
+            return RestoreContinuityCommitResult(operation_id, "committed")
+        if result_state == "pending":
+            code = error or "RESTORE_CONTINUITY_COMMIT_FAILED"
+            with self._lock:
+                if code != "RESTORE_CONTINUITY_COMMIT_IN_PROGRESS":
+                    self._continuity_errors[operation_id] = code
+                self._continuity_phases[operation_id] = (
+                    "reopened_pending_ledger"
+                )
+            return RestoreContinuityCommitResult(
+                operation_id,
+                "pending",
+                "RESTORE_CONTINUITY_COMMIT_FAILED",
+            )
+        with self._lock:
+            if self._reopened_operation == operation_id:
+                self._reopened_operation = None
+            if self._committed_operation == operation_id:
+                self._committed_operation = None
+            self._continuity_phases[operation_id] = "stale"
+        return RestoreContinuityCommitResult(
+            operation_id, "stale", error or "RESTORE_RUNTIME_CHANGED"
+        )
 
     # -- helpers ---------------------------------------------------------
     def _service(self) -> SnapshotService:
@@ -517,6 +963,7 @@ class RestoreCore:
                 "RESTORE_PASSWORD_REQUIRED", "verify", "密码格式不合法"
             )
         with self._lock:
+            self._supersede_reopened(operation_id)
             state = self._states.get(operation_id)
             if state in ("canceled", "failed", "failed_keep_old", "recovery_required"):
                 raise RestoreFailure(
@@ -767,6 +1214,22 @@ class RestoreCore:
             _apply_todo_sync_consent_reset(db_target)
             _remove_empty_sidecars(db_target)
             copied_db = file_identity(db_target)
+            try:
+                target_continuity = SnapshotContinuity.from_dict(
+                    backup_validate.inspect_continuity_state(db_target)
+                )
+            except (TypeError, ValueError) as exc:
+                raise RestoreFailure(
+                    "RESTORE_CONTINUITY_INVALID",
+                    "prepare",
+                    "恢复准备副本的档案连续性状态无效",
+                ) from exc
+            if target_continuity != verified.target_continuity:
+                raise RestoreFailure(
+                    "RESTORE_CONTINUITY_INVALID",
+                    "prepare",
+                    "恢复准备副本的档案连续性状态与校验包不一致",
+                )
             resources = list(verified.manifest.get("resources") or [])
             target_bytes = 0
             for index, entry in enumerate(resources, start=1):
@@ -840,6 +1303,12 @@ class RestoreCore:
                     snapshot_id=str(record.verified.manifest.get("snapshot_id") or ""),
                     ai_portable=record.verified.manifest.get("ai_portable"),
                     package_password=record.password,
+                    package_bytes=int(current.size),
+                    source_revision=verified.source_revision,
+                    target_revision=verified.target_revision,
+                    source_continuity=verified.source_continuity,
+                    target_continuity=target_continuity,
+                    source_identity=dict(verified.manifest.get("source_identity") or {}),
                 )
                 self._states[preview.operation_id] = "prepared"
             return dto
@@ -924,6 +1393,10 @@ class RestoreCore:
         guards: list[Any] = []
         warnings: list[str] = []
         failure: RestoreFailure | None = None
+        continuity_transition: RestoreContinuityTransition | None = None
+        continuity_capability: object | None = None
+        continuity_pending = False
+        continuity_outcome = "failed_keep_old"
         try:
             with self._lock:
                 self._active_operation = operation_id
@@ -1037,6 +1510,25 @@ class RestoreCore:
                         )
                     },
                 ) from exc
+            try:
+                continuity_transition = RestoreContinuityTransition(
+                    operation_id=operation_id,
+                    snapshot_id=record.snapshot_id,
+                    package_sha256=prepared.package_sha256,
+                    package_bytes=record.package_bytes,
+                    source_revision=record.source_revision,
+                    target_revision=record.target_revision,
+                    source_continuity=record.source_continuity,
+                    old_continuity=protection.continuity,
+                    target_continuity=record.target_continuity,
+                    source_identity=record.source_identity,
+                )
+            except (TypeError, ValueError) as exc:
+                raise RestoreFailure(
+                    "RESTORE_CONTINUITY_INVALID",
+                    "protection",
+                    "恢复接续身份不合法，当前档案未更改",
+                ) from exc
             journal = restore_journal.set_phase(
                 paths,
                 journal,
@@ -1048,8 +1540,15 @@ class RestoreCore:
                     "source_revision": protection_facts["source_revision"],
                     "target_revision": protection_facts["target_revision"],
                 },
+                continuity=continuity_transition.as_dict(),
             )
+            self._continuity_transitions[operation_id] = continuity_transition
             self._check_cancel(cancel)
+            self._continuity_event(
+                "restore_pending", continuity_transition, critical=True
+            )
+            continuity_pending = True
+            self._continuity_phases[operation_id] = "pending"
             if not bool(hooks.wait_host_idle(cancel)):
                 raise RestoreFailure(
                     "RESTORE_QUIESCE_FAILED", "quiesce", "宿主保存未能静止"
@@ -1206,11 +1705,39 @@ class RestoreCore:
                 restore_journal.archive_terminal(paths, journal)
             except Exception:  # noqa: BLE001 - terminal journal remains authority
                 warnings.append("receipt_archive_pending")
+            if continuity_transition is not None:
+                stage_restore = getattr(
+                    self.runtime, "stage_restore_continuity", None
+                )
+                if callable(stage_restore):
+                    try:
+                        continuity_capability = stage_restore(
+                            operation_id, continuity_transition
+                        )
+                    except Exception:  # noqa: BLE001 - keep pending, never fake success
+                        warnings.append("continuity_state_pending")
+                    else:
+                        self._continuity_capabilities[operation_id] = (
+                            continuity_capability
+                        )
+                else:
+                    warnings.append("continuity_state_pending")
             lease.release()
             released = True
             with self._lock:
                 self._active_phase = "installed_retired"
                 self._states[operation_id] = "installed_retired"
+            if continuity_transition is not None:
+                installed_notified = self._continuity_event(
+                    "restore_installed", continuity_transition
+                )
+                self._continuity_phases[operation_id] = (
+                    "installed_retired"
+                    if installed_notified
+                    else "installed_retired_pending_ledger"
+                )
+                if not installed_notified:
+                    warnings.append("continuity_state_pending")
             self._progress(progress, "installed", 1, 1, "installed")
             result = InstallResult(
                 operation_id=operation_id,
@@ -1253,6 +1780,8 @@ class RestoreCore:
             )
             failure_receipt: str | None = None
             failure_reopen = False
+            rollback_ok = False
+            actual_changed = first_change
             if failure is not None:
                 journal_old = (journal or {}).get("old") or {}
                 journal_new = (journal or {}).get("new") or {}
@@ -1357,6 +1886,33 @@ class RestoreCore:
                     self._active_phase = failure_state
                     self._states[operation_id] = failure_state
                     self._active_operation = None
+                if failure_state == "recovery_required":
+                    continuity_outcome = "recovery_required"
+                elif actual_changed and rollback_ok:
+                    continuity_outcome = "rolled_back"
+                elif failure.code == "RESTORE_CANCELED":
+                    continuity_outcome = "canceled"
+                else:
+                    continuity_outcome = "failed_keep_old"
+                if continuity_pending and continuity_transition is not None:
+                    self._continuity_event(
+                        "restore_failed",
+                        continuity_transition,
+                        continuity_outcome,
+                    )
+                    self._continuity_phases[operation_id] = (
+                        f"failed:{continuity_outcome}"
+                    )
+                if continuity_capability is not None:
+                    discard = getattr(
+                        self.runtime, "discard_restore_continuity", None
+                    )
+                    if callable(discard):
+                        try:
+                            discard(continuity_capability)
+                        except Exception:  # noqa: BLE001 - preserve failure
+                            pass
+                    self._continuity_capabilities.pop(operation_id, None)
                 failure_result = InstallResult(
                     operation_id=operation_id,
                     state=failure_state,
@@ -1457,26 +2013,80 @@ class RestoreCore:
 
     def reopen(self) -> ReopenResult:
         operation_id = self._active_operation or ""
+        transition = self._continuity_transitions.get(operation_id)
+        capability = self._continuity_capabilities.get(operation_id)
         try:
-            self.runtime.reopen_after_restore()
+            if capability is not None:
+                self.runtime.reopen_after_restore(
+                    continuity_capability=capability
+                )
+            else:
+                self.runtime.reopen_after_restore()
+            if transition is not None:
+                try:
+                    actual_continuity = SnapshotContinuity.from_dict(
+                        backup_validate.inspect_continuity_state(
+                            Path(self.runtime.db_path)
+                        )
+                    )
+                except (TypeError, ValueError) as exc:
+                    raise RestoreFailure(
+                        "RESTORE_CONTINUITY_INVALID",
+                        "verify",
+                        "重开后的档案连续性状态无效",
+                    ) from exc
+                if actual_continuity != transition.target_continuity:
+                    raise RestoreFailure(
+                        "RESTORE_CONTINUITY_INVALID",
+                        "verify",
+                        "重开后的档案连续性状态与恢复目标不一致",
+                    )
             with self._lock:
                 self._active_phase = "reopened"
                 self._active_operation = None
+                if transition is not None:
+                    self._reopened_operation = operation_id
+            notice = {
+                "message_key": "restore.reopened",
+                "prompt_sync_error": getattr(
+                    self.runtime, "prompt_sync_error", None
+                ),
+            }
+            if transition is not None:
+                reopened_notified = self._continuity_event(
+                    "restore_reopened", transition
+                )
+                self._continuity_phases[operation_id] = (
+                    "reopened"
+                    if reopened_notified
+                    else "reopened_pending_ledger"
+                )
+                if not reopened_notified:
+                    notice["continuity_state_pending"] = True
             return ReopenResult(
                 operation_id=operation_id,
                 state="reopened",
                 prompt_sync_error=getattr(self.runtime, "prompt_sync_error", None),
-                notice={
-                    "message_key": "restore.reopened",
-                    "prompt_sync_error": getattr(
-                        self.runtime, "prompt_sync_error", None
-                    ),
-                },
+                notice=notice,
             )
         except Exception as exc:  # noqa: BLE001 - data is already installed
             code = getattr(exc, "code", "RESTORE_REOPEN_FAILED")
             with self._lock:
                 self._active_phase = "reopen_failed"
+                self._reopened_operation = None
+            if transition is not None:
+                self._continuity_event(
+                    "restore_failed", transition, "reopen_failed"
+                )
+                self._continuity_phases[operation_id] = "reopen_failed"
+                discard = getattr(
+                    self.runtime, "discard_restore_continuity", None
+                )
+                if callable(discard) and capability is not None:
+                    try:
+                        discard(capability)
+                    except Exception:  # noqa: BLE001 - preserve original
+                        pass
             return ReopenResult(
                 operation_id=operation_id,
                 state="reopen_failed",

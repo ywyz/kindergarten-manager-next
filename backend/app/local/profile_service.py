@@ -52,6 +52,7 @@ from app.local.models import (
     LocalSettings,
     LocalTerm,
 )
+from app.local import continuity as continuity_service
 from app.local.normalize import NormalizedInitialization
 from app.local.prompt_bundles import (
     INITIAL_REQUIRED_TASK_TYPES,
@@ -253,6 +254,9 @@ def initialize(
     )
 
     begin_immediate(session)
+    from app.local import business_continuity
+
+    business_continuity.suppress_capture(session)
     try:
         context = load_context(session, target)
         if context.initialized:
@@ -338,6 +342,10 @@ def _create_initialized(
 
     session.add(profile)
     session.flush()
+    if continuity_service.table_exists(session):
+        continuity_service.create_continuity_state(
+            session, profile_id, now=now
+        )
     session.add(school_class)
     session.flush()
     # Term first (pointer to the still-to-be-inserted revision; the composite

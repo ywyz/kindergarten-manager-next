@@ -225,6 +225,9 @@ export interface HostApi {
   cancel_maintenance?: (
     payload: Record<string, unknown>,
   ) => Promise<CancelAck>
+  /** WD1 batch 05 safe read-only continuity status (old hosts may omit). */
+  get_backup_continuity_status?: () => Promise<unknown>
+  get_continuity_status?: () => Promise<unknown>
   /** Page-side write barrier for close/update (observation create/import/…). */
   set_page_busy?: (payload: {
     busy: boolean
@@ -716,6 +719,23 @@ export function createBackupRestoreHost(): BackupRestoreHost {
         return { accepted: false, state: 'unknown' }
       }
       return api.cancel_maintenance(lookupPayload(input))
+    },
+    async getBackupContinuityStatus() {
+      const api = hostGlobal()?.api
+      const read =
+        api && typeof api.get_backup_continuity_status === 'function'
+          ? api.get_backup_continuity_status
+          : api && typeof api.get_continuity_status === 'function'
+            ? api.get_continuity_status
+            : null
+      if (!read) {
+        return {
+          available: false,
+          state: 'unavailable',
+          reasons: ['CONTINUITY_BRIDGE_UNAVAILABLE'],
+        }
+      }
+      return await read.call(api)
     },
   }
 }

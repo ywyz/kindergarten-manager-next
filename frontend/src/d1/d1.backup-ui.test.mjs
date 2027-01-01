@@ -168,6 +168,27 @@ function status(overrides = {}) {
   }
 }
 
+function continuityStatus(overrides = {}) {
+  return {
+    available: true,
+    state: 'covered',
+    local_change_seq: 7,
+    covered_change_seq: 7,
+    has_unuploaded_changes: false,
+    confirmed_upload_at: '2026-12-31T12:00:00Z',
+    adopted_at: null,
+    upload_unknown: false,
+    uploading: false,
+    restore_pending: false,
+    config_pending: false,
+    last_local_backup_at: '2026-12-31T11:00:00Z',
+    last_plan_success_at: '2026-12-31T02:00:00Z',
+    last_failure: null,
+    reasons: [],
+    ...overrides,
+  }
+}
+
 function makeHost(overrides = {}) {
   const calls = []
   const webdavCalls = []
@@ -1720,6 +1741,785 @@ async function testSectionSwitchKeepsUnsavedPanelInput() {
   ok('backup tabs keep the mounted panel and unsaved input; layout uses one sidebar')
 }
 
+// ---------------------------------------------------------------------------
+// WD1 batch 06-R1 read-only continuity status display
+// ---------------------------------------------------------------------------
+
+async function testContinuityPanelDisplayIsCompactConservativeAndLeakFree() {
+  const longText = 'PANEL_LONG_SENTINEL_' + 'q'.repeat(16000)
+  const sentinels = [
+    'PANEL_DEVICE_SENTINEL',
+    'PANEL_TARGET_SENTINEL',
+    'PANEL_ACCOUNT_SENTINEL',
+    'PANEL_PATH_SENTINEL',
+    'PANEL_RAW_ERROR_SENTINEL',
+    'PANEL_LONG_SENTINEL_',
+  ]
+  let current = continuityStatus({
+    adopted_at: '2026-12-30T08:30:00Z',
+    device_id: 'PANEL_DEVICE_SENTINEL',
+    target: 'PANEL_TARGET_SENTINEL',
+    account: 'PANEL_ACCOUNT_SENTINEL',
+    path: 'C:/PANEL_PATH_SENTINEL',
+    raw_error: 'PANEL_RAW_ERROR_SENTINEL ' + longText,
+  })
+  const fake = makeHost({
+    getBackupContinuityStatus: async () => current,
+  })
+  const { state, unmount } = await mountPanel({ host: fake.host })
+  await flush()
+  assert.equal(state.continuityStatus.value.state, 'covered')
+  assert.equal(state.continuityStatus.value.targetProofCurrent, true)
+  const p = state.continuityPresentation.value
+  assert.equal(p.tone, 'success')
+  assert.equal(p.headline, '本机已保存内容已备份到此 WebDAV 目标')
+  const facts = p.facts.join('\n')
+  assert.match(facts, /本机保存位置：7；目标确认位置：7/)
+  assert.match(facts, /最近确认上传：/)
+  assert.match(facts, /可信采用：/)
+  assert.match(facts, /本地备份成功：/)
+  assert.match(facts, /自动计划成功：/)
+  assert.match(state.continuityUnsavedNotice, /未保存输入不会进入备份/)
+  assert.match(state.continuityUnsavedNotice, /未保存保护/)
+  const compactBlock = [p.headline, p.detail, ...p.facts, state.continuityUnsavedNotice].join(' ')
+  assert.ok(compactBlock.length < 280, `normal status block too long: ${compactBlock.length}`)
+  assert.doesNotMatch(compactBlock, /同步|远端最新|当前 WebDAV 目标）|不等于本机上传成功|不代表已上传到 WebDAV/)
+  const rendered = JSON.stringify({
+    status: state.continuityStatus.value,
+    presentation: p,
+  })
+  for (const sentinel of sentinels) {
+    assert.equal(rendered.includes(sentinel), false, `sentinel leaked: ${sentinel}`)
+  }
+  const source = fs.readFileSync(panelFile, 'utf8')
+  assert.match(source, /data-d1="backup-continuity"/)
+  assert.match(source, /data-d1="backup-continuity-state"/)
+  assert.match(source, /data-d1="backup-unsaved-notice"/)
+  assert.match(source, /props\.mode !== 'setup'/)
+  assert.doesNotMatch(source, /最近确认上传（当前 WebDAV 目标）|不等于本机上传成功|不代表当前 WebDAV 目标已覆盖/)
+
+  const checkState = async (raw, check, label) => {
+    current = raw
+    await state.reloadContinuityStatus()
+    await flush()
+    const view = state.continuityStatus.value
+    const shown = state.continuityPresentation.value
+    assert.ok(shown, label)
+    assert.notEqual(shown.tone, 'success', `${label}: no success tone`)
+    assert.notEqual(shown.headline, '本机已保存内容已备份到当前 WebDAV 目标', label)
+    const text = [shown.headline, shown.detail, ...shown.facts].join(' ')
+    assert.equal(text.includes('已备份到'), false, `${label}: no covered claim`)
+    assert.equal(text.includes('已覆盖'), false, `${label}: no covered phrase`)
+    assert.doesNotMatch(text, /同步|远端最新/, label)
+    const serialized = JSON.stringify({ view, shown })
+    assert.equal(serialized.includes('PANEL_LONG_SENTINEL_'), false, label)
+    assert.equal(serialized.includes('PANEL_RAW_ERROR_SENTINEL'), false, label)
+    check(view, shown, text, shown.facts.join('\n'))
+  }
+
+  await checkState(
+    continuityStatus({
+      state: 'unconfigured',
+      covered_change_seq: null,
+      has_unuploaded_changes: true,
+      confirmed_upload_at: '2026-12-31T12:04:59Z',
+      last_local_backup_at: '2026-12-31T11:00:00Z',
+      last_plan_success_at: '2026-12-31T02:00:00Z',
+      reasons: ['CONTINUITY_TARGET_UNCONFIGURED', longText],
+    }),
+    (view, shown, text, factText) => {
+      assert.equal(view.state, 'unconfigured')
+      assert.equal(view.targetProofCurrent, false)
+      assert.equal(view.confirmedUploadAt, null)
+      assert.ok(view.historicalConfirmedUploadAt)
+      assert.match(shown.headline, /尚未配置 WebDAV 目标/)
+      assert.match(factText, /本机保存位置：7/)
+      assert.match(factText, /此前记录：确认上传 /)
+      assert.match(factText, /本地备份成功：/)
+      assert.match(factText, /自动计划成功：/)
+      assert.equal(factText.includes('最近确认上传'), false)
+      assert.equal(factText.includes('目标确认位置'), false)
+      assert.equal(text.includes('未上传'), false)
+      assert.equal(text.includes('尚未上传'), false)
+      assert.equal(serializedHas(text, ['CONTINUITY_TARGET_UNCONFIGURED']), false)
+    },
+    'unconfigured keeps history separate and does not repeat unuploaded',
+  )
+
+  await checkState(
+    continuityStatus({
+      state: 'unknown',
+      covered_change_seq: null,
+      has_unuploaded_changes: true,
+      confirmed_upload_at: '2026-12-31T12:04:59Z',
+      reasons: ['CONTINUITY_TARGET_UNVERIFIED'],
+    }),
+    (view, shown, text, factText) => {
+      assert.equal(view.state, 'unknown')
+      assert.equal(view.targetProofCurrent, false)
+      assert.equal(view.coveredChangeSeq, null)
+      assert.equal(view.confirmedUploadAt, null)
+      assert.match(shown.headline, /待核对/)
+      assert.match(shown.detail, /目标尚未核对/)
+      assert.match(factText, /此前记录：确认上传 /)
+      assert.equal(factText.includes('最近确认上传'), false)
+      assert.equal(factText.includes('目标确认位置'), false)
+      assert.equal(text.includes('未上传'), false)
+    },
+    'unreadable target does not attribute old time to current target',
+  )
+
+  await checkState(
+    continuityStatus({
+      state: 'covered',
+      config_pending: true,
+      covered_change_seq: 7,
+      confirmed_upload_at: '2026-12-31T12:07:00Z',
+    }),
+    (view, shown, text, factText) => {
+      assert.equal(view.state, 'config_pending')
+      assert.equal(view.targetProofCurrent, false)
+      assert.equal(view.coveredChangeSeq, null)
+      assert.equal(view.confirmedUploadAt, null)
+      assert.match(shown.headline, /配置保存尚未确认/)
+      assert.match(factText, /此前记录：确认上传 /)
+      assert.equal(factText.includes('目标确认位置'), false)
+    },
+    'config pending isolates old target proof',
+  )
+
+  await checkState(
+    continuityStatus({
+      state: 'restore_pending',
+      restore_pending: true,
+      covered_change_seq: null,
+      has_unuploaded_changes: null,
+      confirmed_upload_at: null,
+    }),
+    (view, shown, text, factText) => {
+      assert.equal(view.state, 'restore_pending')
+      assert.equal(view.targetProofCurrent, false)
+      assert.match(shown.headline, /恢复尚未确认完成/)
+      assert.equal(factText.includes('目标确认位置'), false)
+    },
+    'restore pending is conservative',
+  )
+
+  await checkState(
+    continuityStatus({
+      confirmed_upload_at: null,
+      adopted_at: null,
+    }),
+    (view, shown, text, factText) => {
+      assert.equal(view.state, 'unknown')
+      assert.equal(view.targetProofCurrent, false)
+      assert.equal(view.coveredChangeSeq, null)
+      assert.match(shown.headline, /待核对/)
+      assert.match(shown.detail, /缺少有效的确认时间/)
+    },
+    'missing proof time cannot show success',
+  )
+
+  await checkState(
+    continuityStatus({
+      error: {
+        code: 'CONTINUITY_LEDGER_UNAVAILABLE',
+        message: longText,
+      },
+    }),
+    (view, shown, text, factText) => {
+      assert.equal(view.state, 'ledger_unavailable')
+      assert.equal(view.targetProofCurrent, false)
+      assert.equal(view.coveredChangeSeq, null)
+      assert.match(shown.headline, /覆盖记录不可读/)
+      assert.match(factText, /此前记录：确认上传 /)
+    },
+    'error object prevents success and drops sentinel message',
+  )
+
+  await checkState(
+    continuityStatus({ reasons: ['CONTINUITY_LEDGER_CORRUPT', longText] }),
+    (view, shown, text, factText) => {
+      assert.equal(view.state, 'ledger_corrupt')
+      assert.equal(view.targetProofCurrent, false)
+      assert.equal(view.coveredChangeSeq, null)
+      assert.match(shown.headline, /覆盖记录损坏/)
+    },
+    'corrupt reason prevents success',
+  )
+
+  await checkState(
+    continuityStatus({
+      local_change_seq: 6,
+      covered_change_seq: 8,
+    }),
+    (view, shown, text, factText) => {
+      assert.equal(view.targetProofCurrent, false)
+      assert.equal(view.coveredChangeSeq, null)
+      assert.equal(view.localChangeSeq, 6)
+      assert.match(shown.detail, /不一致/)
+      assert.match(factText, /本机保存位置：6/)
+      assert.equal(factText.includes('目标确认位置'), false)
+      assert.equal(factText.includes('确认位置：8'), false)
+    },
+    'K greater than local is not shown as confirmed',
+  )
+
+  await checkState(
+    continuityStatus({
+      state: 'unknown',
+      local_change_seq: 7,
+      covered_change_seq: 6,
+      has_unuploaded_changes: true,
+      upload_unknown: true,
+      last_failure: {
+        at: '2026-12-31T12:10:00Z',
+        code: 'BACKUP_UPLOAD_SIZE_ONLY',
+      },
+      reasons: ['UPLOAD_RESULT_UNKNOWN'],
+    }),
+    (view, shown, text, factText) => {
+      assert.equal(view.state, 'unknown')
+      assert.equal(view.targetProofCurrent, true)
+      assert.equal(view.coveredChangeSeq, 6)
+      assert.match(shown.headline, /待核对/)
+      assert.match(shown.detail, /有已保存修改未获确认/)
+      assert.match(shown.detail, /上传结果待核对/)
+      assert.match(factText, /本机保存位置：7；目标确认位置：6/)
+      assert.match(factText, /最近确认上传：/)
+      assert.match(factText, /仅确认文件大小/)
+      assert.equal(text.includes('未上传'), false)
+      assert.equal(text.includes('尚未上传'), false)
+      assert.equal(serializedHas(text, ['BACKUP_UPLOAD_SIZE_ONLY']), false)
+    },
+    'size-only pending does not assert definitely unuploaded',
+  )
+
+  await checkState(
+    continuityStatus({
+      state: longText,
+      confirmed_upload_at: longText,
+      last_failure: { at: longText, code: longText },
+      reasons: [longText],
+    }),
+    (view, shown, text, factText) => {
+      assert.equal(view.state, 'unknown')
+      assert.equal(view.targetProofCurrent, false)
+      assert.equal(view.coveredChangeSeq, null)
+      assert.equal(view.confirmedUploadAt, null)
+      assert.match(shown.headline, /待核对/)
+    },
+    'long malicious raw fields are dropped',
+  )
+  unmount()
+  ok('panel continuity display is compact, conservative, attributable and leak-free')
+}
+
+function serializedHas(text, needles) {
+  return needles.some((needle) => text.includes(needle))
+}
+
+async function testContinuityPanelLateResponsesAndReadFailureHistory() {
+  const pending = []
+  const fake = makeHost({
+    getBackupContinuityStatus: () => {
+      const item = deferred()
+      pending.push(item)
+      return item.promise
+    },
+  })
+  const { state, props, unmount } = await mountPanel({ host: fake.host })
+  assert.equal(pending.length, 1)
+  pending[0].resolve(
+    continuityStatus({
+      confirmed_upload_at: '2026-12-31T12:00:00Z',
+      last_local_backup_at: '2026-12-31T11:00:00Z',
+      last_plan_success_at: '2026-12-31T02:00:00Z',
+    }),
+  )
+  await flush()
+  assert.equal(state.continuityStatus.value.state, 'covered')
+
+  // Overlapping reloads: later invalidated read wins; earlier covered reply is ignored.
+  const second = state.reloadContinuityStatus()
+  const third = state.reloadContinuityStatus({ invalidate: true })
+  assert.equal(pending.length, 3)
+  assert.equal(state.continuityStatus.value, null)
+  pending[2].resolve(
+    continuityStatus({
+      state: 'unuploaded',
+      local_change_seq: 8,
+      covered_change_seq: 7,
+      has_unuploaded_changes: true,
+    }),
+  )
+  await third
+  await flush()
+  assert.equal(state.continuityStatus.value.state, 'unuploaded')
+  assert.equal(state.continuityPresentation.value.headline, '有已保存修改未获确认')
+  pending[1].resolve(continuityStatus())
+  await second
+  await flush()
+  assert.equal(state.continuityStatus.value.state, 'unuploaded')
+
+  // A failed refresh keeps only explicitly historical facts and current pending.
+  const failed = state.reloadContinuityStatus()
+  pending[3].reject(new Error('PANEL_RAW_TRANSPORT_SENTINEL'))
+  await failed
+  await flush()
+  assert.equal(state.continuityReadFailed.value, true)
+  const failedView = state.continuityPresentation.value
+  assert.equal(failedView.tone, 'warning')
+  assert.equal(failedView.headline, '状态读取失败，当前待核对')
+  const failedText = [failedView.headline, failedView.detail, ...failedView.facts].join(' ')
+  assert.equal(failedText.includes('已备份到'), false)
+  assert.equal(failedText.includes('已覆盖'), false)
+  assert.equal(failedText.includes('目标确认位置'), false)
+  assert.equal(failedText.includes('本机保存位置'), false)
+  assert.match(failedView.facts.join('\n'), /^上次读取：/)
+  assert.match(failedView.facts.join('\n'), /确认上传 /)
+  assert.equal(failedText.includes('PANEL_RAW_TRANSPORT_SENTINEL'), false)
+
+  // A later successful refresh clears the failure state.
+  {
+    const next = state.reloadContinuityStatus()
+    pending[4].resolve(
+      continuityStatus({
+        state: 'uncovered',
+        local_change_seq: 8,
+        covered_change_seq: null,
+        has_unuploaded_changes: true,
+        confirmed_upload_at: null,
+        adopted_at: null,
+        last_local_backup_at: null,
+        last_plan_success_at: null,
+        reasons: [],
+      }),
+    )
+    await next
+    await flush()
+  }
+  assert.equal(state.continuityReadFailed.value, false)
+  assert.equal(state.continuityPresentation.value.headline, '当前 WebDAV 目标尚无确认覆盖')
+
+  // Invalidating for another target then failing must not reuse the old target.
+  const failedAfterInvalidate = state.reloadContinuityStatus({ invalidate: true })
+  pending[5].reject(new Error('offline'))
+  await failedAfterInvalidate
+  await flush()
+  assert.equal(state.continuityReadFailed.value, true)
+  assert.equal(state.continuityStatus.value.state, 'unavailable')
+  const invalidText = [
+    state.continuityPresentation.value.headline,
+    state.continuityPresentation.value.detail,
+    ...state.continuityPresentation.value.facts,
+  ].join(' ')
+  assert.equal(invalidText.includes('此前记录'), false)
+  assert.equal(invalidText.includes('目标确认位置'), false)
+  assert.equal(invalidText.includes('已备份到'), false)
+
+  // Closing/reopening/unmount ignores late results.
+  const closing = state.reloadContinuityStatus()
+  const closingIndex = pending.length - 1
+  props.open = false
+  await flush()
+  assert.equal(state.continuityStatus.value, null)
+  pending[closingIndex].resolve(continuityStatus())
+  await closing
+  await flush()
+  assert.equal(state.continuityStatus.value, null)
+  props.open = true
+  await flush()
+  const reopenIndex = pending.length - 1
+  assert.ok(reopenIndex > closingIndex)
+  unmount()
+  pending[reopenIndex].resolve(continuityStatus())
+  await flush()
+  assert.equal(state.continuityStatus.value, null)
+  ok('late/out-of-order continuity results are guarded; refresh failure keeps history only, not green/K')
+}
+
+async function testContinuityPanelViewSwitchAndFailAfterCovered() {
+  // Good covered read, then switching page triggers a failing read: the current
+  // display must become pending (not green/covered) while old facts are history.
+  let reads = 0
+  const fake = makeHost({
+    getBackupContinuityStatus: async () => {
+      reads += 1
+      if (reads === 1) {
+        return continuityStatus({
+          confirmed_upload_at: '2026-12-31T12:07:00Z',
+          last_local_backup_at: '2026-12-31T12:06:00Z',
+          last_plan_success_at: '2026-12-31T12:07:05Z',
+        })
+      }
+      throw new Error('PANEL_FAIL_AFTER_COVERED')
+    },
+  })
+  const { state, props, unmount } = await mountPanel({
+    host: fake.host,
+    view: 'webdav-backup',
+  })
+  await flush()
+  assert.equal(reads, 1)
+  assert.equal(state.continuityPresentation.value.tone, 'success')
+  props.view = 'schedule'
+  await flush()
+  assert.equal(reads, 2)
+  assert.equal(state.continuityReadFailed.value, true)
+  const failed = state.continuityPresentation.value
+  assert.equal(failed.tone, 'warning')
+  assert.notEqual(failed.headline, '本机已保存内容已备份到此 WebDAV 目标')
+  const text = [failed.headline, failed.detail, ...failed.facts].join(' ')
+  assert.equal(text.includes('已备份到'), false)
+  assert.equal(text.includes('已覆盖'), false)
+  assert.equal(text.includes('目标确认位置'), false)
+  assert.equal(text.includes('PANEL_FAIL_AFTER_COVERED'), false)
+  assert.match(failed.facts.join('\n'), /^上次读取：/)
+  unmount()
+
+  // Switching page with a late old reply: old answer cannot overwrite newer one.
+  const pending = []
+  const lateFake = makeHost({
+    getBackupContinuityStatus: () => {
+      const item = deferred()
+      pending.push(item)
+      return item.promise
+    },
+  })
+  const mounted = await mountPanel({
+    host: lateFake.host,
+    view: 'webdav-backup',
+  })
+  mounted.props.view = 'local-backup'
+  await flush()
+  assert.equal(pending.length, 2)
+  pending[1].resolve(
+    continuityStatus({
+      state: 'unuploaded',
+      local_change_seq: 8,
+      covered_change_seq: 7,
+      has_unuploaded_changes: true,
+    }),
+  )
+  await flush()
+  assert.equal(mounted.state.continuityStatus.value.state, 'unuploaded')
+  pending[0].resolve(continuityStatus())
+  await flush()
+  assert.equal(mounted.state.continuityStatus.value.state, 'unuploaded')
+  assert.equal(mounted.state.continuityReadFailed.value, false)
+  mounted.unmount()
+  ok('page switch invalidates late replies and failed refresh never keeps old green/covered')
+}
+
+async function testContinuityFailedStateStaysPendingUntilLatestSuccess() {
+  const pending = []
+  let calls = 0
+  const fake = makeHost({
+    getBackupContinuityStatus: () => {
+      calls += 1
+      if (calls === 1) {
+        return Promise.resolve(
+          continuityStatus({
+            confirmed_upload_at: '2026-12-31T12:07:00Z',
+            last_local_backup_at: '2026-12-31T12:06:00Z',
+            last_plan_success_at: '2026-12-31T12:07:05Z',
+          }),
+        )
+      }
+      if (calls === 2) return Promise.reject(new Error('PANEL_REFRESH_FAIL_1'))
+      if (calls === 3) {
+        const item = deferred()
+        pending.push(item)
+        return item.promise
+      }
+      if (calls === 4) return Promise.reject(new Error('PANEL_REFRESH_FAIL_2'))
+      const item = deferred()
+      pending.push(item)
+      return item.promise
+    },
+  })
+  const { state, props, unmount } = await mountPanel({
+    host: fake.host,
+    view: 'webdav-backup',
+  })
+  await flush()
+  assert.equal(calls, 1)
+  assert.equal(state.continuityPresentation.value.tone, 'success')
+
+  // First actual page switch fails: current display must be pending, not green.
+  props.view = 'schedule'
+  await flush()
+  assert.equal(calls, 2)
+  assert.equal(state.continuityReadFailed.value, true)
+  assert.equal(state.continuityPresentation.value.headline, '状态读取失败，当前待核对')
+  assert.notEqual(state.continuityPresentation.value.tone, 'success')
+
+  // Next page switch starts a new pending request: failed state must remain
+  // pending (not clear at request start) until a latest success answers.
+  props.view = 'local-backup'
+  await flush()
+  assert.equal(calls, 3)
+  assert.equal(state.continuityLoading.value, true)
+  assert.equal(state.continuityReadFailed.value, true)
+  const pendingView = state.continuityPresentation.value
+  assert.equal(pendingView.tone, 'warning')
+  assert.equal(pendingView.headline, '状态读取失败，当前待核对')
+  const pendingText = [pendingView.headline, pendingView.detail, ...pendingView.facts].join(' ')
+  assert.equal(pendingText.includes('已备份到'), false)
+  assert.equal(pendingText.includes('已覆盖'), false)
+  assert.equal(pendingText.includes('目标确认位置'), false)
+  assert.match(pendingView.facts.join('\n'), /^上次读取：/)
+
+  // Consecutive failure on another page switch stays pending too.
+  props.view = 'webdav-backup'
+  await flush()
+  assert.equal(calls, 4)
+  assert.equal(state.continuityReadFailed.value, true)
+  assert.equal(state.continuityPresentation.value.headline, '状态读取失败，当前待核对')
+  assert.notEqual(state.continuityPresentation.value.tone, 'success')
+
+  // A stale response from the earlier pending request cannot clear the failed
+  // state or resurrect old green/covered facts.
+  pending[0].resolve(continuityStatus())
+  await flush()
+  assert.equal(state.continuityReadFailed.value, true)
+  assert.equal(state.continuityPresentation.value.headline, '状态读取失败，当前待核对')
+  assert.notEqual(state.continuityPresentation.value.tone, 'success')
+  assert.equal(
+    state.continuityPresentation.value.facts.join('\n').includes('目标确认位置'),
+    false,
+  )
+
+  // The latest applicable request is still pending: keep failed state.
+  props.view = 'local-restore'
+  await flush()
+  assert.equal(calls, 5)
+  assert.equal(state.continuityReadFailed.value, true)
+  assert.equal(state.continuityPresentation.value.headline, '状态读取失败，当前待核对')
+
+  // Only the latest success clears the failed state and shows current result.
+  pending[1].resolve(
+    continuityStatus({
+      confirmed_upload_at: '2026-12-31T12:07:00Z',
+    }),
+  )
+  await flush()
+  assert.equal(state.continuityReadFailed.value, false)
+  assert.equal(state.continuityPresentation.value.tone, 'success')
+  assert.equal(
+    state.continuityPresentation.value.headline,
+    '本机已保存内容已备份到此 WebDAV 目标',
+  )
+  unmount()
+  ok('failed refresh stays pending across page switches/requests until latest success')
+}
+
+async function testContinuityPanelReloadsOnConfigAndCompletion() {
+  const pending = []
+  const fake = makeHost({
+    getBackupContinuityStatus: () => {
+      const item = deferred()
+      pending.push(item)
+      return item.promise
+    },
+  })
+  const { state, unmount } = await mountPanel({ host: fake.host })
+  assert.equal(pending.length, 1)
+  pending[0].resolve(continuityStatus())
+  await flush()
+  assert.equal(state.continuityStatus.value.state, 'covered')
+  state.webdavUrl.value = 'https://dav.example/backup/'
+  state.webdavUsername.value = 'teacher'
+  state.webdavPassword.value = 'secret'
+  await state.saveWebdavConfigAction()
+  await flush()
+  assert.equal(pending.length, 2, 'config save triggers a fresh status read')
+  assert.equal(state.continuityStatus.value, null, 'old target status is invalidated')
+  pending[1].reject(new Error('offline'))
+  await flush()
+  assert.equal(state.continuityReadFailed.value, true)
+  assert.equal(state.continuityStatus.value.state, 'unavailable')
+  assert.equal(state.continuityPresentation.value.tone, 'warning')
+  assert.equal(
+    [state.continuityPresentation.value.headline, ...state.continuityPresentation.value.facts]
+      .join(' ')
+      .includes('已备份到'),
+    false,
+  )
+  assert.equal(state.continuityPresentation.value.facts.length, 0)
+  unmount()
+
+  let reads = 0
+  const fake2 = makeHost({
+    getBackupContinuityStatus: async () => {
+      reads += 1
+      return reads === 1
+        ? continuityStatus()
+        : continuityStatus({
+            state: 'uncovered',
+            covered_change_seq: null,
+            has_unuploaded_changes: true,
+            confirmed_upload_at: null,
+            reasons: [],
+          })
+    },
+  })
+  const mounted = await mountPanel({ host: fake2.host })
+  await flush()
+  assert.equal(reads, 1)
+  assert.equal(mounted.state.continuityStatus.value.state, 'covered')
+  mounted.state.kind.value = 'restore'
+  mounted.state.phase.value = 'reopening'
+  mounted.state.operation.value = {
+    requestId: 'restore-done',
+    operationId: 'restore-op',
+    generation: 1,
+  }
+  mounted.state.complete(
+    status({
+      kind: 'restore',
+      phase: 'completed',
+      reopened: true,
+      requestId: 'restore-done',
+    }),
+  )
+  await flush()
+  assert.equal(reads, 2, 'restore completion reloads status')
+  assert.equal(mounted.state.continuityStatus.value.state, 'uncovered')
+
+  mounted.state.kind.value = 'backup'
+  mounted.state.phase.value = 'creating'
+  mounted.state.operation.value = {
+    requestId: 'backup-done',
+    operationId: 'backup-op',
+    generation: 1,
+  }
+  mounted.state.complete(
+    status({
+      kind: 'backup',
+      phase: 'completed',
+      requestId: 'backup-done',
+      operationId: 'backup-op',
+    }),
+  )
+  await flush()
+  assert.equal(reads, 3, 'backup completion reloads status')
+  mounted.unmount()
+  ok('continuity status reloads on open, target/config change and completed operations')
+}
+
+async function testContinuityPanelModesViewsSetupAndOldHost() {
+  let readCount = 0
+  const fake = makeHost({
+    getBackupContinuityStatus: async () => {
+      readCount += 1
+      return continuityStatus({
+        state: 'uncovered',
+        covered_change_seq: null,
+        has_unuploaded_changes: true,
+        confirmed_upload_at: null,
+        reasons: [],
+      })
+    },
+  })
+  const { state, props, unmount } = await mountPanel({
+    host: fake.host,
+    view: 'local-backup',
+  })
+  await flush()
+  assert.equal(readCount, 1)
+  assert.equal(state.continuityPresentation.value.headline, '当前 WebDAV 目标尚无确认覆盖')
+  assert.equal(state.busy.value, false)
+  for (const view of ['local-restore', 'webdav-backup', 'webdav-restore', 'schedule']) {
+    props.view = view
+    await flush()
+    assert.equal(state.continuityPresentation.value.headline, '当前 WebDAV 目标尚无确认覆盖', view)
+  }
+  assert.equal(readCount, 5)
+  assert.equal(
+    fake.calls.filter((call) =>
+      ['startBackup', 'startRestoreVerify', 'confirmRestore', 'queryMaintenance', 'cancelMaintenance'].includes(call.name),
+    ).length,
+    0,
+  )
+  assert.equal(
+    fake.webdavCalls.filter((call) => call.name !== 'getWebdavConfig').length,
+    0,
+  )
+
+  const embeddedHarness = new Harness()
+  const embedded = embeddedHarness.mount({
+    embedded: true,
+    host: makeHost({
+      getBackupContinuityStatus: async () => continuityStatus(),
+    }).host,
+  })
+  await flush()
+  assert.equal(embedded.state.continuityStatus.value.state, 'covered')
+  assert.equal(embedded.state.busy.value, false)
+  assert.equal(embedded.state.blocking.value, false)
+  assert.equal(embeddedHarness.events('blocking').at(-1), false)
+  embedded.unmount()
+  unmount()
+
+  // Initial setup mode does not read or render a whole history block; its
+  // original restore flow remains available.
+  let setupReads = 0
+  const setupFake = makeHost({
+    getBackupContinuityStatus: async () => {
+      setupReads += 1
+      return continuityStatus()
+    },
+    chooseRestoreSource: async () => ({
+      ok: true,
+      selection: {
+        selectionId: 'setup-sel',
+        displayName: 'backup.kgmbackup',
+        encrypted: false,
+      },
+    }),
+  })
+  const setup = await mountPanel({ mode: 'setup', host: setupFake.host })
+  await flush()
+  assert.equal(setupReads, 0, 'setup mode skips continuity read')
+  assert.equal(setup.state.continuityStatus.value, null)
+  assert.equal(setup.state.continuityPresentation.value, null)
+  assert.equal(setup.state.canStartBackup.value, false)
+  assert.equal(setup.state.canStartRestore.value, true)
+  await setup.state.chooseRestoreSource()
+  assert.equal(setup.state.phase.value, 'verifying')
+  assert.equal(
+    setupFake.calls.filter((call) => call.name === 'startRestoreVerify').length,
+    1,
+  )
+  setup.unmount()
+
+  // Old host without the read bridge degrades conservatively and keeps restore.
+  const oldFake = makeHost({
+    chooseRestoreSource: async () => ({
+      ok: true,
+      selection: {
+        selectionId: 'sel-old',
+        displayName: 'backup.kgmbackup',
+        encrypted: false,
+      },
+    }),
+  })
+  const old = await mountPanel({ host: oldFake.host })
+  await flush()
+  assert.equal(old.state.continuityPresentation.value.tone, 'info')
+  assert.match(old.state.continuityPresentation.value.headline, /无法读取备份状态/)
+  await old.state.chooseRestoreSource()
+  assert.equal(old.state.phase.value, 'verifying')
+  assert.equal(
+    oldFake.calls.filter((call) => call.name === 'startRestoreVerify').length,
+    1,
+  )
+  old.unmount()
+  ok('continuity display works in settings views; setup skips history and old hosts keep flows')
+}
+
 async function main() {
   const tests = [
     testSetupOnlyOffersRestoreAndCancelLeavesIdle,
@@ -1758,6 +2558,12 @@ async function main() {
     testBackupVersionDatesUseChineseFormatter,
     testSetupPreviewDatesAndPortableAiWarningAreHonest,
     testSectionSwitchKeepsUnsavedPanelInput,
+    testContinuityPanelDisplayIsCompactConservativeAndLeakFree,
+    testContinuityPanelLateResponsesAndReadFailureHistory,
+    testContinuityPanelViewSwitchAndFailAfterCovered,
+    testContinuityFailedStateStaysPendingUntilLatestSuccess,
+    testContinuityPanelReloadsOnConfigAndCompletion,
+    testContinuityPanelModesViewsSetupAndOldHost,
   ]
   for (const test of tests) {
     await test()
