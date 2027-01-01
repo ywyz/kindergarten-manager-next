@@ -1,6 +1,6 @@
 # WebDAV 跨电脑接续与版本保护实施方案
 
-**2027-01-01　LC、UP、[WD1 G4](../bootstrap/desktop-webdav-wd1-g4-20270101.md)和 [WD2 G4](../bootstrap/desktop-webdav-wd2-review.md) 已合入开发线。WD3 未启动。** [ADR 0008](../adr/0008-windows-local-first-and-webdav.md) · [现行 WebDAV 规格](desktop-webdav-and-online-feedback.md) · [备份与恢复](desktop-backup-restore.md) · [验收矩阵](desktop-webdav-continuity-acceptance.md)
+**2027-01-01　LC、UP、[WD1 G4](../bootstrap/desktop-webdav-wd1-g4-20270101.md)和 [WD2 G4](../bootstrap/desktop-webdav-wd2-review.md) 已合入开发线。[WD3 六项决定](../bootstrap/desktop-webdav-wd3-g0-g1-review.md)已确认，[WD3 来源判定与保护](../bootstrap/desktop-webdav-wd3-review.md)已合入开发线。教师端操作入口、双机及发行另验。** [ADR 0008](../adr/0008-windows-local-first-and-webdav.md) · [现行 WebDAV 规格](desktop-webdav-and-online-feedback.md) · [备份与恢复](desktop-backup-restore.md) · [验收矩阵](desktop-webdav-continuity-acceptance.md)
 
 ## 阶段执行索引
 
@@ -73,9 +73,9 @@ WD0 取只含虚构资料的 A/B 两个新档案根及隔离 WebDAV，记录 P0�
 
 ### 远端版本关系
 
-[ADR 0009 提案](../adr/0009-webdav-snapshot-lineage-proposal.md)列出选择和待确认条件。建议评审**每包一份不可覆盖的轻量说明文件**，保留独立完整包、既有文件名和旧版本恢复路径。说明文件用于快速筛选，实际接续仍以通过核验的备份为准。WD0 已核上述旧读端边界。实际新格式仍须在候选上双向验证。若须变更备份格式或通信机制，按架构规则先评审决定，再实施。
+[ADR 0009](../adr/0009-webdav-snapshot-lineage-proposal.md) 已接受第三方案。独立新头承载受核快照来源，格式 1 清单根不改。每个新包配一份不可覆盖的发现说明。教师启用前确认同一私有目录的可见信息。主机内核对和人工确认的语义见[运行单](desktop-webdav-wd2-wd3-runbook.md)。
 
-- 新点记录格式版、非实名档案标识、实际内容来源点集合（当前提案为零个或一个父点）、快照 ID、随机设备标识、生成时间、包名、大小和完整包摘要。最小化公开信息。设备别名默认由本机映射，远端不放教师、园所、幼儿、栏目正文、健康、财务、口令或密钥。可识别的差异只在本机经核验后计算。
+- 新点记录格式版、非实名档案标识、实际内容来源点集合（零个或一个实际父点）、快照 ID、随机设备标识、生成时间、包名、大小和完整包摘要。最小化公开信息。设备别名默认由本机映射，远端不放教师、园所、幼儿、栏目正文、健康、财务、口令或密钥。可识别的差异只在本机经核验后计算。
 - 用相同快照 ID 将来源关系与受验证的备份内容绑定。说明文件只提供发现依据，不能单凭可修改的外部元数据授权恢复或确认已同步。版本身份、父代、包摘要、兼容性、归属有歧义时退回人工预览。需要口令时等待教师操作。不可把大小一致称为内容已检验。
 - 先提交本机操作记录，再发布完整包并核实对应结果，最后发布并回读说明文件。只新建，不覆盖旧名。不依赖所有客户端争写单一 latest 文件。重名按原快照和内容核对。包已到但说明未到时，保留包并显示“接续信息待确认”。上次包发布和接续关系分别计时，不让半完成的点充当下次基准。
 - 同一来源同时发布两个后继是两个独立事实。发布前再查一次范围，发布后重新枚举并验证分支。两个请求均成功也不能选最后写入者。若列表不完整、服务暂时不可见、层级不连通、环路、来源缺失、身份不符、摘要不符或说明文件孤立，保留所有版本并标记待核。未知文件、旧包和半成品不自动删除。
