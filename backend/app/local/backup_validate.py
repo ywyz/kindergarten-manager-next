@@ -583,6 +583,23 @@ def _continuity_point(connection: sqlite3.Connection) -> dict[str, Any]:
     }
 
 
+def _snapshot_source_point(connection: sqlite3.Connection) -> dict[str, Any]:
+    """Read the snapshot-specific direct-source declaration facts."""
+    from app.local import continuity
+
+    try:
+        declaration = continuity.read_snapshot_source(connection)
+    except continuity.ContinuityStateError as exc:
+        raise BackupValidationError(
+            "BACKUP_DB_LOGICAL_INVALID", "备份数据库快照来源声明不一致"
+        ) from exc
+    except sqlite3.Error as exc:
+        raise BackupValidationError(
+            "BACKUP_DB_LOGICAL_INVALID", "备份数据库快照来源声明无法核对"
+        ) from exc
+    return declaration.as_dict()
+
+
 def inspect_continuity_state(db_path: Path) -> dict[str, Any]:
     """Read-only strict continuity point from one database file."""
     connection = _connect_readonly(db_path)
@@ -6063,6 +6080,7 @@ def _inspect_source_database(
         _validate_schema(connection, revision, scratch_dir)
         _continuity_checks(connection)
         source_continuity = _continuity_point(connection)
+        source_snapshot_source = _snapshot_source_point(connection)
         contracts = _ai_contracts(connection)
     finally:
         connection.close()
@@ -6075,6 +6093,7 @@ def _inspect_source_database(
         "source_sha256": digest,
         "source_ai_contracts": contracts,
         "source_continuity": source_continuity,
+        "source_snapshot_source": source_snapshot_source,
     }
 
 
@@ -6125,6 +6144,7 @@ def inspect_protection_source_database(
             )
         _continuity_checks(connection)
         source_continuity = _continuity_point(connection)
+        source_snapshot_source = _snapshot_source_point(connection)
         if "local_prompt_bundles" in expected["tables"]:
             contracts = _ai_contracts(connection)
         else:
@@ -6140,6 +6160,7 @@ def inspect_protection_source_database(
         "source_sha256": digest,
         "source_ai_contracts": contracts,
         "source_continuity": source_continuity,
+        "source_snapshot_source": source_snapshot_source,
     }
 
 
@@ -6217,6 +6238,7 @@ def validate_database(
         _validate_schema(connection, target, scratch_dir)
         _continuity_checks(connection)
         target_continuity = _continuity_point(connection)
+        target_snapshot_source = _snapshot_source_point(connection)
         _logical_checks(connection)
         _listening_checks(connection)
         _weekly_checks(connection)
@@ -6233,6 +6255,7 @@ def validate_database(
             "database_bytes": target_size,
             "database_sha256": target_digest,
             "target_continuity": target_continuity,
+            "target_snapshot_source": target_snapshot_source,
         }
     )
     return facts
@@ -6796,6 +6819,28 @@ def validate_manifest(
     if manifest["database_revision"] != facts["source_revision"]:
         raise BackupValidationError(
             "BACKUP_MANIFEST_INVALID", "备份清单数据库版本不匹配"
+        )
+    from app.local import continuity
+
+    try:
+        raw_source_declaration = facts.get("source_snapshot_source")
+        source_declaration = (
+            continuity.SnapshotSourceDeclaration.unbound()
+            if raw_source_declaration is None
+            else continuity.SnapshotSourceDeclaration.from_dict(
+                raw_source_declaration
+            )
+        )
+    except continuity.SnapshotSourceError as exc:
+        raise BackupValidationError(
+            "BACKUP_MANIFEST_INVALID", "备份清单快照来源声明不合法"
+        ) from exc
+    if (
+        source_declaration.bound
+        and source_declaration.snapshot_id != manifest["snapshot_id"]
+    ):
+        raise BackupValidationError(
+            "BACKUP_MANIFEST_INVALID", "备份清单快照来源声明与快照标识不匹配"
         )
     if manifest["ai_contracts"] != facts["source_ai_contracts"]:
         raise BackupValidationError(

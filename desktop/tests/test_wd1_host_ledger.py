@@ -3255,7 +3255,7 @@ def test_written_ledger_stays_bounded_with_unresolved_operations(tmp_path):
     assert resolved["state"] == "covered"
 
 
-def test_writefail_after_verified_upload_settles_plan_and_rereads_commit(
+def test_writefail_after_verified_upload_does_not_settle_plan_and_rereads_commit(
     tmp_path, memory_dpapi
 ):
     ctx = _host(tmp_path / "writefail", n=7, schedule=_webdav_schedule())
@@ -3273,16 +3273,9 @@ def test_writefail_after_verified_upload_settles_plan_and_rereads_commit(
         finished = _wait_phase(ctx.host, op["request_id"], {"completed", "error"})
         assert finished["phase"] == "completed"
         assert finished["error"] is None
-        loaded = _wait_until(
-            lambda: ctx.schedule_store.load().last_success_name
-            and ctx.schedule_store.load(),
-            label="writefail plan success",
-        )
-        assert loaded.last_success_name == ctx.client.uploads[0]["name"]
-        assert loaded.failure_count == 0
-        assert loaded.retry_after_at is None
-        assert loaded.last_error is None
-        assert ctx.ledger.load()["plan_success"]["name"] == loaded.last_success_name
+        loaded = ctx.schedule_store.load()
+        assert loaded.last_success_name is None
+        assert ctx.ledger.load()["plan_success"] is None
         entry = ctx.ledger.load()["operations"][op["operation_id"]]
         assert entry["stage"] == "pending_result"
         status = ctx.host.continuity_status()

@@ -4305,6 +4305,70 @@ class LocalContinuityState(LocalBase):
     )
 
 
+class LocalSnapshotSource(LocalBase):
+    """Snapshot-specific direct-source declaration in an isolated DB copy.
+
+    The active archive never stores a package declaration; any row present in
+    an active database is rejected by startup validation.  Rows are written
+    only into the isolated database copy of a new-style snapshot.
+    """
+
+    __tablename__ = "local_snapshot_source"
+    __table_args__ = (
+        CheckConstraint(
+            "length(snapshot_id) = 32",
+            name="ck_local_snapshot_source_snapshot",
+        ),
+        CheckConstraint(
+            "length(family_id) BETWEEN 16 AND 64",
+            name="ck_local_snapshot_source_family",
+        ),
+        CheckConstraint(
+            "typeof(change_seq) = 'integer' AND change_seq >= 0",
+            name="ck_local_snapshot_source_seq",
+        ),
+        CheckConstraint(
+            "source_state IN ('unknown', 'root', 'parent')",
+            name="ck_local_snapshot_source_state",
+        ),
+        CheckConstraint(
+            "(source_state = 'parent' AND parent_snapshot_id IS NOT NULL "
+            "AND parent_package_sha256 IS NOT NULL "
+            "AND length(parent_snapshot_id) = 32 "
+            "AND length(parent_package_sha256) = 64) "
+            "OR (source_state IN ('unknown', 'root') "
+            "AND parent_snapshot_id IS NULL "
+            "AND parent_package_sha256 IS NULL)",
+            name="ck_local_snapshot_source_parent",
+        ),
+        CheckConstraint(
+            "parent_snapshot_id IS NULL OR parent_snapshot_id <> snapshot_id",
+            name="ck_local_snapshot_source_self",
+        ),
+    )
+
+    profile_id: Mapped[str] = mapped_column(
+        String(32),
+        ForeignKey(
+            "local_profile.id", name="fk_local_snapshot_source_profile"
+        ),
+        primary_key=True,
+    )
+    snapshot_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    family_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    change_seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    source_state: Mapped[str] = mapped_column(String(16), nullable=False)
+    parent_snapshot_id: Mapped[str | None] = mapped_column(
+        String(32), nullable=True
+    )
+    parent_package_sha256: Mapped[str | None] = mapped_column(
+        String(64), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=False), default=utc_now, nullable=False
+    )
+
+
 # Personal todo tables live in their own module but join the shared local
 # metadata so the single migration chain and backup fingerprints see them.
 from app.local import todo_models as _todo_models  # noqa: E402,F401

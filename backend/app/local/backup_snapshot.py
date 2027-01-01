@@ -40,6 +40,7 @@ from app.local import (
     backup_fs,
     backup_validate,
     backup_zip,
+    continuity as continuity_state,
 )
 
 _CHUNK = 1024 * 1024
@@ -164,6 +165,15 @@ class SnapshotContinuity:
         }
 
 
+def _snapshot_source_from_facts(
+    facts: dict[str, Any], key: str = "target_snapshot_source"
+) -> continuity_state.SnapshotSourceDeclaration:
+    raw = facts.get(key)
+    if raw is None:
+        return continuity_state.SnapshotSourceDeclaration.unbound()
+    return continuity_state.SnapshotSourceDeclaration.from_dict(raw)
+
+
 def _continuity_from_facts(facts: dict[str, Any]) -> SnapshotContinuity:
     raw = facts.get("target_continuity")
     if raw is None:
@@ -187,6 +197,9 @@ class SnapshotFreezeRecord:
     database_revision: str
     database_sha256: str
     created_at: str
+    snapshot_source: continuity_state.SnapshotSourceDeclaration = field(
+        default_factory=continuity_state.SnapshotSourceDeclaration.unbound
+    )
 
     @property
     def profile_id(self) -> str | None:
@@ -215,6 +228,9 @@ class SnapshotResult:
     verified: bool
     continuity: SnapshotContinuity = field(
         default_factory=lambda: SnapshotContinuity()
+    )
+    snapshot_source: continuity_state.SnapshotSourceDeclaration = field(
+        default_factory=continuity_state.SnapshotSourceDeclaration.unbound
     )
 
     @property
@@ -248,6 +264,7 @@ class SnapshotResult:
             database_revision=str(self.manifest["database_revision"]),
             database_sha256=str(self.manifest["database"]["sha256"]),
             created_at=str(self.manifest["created_at"]),
+            snapshot_source=self.snapshot_source,
         )
 
 
@@ -269,6 +286,12 @@ class VerifiedSnapshot:
     )
     target_continuity: SnapshotContinuity = field(
         default_factory=lambda: SnapshotContinuity()
+    )
+    snapshot_source: continuity_state.SnapshotSourceDeclaration = field(
+        default_factory=continuity_state.SnapshotSourceDeclaration.unbound
+    )
+    target_snapshot_source: continuity_state.SnapshotSourceDeclaration = field(
+        default_factory=continuity_state.SnapshotSourceDeclaration.unbound
     )
 
     @property
@@ -367,6 +390,7 @@ class SnapshotService:
         cancel: threading.Event,
         progress: Callable[[SnapshotProgress], None] | None = None,
         ai_portable: dict[str, Any] | None = None,
+        snapshot_source: continuity_state.SnapshotSourceSpec | None = None,
     ) -> SnapshotResult:
         """Create one backup container.
 
@@ -463,6 +487,7 @@ class SnapshotService:
                 work=work,
                 snapshot_id=snapshot_id,
                 ai_portable=ai_portable,
+                snapshot_source=snapshot_source,
             )
             committed = True
             return result
@@ -578,6 +603,7 @@ class SnapshotService:
         output: str | Path,
         cancel: threading.Event,
         progress: Callable[[SnapshotProgress], None] | None = None,
+        snapshot_source: continuity_state.SnapshotSourceSpec | None = None,
     ) -> SnapshotResult:
         """Capture a plaintext protection package under an existing lease.
 
@@ -617,6 +643,7 @@ class SnapshotService:
                 work=work,
                 snapshot_id=snapshot_id,
                 lease_guard=lambda: barrier.validate_exclusive_lease(lease),
+                snapshot_source=snapshot_source,
             )
             committed = True
             return result
@@ -657,9 +684,16 @@ class SnapshotService:
         snapshot_id: str,
         lease_guard: Callable[[], None] | None = None,
         ai_portable: dict[str, Any] | None = None,
+        snapshot_source: continuity_state.SnapshotSourceSpec | None = None,
     ) -> SnapshotResult:
         """Capture/verify/publish one container without touching the barrier."""
         self._check_cancel(cancel)
+        if snapshot_source is not None and not isinstance(
+            snapshot_source, continuity_state.SnapshotSourceSpec
+        ):
+            raise backup_format.BackupFormatError(
+                "BACKUP_SNAPSHOT_SOURCE_INVALID", "快照来源声明不合法"
+            )
         if lease_guard is not None:
             lease_guard()
         verified: VerifiedSnapshot | None = None
@@ -685,6 +719,34 @@ class SnapshotService:
                 require_current=True,
                 scratch_dir=schema_dir,
             )
+            declaration = continuity_state.SnapshotSourceDeclaration.unbound()
+            if snapshot_source is not None:
+                try:
+                    declaration = continuity_state.bind_snapshot_source_database(
+                        db_path,
+                        snapshot_id=snapshot_id,
+                        spec=snapshot_source,
+                    )
+                except (
+                    continuity_state.SnapshotSourceError,
+                    continuity_state.ContinuityStateError,
+                ) as exc:
+                    raise backup_format.BackupFormatError(
+                        "BACKUP_SNAPSHOT_SOURCE_INVALID",
+                        "快照来源声明不合法",
+                    ) from exc
+            if declaration.bound:
+                # Revalidate the final isolated DB after binding so the final
+                # database and package digests cover the source declaration.
+                facts = backup_validate.validate_database(
+                    db_path,
+                    migrate_old=False,
+                    require_current=True,
+                    scratch_dir=schema_dir,
+                )
+                declaration = _snapshot_source_from_facts(
+                    facts, "target_snapshot_source"
+                )
             continuity = _continuity_from_facts(facts)
             self._progress(progress, "db", 1, 1, "数据库快照完成")
             self._check_cancel(cancel)
@@ -735,6 +797,7 @@ class SnapshotService:
                 manifest=verified.manifest,
                 verified=True,
                 continuity=continuity,
+                snapshot_source=declaration,
             )
             try:
                 self._progress(progress, "commit", 1, 1, "备份完成")
@@ -917,6 +980,17 @@ class SnapshotService:
                         "BACKUP_MANIFEST_INVALID", "备份数据库工作副本与原始字节不匹配"
                     )
                 self._check_cancel(cancel)
+                source_declaration = _snapshot_source_from_facts(
+                    facts, "source_snapshot_source"
+                )
+                target_declaration = _snapshot_source_from_facts(
+                    facts, "target_snapshot_source"
+                )
+                if source_declaration != target_declaration:
+                    raise backup_validate.BackupValidationError(
+                        "BACKUP_MANIFEST_INVALID",
+                        "备份快照来源声明在版本迁移中发生变化",
+                    )
                 self._progress(progress, "verify", 1, 1, "校验完成")
                 self._check_cancel(cancel)
                 result = VerifiedSnapshot(
@@ -933,6 +1007,8 @@ class SnapshotService:
                     staging_identity=source.staging_identity,
                     source_continuity=source.source_continuity,
                     target_continuity=_continuity_from_facts(facts),
+                    snapshot_source=source_declaration,
+                    target_snapshot_source=target_declaration,
                 )
             # Close both leases before transferring ownership of the staging tree.
             work.detach()

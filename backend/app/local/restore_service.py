@@ -27,6 +27,7 @@ from app.local import (
     backup_fs,
     backup_validate,
     config_tokens,
+    continuity,
     credentials,
     daily_plan_history_service,
     observation_ai_service,
@@ -1212,6 +1213,17 @@ class RestoreCore:
             )
             auth_count = _apply_auth_cleanup(db_target)
             _apply_todo_sync_consent_reset(db_target)
+            # A snapshot-specific source declaration belongs only to the
+            # package's isolated copy.  Never install it into the active
+            # archive or carry its parent pointer into the next package.
+            try:
+                continuity.clear_snapshot_source_database(db_target)
+            except continuity.ContinuityStateError as exc:
+                raise RestoreFailure(
+                    "RESTORE_CONTINUITY_INVALID",
+                    "prepare",
+                    "恢复准备副本无法隔离快照来源声明",
+                ) from exc
             _remove_empty_sidecars(db_target)
             copied_db = file_identity(db_target)
             try:

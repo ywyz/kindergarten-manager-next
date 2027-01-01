@@ -127,7 +127,7 @@ def test_catalog_covers_all_tables_columns_and_resources(tmp_path):
                 )
             ]
             assert set(tables) == set(business_continuity.KNOWN_TABLES)
-            assert len(tables) == 74
+            assert len(tables) == 75
             total_columns = 0
             for table in tables:
                 actual = [
@@ -141,7 +141,7 @@ def test_catalog_covers_all_tables_columns_and_resources(tmp_path):
                 assert sorted(declared) == sorted(actual), table
                 assert len(set(declared)) == len(declared)
                 total_columns += len(actual)
-            assert total_columns == 725
+            assert total_columns == 733
             assert len(business_continuity.BUSINESS_TABLES) == 50
             assert set(business_continuity.RESOURCE_DOMAINS) == {
                 "observation_original",

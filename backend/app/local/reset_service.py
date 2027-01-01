@@ -95,6 +95,7 @@ _RESET_TABLES: tuple[str, ...] = (
     # The non-secret collaboration link hint references the profile and must be
     # removed with it (a stale row would fail the deferred FK check at COMMIT).
     "local_collaboration_hint",
+    "local_snapshot_source",
     "local_ai_candidates",
     "local_ai_attempts",
     "local_ai_executions",

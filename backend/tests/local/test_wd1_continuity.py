@@ -37,7 +37,8 @@ from app.local.normalize import normalize_initialization
 from app.local.runtime import LocalRuntime
 from app.local.tx import begin_immediate, rollback, savepoint
 
-NEW_HEAD = "20261231_0031_local_continuity"
+NEW_HEAD = "20270101_0032_snapshot_lineage"
+HEAD_0031 = "20261231_0031_local_continuity"
 OLD_HEAD = "20261201_0030_local_weekly_domain"
 EARLIER_HEAD = "20261129_0029_local_collaboration_hint"
 INIT_REQUEST = "55555555-5555-4555-8555-555555555555"
@@ -216,14 +217,16 @@ def _tamper_continuity_schema(db_path: Path, case: str) -> None:
         connection.close()
 
 
-def test_0031_is_single_head_additive_child_of_0030():
+def test_0032_is_single_head_additive_child_of_0031():
     config = alembic_config()
     script = ScriptDirectory.from_config(config)
     assert script.get_heads() == [NEW_HEAD]
     revisions = {rev.revision: rev for rev in script.walk_revisions()}
-    assert len(revisions) == 31
+    assert len(revisions) == 32
     assert NEW_HEAD in revisions
-    assert revisions[NEW_HEAD].down_revision == OLD_HEAD
+    assert HEAD_0031 in revisions
+    assert revisions[NEW_HEAD].down_revision == HEAD_0031
+    assert revisions[HEAD_0031].down_revision == OLD_HEAD
     assert revisions[OLD_HEAD].down_revision == (
         "20261129_0029_local_collaboration_hint"
     )
@@ -900,6 +903,7 @@ def test_old_0030_head_upgrade_preserves_old_ddl_and_creates_initial_state(
                 repr(rows).encode("utf-8")
             ).hexdigest()
         assert "local_continuity_state" not in tables
+        assert "local_snapshot_source" not in tables
     finally:
         connection.close()
 
@@ -917,6 +921,7 @@ def test_old_0030_head_upgrade_preserves_old_ddl_and_creates_initial_state(
                 ).fetchall()
             ]
             assert "local_continuity_state" in new_tables
+            assert "local_snapshot_source" in new_tables
             assert set(original_sql) <= set(new_tables)
             for name, sql in original_sql.items():
                 actual = connection.execute(

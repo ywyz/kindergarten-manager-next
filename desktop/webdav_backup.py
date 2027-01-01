@@ -36,6 +36,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import http.client
+import math
 import os
 import re
 import socket
@@ -48,6 +49,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+import continuity_relations as relations
 from app.local import backup_format
 from app.local import backup_incremental
 from webdav_credentials import WebdavEndpoint
@@ -65,6 +67,11 @@ SNAPSHOT_ID_PATTERN = re.compile(r"^[0-9a-f]{32}$")
 MAX_LIST_VERSIONS = 200
 MAX_MULTISTATUS_BYTES = 2 * 1024 * 1024
 MAX_SMALL_RESPONSE_BYTES = 64 * 1024
+DESCRIPTOR_SUFFIX = relations.DESCRIPTOR_SUFFIX
+MAX_DESCRIPTOR_BYTES = relations.MAX_DESCRIPTOR_BYTES
+MAX_DESCRIPTOR_TOTAL_BYTES = relations.MAX_DESCRIPTOR_TOTAL_BYTES
+MAX_DESCRIPTORS = relations.MAX_DESCRIPTORS
+DEFAULT_CHECK_TIMEOUT = 30.0
 
 DEFAULT_CONNECT_TIMEOUT = 10.0
 DEFAULT_IO_TIMEOUT = 30.0
@@ -86,6 +93,15 @@ class WebdavError(RuntimeError):
 class WebdavCancelled(WebdavError):
     def __init__(self, message: str = "WebDAV 操作已取消"):
         super().__init__("WEBDAV_CANCELLED", message)
+
+
+class ContinuityDescriptorError(WebdavError):
+    def __init__(
+        self,
+        code: str = "WEBDAV_DESCRIPTOR_INVALID",
+        message: str = "快照接续说明不合法",
+    ):
+        super().__init__(code, message)
 
 
 @dataclass(frozen=True)
@@ -110,6 +126,12 @@ class CollectionListing:
     truncated: bool = False
     partial_count: int = 0
     unknown_count: int = 0
+    descriptors: tuple[WebdavVersion, ...] = ()
+    descriptor_count: int = 0
+
+    @property
+    def descriptor_names(self) -> tuple[str, ...]:
+        return tuple(item.name for item in self.descriptors)
 
     @property
     def visible_count(self) -> int:
@@ -152,6 +174,11 @@ def normalize_listing(value: object) -> CollectionListing:
         complete = (not truncated) and raw_count < MAX_LIST_VERSIONS
     partial_count = getattr(value, "partial_count", 0)
     unknown_count = getattr(value, "unknown_count", 0)
+    raw_descriptors = getattr(value, "descriptors", ())
+    descriptors = tuple(raw_descriptors) if isinstance(raw_descriptors, (list, tuple)) else ()
+    descriptor_count = getattr(value, "descriptor_count", len(descriptors))
+    if type(descriptor_count) is not int or descriptor_count < len(descriptors):
+        descriptor_count = len(descriptors)
     return CollectionListing(
         versions=tuple(items[:MAX_LIST_VERSIONS]),
         complete=bool(complete),
@@ -159,6 +186,8 @@ def normalize_listing(value: object) -> CollectionListing:
         truncated=bool(truncated),
         partial_count=int(partial_count or 0),
         unknown_count=int(unknown_count or 0),
+        descriptors=descriptors,
+        descriptor_count=int(descriptor_count),
     )
 
 
@@ -189,6 +218,55 @@ class DownloadResult:
     # False for an explicitly-acknowledged plaintext package: the panel shows
     # the no-password hint instead of asking for a restore password.
     encrypted: bool = True
+
+
+@dataclass(frozen=True)
+class ContinuityDiscovery:
+    listing: CollectionListing
+    report: relations.DiscoveryReport
+    descriptors_allowed: bool
+    complete: bool
+    reasons: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class DescriptorPublishResult:
+    name: str
+    size: int
+    sha256: str
+    already_published: bool
+    verified: bool = True
+
+
+@dataclass(frozen=True)
+class SnapshotPublishResult:
+    package: UploadResult
+    descriptor: DescriptorPublishResult | None
+    descriptor_error: WebdavError | None
+    listing: CollectionListing | None
+    package_names: tuple[str, ...]
+    third_point_detected: bool
+    complete: bool
+
+
+def descriptor_name_for(package_name: str) -> str:
+    if (
+        not isinstance(package_name, str)
+        or FINAL_PATTERN.fullmatch(package_name) is None
+    ):
+        raise ContinuityDescriptorError(
+            "WEBDAV_DESCRIPTOR_NAME_INVALID", "快照包名不合法"
+        )
+    return package_name + DESCRIPTOR_SUFFIX
+
+
+def _descriptor_package_name(name: str) -> str | None:
+    if not isinstance(name, str) or not name.endswith(DESCRIPTOR_SUFFIX):
+        return None
+    package_name = name[: -len(DESCRIPTOR_SUFFIX)]
+    if FINAL_PATTERN.fullmatch(package_name) is None:
+        return None
+    return package_name
 
 
 def remote_name_for(snapshot_id: str, *, now: datetime | None = None) -> str:
@@ -319,6 +397,8 @@ def _parse_collection_entries(
             unknown_count += 1
             continue
         if not FINAL_PATTERN.fullmatch(name):
+            if _descriptor_package_name(name) is not None:
+                continue
             if PARTIAL_PATTERN.fullmatch(name):
                 partial_count += 1
             else:
@@ -445,7 +525,9 @@ def _parse_collection_entries_strict(
     if not base_path.endswith("/"):
         base_path += "/"
     entries: list[WebdavVersion] = []
+    descriptor_entries: list[WebdavVersion] = []
     seen: set[str] = set()
+    seen_descriptors: set[str] = set()
     partial_count = 0
     unknown_count = 0
     collection_seen = False
@@ -494,11 +576,51 @@ def _parse_collection_entries_strict(
                 "WEBDAV_RESPONSE_INVALID",
                 "WebDAV 版本列表包含不合法路径",
             )
-        if not FINAL_PATTERN.fullmatch(name):
+        descriptor_package = _descriptor_package_name(name)
+        if descriptor_package is None and not FINAL_PATTERN.fullmatch(name):
             if PARTIAL_PATTERN.fullmatch(name):
                 partial_count += 1
             else:
                 unknown_count += 1
+            continue
+        if descriptor_package is not None:
+            prop = _strict_prop_from_propstats(
+                response, context="接续说明条目", collection=False
+            )
+            resource_type = prop.find(f"{{{DAV_NS}}}resourcetype")
+            if (
+                resource_type is None
+                or resource_type.find(f"{{{DAV_NS}}}collection") is not None
+            ):
+                unknown_count += 1
+                continue
+            size_text = prop.findtext(f"{{{DAV_NS}}}getcontentlength")
+            size_value = 0
+            if size_text is not None:
+                try:
+                    parsed_size = int(size_text.strip())
+                    if parsed_size < 0:
+                        raise ValueError
+                    size_value = parsed_size
+                except (TypeError, ValueError) as exc:
+                    raise WebdavError(
+                        "WEBDAV_RESPONSE_INVALID",
+                        "WebDAV 接续说明条目大小字段不合法",
+                    ) from exc
+            modified = prop.findtext(f"{{{DAV_NS}}}getlastmodified")
+            if name in seen_descriptors:
+                raise WebdavError(
+                    "WEBDAV_RESPONSE_INVALID",
+                    "远端接续说明列表存在同名条目，请保留整组文件并重新检查",
+                )
+            seen_descriptors.add(name)
+            descriptor_entries.append(
+                WebdavVersion(
+                    name=name,
+                    size=size_value,
+                    modified_at=modified.strip() if modified else None,
+                )
+            )
             continue
         prop = _strict_prop_from_propstats(
             response, context="备份条目", collection=False
@@ -549,9 +671,12 @@ def _parse_collection_entries_strict(
             "WebDAV 版本列表缺少目录响应",
         )
     entries.sort(key=lambda item: item.name, reverse=True)
+    descriptor_entries.sort(key=lambda item: item.name, reverse=True)
     return entries, {
         "partial_count": partial_count,
         "unknown_count": unknown_count,
+        "descriptors": tuple(descriptor_entries),
+        "descriptor_count": len(descriptor_entries),
     }
 
 
@@ -836,14 +961,398 @@ class WebdavClient:
         )
         raw_count = len(entries)
         truncated = raw_count > MAX_LIST_VERSIONS
+        descriptors = tuple(markers.get("descriptors", ()))
+        descriptor_count = int(
+            markers.get("descriptor_count", len(descriptors))
+        )
         visible = tuple(entries[:MAX_LIST_VERSIONS])
         return CollectionListing(
             versions=visible,
-            complete=not truncated,
+            complete=not truncated and descriptor_count <= MAX_DESCRIPTORS,
             raw_valid_count=raw_count,
             truncated=truncated,
             partial_count=int(markers.get("partial_count", 0)),
             unknown_count=int(markers.get("unknown_count", 0)),
+            descriptors=descriptors,
+            descriptor_count=descriptor_count,
+        )
+
+    def _fetch_descriptor(
+        self,
+        name: str,
+        *,
+        cancel: threading.Event | None = None,
+        timeout: float | None = None,
+        max_bytes: int = MAX_DESCRIPTOR_BYTES,
+    ) -> bytes:
+        if _descriptor_package_name(name) is None:
+            raise WebdavError(
+                "WEBDAV_NAME_INVALID", "接续说明名称不合法"
+            )
+        if (
+            type(max_bytes) is not int
+            or max_bytes <= 0
+            or max_bytes > MAX_DESCRIPTOR_BYTES
+        ):
+            raise WebdavError(
+                "WEBDAV_DESCRIPTOR_TOO_LARGE", "接续说明读取上限不合法"
+            )
+        limit = max_bytes
+        budget = (
+            self.io_timeout
+            if timeout is None
+            else max(0.001, float(timeout))
+        )
+        connection, _path, guard = self._open("GET", name, deadline=budget)
+        response = None
+        chunks: list[bytes] = []
+        total = 0
+        try:
+            connection.endheaders()
+            response = connection.getresponse()
+            guard.attach_response(response)
+            self._reject_redirect(response.status)
+            if self._auth_error(response.status):
+                raise WebdavError(
+                    "WEBDAV_AUTH_FAILED",
+                    "WebDAV 用户名或密码不正确，或没有访问权限",
+                )
+            if response.status == 404:
+                raise WebdavError(
+                    "WEBDAV_DESCRIPTOR_MISSING", "远端接续说明不存在"
+                )
+            if response.status != 200:
+                raise WebdavError(
+                    "WEBDAV_DESCRIPTOR_READ_FAILED",
+                    f"WebDAV 接续说明读取失败（服务器返回 {response.status}）",
+                )
+            declared = response.getheader("Content-Length")
+            declared_size: int | None = None
+            if declared is not None:
+                try:
+                    declared_size = int(declared)
+                except ValueError:
+                    declared_size = None
+                if declared_size is not None and declared_size > limit:
+                    if declared_size > MAX_DESCRIPTOR_BYTES:
+                        raise WebdavError(
+                            "WEBDAV_DESCRIPTOR_TOO_LARGE",
+                            "接续说明超过单份大小上限",
+                        )
+                    raise WebdavError(
+                        "WEBDAV_DESCRIPTOR_TOTAL_BYTES_LIMIT",
+                        "接续说明读取超过剩余总量预算",
+                    )
+            while True:
+                _check_cancel(cancel)
+                if guard.remaining() <= 0:
+                    raise WebdavError(
+                        "WEBDAV_TIMEOUT", "WebDAV 接续说明读取超时"
+                    )
+                chunk = response.read(min(65536, limit - total + 1))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > limit:
+                    if limit == MAX_DESCRIPTOR_BYTES:
+                        raise WebdavError(
+                            "WEBDAV_DESCRIPTOR_TOO_LARGE",
+                            "接续说明超过单份大小上限",
+                        )
+                    raise WebdavError(
+                        "WEBDAV_DESCRIPTOR_TOTAL_BYTES_LIMIT",
+                        "接续说明读取超过剩余总量预算",
+                    )
+                chunks.append(chunk)
+            if declared_size is not None and total != declared_size:
+                raise WebdavError(
+                    "WEBDAV_TRANSFER_INCOMPLETE",
+                    "接续说明实际字节数与声明长度不一致",
+                )
+        except WebdavError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - transport boundary
+            raise self._map_transport_error(exc, guard) from exc
+        finally:
+            self._finish(connection, response, guard)
+        return b"".join(chunks)
+
+    def inspect_continuity_collection(
+        self,
+        *,
+        cancel: threading.Event | None = None,
+        allow_descriptors: bool = False,
+        timeout: float | None = None,
+        max_seconds: float | None = None,
+    ) -> ContinuityDiscovery:
+        """Read-only strict listing plus optional bounded descriptor reads.
+
+        Permission default is false: only the existing Depth 1 listing is
+        fetched, with zero descriptor GETs and zero package GETs.  Even when
+        allowed, only external descriptors are bounded-read; complete package
+        bodies are never downloaded here.
+        """
+        budget = (
+            DEFAULT_CHECK_TIMEOUT if max_seconds is None else max_seconds
+        )
+        if (
+            isinstance(budget, bool)
+            or not isinstance(budget, (int, float))
+            or not math.isfinite(float(budget))
+            or float(budget) <= 0
+        ):
+            raise WebdavError(
+                "WEBDAV_TIMEOUT_INVALID", "WebDAV 检查预算不合法"
+            )
+        budget = float(budget)
+        if timeout is not None:
+            budget = min(budget, max(0.001, float(timeout)))
+        deadline = time.monotonic() + budget
+
+        def remaining() -> float:
+            return deadline - time.monotonic()
+
+        if remaining() <= 0:
+            report = relations.DiscoveryReport(
+                complete=False, reasons=("DISCOVERY_TIME_LIMIT",)
+            )
+            listing = CollectionListing(
+                versions=(),
+                complete=False,
+                raw_valid_count=0,
+                truncated=True,
+            )
+            return ContinuityDiscovery(
+                listing=listing,
+                report=report,
+                descriptors_allowed=bool(allow_descriptors),
+                complete=False,
+                reasons=("DISCOVERY_TIME_LIMIT",),
+            )
+        try:
+            raw = self._fetch_collection_xml(
+                cancel=cancel, timeout=max(0.001, remaining())
+            )
+        except WebdavError as exc:
+            if exc.code == "WEBDAV_TIMEOUT":
+                report = relations.DiscoveryReport(
+                    complete=False, reasons=("DISCOVERY_TIME_LIMIT",)
+                )
+                listing = CollectionListing(
+                    versions=(),
+                    complete=False,
+                    raw_valid_count=0,
+                    truncated=True,
+                )
+                return ContinuityDiscovery(
+                    listing=listing,
+                    report=report,
+                    descriptors_allowed=bool(allow_descriptors),
+                    complete=False,
+                    reasons=("DISCOVERY_TIME_LIMIT",),
+                )
+            raise
+        entries, markers = _parse_collection_entries_strict(
+            raw, self._collection_path_quoted
+        )
+        raw_count = len(entries)
+        truncated = raw_count > MAX_LIST_VERSIONS
+        descriptors = tuple(markers.get("descriptors", ()))
+        descriptor_count = int(
+            markers.get("descriptor_count", len(descriptors))
+        )
+        listing = CollectionListing(
+            versions=tuple(entries[:MAX_LIST_VERSIONS]),
+            complete=not truncated and descriptor_count <= MAX_DESCRIPTORS,
+            raw_valid_count=raw_count,
+            truncated=truncated,
+            partial_count=int(markers.get("partial_count", 0)),
+            unknown_count=int(markers.get("unknown_count", 0)),
+            descriptors=descriptors,
+            descriptor_count=descriptor_count,
+        )
+        reasons: list[str] = []
+        if truncated or raw_count > MAX_LIST_VERSIONS:
+            reasons.append("PACKAGE_COUNT_LIMIT")
+        if descriptor_count > MAX_DESCRIPTORS:
+            reasons.append("DESCRIPTOR_COUNT_LIMIT")
+        if listing.partial_count or listing.unknown_count:
+            reasons.append("UNKNOWN_OBJECTS")
+        if reasons:
+            report = relations.DiscoveryReport(
+                complete=False,
+                reasons=tuple(reasons),
+                total_bytes=0,
+            )
+            return ContinuityDiscovery(
+                listing=listing,
+                report=report,
+                descriptors_allowed=bool(allow_descriptors),
+                complete=False,
+                reasons=tuple(reasons),
+            )
+        if not allow_descriptors:
+            reason = "DESCRIPTOR_ACCESS_NOT_APPROVED"
+            report = relations.DiscoveryReport(
+                complete=False,
+                reasons=(reason,),
+                total_bytes=0,
+            )
+            return ContinuityDiscovery(
+                listing=listing,
+                report=report,
+                descriptors_allowed=False,
+                complete=False,
+                reasons=(reason,),
+            )
+        declared_total = sum(max(0, int(item.size)) for item in descriptors)
+        if declared_total > MAX_DESCRIPTOR_TOTAL_BYTES:
+            reason = "DESCRIPTOR_TOTAL_BYTES_LIMIT"
+            report = relations.DiscoveryReport(
+                complete=False,
+                reasons=(reason,),
+                total_bytes=declared_total,
+            )
+            return ContinuityDiscovery(
+                listing=listing,
+                report=report,
+                descriptors_allowed=True,
+                complete=False,
+                reasons=(reason,),
+            )
+        raws: dict[str, bytes] = {}
+        total_bytes = 0
+        failures: list[dict[str, str]] = []
+        failure_reasons: list[str] = []
+        for item in descriptors:
+            left = remaining()
+            if left <= 0:
+                failure_reasons.append("DISCOVERY_TIME_LIMIT")
+                failures.append(
+                    {"filename": item.name, "reason": "DISCOVERY_TIME_LIMIT"}
+                )
+                break
+            remaining_total = MAX_DESCRIPTOR_TOTAL_BYTES - total_bytes
+            if remaining_total <= 0:
+                failure_reasons.append("DESCRIPTOR_TOTAL_BYTES_LIMIT")
+                failures.append(
+                    {
+                        "filename": item.name,
+                        "reason": "DESCRIPTOR_TOTAL_BYTES_LIMIT",
+                    }
+                )
+                break
+            max_fetch = min(MAX_DESCRIPTOR_BYTES, remaining_total)
+            try:
+                data = self._fetch_descriptor(
+                    item.name,
+                    cancel=cancel,
+                    timeout=max(0.001, left),
+                    max_bytes=max_fetch,
+                )
+            except WebdavError as exc:
+                if exc.code == "WEBDAV_TIMEOUT":
+                    reason = "DISCOVERY_TIME_LIMIT"
+                elif exc.code == "WEBDAV_DESCRIPTOR_TOO_LARGE":
+                    reason = "DESCRIPTOR_TOO_LARGE"
+                elif exc.code == "WEBDAV_DESCRIPTOR_TOTAL_BYTES_LIMIT":
+                    reason = "DESCRIPTOR_TOTAL_BYTES_LIMIT"
+                else:
+                    reason = str(exc.code or "DESCRIPTOR_READ_FAILED")
+                failure_reasons.append(reason)
+                failures.append({"filename": item.name, "reason": reason})
+                # One ambiguous/failed read stops the scan; never consume the
+                # remaining catalogue/budget after a failure.
+                break
+            if len(data) > MAX_DESCRIPTOR_BYTES:
+                failure_reasons.append("DESCRIPTOR_TOO_LARGE")
+                failures.append(
+                    {"filename": item.name, "reason": "DESCRIPTOR_TOO_LARGE"}
+                )
+                break
+            if total_bytes + len(data) > MAX_DESCRIPTOR_TOTAL_BYTES:
+                failure_reasons.append("DESCRIPTOR_TOTAL_BYTES_LIMIT")
+                failures.append(
+                    {
+                        "filename": item.name,
+                        "reason": "DESCRIPTOR_TOTAL_BYTES_LIMIT",
+                    }
+                )
+                break
+            total_bytes += len(data)
+            if item.size > 0 and item.size != len(data):
+                failure_reasons.append("DESCRIPTOR_DECLARED_SIZE_MISMATCH")
+                failures.append(
+                    {
+                        "filename": item.name,
+                        "reason": "DESCRIPTOR_DECLARED_SIZE_MISMATCH",
+                    }
+                )
+                break
+            raws[item.name] = data
+        if failures:
+            unique_reasons = tuple(dict.fromkeys(failure_reasons))
+            report = relations.DiscoveryReport(
+                candidates=(),
+                rejected=tuple(failures),
+                complete=False,
+                reasons=unique_reasons,
+                total_bytes=total_bytes,
+            )
+            return ContinuityDiscovery(
+                listing=listing,
+                report=report,
+                descriptors_allowed=True,
+                complete=False,
+                reasons=unique_reasons,
+            )
+        elapsed = min(
+            budget, max(0.0, budget - max(0.0, remaining()))
+        )
+        visible_names = [item.name for item in listing.versions]
+        report = relations.discover_descriptors(
+            raws,
+            visible_package_names=visible_names,
+            elapsed_seconds=elapsed,
+            max_seconds=budget,
+        )
+        missing_descriptors = [
+            name
+            for name in visible_names
+            if (name + DESCRIPTOR_SUFFIX) not in raws
+        ]
+        if (
+            not report.complete
+            or report.rejected
+            or missing_descriptors
+        ):
+            reasons = list(report.reasons)
+            if missing_descriptors:
+                reasons.append("PACKAGE_DESCRIPTOR_MISSING")
+            if not reasons:
+                reasons.append("DESCRIPTOR_REJECTED")
+            unique_reasons = tuple(dict.fromkeys(reasons))
+            if missing_descriptors:
+                report = relations.DiscoveryReport(
+                    candidates=report.candidates,
+                    rejected=report.rejected,
+                    complete=False,
+                    reasons=unique_reasons,
+                    total_bytes=report.total_bytes,
+                )
+            return ContinuityDiscovery(
+                listing=listing,
+                report=report,
+                descriptors_allowed=True,
+                complete=False,
+                reasons=unique_reasons,
+            )
+        return ContinuityDiscovery(
+            listing=listing,
+            report=report,
+            descriptors_allowed=True,
+            complete=True,
+            reasons=(),
         )
 
     def list_versions(self, *, cancel: threading.Event | None = None) -> list[WebdavVersion]:
@@ -1017,16 +1526,99 @@ class WebdavClient:
         partial_name = f"{PARTIAL_PREFIX}{snapshot_id}.kgmbackup.partial"
         self.ensure_collection()
         _check_cancel(cancel)
-        self._put_file(partial_name, package, size, progress=progress, cancel=cancel)
+        local_sha = backup_format.sha256_file(package)
+        # Preflight the final name read-only before creating any temporary
+        # object: an identical existing package is verified byte-for-byte with
+        # no redundant PUT/MOVE; a differing one stops before any write.
+        probe_state, probe_proof = self._probe_final(
+            final_name, cancel=cancel
+        )
+        if probe_state == "present":
+            remote_size, remote_sha = probe_proof
+            if remote_size == size and remote_sha == local_sha:
+                return UploadResult(
+                    name=final_name,
+                    size=size,
+                    already_published=True,
+                    verified=True,
+                    proof_kind="sha256",
+                    remote_sha256=remote_sha,
+                    remote_size=remote_size,
+                    proof_name=final_name,
+                )
+            raise WebdavError(
+                "WEBDAV_VERSION_COLLISION",
+                "远端已存在同名备份且内容不一致，已保留原版本，未覆盖",
+            )
         _check_cancel(cancel)
-        moved = self._move_immutable(partial_name, final_name)
+        try:
+            self._put_file(
+                partial_name,
+                package,
+                size,
+                progress=progress,
+                cancel=cancel,
+            )
+        except WebdavError:
+            # A lost/failed PUT may have left an object of unknown ownership:
+            # never delete it here; only a positively confirmed non-write is
+            # handled by the server conflict response above.
+            raise
+        _check_cancel(cancel)
+        moved = False
+        move_error: WebdavError | None = None
+        try:
+            moved = self._move_immutable(partial_name, final_name)
+        except WebdavCancelled:
+            # Cancellation never deletes a temporary object whose current
+            # ownership can no longer be proven.
+            raise
+        except WebdavError as exc:
+            move_error = exc
+        if move_error is not None:
+            # MOVE answer is unknown (reply lost after possible commit).  Never
+            # retry/overwrite/delete; stream-read the final name and accept only
+            # an exact byte/SHA match, otherwise preserve the original failure.
+            try:
+                state_now, proof_now = self._probe_final(
+                    final_name, cancel=cancel
+                )
+            except WebdavError:
+                raise move_error
+            if state_now == "present":
+                remote_size, remote_sha = proof_now
+                if remote_size == size and remote_sha == local_sha:
+                    return UploadResult(
+                        name=final_name,
+                        size=size,
+                        already_published=False,
+                        verified=True,
+                        proof_kind="sha256",
+                        remote_sha256=remote_sha,
+                        remote_size=remote_size,
+                        proof_name=final_name,
+                    )
+                raise WebdavError(
+                    "WEBDAV_VERSION_COLLISION",
+                    "远端最终对象与本次冻结包不一致，已保留原对象，未覆盖",
+                )
+            raise move_error
         if not moved:
             # The final name already exists (a repeated/unknown earlier request
-            # or another device with the same snapshot id).  Never replace or
-            # delete it: confirm the bytes or report the unverified state.
-            local_sha = backup_format.sha256_file(package)
-            remote_proof = self._remote_content_proof(final_name, cancel=cancel)
-            if remote_proof is not None:
+            # or another device with the same snapshot id).  Never replace it
+            # and never delete the temporary name (another writer may have
+            # replaced it after our PUT response).  Confirm only the final
+            # bytes by streaming GET.
+            try:
+                state_now, remote_proof = self._probe_final(
+                    final_name, cancel=cancel
+                )
+            except WebdavError as exc:
+                raise WebdavError(
+                    "WEBDAV_VERSION_UNVERIFIED",
+                    "远端已存在同名备份，未能核对内容；请刷新版本列表确认，未覆盖原文件",
+                ) from exc
+            if state_now == "present":
                 remote_size, remote_sha = remote_proof
                 if remote_sha == local_sha and remote_size == size:
                     return UploadResult(
@@ -1047,10 +1639,11 @@ class WebdavClient:
                 "WEBDAV_VERSION_UNVERIFIED",
                 "远端已存在同名备份，未能核对内容；请刷新版本列表确认，未覆盖原文件",
             )
-        remote_size = self._remote_size(final_name, cancel=cancel)
-        if remote_size is None:
-            # The MOVE itself succeeded; size confirmation was not offered by
-            # this server.  Report the upload without claiming byte verification.
+        # MOVE succeeded: always stream-read the final object and compare its
+        # actual SHA-256.  HEAD/size-only is never success proof, and a server
+        # without HEAD length still verifies through bounded GET.
+        remote_proof = self._remote_content_proof(final_name, cancel=cancel)
+        if remote_proof is None:
             return UploadResult(
                 name=final_name,
                 size=size,
@@ -1061,23 +1654,284 @@ class WebdavClient:
                 remote_size=None,
                 proof_name=final_name,
             )
-        if remote_size != size:
-            # Never delete the published final name here: another answer may
-            # already reference it.  Report the unconfirmed state honestly.
+        remote_size, remote_sha = remote_proof
+        if remote_size != size or remote_sha != local_sha:
+            # Never delete or overwrite the published final name here; report
+            # the verification mismatch honestly for reconciliation.
             raise WebdavError(
                 "WEBDAV_VERIFY_FAILED",
-                "上传已提交，但未能核对远端备份大小；请刷新版本列表确认",
+                "上传已提交，但回读最终备份摘要不一致；请刷新版本列表，未覆盖原文件",
             )
         return UploadResult(
             name=final_name,
             size=size,
             already_published=False,
             verified=True,
-            proof_kind="size_only",
-            remote_sha256=None,
+            proof_kind="sha256",
+            remote_sha256=remote_sha,
             remote_size=remote_size,
             proof_name=final_name,
         )
+
+    def _put_descriptor(
+        self,
+        name: str,
+        raw: bytes,
+        *,
+        cancel: threading.Event | None = None,
+    ) -> bool:
+        _check_cancel(cancel)
+        connection, _path, guard = self._open("PUT", name)
+        response = None
+        try:
+            connection.putheader("If-None-Match", "*")
+            connection.putheader(
+                "Content-Type", "application/json; charset=utf-8"
+            )
+            connection.putheader("Content-Length", str(len(raw)))
+            connection.endheaders()
+            connection.send(raw)
+            response = connection.getresponse()
+            guard.attach_response(response)
+            self._reject_redirect(response.status)
+            if self._auth_error(response.status):
+                raise WebdavError(
+                    "WEBDAV_AUTH_FAILED",
+                    "WebDAV 用户名或密码不正确，或没有访问权限",
+                )
+            try:
+                _read_body_bounded(
+                    response, MAX_SMALL_RESPONSE_BYTES, cancel=cancel
+                )
+            except WebdavError:
+                pass
+            if response.status == 412:
+                return False
+            if response.status not in (200, 201, 204):
+                raise WebdavError(
+                    "WEBDAV_DESCRIPTOR_UPLOAD_FAILED",
+                    f"WebDAV 接续说明创建失败（服务器返回 {response.status}）",
+                )
+            return True
+        except WebdavError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - transport boundary
+            raise self._map_transport_error(exc, guard) from exc
+        finally:
+            self._finish(connection, response, guard)
+
+    def publish_descriptor(
+        self,
+        package_name: str,
+        descriptor: bytes | str,
+        *,
+        cancel: threading.Event | None = None,
+    ) -> DescriptorPublishResult:
+        name = descriptor_name_for(package_name)
+        if isinstance(descriptor, str):
+            raw = descriptor.encode("utf-8")
+        elif isinstance(descriptor, (bytes, bytearray)):
+            raw = bytes(descriptor)
+        else:
+            raise ContinuityDescriptorError(
+                "WEBDAV_DESCRIPTOR_INVALID", "接续说明类型不合法"
+            )
+        if len(raw) > MAX_DESCRIPTOR_BYTES:
+            raise ContinuityDescriptorError(
+                "WEBDAV_DESCRIPTOR_INVALID", "接续说明超过大小上限"
+            )
+        try:
+            relations.parse_descriptor(raw, expected_package_name=package_name)
+        except relations.ContinuityRelationError as exc:
+            raise ContinuityDescriptorError(
+                "WEBDAV_DESCRIPTOR_INVALID", "接续说明格式不合法"
+            ) from exc
+        digest = hashlib.sha256(raw).hexdigest()
+        _check_cancel(cancel)
+        created = False
+        put_error: WebdavError | None = None
+        try:
+            created = self._put_descriptor(name, raw, cancel=cancel)
+        except WebdavError as exc:
+            if exc.code in (
+                "WEBDAV_AUTH_FAILED",
+                "WEBDAV_REDIRECT_REJECTED",
+                "WEBDAV_CANCELLED",
+                "WEBDAV_DESCRIPTOR_UPLOAD_FAILED",
+            ):
+                raise
+            put_error = exc
+        if put_error is not None:
+            # Lost/ambiguous PUT answer: verify the exact final bytes per ADR;
+            # never blindly retry PUT or overwrite another object.
+            try:
+                actual = self._fetch_descriptor(
+                    name, cancel=None, timeout=self.io_timeout
+                )
+            except WebdavError:
+                raise put_error
+            if actual == raw:
+                return DescriptorPublishResult(
+                    name=name,
+                    size=len(raw),
+                    sha256=digest,
+                    already_published=False,
+                    verified=True,
+                )
+            raise WebdavError(
+                "WEBDAV_DESCRIPTOR_COLLISION",
+                "接续说明已存在且内容不一致，已保留原对象，未覆盖",
+            )
+        if not created:
+            actual = self._fetch_descriptor(
+                name, cancel=cancel, timeout=self.io_timeout
+            )
+            if actual == raw:
+                return DescriptorPublishResult(
+                    name=name,
+                    size=len(raw),
+                    sha256=digest,
+                    already_published=True,
+                    verified=True,
+                )
+            raise WebdavError(
+                "WEBDAV_DESCRIPTOR_COLLISION",
+                "接续说明已存在且内容不一致，已保留原对象，未覆盖",
+            )
+        actual = self._fetch_descriptor(
+            name, cancel=cancel, timeout=self.io_timeout
+        )
+        if actual != raw:
+            raise WebdavError(
+                "WEBDAV_DESCRIPTOR_VERIFY_FAILED",
+                "接续说明创建后逐字节回读不一致，已保留原对象",
+            )
+        return DescriptorPublishResult(
+            name=name,
+            size=len(raw),
+            sha256=digest,
+            already_published=False,
+            verified=True,
+        )
+
+    def publish_with_descriptor(
+        self,
+        package_path: str | Path,
+        snapshot_id: str,
+        *,
+        created_at: datetime | str | None = None,
+        descriptor: bytes | str | None = None,
+        known_package_names: list[str] | tuple[str, ...] | None = None,
+        progress=None,
+        cancel: threading.Event | None = None,
+    ) -> SnapshotPublishResult:
+        package = self.upload(
+            package_path,
+            snapshot_id,
+            created_at=created_at,
+            progress=progress,
+            cancel=cancel,
+        )
+        descriptor_result: DescriptorPublishResult | None = None
+        descriptor_error: WebdavError | None = None
+        if descriptor is not None:
+            try:
+                descriptor_result = self.publish_descriptor(
+                    package.name, descriptor, cancel=cancel
+                )
+            except WebdavError as exc:
+                descriptor_error = exc
+        listing: CollectionListing | None = None
+        package_names: tuple[str, ...] = ()
+        third_point = False
+        complete = False
+        try:
+            listing = self.inspect_collection(cancel=cancel)
+            package_names = tuple(
+                item.name for item in listing.versions
+            )
+            known = set(known_package_names or ())
+            extra = [
+                name
+                for name in package_names
+                if name != package.name and name not in known
+            ]
+            third_point = bool(extra)
+            complete = bool(listing.complete)
+        except WebdavError:
+            listing = None
+        return SnapshotPublishResult(
+            package=package,
+            descriptor=descriptor_result,
+            descriptor_error=descriptor_error,
+            listing=listing,
+            package_names=package_names,
+            third_point_detected=third_point,
+            complete=complete,
+        )
+
+    def _probe_final(
+        self, name: str, *, cancel: threading.Event | None = None
+    ) -> tuple[str, tuple[int, str] | None]:
+        """Stream one final package: absent on 404, exact size/SHA on 200."""
+        _check_cancel(cancel)
+        connection, _path, guard = self._open("GET", name)
+        response = None
+        hasher = hashlib.sha256()
+        total = 0
+        try:
+            connection.endheaders()
+            response = connection.getresponse()
+            guard.attach_response(response)
+            self._reject_redirect(response.status)
+            if self._auth_error(response.status):
+                raise WebdavError(
+                    "WEBDAV_AUTH_FAILED",
+                    "WebDAV 用户名或密码不正确，或没有访问权限",
+                )
+            if response.status == 404:
+                return ("absent", None)
+            if response.status != 200:
+                raise WebdavError(
+                    "WEBDAV_VERSION_UNVERIFIED",
+                    f"无法读取远端最终备份（服务器返回 {response.status}）",
+                )
+            declared = response.getheader("Content-Length")
+            declared_size: int | None
+            try:
+                declared_size = int(declared) if declared is not None else None
+            except ValueError:
+                declared_size = None
+            if declared_size is not None and declared_size > self.max_package_bytes:
+                raise WebdavError(
+                    "WEBDAV_SIZE_LIMIT", "远端备份超过大小上限"
+                )
+            while True:
+                _check_cancel(cancel)
+                if guard.remaining() <= 0:
+                    raise WebdavError(
+                        "WEBDAV_TIMEOUT", "WebDAV 回读备份超时"
+                    )
+                chunk = response.read(self.chunk_bytes)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > self.max_package_bytes:
+                    raise WebdavError(
+                        "WEBDAV_SIZE_LIMIT", "远端备份超过大小上限"
+                    )
+                hasher.update(chunk)
+            if declared_size is not None and total != declared_size:
+                raise WebdavError(
+                    "WEBDAV_TRANSFER_INCOMPLETE", "远端备份回读不完整"
+                )
+        except WebdavError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - transport boundary
+            raise self._map_transport_error(exc, guard) from exc
+        finally:
+            self._finish(connection, response, guard)
+        return ("present", (total, hasher.hexdigest()))
 
     def _remote_size(
         self, name: str, *, cancel: threading.Event | None = None
@@ -1188,6 +2042,7 @@ class WebdavClient:
         sent = 0
         started = time.monotonic()
         try:
+            connection.putheader("If-None-Match", "*")
             connection.putheader("Content-Type", "application/octet-stream")
             connection.putheader("Content-Length", str(size))
             connection.endheaders()
@@ -1224,6 +2079,11 @@ class WebdavClient:
             if self._auth_error(response.status):
                 raise WebdavError(
                     "WEBDAV_AUTH_FAILED", "WebDAV 用户名或密码不正确，或没有访问权限"
+                )
+            if response.status == 412:
+                raise WebdavError(
+                    "WEBDAV_PARTIAL_EXISTS",
+                    "远端临时对象已存在且归属未明，拒绝覆盖或删除",
                 )
             if response.status not in (200, 201, 204):
                 raise WebdavError(

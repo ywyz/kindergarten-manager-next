@@ -831,15 +831,29 @@ def _open_verified_file(
     return handle
 
 
-def _read_file_bounded(handle: wtypes.HANDLE, label: str) -> bytes:
-    """Size-cap and read the whole file through an already-verified handle."""
+def _read_file_bounded(
+    handle: wtypes.HANDLE, label: str, *, max_bytes: int | None = None
+) -> bytes:
+    """Size-cap and read the whole file through an already-verified handle.
+
+    The default cap remains ``MAX_BLOB_LEN`` (1 MiB).  Only explicit callers
+    such as the protected continuity ledger may pass a restricted larger cap;
+    the value is bounded to at most 2 MiB and never changes credential defaults.
+    """
+    limit = MAX_BLOB_LEN if max_bytes is None else max_bytes
+    if (
+        type(limit) is not int
+        or limit <= 0
+        or limit > 2 * MAX_BLOB_LEN
+    ):
+        raise LocalValidationError("读取上限不合法")
     size = ctypes.c_longlong(0)
     if not _kernel32.GetFileSizeEx(handle, ctypes.byref(size)):
         error = ctypes.get_last_error()
         raise LocalStorageError(f"{label}大小读取失败 (错误 {error})")
     if size.value <= 0:
         raise LocalStorageError(f"{label}长度为 0")
-    if size.value > MAX_BLOB_LEN:
+    if size.value > limit:
         raise LocalStorageError(f"{label}超出允许大小")
     buf = ctypes.create_string_buffer(size.value)
     total = 0

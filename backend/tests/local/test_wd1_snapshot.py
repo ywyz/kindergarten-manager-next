@@ -66,7 +66,7 @@ from tests.local.backup_fixture_support import (
 
 APP_VERSION = "WD1-G2-04-fixed"
 SOURCE_IDENTITY = {"fixture": "wd1-g2-batch04"}
-NEW_HEAD = "20261231_0031_local_continuity"
+NEW_HEAD = "20270101_0032_snapshot_lineage"
 OLD_HEAD = "20261201_0030_local_weekly_domain"
 EXPECTED_MANIFEST_ROOT = {
     "format_version",

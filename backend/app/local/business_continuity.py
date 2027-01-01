@@ -33,8 +33,9 @@ _JOURNAL_TABLE = "_wd1_bc_journal"
 _STATE_TABLE = "_wd1_bc_state"
 
 # Generated from docs/bootstrap/desktop-webdav-wd1-g1-fields.md (73 tables,
-# 719 columns) plus 0031 local_continuity_state (6 columns): every column of
-# all 74 tables appears exactly once as either a business or technical column.
+# 719 columns) plus 0031 local_continuity_state (6 columns) and 0032
+# local_snapshot_source (8 technical columns): every column of all 75 tables
+# appears exactly once as either a business or technical column.
 _CATALOG_TEXT = """\
 local_activity_domain_judgement|weekly_plan|id,profile_id,daily_plan_id,content_id,content_version,title,domain,candidate_id,source_revision|created_at
 local_ai_attempts|ai|state,dispatch_marked_at,evidence_code|id,execution_id,attempt_no,ended_at,http_status,provider_request_id,returned_model,usage_json,duration_ms,created_at
@@ -95,6 +96,7 @@ local_prompt_bundles|-|-|task_type,contract_version,default_revision,input_schem
 local_reset_pending|-|-|singleton,request_id,verify_token,generation_hash,created_at
 local_reset_receipts|-|-|request_id,generation_hash,summary_json,created_at
 local_settings|profile|id,school_name,current_class_id,config_version,ui_theme,ui_theme_version|singleton,init_request_id,init_input_fingerprint,created_at,updated_at
+local_snapshot_source|-|-|profile_id,snapshot_id,family_id,change_seq,source_state,parent_snapshot_id,parent_package_sha256,created_at
 local_term_name_changes|profile|id,term_id,old_name,new_name,update_existing_documents,config_version,changed_at|-
 local_terms|profile|id,name,start_date,end_date,current_calendar_revision_id|created_at,updated_at
 local_todo_operations|-|-|profile_id,request_id,action,todo_id,input_fingerprint,result_json,created_at
@@ -178,14 +180,14 @@ def _build_catalog() -> dict[str, TableSpec]:
             technical_columns=technical_columns,
             projection_columns=_projection_columns(table, business_columns),
         )
-    if len(specs) != 74:
-        raise AssertionError(f"expected 74 catalog tables, got {len(specs)}")
+    if len(specs) != 75:
+        raise AssertionError(f"expected 75 catalog tables, got {len(specs)}")
     total_columns = sum(
         len(spec.business_columns) + len(spec.technical_columns)
         for spec in specs.values()
     )
-    if total_columns != 725:
-        raise AssertionError(f"expected 725 catalog columns, got {total_columns}")
+    if total_columns != 733:
+        raise AssertionError(f"expected 733 catalog columns, got {total_columns}")
     return specs
 
 

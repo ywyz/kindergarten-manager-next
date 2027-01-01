@@ -135,6 +135,19 @@ class _EndpointStore:
         return self.status()
 
 
+def _stream_sha256(path: Path) -> tuple[str, int]:
+    digest = hashlib.sha256()
+    size = 0
+    with Path(path).open("rb") as handle:
+        while True:
+            chunk = handle.read(65536)
+            if not chunk:
+                break
+            size += len(chunk)
+            digest.update(chunk)
+    return digest.hexdigest(), size
+
+
 class _FakeBackup:
     def __init__(self, *, payload=b"synthetic-wd2-payload"):
         self.payload = payload
@@ -156,6 +169,7 @@ class _FakeBackup:
         webdav_support.build_plaintext_package(path, payload=self.payload)
         snapshot_id = f"{self.calls:032x}"
         self.snapshot_ids.append(snapshot_id)
+        sha256, size = _stream_sha256(path)
         if progress is not None:
             progress(
                 {"stage": "verify", "done": 1, "total": 1, "message": "校验完成"}
@@ -163,8 +177,8 @@ class _FakeBackup:
         return SimpleNamespace(
             path=path,
             snapshot_id=snapshot_id,
-            size=path.stat().st_size,
-            sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+            size=size,
+            sha256=sha256,
             verified=True,
             manifest={"created_at": "2026-11-19T12:00:00+00:00"},
         )
@@ -214,34 +228,34 @@ class _FakeClient:
     ):
         if self.upload_gate is not None:
             assert self.upload_gate.wait(10.0)
-        data = Path(package_path).read_bytes()
         name = wb.remote_name_for(
             snapshot_id, now=wb._coerce_utc(created_at)
         )
+        sha256, size = _stream_sha256(Path(package_path))
         self.uploads.append(
             {
                 "name": name,
                 "snapshot_id": snapshot_id,
-                "bytes": data,
-                "sha256": hashlib.sha256(data).hexdigest(),
+                "size": size,
+                "sha256": sha256,
             }
         )
         version = wb.WebdavVersion(
-            name=name, size=len(data), modified_at=None
+            name=name, size=size, modified_at=None
         )
         self.versions.append(version)
         if progress is not None:
             progress(
-                {"stage": "upload", "done": len(data), "total": len(data)}
+                {"stage": "upload", "done": size, "total": size}
             )
         return SimpleNamespace(
             name=name,
-            size=len(data),
+            size=size,
             already_published=False,
             verified=True,
             proof_kind="sha256",
-            remote_sha256=hashlib.sha256(data).hexdigest(),
-            remote_size=len(data),
+            remote_sha256=sha256,
+            remote_size=size,
             proof_name=name,
         )
 
@@ -853,6 +867,12 @@ def test_reconnect_retry_depth1_hold_zero_write_then_safe_publish_once(
                 "PROPFIND",
                 "PROPFIND",
             ]
+            assert all(
+                item["method"] == "PROPFIND" for item in state.requests
+            )
+            assert not any(
+                item["method"] == "GET" for item in state.requests
+            )
             list_release.set()
             final = _wait_check(
                 host,
@@ -883,13 +903,38 @@ def test_reconnect_retry_depth1_hold_zero_write_then_safe_publish_once(
             assert record_after.last_success_name is not None
             assert record_after.last_success_name.endswith(".kgmbackup")
             assert record_after.failure_count == 0
-            # Pre-publish re-list + existing upload path: no MKCOL/DELETE/GET.
+            # Pre-publish re-list + existing upload path: no MKCOL/DELETE.
             methods = _methods(state)
             assert methods.count("PUT") == 1
             assert methods.count("MOVE") == 1
             assert "MKCOL" not in methods
             assert "DELETE" not in methods
-            assert "GET" not in methods
+            with state.lock:
+                requests = [dict(item) for item in state.requests]
+            partial_puts = [
+                item for item in requests
+                if item["method"] == "PUT" and ".partial" in item["path"]
+            ]
+            assert len(partial_puts) == 1
+            move_index = next(
+                index
+                for index, item in enumerate(requests)
+                if item["method"] == "MOVE"
+            )
+            final_name = record_after.last_success_name
+            assert final_name.endswith(".kgmbackup")
+            # The real final GET SHA-256 readback must happen after MOVE on
+            # the final object, not merely as the preflight GET before PUT.
+            assert any(
+                item["method"] == "GET"
+                and item["path"].endswith(final_name)
+                for item in requests[move_index + 1 :]
+            )
+            assert any(
+                item["method"] == "GET"
+                and item["path"].endswith(final_name)
+                for item in requests[: requests.index(partial_puts[0])]
+            )
             # Second tick at the same moment does not duplicate the catch-up.
             assert host._run_schedule_tick(now=_utc_now()) is None
             assert len(backup.snapshot_ids) == 1
@@ -2303,7 +2348,7 @@ def test_prepublish_relist_blocks_new_point_and_weak_self_name_match(tmp_path):
         assert first_status["phase"] == "completed", first_status
         assert len(client.uploads) == 1
         published_name = client.uploads[0]["name"]
-        published_size = len(client.uploads[0]["bytes"])
+        published_size = client.uploads[0]["size"]
 
         # Same name but changed size must not be accepted by name-only logic.
         client.versions = [

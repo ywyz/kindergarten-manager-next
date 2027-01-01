@@ -461,6 +461,9 @@ class MaintenanceHost:
         self._webdav_checks: dict[tuple[str, ...], dict[str, Any]] = {}
         self._webdav_check_seq = 0
         self._continuity_corrupt: str | None = None
+        self._unsaved_input = False
+        self._remote_verifications: dict[tuple[str, ...], dict[str, dict[str, Any]]] = {}
+        self._wd3_adopt_selections: dict[str, dict[str, Any]] = {}
         self._schedule_authority = 0
         self._schedule_binding_local = threading.local()
         self._config_epoch = 0
@@ -530,6 +533,13 @@ class MaintenanceHost:
                     restore_core.continuity_sink = None
                 except Exception:  # noqa: BLE001 - restore seam stays optional
                     pass
+            elif restore_core is not None and getattr(
+                restore_core, "continuity_sink", None
+            ) is None and hasattr(restore_core, "continuity_sink"):
+                try:
+                    restore_core.continuity_sink = self.continuity_store
+                except Exception:  # noqa: BLE001 - optional seam only
+                    pass
 
     # -- opaque native selections ---------------------------------------
     def register_target(self, path: str | Path, display_name: str) -> dict[str, str]:
@@ -596,6 +606,7 @@ class MaintenanceHost:
             self._cancel_webdav_checks_locked(
                 "HOST_RETIRED", "宿主已退休，请重新打开应用"
             )
+            self._remote_verifications.clear()
             staged_ops = list(self._ops.values())
             if self.continuity_store is not None:
                 active_ids = [
@@ -799,6 +810,8 @@ class MaintenanceHost:
                     "WEBDAV_CONFIG_CHANGED",
                     "目标配置已变化，旧检查结果已失效",
                 )
+            if category == "webdav":
+                self._remote_verifications.clear()
             result = {"ok": True, "config": dict(status)}
         if category == "webdav":
             try:
@@ -908,6 +921,7 @@ class MaintenanceHost:
         import webdav_backup
 
         endpoint = self._load_endpoint()
+        self._clear_remote_verifications()
         record = self._start_webdav_check(
             endpoint, force=True, retry_enabled=False
         )
@@ -936,6 +950,2449 @@ class MaintenanceHost:
             "endpoint_fingerprint": self._endpoint_fingerprint(endpoint),
             "config": dict(self.webdav_store.status()),
         }
+
+    # -- WD3 continuous-host consent/actions ------------------------------
+    def set_continuity_unsaved_input(self, present: bool) -> dict[str, Any]:
+        want = bool(present)
+        self._unsaved_input = want
+        if want and self.continuity_store is not None:
+            try:
+                _, target, generation = self._webdav_target_identity_now()
+                self.continuity_store.invalidate_teacher_choice(
+                    "webdav", target, generation, reason="UNSAVED_INPUT"
+                )
+            except Exception:  # noqa: BLE001 - status still reports the input
+                pass
+        return {"unsaved_input": self._unsaved_input}
+
+    def _webdav_target_identity_now(self) -> tuple[Any, str, str]:
+        if self.webdav_store is None:
+            raise MaintenanceHostError("WEBDAV_UNAVAILABLE", "本机未启用 WebDAV 备份")
+        endpoint = self._load_endpoint_from(self.webdav_store)
+        target, generation = self._target_identity(
+            "webdav", endpoint, self.webdav_store
+        )
+        if not target or not generation:
+            raise MaintenanceHostError(
+                "CONTINUITY_TARGET_INVALID", "WebDAV 目标身份不完整"
+            )
+        return endpoint, target, generation
+
+    def _clear_remote_verifications(self) -> None:
+        with self._lock:
+            self._remote_verifications.clear()
+
+    def _session_proofs_locked(self, scope, listing) -> dict[str, dict[str, Any]]:
+        bucket = self._remote_verifications.get(tuple(scope)) or {}
+        proofs: dict[str, dict[str, Any]] = {}
+        for item in getattr(listing, "versions", ()) or ():
+            proof = bucket.get(item.name)
+            if not isinstance(proof, dict):
+                continue
+            if proof.get("listed_size") != int(item.size):
+                continue
+            if proof.get("modified_at") != getattr(item, "modified_at", None):
+                continue
+            proofs[item.name] = {
+                "snapshot_id": proof.get("snapshot_id"),
+                "package_sha256": proof.get("sha256"),
+                "package_size": proof.get("package_size"),
+            }
+        return proofs
+
+    def _evaluate_production_check(
+        self, scope: tuple[str, ...], listing, discovery
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        import continuity_host
+
+        ledger = self.continuity_store
+        facts: dict[str, Any] = {}
+        observed_n = None
+        if ledger is not None:
+            try:
+                facts = ledger.scope_facts("webdav", scope[4], scope[5])
+                state = ledger.load()
+                if isinstance(state, dict):
+                    observed_n = state.get("observed_n")
+            except Exception:  # noqa: BLE001 - closed on ledger failure
+                facts = {}
+                observed_n = None
+            choice = facts.get("choice")
+            if isinstance(choice, dict) and not choice.get("invalidated"):
+                reason = None
+                if self._unsaved_input:
+                    reason = "UNSAVED_INPUT"
+                elif (
+                    choice.get("local_n") is not None
+                    and type(observed_n) is int
+                    and choice.get("local_n") != observed_n
+                ):
+                    reason = "LOCAL_CHANGED"
+                if reason is not None:
+                    try:
+                        ledger.invalidate_teacher_choice(
+                            "webdav", scope[4], scope[5], reason=reason
+                        )
+                        facts = ledger.scope_facts("webdav", scope[4], scope[5])
+                    except Exception:  # noqa: BLE001 - fail closed below
+                        pass
+        with self._lock:
+            proofs = self._session_proofs_locked(scope, listing)
+        evaluated = continuity_host.evaluate_check(
+            facts,
+            listing,
+            discovery,
+            profile_id=scope[1],
+            observed_n=observed_n,
+            unsaved_input=self._unsaved_input,
+            session_proofs=proofs,
+        )
+        if ledger is not None:
+            choice_after = facts.get("choice")
+            branches = evaluated.get("branches")
+            if (
+                isinstance(choice_after, dict)
+                and not choice_after.get("invalidated")
+                and isinstance(branches, list)
+                and set(choice_after.get("viewed_branches") or ())
+                != set(branches)
+            ):
+                try:
+                    ledger.invalidate_teacher_choice(
+                        "webdav",
+                        scope[4],
+                        scope[5],
+                        reason="RELATION_BRANCH_CHANGED",
+                    )
+                except Exception:  # noqa: BLE001 - evaluation still closed
+                    pass
+        return evaluated, facts
+
+    def _record_production_relation(
+        self, scope: tuple[str, ...], evaluated: dict[str, Any], listing
+    ) -> None:
+        ledger = self.continuity_store
+        if ledger is None:
+            return
+        import continuity_relations as relations
+        import webdav_backup
+
+        branches = evaluated.get("branches")
+        branch_ids: list[str] = []
+        if isinstance(branches, list):
+            for item in branches:
+                if isinstance(item, str) and relations.SNAPSHOT_ID_RE.fullmatch(item):
+                    branch_ids.append(item)
+        visible_ids: list[str] = []
+        for item in getattr(listing, "versions", ()) or ():
+            match = webdav_backup.FINAL_PATTERN.fullmatch(str(item.name))
+            if match is not None:
+                visible_ids.append(match.group(2))
+        if evaluated.get("verdict") != "safe_same_source" and not isinstance(
+            evaluated.get("relation"), str
+        ):
+            relation_class = "unknown"
+        else:
+            relation_class = str(
+                evaluated.get("relation")
+                or ("covered" if evaluated.get("verdict") == "safe_same_source" else "unknown")
+            )
+        try:
+            ledger.record_relation_result(
+                "webdav",
+                scope[4],
+                scope[5],
+                {
+                    "classification": relation_class,
+                    "reason": str(evaluated.get("reason") or ""),
+                    "effective_base_snapshot_id": evaluated.get(
+                        "effective_base_snapshot_id"
+                    ),
+                    "branches": sorted(set(branch_ids)),
+                    "seen_branches": sorted(set(branch_ids)),
+                    "blockers": [],
+                    "visible_ids": sorted(set(visible_ids)),
+                },
+            )
+        except Exception:  # noqa: BLE001 - check status still reports
+            pass
+
+    def webdav_continuity_status(self) -> dict[str, Any]:
+        """Display-safe consent/relationship status for the current target."""
+        self._require_operable()
+        ledger = self.continuity_store
+        if ledger is None:
+            return {"available": False, "consented": False}
+        try:
+            self._sync_continuity_identity()
+            _, target, generation = self._webdav_target_identity_now()
+            facts = ledger.scope_facts("webdav", target, generation)
+            latest = None
+            with self._lock:
+                if self._webdav_checks:
+                    record = max(
+                        self._webdav_checks.values(),
+                        key=lambda item: int(item.get("seq", 0)),
+                    )
+                    latest = self._public_webdav_check_locked(record)
+            return {
+                "available": True,
+                "consented": bool(
+                    isinstance(facts.get("target_consent"), dict)
+                    and facts["target_consent"].get("consented") is True
+                ),
+                "empty_root_confirmed": bool(
+                    isinstance(facts.get("target_consent"), dict)
+                    and facts["target_consent"].get("empty_root_confirmed") is True
+                ),
+                "device_alias": (
+                    facts["device_alias"].get("alias")
+                    if isinstance(facts.get("device_alias"), dict)
+                    else None
+                ),
+                "base": facts.get("base"),
+                "inherited_point": facts.get("inherited_point"),
+                "own_published": list(facts.get("own_published") or []),
+                "branches": list(facts.get("branches") or []),
+                "seen_branches": list(facts.get("seen_branches") or []),
+                "relation": facts.get("relation"),
+                "choice": facts.get("choice"),
+                "check": latest,
+            }
+        except MaintenanceHostError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - status stays a value
+            return {
+                "available": False,
+                "consented": False,
+                "code": str(getattr(exc, "code", "CONTINUITY_STATUS_UNAVAILABLE")),
+            }
+
+    def grant_webdav_continuity_consent(
+        self, *, consent_version: int = 1
+    ) -> dict[str, Any]:
+        """Record explicit teacher consent for the current private target/C."""
+        self._require_operable()
+        ledger = self.continuity_store
+        if ledger is None:
+            raise MaintenanceHostError("CONTINUITY_LEDGER_UNAVAILABLE", "接续账本不可用")
+        with self._lock:
+            self._require_continuity_ready("webdav")
+            endpoint, target, generation = self._webdav_target_identity_now()
+        try:
+            result = ledger.record_target_consent(
+                "webdav", target, generation, consent_version=consent_version
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise MaintenanceHostError(
+                str(getattr(exc, "code", "CONTINUITY_CONSENT_FAILED")),
+                "无法记录目标许可",
+            ) from exc
+        with self._lock:
+            self._cancel_webdav_checks_locked(
+                "WEBDAV_CHECK_INVALIDATED", "目标许可已更新，重新检查"
+            )
+            self._remote_verifications.clear()
+        try:
+            self._start_webdav_check(endpoint, force=True, retry_enabled=True)
+        except Exception:  # noqa: BLE001 - permission recorded; check retries later
+            pass
+        return {
+            "consented": True,
+            "alias": result["alias"],
+            "target_safe": True,
+        }
+
+    def confirm_webdav_empty_target_root(self) -> dict[str, Any]:
+        """Confirm a complete empty authorized target as an independent root."""
+        self._require_operable()
+        ledger = self.continuity_store
+        if ledger is None:
+            raise MaintenanceHostError("CONTINUITY_LEDGER_UNAVAILABLE", "接续账本不可用")
+        with self._lock:
+            self._require_continuity_ready("webdav")
+            endpoint, target, generation = self._webdav_target_identity_now()
+            scope = self._webdav_check_scope(endpoint, self.webdav_store)
+            facts = ledger.scope_facts("webdav", target, generation)
+            consent = facts.get("target_consent")
+            if not (
+                isinstance(consent, dict)
+                and consent.get("consented") is True
+            ):
+                raise MaintenanceHostError(
+                    "WEBDAV_CONSENT_REQUIRED", "需先取得目标许可并确认空目录"
+                )
+            record = self._webdav_checks.get(scope)
+            if (
+                not isinstance(record, dict)
+                or record.get("host_id") != self._host_instance_id
+                or record.get("config_epoch") != self._config_epoch
+                or record.get("cancel").is_set()
+                or record.get("complete") is not True
+                or record.get("truncated") is not False
+                or int(record.get("raw_valid_count") or 0) != 0
+                or int(record.get("descriptor_count") or 0) != 0
+                or int(record.get("partial_count") or 0) != 0
+                or int(record.get("unknown_count") or 0) != 0
+                or bool(record.get("visible_versions"))
+            ):
+                raise MaintenanceHostError(
+                    "WEBDAV_ROOT_UNVERIFIED",
+                    "尚未确认远端目录完整且为空，不能建立独立起点",
+                )
+            decision = record.get("decision")
+            reason = ""
+            if isinstance(decision, dict):
+                reason = str(decision.get("reason") or "")
+            reason = reason or str(record.get("reason") or "")
+            if reason == "CONSENT_REQUIRED":
+                raise MaintenanceHostError(
+                    "WEBDAV_ROOT_UNVERIFIED",
+                    "尚未在明确许可后完成空目录复核",
+                )
+        try:
+            confirmed = ledger.confirm_empty_target_root(
+                "webdav", target, generation
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise MaintenanceHostError(
+                str(getattr(exc, "code", "CONTINUITY_CONSENT_REQUIRED")),
+                "需先取得目标许可并确认空目录",
+            ) from exc
+        with self._lock:
+            self._cancel_webdav_checks_locked(
+                "WEBDAV_CHECK_INVALIDATED", "空目录起点已确认，重新检查"
+            )
+            self._remote_verifications.clear()
+        try:
+            self._start_webdav_check(endpoint, force=True, retry_enabled=True)
+        except Exception:  # noqa: BLE001
+            pass
+        return {"empty_root_confirmed": True, "alias": confirmed.get("alias")}
+
+    def _continuity_protect_local(
+        self,
+        output: Path,
+        *,
+        password: str | None,
+    ) -> dict[str, Any]:
+        if self.backup_service is None:
+            raise MaintenanceHostError("HOST_CORE_UNAVAILABLE", "备份引擎尚未就绪")
+        path = Path(output)
+        if path.suffix.lower() != ".kgmbackup":
+            raise MaintenanceHostError(
+                "CONTINUITY_PROTECTION_INVALID", "保护副本扩展名不合法"
+            )
+        verified = None
+        try:
+            result = self.backup_service.create(
+                path, password=password, cancel=threading.Event()
+            )
+            if getattr(result, "verified", False) is not True or not path.is_file():
+                raise MaintenanceHostError(
+                    "CONTINUITY_PROTECTION_FAILED", "本地完整保护校验失败"
+                )
+            from app.local import backup_format
+
+            actual_size, actual_sha = _bounded_file_sha256(
+                path, limit=backup_format.MAX_TOTAL_BYTES
+            )
+            if actual_size != int(result.size) or actual_sha != str(result.sha256):
+                raise MaintenanceHostError(
+                    "CONTINUITY_PROTECTION_FAILED", "本地完整保护摘要不一致"
+                )
+            verified = self.backup_service.verify(
+                path, password=password, cancel=threading.Event()
+            )
+            manifest = dict(getattr(verified, "manifest", {}) or {})
+            if str(manifest.get("snapshot_id") or "") != str(result.snapshot_id):
+                raise MaintenanceHostError(
+                    "CONTINUITY_PROTECTION_FAILED", "本地完整保护快照标识不一致"
+                )
+            return {
+                "path": str(path),
+                "size": actual_size,
+                "sha256": actual_sha,
+                "snapshot_id": result.snapshot_id,
+                "verified": True,
+            }
+        except MaintenanceHostError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise MaintenanceHostError(
+                str(getattr(exc, "code", "CONTINUITY_PROTECTION_FAILED")),
+                "本地完整保护失败",
+            ) from exc
+        finally:
+            if verified is not None:
+                try:
+                    self.backup_service.discard_verified(verified)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def _relist_continuity_discovery(
+        self, client, *, cancel: threading.Event | None = None
+    ):
+        inspect = getattr(client, "inspect_continuity_collection", None)
+        if not callable(inspect):
+            raise MaintenanceHostError(
+                "WEBDAV_CHECK_BLOCKED", "当前传输不支持受控说明读取"
+            )
+        return inspect(
+            allow_descriptors=True,
+            cancel=cancel,
+            timeout=max(self.check_timeout, 0.1),
+            max_seconds=max(self.check_timeout, 0.1),
+        )
+
+    def _assert_remote_scope_unchanged(self, expected_scope) -> None:
+        with self._lock:
+            if self._retired:
+                raise MaintenanceHostError("HOST_RETIRED", "宿主正在退出，不能继续操作")
+            self._require_operable()
+            self._require_continuity_ready("webdav")
+            if self.webdav_store is None:
+                raise MaintenanceHostError("WEBDAV_UNAVAILABLE", "本机未启用 WebDAV 备份")
+            endpoint = self._load_endpoint_from(self.webdav_store)
+            current = self._webdav_check_scope(endpoint, self.webdav_store)
+            if tuple(current) != tuple(expected_scope):
+                raise MaintenanceHostError(
+                    "CONTINUITY_SCOPE_CHANGED", "目标、配置或作用域已变化"
+                )
+            ledger = self.continuity_store
+            if ledger is not None:
+                facts = ledger.scope_facts(
+                    "webdav", current[4], current[5]
+                )
+                consent = facts.get("target_consent")
+                if not (
+                    isinstance(consent, dict)
+                    and consent.get("consented") is True
+                ):
+                    raise MaintenanceHostError(
+                        "WEBDAV_CONSENT_REQUIRED",
+                        "当前作用域未取得明确许可",
+                    )
+
+    def _verify_remote_package_once(
+        self,
+        client,
+        version_name: str,
+        password: str | None,
+    ) -> dict[str, Any]:
+        import continuity_relations as relations
+        import webdav_backup
+        from app.local import backup_format
+
+        work = None
+        verified = None
+        try:
+            work = self._work_area("webdav-verify")
+            work.__enter__()
+            path = work.path / version_name
+            fd = work.create_file(path)
+            download = client.download(
+                version_name, path, fd=fd, cancel=threading.Event()
+            )
+            actual_size, actual_sha = _bounded_file_sha256(
+                path, limit=backup_format.MAX_TOTAL_BYTES
+            )
+            if actual_size != int(download.size) or actual_sha != str(download.sha256):
+                raise MaintenanceHostError(
+                    "WEBDAV_VERIFY_FAILED", "下载后包摘要不一致"
+                )
+            verified = self.backup_service.verify(
+                path, password=password, cancel=threading.Event()
+            )
+            manifest = dict(getattr(verified, "manifest", {}) or {})
+            match = webdav_backup.FINAL_PATTERN.fullmatch(version_name)
+            manifest_snapshot = str(manifest.get("snapshot_id") or "")
+            created_at = str(manifest.get("created_at") or "")
+            if match is None or manifest_snapshot != match.group(2):
+                raise MaintenanceHostError(
+                    "WEBDAV_VERIFY_FAILED", "包内标识与文件名不一致"
+                )
+            expected_name = webdav_backup.remote_name_for(
+                manifest_snapshot,
+                now=webdav_backup._coerce_utc(created_at),
+            )
+            if expected_name != version_name:
+                raise MaintenanceHostError(
+                    "WEBDAV_VERIFY_FAILED", "包内时间与文件名不一致"
+                )
+            continuity = verified.target_continuity
+            if (
+                continuity.state != "archive"
+                or not continuity.lineage_id
+                or continuity.change_seq is None
+            ):
+                raise MaintenanceHostError(
+                    "WEBDAV_VERIFY_FAILED", "包内档案连续性无效"
+                )
+            declaration = verified.snapshot_source
+            source_state = str(getattr(declaration, "state", "unknown"))
+            point = relations.VerifiedPoint(
+                snapshot_id=manifest_snapshot,
+                package_sha256=actual_sha,
+                package_bytes=actual_size,
+                family_id=continuity.lineage_id,
+                change_seq=int(continuity.change_seq),
+                created_at=created_at,
+                package_name=version_name,
+                source_state=source_state,
+                parent_snapshot_id=getattr(declaration, "parent_snapshot_id", None),
+                parent_package_sha256=getattr(
+                    declaration, "parent_package_sha256", None
+                ),
+            )
+            descriptor_verified = False
+            descriptor_reason = None
+            descriptor_raw = None
+            try:
+                descriptor_raw = client._fetch_descriptor(
+                    version_name + relations.DESCRIPTOR_SUFFIX,
+                    timeout=max(self.check_timeout, 0.1),
+                )
+                parsed = relations.parse_descriptor(
+                    descriptor_raw, expected_package_name=version_name
+                )
+                check = relations.verify_descriptor(parsed, point)
+                descriptor_verified = bool(check.verified)
+                descriptor_reason = check.reason
+            except Exception as exc:  # noqa: BLE001 - descriptor is separate
+                descriptor_reason = str(
+                    getattr(exc, "code", "DESCRIPTOR_UNAVAILABLE")
+                )
+            return {
+                "point": point,
+                "sha256": actual_sha,
+                "size": actual_size,
+                "created_at": created_at,
+                "source_state": source_state,
+                "descriptor_verified": descriptor_verified,
+                "descriptor_reason": descriptor_reason,
+                "descriptor_raw": descriptor_raw,
+            }
+        except MaintenanceHostError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - host boundary
+            raise MaintenanceHostError(
+                str(getattr(exc, "code", "WEBDAV_VERIFY_FAILED")),
+                "远端备份核验失败，当前档案未更改",
+            ) from exc
+        finally:
+            if verified is not None:
+                try:
+                    self.backup_service.discard_verified(verified)
+                except Exception:  # noqa: BLE001
+                    pass
+            if work is not None:
+                try:
+                    work.cleanup()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def _verify_remote_object_round(
+        self,
+        client,
+        name: str,
+        *,
+        expected_size: int,
+        expected_sha256: str,
+        proof_cache: dict[str, tuple[str, Any]] | None,
+    ) -> tuple[str, Any]:
+        """One full streaming package proof per reconcile round/object."""
+        import continuity_host
+
+        key = f"{name}\0{expected_size}\0{expected_sha256}"
+        if isinstance(proof_cache, dict) and key in proof_cache:
+            outcome, proof = proof_cache[key]
+            return outcome, proof
+        outcome, proof = continuity_host.verify_remote_object(
+            client,
+            name,
+            expected_size=expected_size,
+            expected_sha256=expected_sha256,
+        )
+        if isinstance(proof_cache, dict):
+            proof_cache[key] = (outcome, proof)
+        return outcome, proof
+
+    def _verify_required_publish_origins(
+        self,
+        client,
+        *,
+        source_spec: dict[str, Any] | None,
+        facts: dict[str, Any],
+    ) -> None:
+        """Verify only the minimal origin objects needed for this publish.
+
+        No historical collection rescan: only the trusted base point (when
+        present) and the direct frozen parent point are streamed to prevent
+        same-name/same-size replacement from being accepted as the parent.
+        """
+        import continuity_host
+
+        ids: list[str] = []
+        base = facts.get("base")
+        if isinstance(base, dict) and isinstance(base.get("snapshot_id"), str):
+            ids.append(base["snapshot_id"])
+        if (
+            isinstance(source_spec, dict)
+            and source_spec.get("state") == "parent"
+            and isinstance(source_spec.get("parent_snapshot_id"), str)
+        ):
+            ids.append(source_spec["parent_snapshot_id"])
+        packages = facts.get("verified_packages")
+        if not isinstance(packages, dict):
+            packages = {}
+        seen: set[str] = set()
+        for snapshot_id in ids:
+            if snapshot_id in seen:
+                continue
+            seen.add(snapshot_id)
+            fact = packages.get(snapshot_id)
+            if not isinstance(fact, dict):
+                raise MaintenanceHostError(
+                    "WEBDAV_CHECK_BLOCKED", "发布前原件事实缺失，已停止发布"
+                )
+            try:
+                name = continuity_host._package_name(
+                    snapshot_id, str(fact.get("created_at") or "")
+                )
+            except Exception as exc:  # noqa: BLE001
+                raise MaintenanceHostError(
+                    "WEBDAV_CHECK_BLOCKED", "发布前原件名称不合法，已停止发布"
+                ) from exc
+            outcome, _proof = continuity_host.verify_remote_object(
+                client,
+                name,
+                expected_size=int(fact.get("package_size") or 0),
+                expected_sha256=str(fact.get("package_sha256") or ""),
+            )
+            if outcome != "match":
+                raise MaintenanceHostError(
+                    "WEBDAV_CHECK_BLOCKED",
+                    "发布前必需原件实际内容复核未通过，已停止发布",
+                )
+
+    def _verify_remote_packages(
+        self,
+        client,
+        *,
+        scope: tuple[str, ...],
+        names: list[str] | None,
+        password: str | None,
+    ) -> dict[str, Any]:
+        ledger = self.continuity_store
+        if ledger is None or self.backup_service is None:
+            raise MaintenanceHostError(
+                "CONTINUITY_LEDGER_UNAVAILABLE", "接续核包组件不可用"
+            )
+        discovery = self._relist_continuity_discovery(client)
+        listing = discovery.listing
+        if listing.truncated or not listing.complete:
+            raise MaintenanceHostError(
+                "WEBDAV_CHECK_BLOCKED", "远端集合不完整，未能核验"
+            )
+        versions = {item.name: item for item in listing.versions}
+        if names is None:
+            required = sorted(versions)
+        else:
+            required = []
+            for name in names:
+                if name not in required:
+                    required.append(name)
+        results: list[dict[str, Any]] = []
+        proofs: dict[str, dict[str, Any]] = {}
+        for name in required:
+            if name not in versions:
+                results.append(
+                    {
+                        "name": name,
+                        "state": "pending",
+                        "reason": "VERSION_MISSING",
+                    }
+                )
+                continue
+            try:
+                info = self._verify_remote_package_once(client, name, password)
+            except MaintenanceHostError as verify_exc:
+                if verify_exc.code in (
+                    "CONTINUITY_SCOPE_CHANGED",
+                    "HOST_RETIRED",
+                ):
+                    raise
+                with self._lock:
+                    bucket = self._remote_verifications.get(tuple(scope))
+                    if isinstance(bucket, dict):
+                        bucket.pop(name, None)
+                results.append(
+                    {
+                        "name": name,
+                        "state": "pending",
+                        "reason": verify_exc.code or "WEBDAV_VERIFY_FAILED",
+                    }
+                )
+                continue
+            self._assert_remote_scope_unchanged(scope)
+            point = info["point"]
+            record_error = None
+            try:
+                ledger.record_verified_package(
+                    "webdav",
+                    scope[4],
+                    scope[5],
+                    snapshot_id=point.snapshot_id,
+                    package_sha256=point.package_sha256,
+                    package_size=point.package_bytes,
+                    family_id=point.family_id,
+                    change_seq=point.change_seq,
+                    created_at=point.created_at,
+                    source_state=point.source_state,
+                    parent_snapshot_id=point.parent_snapshot_id,
+                    parent_package_sha256=point.parent_package_sha256,
+                )
+            except Exception as exc:  # noqa: BLE001
+                record_error = str(
+                    getattr(exc, "code", "CONTINUITY_PACKAGE_INVALID")
+                )
+            ok = (
+                record_error is None
+                and info["descriptor_verified"] is True
+                and point.source_state in ("root", "parent")
+            )
+            if ok:
+                proofs[name] = info
+            else:
+                with self._lock:
+                    bucket = self._remote_verifications.get(tuple(scope))
+                    if isinstance(bucket, dict):
+                        bucket.pop(name, None)
+            results.append(
+                {
+                    "name": name,
+                    "snapshot_id": point.snapshot_id,
+                    "package_sha256": point.package_sha256,
+                    "package_size": point.package_bytes,
+                    "source_state": point.source_state,
+                    "descriptor_verified": bool(info["descriptor_verified"]),
+                    "state": "verified" if ok else "pending",
+                    "reason": (
+                        None
+                        if ok
+                        else (
+                            record_error
+                            or info.get("descriptor_reason")
+                            or "SOURCE_UNKNOWN"
+                        )
+                    ),
+                }
+            )
+        consistent = False
+        final_discovery = discovery
+        final_listing = listing
+        try:
+            final_discovery = self._relist_continuity_discovery(client)
+            final_listing = final_discovery.listing
+            consistent = (
+                not final_listing.truncated and bool(final_listing.complete)
+            )
+            if consistent:
+                final_map = {item.name: item for item in final_listing.versions}
+                for name in proofs:
+                    item0 = versions[name]
+                    item1 = final_map.get(name)
+                    if (
+                        item1 is None
+                        or int(item1.size) != int(item0.size)
+                        or getattr(item1, "modified_at", None)
+                        != getattr(item0, "modified_at", None)
+                    ):
+                        consistent = False
+                        break
+        except Exception:  # noqa: BLE001
+            consistent = False
+        if consistent:
+            self._assert_remote_scope_unchanged(scope)
+            with self._lock:
+                bucket = self._remote_verifications.setdefault(
+                    tuple(scope), {}
+                )
+                for name, info in proofs.items():
+                    item = versions[name]
+                    point = info["point"]
+                    bucket[name] = {
+                        "snapshot_id": point.snapshot_id,
+                        "sha256": info["sha256"],
+                        "package_size": int(point.package_bytes),
+                        "listed_size": int(item.size),
+                        "modified_at": getattr(item, "modified_at", None),
+                    }
+        else:
+            with self._lock:
+                bucket = self._remote_verifications.get(tuple(scope))
+                if isinstance(bucket, dict):
+                    for name in proofs:
+                        bucket.pop(name, None)
+            for result in results:
+                if result["state"] == "verified":
+                    result["state"] = "pending"
+                    result["reason"] = "REMOTE_CHANGED_DURING_VERIFY"
+        return {
+            "discovery": final_discovery,
+            "listing": final_listing,
+            "results": results,
+            "verified": bool(proofs)
+            and consistent
+            and all(item["state"] == "verified" for item in results),
+            "consistent": consistent,
+        }
+
+    def perform_webdav_choice(
+        self,
+        choice: str,
+        *,
+        protection_path: Path | None = None,
+        selected_snapshot_id: str | None = None,
+        password: str | None = None,
+        unsaved_input: bool = False,
+        viewed_branches: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Execute one teacher relation choice with real local/remote effects."""
+        self._require_operable()
+        ledger = self.continuity_store
+        if ledger is None:
+            raise MaintenanceHostError("CONTINUITY_LEDGER_UNAVAILABLE", "接续账本不可用")
+        import continuity_actions
+        import continuity_host
+        import continuity_relations as relations
+        import webdav_backup
+
+        if choice not in continuity_actions.CHOICES:
+            raise MaintenanceHostError("CONTINUITY_CHOICE_INVALID", "教师选择不合法")
+        if unsaved_input or self._unsaved_input:
+            raise MaintenanceHostError("CONTINUITY_UNSAVED_INPUT", "存在未保存输入")
+        with self._lock:
+            self._require_continuity_ready("webdav")
+            endpoint, target, generation = self._webdav_target_identity_now()
+            facts = ledger.scope_facts("webdav", target, generation)
+            consent = facts.get("target_consent")
+            if not (
+                isinstance(consent, dict) and consent.get("consented") is True
+            ):
+                raise MaintenanceHostError(
+                    "WEBDAV_CONSENT_REQUIRED", "目标尚未取得明确许可"
+                )
+            scope = self._webdav_check_scope(endpoint, self.webdav_store)
+        self._sync_continuity_identity()
+        state0 = ledger.load()
+        observed0 = state0.get("observed_n")
+        identity0 = self._read_archive_identity()
+        client = self._webdav_client(endpoint)
+        verification = self._verify_remote_packages(
+            client, scope=scope, names=None, password=password
+        )
+        if verification["verified"] is not True:
+            raise MaintenanceHostError(
+                "CONTINUITY_REMOTE_UNVERIFIED",
+                "远端原件核验未通过，未记录选择",
+            )
+        self._sync_own_inherited_after_full_verify(
+            scope, verification.get("results") or []
+        )
+        evaluated, facts_now = self._evaluate_production_check(
+            scope, verification["listing"], verification["discovery"]
+        )
+        if (
+            evaluated.get("relation") != relations.CLASS_DIVERGED
+            or not isinstance(evaluated.get("branches"), list)
+            or not evaluated["branches"]
+        ):
+            raise MaintenanceHostError(
+                "CONTINUITY_CHOICE_STALE", "当前没有待选择的分支分歧，请重新核对"
+            )
+        branches = [str(item) for item in evaluated["branches"]]
+        viewed = (
+            branches
+            if viewed_branches is None
+            else [str(item) for item in viewed_branches]
+        )
+        decision = continuity_actions.validate_choice_payload(
+            choice,
+            seen_branches=branches,
+            viewed_branches=viewed,
+            selected_snapshot_id=selected_snapshot_id,
+            unsaved_input=bool(unsaved_input or self._unsaved_input),
+        )
+        if not decision.get("ok"):
+            raise MaintenanceHostError(
+                str(decision.get("code") or "CONTINUITY_CHOICE_INVALID"),
+                "当前选择已失效或输入不合法",
+            )
+        if choice == "adopt_remote":
+            visible_ids = []
+            for item in verification["listing"].versions:
+                match = webdav_backup.FINAL_PATTERN.fullmatch(item.name)
+                if match is not None:
+                    visible_ids.append(match.group(2))
+            if (
+                not isinstance(selected_snapshot_id, str)
+                or selected_snapshot_id not in branches
+                or selected_snapshot_id not in visible_ids
+            ):
+                raise MaintenanceHostError(
+                    "CONTINUITY_CHOICE_INVALID", "所选远端分支不可见或已失效"
+                )
+        protection = None
+        if choice in ("keep_both", "continue_local"):
+            if protection_path is None:
+                raise MaintenanceHostError(
+                    "CONTINUITY_PROTECTION_REQUIRED",
+                    "该选择需先保存本地完整保护副本",
+                )
+            protection = self._continuity_protect_local(
+                Path(protection_path), password=password
+            )
+            self._sync_continuity_identity()
+            state1 = ledger.load()
+            if (
+                unsaved_input
+                or self._unsaved_input
+                or state1.get("observed_n") != observed0
+                or self._read_archive_identity() != identity0
+            ):
+                try:
+                    ledger.invalidate_teacher_choice(
+                        "webdav", target, generation, reason="LOCAL_CHANGED"
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+                raise MaintenanceHostError(
+                    "CONTINUITY_CHOICE_STALE",
+                    "保护期间本地内容已变化，旧选择作废，请重新核对",
+                )
+            self._assert_remote_scope_unchanged(scope)
+            verification = self._verify_remote_packages(
+                client, scope=scope, names=None, password=password
+            )
+            if verification["verified"] is not True:
+                raise MaintenanceHostError(
+                    "CONTINUITY_CHOICE_STALE",
+                    "保护期间远端原件已变化，旧选择作废",
+                )
+            evaluated2, facts_now = self._evaluate_production_check(
+                scope, verification["listing"], verification["discovery"]
+            )
+            branches2 = [
+                str(item) for item in (evaluated2.get("branches") or [])
+            ]
+            if (
+                evaluated2.get("relation") != relations.CLASS_DIVERGED
+                or sorted(branches2) != sorted(branches)
+            ):
+                try:
+                    ledger.invalidate_teacher_choice(
+                        "webdav", target, generation, reason="RELATION_CHANGED"
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+                raise MaintenanceHostError(
+                    "CONTINUITY_CHOICE_STALE",
+                    "保护期间远端分支集合已变化，旧选择作废",
+                )
+            evaluated = evaluated2
+        else:
+            self._sync_continuity_identity()
+            state1 = ledger.load()
+            if (
+                unsaved_input
+                or self._unsaved_input
+                or state1.get("observed_n") != observed0
+                or self._read_archive_identity() != identity0
+            ):
+                try:
+                    ledger.invalidate_teacher_choice(
+                        "webdav", target, generation, reason="LOCAL_CHANGED"
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+                raise MaintenanceHostError(
+                    "CONTINUITY_CHOICE_STALE",
+                    "核对期间本地内容已变化，旧选择作废，请重新核对",
+                )
+            self._assert_remote_scope_unchanged(scope)
+            facts_now = ledger.scope_facts("webdav", target, generation)
+        if choice in ("keep_both", "continue_local"):
+            retained = sorted(set(branches))
+        elif choice == "adopt_remote":
+            retained = sorted(set(branches) - {selected_snapshot_id})
+        else:
+            retained = []
+        self._record_production_relation(
+            scope, evaluated, verification["listing"]
+        )
+        choice_token = secrets.token_hex(16)
+        try:
+            recorded = ledger.record_teacher_choice(
+                "webdav",
+                target,
+                generation,
+                choice=choice,
+                viewed_branches=viewed,
+                selected_snapshot_id=selected_snapshot_id,
+                retained_branches=retained,
+                local_n=observed0,
+                binding_token=choice_token,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise MaintenanceHostError(
+                str(getattr(exc, "code", "CONTINUITY_CHOICE_STALE")),
+                "无法记录当前选择，请重新核对",
+            ) from exc
+        facts_after = ledger.scope_facts("webdav", target, generation)
+        result: dict[str, Any] = {
+            "choice": choice,
+            "recorded": recorded,
+            "target_safe": True,
+            "protection": protection,
+            "branches": branches,
+            "retained_branches": retained,
+            "source": continuity_host.source_declaration_for_publish(
+                facts_after, profile_id=scope[1]
+            ),
+        }
+        if choice == "adopt_remote":
+            selected_name = None
+            for item in verification["listing"].versions:
+                match = webdav_backup.FINAL_PATTERN.fullmatch(item.name)
+                if match is not None and match.group(2) == selected_snapshot_id:
+                    selected_name = item.name
+                    break
+            if selected_name is None:
+                raise MaintenanceHostError(
+                    "CONTINUITY_CHOICE_INVALID", "所选远端分支不可见"
+                )
+            selected_proof = next(
+                (
+                    item
+                    for item in verification.get("results", [])
+                    if item.get("snapshot_id") == selected_snapshot_id
+                    and item.get("state") == "verified"
+                ),
+                None,
+            )
+            if not isinstance(selected_proof, dict):
+                raise MaintenanceHostError(
+                    "CONTINUITY_CHOICE_INVALID", "所选远端分支尚未核验"
+                )
+            adopt_binding = {
+                "token": choice_token,
+                "selected_snapshot_id": selected_snapshot_id,
+                "version_name": selected_name,
+                "package_sha256": str(selected_proof.get("package_sha256") or ""),
+                "package_size": int(selected_proof.get("package_size") or 0),
+                "target": target,
+                "config_generation": generation,
+                "local_n": observed0,
+                "viewed_branches": sorted(branches),
+                "retained_branches": list(retained),
+            }
+            ref = self._start_remote_download(
+                store=self.webdav_store,
+                category="webdav",
+                request_kind="webdav-download",
+                request_id=f"wd3-choice-{secrets.token_hex(8)}",
+                version_name=selected_name,
+                endpoint_fingerprint=self._endpoint_fingerprint(endpoint),
+                wd3_adopt_binding=adopt_binding,
+            )
+            result["download_operation"] = ref
+            result["requires_confirmation"] = True
+        else:
+            result["requires_confirmation"] = False
+        try:
+            record = self._start_webdav_check(
+                endpoint, force=True, retry_enabled=True
+            )
+            record["done"].wait(timeout=max(self.check_timeout + 5.0, 5.0))
+        except Exception:  # noqa: BLE001 - check status still reported
+            pass
+        result["check"] = self.webdav_check_status()
+        return result
+
+    def _sync_own_inherited_after_full_verify(
+        self,
+        scope: tuple[str, ...],
+        results: list[dict[str, Any]],
+    ) -> None:
+        """Advance only inherited_point to the latest own point verified in
+        this full round; base/relationship/B state is never changed here."""
+        ledger = self.continuity_store
+        if ledger is None:
+            return
+        try:
+            facts = ledger.scope_facts("webdav", scope[4], scope[5])
+            packages = facts.get("verified_packages") or {}
+            verified_ids = {
+                str(item.get("snapshot_id"))
+                for item in results
+                if isinstance(item, dict)
+                and item.get("state") == "verified"
+                and isinstance(item.get("snapshot_id"), str)
+            }
+            own_ids = [
+                str(item)
+                for item in (facts.get("own_published") or [])
+                if str(item) in verified_ids
+                and isinstance(packages.get(str(item)), dict)
+            ]
+            if not own_ids:
+                return
+            own_ids.sort(
+                key=lambda item: int(packages[item].get("change_seq") or 0)
+            )
+            latest_id = own_ids[-1]
+            fact = packages[latest_id]
+            existing = facts.get("inherited_point")
+            if (
+                isinstance(existing, dict)
+                and existing.get("snapshot_id") == latest_id
+                and existing.get("package_sha256") == fact.get("package_sha256")
+                and existing.get("change_seq") == fact.get("change_seq")
+            ):
+                return
+            if isinstance(existing, dict) and type(
+                existing.get("change_seq")
+            ) is int and int(existing.get("change_seq") or 0) > int(
+                fact.get("change_seq") or 0
+            ):
+                return
+            ledger.record_inherited_point(
+                "webdav",
+                scope[4],
+                scope[5],
+                snapshot_id=latest_id,
+                package_sha256=str(fact.get("package_sha256") or ""),
+                change_seq=int(fact.get("change_seq") or 0),
+            )
+        except Exception:  # noqa: BLE001 - advisory continuation point only
+            pass
+
+    def _confirm_manual_origin_after_full_verify(
+        self,
+        scope: tuple[str, ...],
+        confirm_snapshot_id: str,
+        verification: dict[str, Any],
+    ) -> dict[str, Any]:
+        import continuity_host
+        import continuity_relations as relations
+        import continuity_store
+
+        ledger = self.continuity_store
+        if ledger is None:
+            raise MaintenanceHostError(
+                "CONTINUITY_LEDGER_UNAVAILABLE", "接续账本不可用"
+            )
+        if not (
+            isinstance(confirm_snapshot_id, str)
+            and len(confirm_snapshot_id) == 32
+            and all(c in "0123456789abcdef" for c in confirm_snapshot_id)
+        ):
+            raise MaintenanceHostError(
+                "CONTINUITY_ORIGIN_INVALID", "待确认手工原件标识不合法"
+            )
+        if verification.get("verified") is not True or not verification.get(
+            "consistent", False
+        ):
+            raise MaintenanceHostError(
+                "CONTINUITY_ORIGIN_UNVERIFIED", "完整原件与说明核验未通过"
+            )
+        if self._unsaved_input:
+            raise MaintenanceHostError(
+                "CONTINUITY_UNSAVED_INPUT", "存在未保存输入，未确认手工原件"
+            )
+        self._sync_continuity_identity()
+        self._assert_remote_scope_unchanged(scope)
+        state = ledger.load()
+        facts = ledger.scope_facts("webdav", scope[4], scope[5])
+        manual = facts.get("manual_origin")
+        if not isinstance(manual, dict):
+            raise MaintenanceHostError(
+                "CONTINUITY_ORIGIN_MISSING", "当前代没有已实际安装的手工原件"
+            )
+        if (
+            manual.get("kind") != "webdav"
+            or manual.get("installed_reopened") is not True
+            or manual.get("snapshot_id") != confirm_snapshot_id
+            or manual.get("target") != scope[4]
+            or manual.get("config_generation") != scope[5]
+            or manual.get("device_id") != state.get("device_id")
+            or manual.get("generation") != state.get("generation")
+            or manual.get("family_id") != state.get("profile_id")
+            or state.get("restore") is not None
+        ):
+            raise MaintenanceHostError(
+                "CONTINUITY_ORIGIN_MISMATCH", "手工原件身份与当前作用域不一致"
+            )
+        results = verification.get("results")
+        if not isinstance(results, list) or not results:
+            raise MaintenanceHostError(
+                "CONTINUITY_ORIGIN_UNVERIFIED", "未完成完整原件核验"
+            )
+        if any(
+            not isinstance(item, dict)
+            or item.get("state") != "verified"
+            or item.get("descriptor_verified") is not True
+            or item.get("source_state") not in ("root", "parent")
+            for item in results
+        ):
+            raise MaintenanceHostError(
+                "CONTINUITY_ORIGIN_UNVERIFIED", "完整集合中仍有未核原件"
+            )
+        points = continuity_host.verified_points(facts)
+        points_by_id = {point.snapshot_id: point for point in points.values()}
+        visible_ids = {
+            str(item.get("snapshot_id")) for item in results
+        }
+        if set(points_by_id) != visible_ids:
+            raise MaintenanceHostError(
+                "CONTINUITY_ORIGIN_UNVERIFIED", "可见原件集合与已核集合不一致"
+            )
+        candidate = points_by_id.get(confirm_snapshot_id)
+        if (
+            candidate is None
+            or candidate.package_name != manual.get("package_name")
+            or candidate.package_sha256 != manual.get("package_sha256")
+            or candidate.package_bytes != manual.get("package_size")
+            or candidate.family_id != state.get("profile_id")
+            or candidate.change_seq != manual.get("change_seq")
+            or candidate.source_state not in ("root", "parent")
+        ):
+            raise MaintenanceHostError(
+                "CONTINUITY_ORIGIN_MISMATCH", "核对原件与已安装原件不一致"
+            )
+        if (
+            candidate.source_state == "parent"
+            and (
+                candidate.parent_snapshot_id not in points_by_id
+                or points_by_id[candidate.parent_snapshot_id].package_sha256
+                != candidate.parent_package_sha256
+            )
+        ):
+            raise MaintenanceHostError(
+                "CONTINUITY_ORIGIN_UNVERIFIED", "手工原件缺少真实父点证明"
+            )
+        own_points = []
+        packages = facts.get("verified_packages") or {}
+        for own_id in facts.get("own_published") or []:
+            point = points_by_id.get(str(own_id))
+            if point is not None and isinstance(packages.get(str(own_id)), dict):
+                own_points.append(point)
+        seen_ids = list(facts.get("seen_branches") or [])
+        observed_n = state.get("observed_n")
+        if type(observed_n) is not int:
+            observed_n = candidate.change_seq
+        context = relations.RelationContext(
+            local_change_seq=observed_n,
+            covered_change_seq=candidate.change_seq,
+            local_family_id=str(state.get("profile_id") or ""),
+            base=candidate,
+            remote_points=tuple(points_by_id.values()),
+            own_published=tuple(own_points),
+            scope_current=True,
+            list_complete=True,
+            pending_operation=None,
+            unsaved_input=False,
+            seen_branch_ids=tuple(seen_ids),
+            discovered_candidates=(),
+        )
+        try:
+            decision = relations.evaluate_relation(context)
+        except Exception as exc:  # noqa: BLE001
+            raise MaintenanceHostError(
+                "CONTINUITY_ORIGIN_UNVERIFIED", "原件来源关系图不合法"
+            ) from exc
+        if (
+            decision.classification == relations.CLASS_UNKNOWN
+            or decision.effective_base_snapshot_id != confirm_snapshot_id
+        ):
+            raise MaintenanceHostError(
+                str(decision.reason or "CONTINUITY_ORIGIN_UNVERIFIED"),
+                "原件关系证据不足或存在歧义，未建立基准",
+            )
+        try:
+            adopted = ledger.confirm_manual_origin_adoption(
+                "webdav",
+                scope[4],
+                scope[5],
+                snapshot_id=candidate.snapshot_id,
+                package_sha256=candidate.package_sha256,
+                package_size=candidate.package_bytes,
+                family_id=candidate.family_id,
+                change_seq=candidate.change_seq,
+                source_state=candidate.source_state,
+                parent_snapshot_id=candidate.parent_snapshot_id,
+                parent_package_sha256=candidate.parent_package_sha256,
+            )
+        except continuity_store.ContinuityStoreError as exc:
+            raise MaintenanceHostError(exc.code, exc.message) from exc
+        return adopted
+
+    def verify_webdav_remote_package(
+        self,
+        version_name: str | None = None,
+        *,
+        password: str | None = None,
+        confirm_adopted_snapshot_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Teacher-triggered streaming verification of remote package(s).
+
+        When ``confirm_adopted_snapshot_id`` is supplied, the complete visible
+        set is verified and the exact previously installed manual WebDAV origin
+        for this current D/G/T/C is confirmed as B only after all checks pass.
+        """
+        self._require_operable()
+        import webdav_backup
+
+        if version_name is not None and (
+            not isinstance(version_name, str)
+            or not webdav_backup.FINAL_PATTERN.fullmatch(version_name)
+        ):
+            raise MaintenanceHostError("WEBDAV_NAME_INVALID", "远端备份名称不合法")
+        if confirm_adopted_snapshot_id is not None and (
+            not isinstance(confirm_adopted_snapshot_id, str)
+            or len(confirm_adopted_snapshot_id) != 32
+            or any(
+                c not in "0123456789abcdef"
+                for c in confirm_adopted_snapshot_id
+            )
+        ):
+            raise MaintenanceHostError(
+                "CONTINUITY_ORIGIN_INVALID", "待确认手工原件标识不合法"
+            )
+        if confirm_adopted_snapshot_id is not None and (
+            self.webdav_relation_decider is not None
+            or self.continuity_store is None
+        ):
+            raise MaintenanceHostError(
+                "CONTINUITY_ORIGIN_UNAVAILABLE", "当前宿主不支持原件确认"
+            )
+        if confirm_adopted_snapshot_id is not None:
+            if self._unsaved_input:
+                raise MaintenanceHostError(
+                    "CONTINUITY_UNSAVED_INPUT", "存在未保存输入，未确认原件"
+                )
+        ledger = self.continuity_store
+        if ledger is None or self.backup_service is None:
+            raise MaintenanceHostError(
+                "CONTINUITY_LEDGER_UNAVAILABLE", "接续核包组件不可用"
+            )
+        with self._lock:
+            self._require_continuity_ready("webdav")
+            endpoint, target, generation = self._webdav_target_identity_now()
+            facts = ledger.scope_facts("webdav", target, generation)
+            consent = facts.get("target_consent")
+            if not (
+                isinstance(consent, dict) and consent.get("consented") is True
+            ):
+                raise MaintenanceHostError(
+                    "WEBDAV_CONSENT_REQUIRED", "目标尚未取得明确许可"
+                )
+            scope = self._webdav_check_scope(endpoint, self.webdav_store)
+        self._sync_continuity_identity()
+        client = self._webdav_client(endpoint)
+        if confirm_adopted_snapshot_id is not None:
+            names = None
+        else:
+            names = [version_name] if isinstance(version_name, str) else None
+        verification = self._verify_remote_packages(
+            client, scope=scope, names=names, password=password
+        )
+        adopted = None
+        if confirm_adopted_snapshot_id is not None:
+            adopted = self._confirm_manual_origin_after_full_verify(
+                scope,
+                confirm_adopted_snapshot_id,
+                verification,
+            )
+        elif verification.get("verified") is True:
+            self._sync_own_inherited_after_full_verify(
+                scope, verification.get("results") or []
+            )
+        try:
+            record = self._start_webdav_check(
+                endpoint, force=True, retry_enabled=True
+            )
+            record["done"].wait(timeout=max(self.check_timeout + 5.0, 5.0))
+        except Exception:  # noqa: BLE001
+            pass
+        check_status = self.webdav_check_status()
+        result_state = (
+            "verified" if verification["verified"] is True else "pending"
+        )
+        result = {
+            "state": result_state,
+            "verified": verification["verified"] is True,
+            "consistent": verification["consistent"],
+            "packages": verification["results"],
+            "check": check_status,
+        }
+        if confirm_adopted_snapshot_id is not None:
+            result["adopted"] = bool(
+                isinstance(adopted, dict) and adopted.get("adopted") is True
+            )
+            result["adoption"] = adopted
+        return result
+
+    def _wd3_adopt_binding_for_op(
+        self, op: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        selection_id = op.get("_selection_id")
+        mapped = (
+            self._wd3_adopt_selections.get(selection_id)
+            if isinstance(selection_id, str)
+            else None
+        )
+        copied = op.get("_wd3_adopt_binding")
+        if mapped is None and copied is None:
+            return None
+        if mapped is None:
+            return dict(copied) if isinstance(copied, dict) else None
+        if copied is not None and copied != mapped:
+            raise MaintenanceHostError(
+                "CONTINUITY_CHOICE_STALE", "恢复操作与下载选择绑定不一致"
+            )
+        return dict(mapped)
+
+    def _recheck_adopt_choice_before_confirm(
+        self,
+        op: dict[str, Any],
+        origin: dict[str, Any],
+        binding: dict[str, Any],
+    ) -> None:
+        """Recheck one WD3-bound adopt choice and real bytes before install."""
+        if (
+            self.webdav_relation_decider is not None
+            or self.continuity_store is None
+            or not isinstance(origin, dict)
+            or origin.get("category") != "webdav"
+            or not isinstance(binding, dict)
+        ):
+            raise MaintenanceHostError(
+                "CONTINUITY_CHOICE_STALE", "缺少 WD3 采用绑定的元数据"
+            )
+        import continuity_host
+        import continuity_relations as relations
+        import webdav_backup
+
+        ledger = self.continuity_store
+        if self._unsaved_input:
+            raise MaintenanceHostError(
+                "CONTINUITY_UNSAVED_INPUT", "存在未保存输入，未确认恢复"
+            )
+        with self._lock:
+            self._require_operable()
+            self._require_continuity_ready("webdav")
+            endpoint, target, generation = self._webdav_target_identity_now()
+            if (
+                origin.get("target") != target
+                or origin.get("config_generation") != generation
+                or binding.get("target") != target
+                or binding.get("config_generation") != generation
+            ):
+                raise MaintenanceHostError(
+                    "WEBDAV_ENDPOINT_CHANGED", "远端目标或配置已变化，请重新选择"
+                )
+            if (
+                binding.get("download_operation_id") is None
+                or binding.get("selection_id") != op.get("_selection_id")
+                or binding.get("download_sha256") != binding.get("package_sha256")
+            ):
+                raise MaintenanceHostError(
+                    "CONTINUITY_CHOICE_STALE", "采用下载绑定不一致，请重新核对"
+                )
+            scope = self._webdav_check_scope(endpoint, self.webdav_store)
+            facts = ledger.scope_facts("webdav", target, generation)
+            choice = facts.get("choice")
+            version_name = origin.get("version_name")
+            match = (
+                webdav_backup.FINAL_PATTERN.fullmatch(str(version_name or ""))
+            )
+            selected_id = match.group(2) if match is not None else None
+            if (
+                not isinstance(choice, dict)
+                or choice.get("choice") != "adopt_remote"
+                or choice.get("invalidated")
+                or selected_id is None
+                or choice.get("selected_snapshot_id") != selected_id
+                or binding.get("token") != choice.get("binding_token")
+                or binding.get("selected_snapshot_id") != selected_id
+                or binding.get("version_name") != version_name
+                or origin.get("sha256") != binding.get("package_sha256")
+            ):
+                raise MaintenanceHostError(
+                    "CONTINUITY_CHOICE_STALE", "采用远端的选择已失效，请重新核对"
+                )
+            preview = op.get("preview") if isinstance(op.get("preview"), dict) else {}
+            if (
+                preview.get("package_sha256") != binding.get("package_sha256")
+                or preview.get("snapshot_id") != selected_id
+                or origin.get("sha256") != binding.get("download_sha256")
+            ):
+                raise MaintenanceHostError(
+                    "CONTINUITY_CHOICE_STALE", "待确认包与 WD3 选择不一致"
+                )
+        self._sync_continuity_identity()
+        observed_n = ledger.load().get("observed_n")
+        if (
+            choice.get("local_n") is not None
+            and observed_n != choice.get("local_n")
+        ):
+            ledger.invalidate_teacher_choice(
+                "webdav", target, generation, reason="LOCAL_CHANGED"
+            )
+            raise MaintenanceHostError(
+                "CONTINUITY_CHOICE_STALE", "本地内容已变化，旧选择已失效"
+            )
+        client = self._webdav_client(endpoint)
+        try:
+            discovery = self._relist_continuity_discovery(client)
+            listing = discovery.listing
+        except Exception as exc:  # noqa: BLE001
+            raise MaintenanceHostError(
+                "WEBDAV_CHECK_BLOCKED", "无法重新核对远端集合，未确认恢复"
+            ) from exc
+        if (
+            listing.truncated
+            or not listing.complete
+            or not getattr(discovery, "complete", False)
+        ):
+            try:
+                ledger.invalidate_teacher_choice(
+                    "webdav", target, generation, reason="RELATION_CHANGED"
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            raise MaintenanceHostError(
+                "CONTINUITY_CHOICE_STALE", "远端集合不完整或已变化，旧选择已失效"
+            )
+        evaluated, facts_now = self._evaluate_production_check(
+            scope, listing, discovery
+        )
+        branches = [str(item) for item in (evaluated.get("branches") or [])]
+        if (
+            evaluated.get("relation") != relations.CLASS_DIVERGED
+            or set(branches) != set(choice.get("viewed_branches") or ())
+        ):
+            ledger.invalidate_teacher_choice(
+                "webdav", target, generation, reason="RELATION_BRANCH_CHANGED"
+            )
+            raise MaintenanceHostError(
+                "CONTINUITY_CHOICE_STALE", "远端分支已变化，旧选择已失效"
+            )
+        selected_item = None
+        for item in listing.versions:
+            match = webdav_backup.FINAL_PATTERN.fullmatch(item.name)
+            if match is None:
+                continue
+            sid = match.group(2)
+            fact = (facts_now.get("verified_packages") or {}).get(sid)
+            if not isinstance(fact, dict):
+                ledger.invalidate_teacher_choice(
+                    "webdav", target, generation, reason="REMOTE_CHANGED"
+                )
+                raise MaintenanceHostError(
+                    "CONTINUITY_CHOICE_STALE", "远端原件未核验，旧选择已失效"
+                )
+            outcome, _proof = continuity_host.verify_remote_object(
+                client,
+                item.name,
+                expected_size=int(fact.get("package_size") or 0),
+                expected_sha256=str(fact.get("package_sha256") or ""),
+            )
+            if outcome != "match":
+                ledger.invalidate_teacher_choice(
+                    "webdav", target, generation, reason="REMOTE_CHANGED"
+                )
+                raise MaintenanceHostError(
+                    "CONTINUITY_CHOICE_STALE", "远端原件内容已变化，旧选择已失效"
+                )
+            if sid == selected_id:
+                selected_item = item
+        selected_fact = (
+            facts_now.get("verified_packages") or {}
+        ).get(str(selected_id))
+        if (
+            selected_item is None
+            or selected_item.name != version_name
+            or not isinstance(selected_fact, dict)
+            or origin.get("sha256") != selected_fact.get("package_sha256")
+            or binding.get("package_sha256") != selected_fact.get("package_sha256")
+            or binding.get("package_size") != selected_fact.get("package_size")
+        ):
+            ledger.invalidate_teacher_choice(
+                "webdav", target, generation, reason="REMOTE_CHANGED"
+            )
+            raise MaintenanceHostError(
+                "CONTINUITY_CHOICE_STALE", "所选远端内容与核对时不一致"
+            )
+        self._sync_continuity_identity()
+        if self._unsaved_input:
+            ledger.invalidate_teacher_choice(
+                "webdav", target, generation, reason="UNSAVED_INPUT"
+            )
+            raise MaintenanceHostError(
+                "CONTINUITY_CHOICE_STALE", "存在未保存输入，旧选择已失效"
+            )
+        if ledger.load().get("observed_n") != observed_n:
+            ledger.invalidate_teacher_choice(
+                "webdav", target, generation, reason="LOCAL_CHANGED"
+            )
+            raise MaintenanceHostError(
+                "CONTINUITY_CHOICE_STALE", "本地内容已变化，旧选择已失效"
+            )
+        self._assert_remote_scope_unchanged(scope)
+
+    def _operation_scope_denial(
+        self, detail: dict[str, Any], *, kind: str = "webdav"
+    ) -> str | None:
+        """Return a pending code when original op scope/current consent fail."""
+        import continuity_store
+
+        ledger = self.continuity_store
+        if ledger is None or self.webdav_store is None:
+            return "pending_scope_changed"
+        if detail.get("category") != kind or detail.get("kind") not in (
+            None,
+            "backup",
+        ):
+            return "pending_scope_changed"
+        try:
+            state = ledger.load()
+        except Exception:  # noqa: BLE001
+            return "pending_scope_changed"
+        if state.get("restore") is not None:
+            return "pending_scope_changed"
+        transitions = state.get("config_transitions") or {}
+        if isinstance(transitions.get(kind), dict):
+            return "pending_scope_changed"
+        for field in ("device_id", "profile_id", "generation"):
+            value = detail.get(field)
+            if (
+                not isinstance(value, str)
+                or not value
+                or value != state.get(field)
+            ):
+                return "pending_scope_changed"
+        target = detail.get("target")
+        config_generation = detail.get("config_generation")
+        if (
+            not isinstance(target, str)
+            or not target
+            or not isinstance(config_generation, str)
+            or not config_generation
+        ):
+            return "pending_scope_changed"
+        configured = (state.get("configs") or {}).get(kind)
+        if isinstance(configured, dict) and (
+            configured.get("target") != target
+            or configured.get("generation") != config_generation
+        ):
+            return "pending_scope_changed"
+        try:
+            with self._lock:
+                if self._retired:
+                    return "pending_scope_changed"
+                endpoint_now = self._load_endpoint_from(self.webdav_store)
+                store_target, store_generation = self._target_identity(
+                    kind, endpoint_now, self.webdav_store
+                )
+        except Exception:  # noqa: BLE001
+            return "pending_scope_changed"
+        if store_target != target or store_generation != config_generation:
+            return "pending_scope_changed"
+        try:
+            facts = ledger.scope_facts(kind, target, config_generation)
+        except Exception:  # noqa: BLE001
+            return "pending_consent"
+        consent = facts.get("target_consent")
+        if not (
+            isinstance(consent, dict) and consent.get("consented") is True
+        ):
+            return "pending_consent"
+        return None
+
+    def _assert_host_scope_authorized(self, op: dict[str, Any]) -> None:
+        """Revalidate D/F/G/T/C + explicit current consent for a new-flow op."""
+        import continuity_store
+
+        ledger = self.continuity_store
+        if ledger is None:
+            raise MaintenanceHostError(
+                "CONTINUITY_LEDGER_UNAVAILABLE", "接续账本不可用"
+            )
+        scope = op.get("_ledger_scope")
+        if (
+            not isinstance(scope, (tuple, list))
+            or len(scope) != 6
+            or scope[3] != "webdav"
+        ):
+            raise MaintenanceHostError(
+                "CONTINUITY_SCOPE_CHANGED", "操作缺少完整作用域绑定"
+            )
+        with self._lock:
+            if self._retired:
+                raise MaintenanceHostError(
+                    "HOST_RETIRED", "宿主正在退出，不能继续操作"
+                )
+            if self.webdav_store is None:
+                raise MaintenanceHostError(
+                    "WEBDAV_UNAVAILABLE", "本机未启用 WebDAV 备份"
+                )
+            try:
+                endpoint = self._load_endpoint_from(self.webdav_store)
+                current = self._webdav_check_scope(
+                    endpoint, self.webdav_store
+                )
+            except MaintenanceHostError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                raise MaintenanceHostError(
+                    "CONTINUITY_SCOPE_CHANGED", "目标或作用域已变化"
+                ) from exc
+        if tuple(current) != tuple(scope):
+            raise MaintenanceHostError(
+                "CONTINUITY_SCOPE_CHANGED", "目标或作用域已变化"
+            )
+        try:
+            facts = ledger.scope_facts("webdav", scope[4], scope[5])
+        except Exception as exc:  # noqa: BLE001
+            raise MaintenanceHostError(
+                "CONTINUITY_SCOPE_CHANGED", "作用域账本不可读"
+            ) from exc
+        consent = facts.get("target_consent")
+        if not (
+            isinstance(consent, dict) and consent.get("consented") is True
+        ):
+            raise MaintenanceHostError(
+                "WEBDAV_CONSENT_REQUIRED", "目标尚未取得当前作用域明确许可"
+            )
+
+    def _frozen_verified_point(
+        self, detail: dict[str, Any]
+    ):
+        import continuity_relations as relations
+
+        frozen = detail.get("frozen") or {}
+        source = frozen.get("source") if isinstance(frozen.get("source"), dict) else {}
+        snapshot_id = frozen.get("snapshot_id")
+        package_sha = frozen.get("package_sha256")
+        package_size = frozen.get("package_size")
+        package_name = frozen.get("target_name")
+        created_at = frozen.get("manifest_created_at")
+        family_id = source.get("family_id") or detail.get("profile_id")
+        change_seq = source.get("change_seq")
+        if change_seq is None:
+            change_seq = detail.get("n")
+        if (
+            not isinstance(snapshot_id, str)
+            or not isinstance(package_sha, str)
+            or type(package_size) is not int
+            or not isinstance(package_name, str)
+            or not isinstance(created_at, str)
+            or not isinstance(family_id, str)
+            or type(change_seq) is not int
+        ):
+            return None
+        try:
+            return relations.VerifiedPoint(
+                snapshot_id=snapshot_id,
+                package_sha256=package_sha,
+                package_bytes=package_size,
+                family_id=family_id,
+                change_seq=change_seq,
+                created_at=created_at,
+                package_name=package_name,
+                source_state=str(source.get("state") or "unknown"),
+                parent_snapshot_id=source.get("parent_snapshot_id"),
+                parent_package_sha256=source.get("parent_package_sha256"),
+            )
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _settle_reconciled_package(
+        self, detail: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Idempotently settle series/plan facts after package proof is durable.
+
+        Only the original frozen point, still-current target/config/C scope and
+        still-valid original schedule revision/policy may settle.  Manual
+        operations never touch the schedule/plan ledger; newer K or stale
+        revisions never move any anchor backwards.
+        """
+        import backup_chain
+        import webdav_backup
+
+        ledger = self.continuity_store
+        if ledger is None or self.webdav_store is None:
+            return {"settled": False, "reason": "UNAVAILABLE"}
+        if detail.get("category") != "webdav":
+            return {"settled": False, "reason": "CATEGORY"}
+        denial = self._operation_scope_denial(detail)
+        if denial is not None:
+            return {"settled": False, "reason": denial}
+        if detail.get("package_verified") is not True:
+            return {"settled": False, "reason": "PACKAGE_UNVERIFIED"}
+        frozen = detail.get("frozen") or {}
+        source = frozen.get("source") if isinstance(frozen.get("source"), dict) else {}
+        snapshot_id = frozen.get("snapshot_id")
+        package_sha = frozen.get("package_sha256")
+        name = frozen.get("target_name")
+        change_seq = detail.get("n")
+        created_at = frozen.get("manifest_created_at")
+        if (
+            not isinstance(snapshot_id, str)
+            or not isinstance(package_sha, str)
+            or not isinstance(name, str)
+            or type(change_seq) is not int
+        ):
+            return {"settled": False, "reason": "FROZEN_INVALID"}
+        try:
+            endpoint = self._load_endpoint_from(self.webdav_store)
+            target, current_generation = self._target_identity(
+                "webdav", endpoint, self.webdav_store
+            )
+        except Exception:  # noqa: BLE001
+            return {"settled": False, "reason": "TARGET_UNAVAILABLE"}
+        if (
+            detail.get("target") != target
+            or detail.get("config_generation") != current_generation
+        ):
+            return {"settled": False, "reason": "OLD_SCOPE"}
+        try:
+            facts = ledger.scope_facts("webdav", target, current_generation)
+        except Exception:  # noqa: BLE001
+            return {"settled": False, "reason": "SCOPE_UNAVAILABLE"}
+        consent = facts.get("target_consent")
+        if not (
+            isinstance(consent, dict) and consent.get("consented") is True
+        ):
+            return {"settled": False, "reason": "CONSENT_REQUIRED"}
+        coverage = facts.get("coverage") if isinstance(facts.get("coverage"), dict) else {}
+        if (
+            coverage.get("k") != change_seq
+            or coverage.get("snapshot_id") != snapshot_id
+            or coverage.get("package_sha256") != package_sha
+        ):
+            return {"settled": False, "reason": "STALE_K"}
+        # Series head: idempotent by name; never overwrite a same-name record.
+        series_updated = False
+        denial = self._operation_scope_denial(detail)
+        if denial is not None:
+            return {"settled": False, "reason": denial}
+        try:
+            series = self._series_store()
+            key = f"webdav:{self._endpoint_fingerprint(endpoint)}"
+            existing = series.load().get(key)
+            if not (
+                isinstance(existing, dict) and existing.get("name") == name
+            ):
+                at_text = str(created_at or time.strftime(
+                    "%Y-%m-%dT%H:%M:%SZ", time.gmtime()
+                ))
+                series.record(
+                    key,
+                    name=name,
+                    kind="full",
+                    destination="webdav",
+                    at=at_text,
+                )
+                series_updated = True
+        except Exception:  # noqa: BLE001 - series is advisory but must be safe
+            series_updated = False
+        if detail.get("trigger") != "scheduled":
+            # Manual operations never remove or advance a plan anchor.
+            return {
+                "settled": True,
+                "series_updated": series_updated,
+                "plan_updated": False,
+            }
+        revision = detail.get("plan_revision")
+        policy_generation = str(detail.get("policy_generation") or "")
+        if type(revision) is not int or revision < 0 or self.schedule_store is None:
+            return {
+                "settled": True,
+                "series_updated": series_updated,
+                "plan_updated": False,
+                "reason": "INVALID_SCHEDULE_BINDING",
+            }
+        plan_updated = False
+        with self._lock:
+            if self._retired:
+                return {
+                    "settled": True,
+                    "series_updated": series_updated,
+                    "plan_updated": False,
+                    "reason": "RETIRED",
+                }
+            denial = self._operation_scope_denial(detail)
+            if denial is not None:
+                return {
+                    "settled": False,
+                    "series_updated": series_updated,
+                    "plan_updated": False,
+                    "reason": denial,
+                }
+            with backup_chain.SCHEDULE_STORE_LOCK:
+                schedule = self.schedule_store.load()
+                if (
+                    not bool(getattr(schedule, "enabled", False))
+                    or str(getattr(schedule, "destination", "") or "")
+                    != "webdav"
+                    or int(getattr(schedule, "revision", 0) or 0) != revision
+                    or str(getattr(schedule, "policy_generation", "") or "")
+                    != policy_generation
+                ):
+                    return {
+                        "settled": True,
+                        "series_updated": series_updated,
+                        "plan_updated": False,
+                        "reason": "PLAN_STALE",
+                    }
+                schedule_matches = schedule.last_success_name == name
+                ledger_plan = ledger.load().get("plan_success")
+                ledger_matches = bool(
+                    isinstance(ledger_plan, dict)
+                    and ledger_plan.get("name") == name
+                    and ledger_plan.get("destination") == "webdav"
+                )
+                denial = self._operation_scope_denial(detail)
+                if denial is not None:
+                    return {
+                        "settled": False,
+                        "series_updated": series_updated,
+                        "plan_updated": False,
+                        "reason": denial,
+                    }
+                if not schedule_matches:
+                    frozen_now = None
+                    if isinstance(created_at, str) and created_at:
+                        try:
+                            frozen_now = webdav_backup._coerce_utc(created_at)
+                        except Exception:  # noqa: BLE001
+                            frozen_now = None
+                    schedule.record_success(
+                        name=name,
+                        destination="webdav",
+                        full=True,
+                        now=frozen_now,
+                    )
+                    self.schedule_store.save(schedule)
+                    plan_updated = True
+                if not ledger_matches:
+                    try:
+                        ledger.record_plan_success(
+                            destination="webdav",
+                            name=name,
+                            full=True,
+                        )
+                        plan_updated = True
+                    except Exception:  # noqa: BLE001
+                        _LOGGER.warning("CONTINUITY_LEDGER_WRITE_FAILED")
+        return {
+            "settled": True,
+            "series_updated": series_updated,
+            "plan_updated": plan_updated,
+        }
+
+    def _reconcile_descriptor_for_operation(
+        self,
+        detail: dict[str, Any],
+        client,
+        proof_cache: dict[str, tuple[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        import continuity_actions
+        import continuity_relations as relations
+        import webdav_backup
+
+        ledger = self.continuity_store
+        operation_id = str(detail.get("operation_id") or "")
+        denial = self._operation_scope_denial(detail)
+        if denial is not None:
+            return {"state": denial}
+        frozen = detail.get("frozen") or {}
+        source = frozen.get("source") if isinstance(frozen.get("source"), dict) else {}
+        package_name = frozen.get("target_name")
+        snapshot_id = frozen.get("snapshot_id")
+        package_sha = frozen.get("package_sha256")
+        package_size = frozen.get("package_size")
+        created_at = frozen.get("manifest_created_at")
+        family_id = source.get("family_id") or detail.get("profile_id")
+        change_seq = source.get("change_seq")
+        if change_seq is None:
+            change_seq = detail.get("n")
+        if ledger is None or not all(
+            isinstance(value, str) and value
+            for value in (package_name, snapshot_id, package_sha, created_at, family_id)
+        ) or type(package_size) is not int or package_size <= 0 or type(change_seq) is not int:
+            return {"state": "pending_descriptor_unreconstructable"}
+        try:
+            facts = ledger.scope_facts(
+                "webdav",
+                str(detail.get("target") or ""),
+                str(detail.get("config_generation") or ""),
+            )
+        except Exception:  # noqa: BLE001
+            return {"state": "pending_scope_unavailable"}
+        consent = facts.get("target_consent")
+        if not (isinstance(consent, dict) and consent.get("consented") is True):
+            return {"state": "pending_consent"}
+        alias_info = facts.get("device_alias")
+        alias = detail.get("target_alias") or (
+            alias_info.get("alias") if isinstance(alias_info, dict) else None
+        )
+        if not isinstance(alias, str) or not alias:
+            return {"state": "pending_alias_missing"}
+        point = self._frozen_verified_point(detail)
+        if point is None:
+            return {"state": "pending_descriptor_invalid"}
+        try:
+            descriptor_bytes = continuity_actions.descriptor_for_snapshot(
+                snapshot_id=str(snapshot_id),
+                family_id=str(family_id),
+                device_id=alias,
+                created_at=str(created_at),
+                package_name=str(package_name),
+                package_bytes=int(package_size),
+                package_sha256=str(package_sha),
+                source=source,
+            )
+        except Exception:  # noqa: BLE001
+            return {"state": "pending_descriptor_invalid"}
+        try:
+            parsed_expected = relations.parse_descriptor(
+                descriptor_bytes, expected_package_name=str(package_name)
+            )
+            if not relations.verify_descriptor(parsed_expected, point).verified:
+                return {"state": "pending_descriptor_invalid"}
+        except Exception:  # noqa: BLE001
+            return {"state": "pending_descriptor_invalid"}
+        descriptor_name = str(package_name) + relations.DESCRIPTOR_SUFFIX
+        fetch = getattr(client, "_fetch_descriptor", None)
+        if not callable(fetch):
+            return {"state": "pending_descriptor_unavailable"}
+        try:
+            raw = fetch(
+                descriptor_name, timeout=max(self.check_timeout, 0.1)
+            )
+        except webdav_backup.WebdavError as exc:
+            if exc.code != "WEBDAV_DESCRIPTOR_MISSING":
+                return {"state": "pending_descriptor_unavailable"}
+            denial = self._operation_scope_denial(detail)
+            if denial is not None:
+                return {"state": denial}
+            # Never write a descriptor over a missing/replaced/same-size
+            # different package.  Actual bytes are streamed once first.
+            outcome, _proof = self._verify_remote_object_round(
+                client,
+                str(package_name),
+                expected_size=int(package_size),
+                expected_sha256=str(package_sha),
+                proof_cache=proof_cache,
+            )
+            if outcome == "absent":
+                return {"state": "pending_descriptor_package_missing"}
+            if outcome == "mismatch":
+                return {"state": "pending_descriptor_package_mismatch"}
+            if outcome != "match":
+                return {"state": "pending_descriptor_package_unknown"}
+            denial = self._operation_scope_denial(detail)
+            if denial is not None:
+                return {"state": denial}
+            try:
+                with self._lock:
+                    self._require_operable()
+                    if self._retired:
+                        raise MaintenanceHostError(
+                            "HOST_RETIRED", "宿主正在退出，不能继续操作"
+                        )
+                    _endpoint_now, target_now, _gen_now = (
+                        self._webdav_target_identity_now()
+                    )
+                    if target_now != detail.get("target"):
+                        raise MaintenanceHostError(
+                            "CONTINUITY_SCOPE_CHANGED", "目标已变化"
+                        )
+                denial = self._operation_scope_denial(detail)
+                if denial is not None:
+                    return {"state": denial}
+                desc_result = client.publish_descriptor(
+                    str(package_name),
+                    descriptor_bytes,
+                    cancel=threading.Event(),
+                )
+            except MaintenanceHostError:
+                denial = self._operation_scope_denial(detail)
+                return {"state": denial or "pending_descriptor_scope"}
+            except Exception as exc:  # noqa: BLE001
+                denial = self._operation_scope_denial(detail)
+                if denial is not None:
+                    return {"state": denial}
+                code = str(
+                    getattr(exc, "code", "WEBDAV_DESCRIPTOR_FAILED")
+                )
+                try:
+                    ledger.record_descriptor_failed(
+                        operation_id, reason_code=code
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+                return {"state": "pending_descriptor_failed", "reason": code}
+            denial = self._operation_scope_denial(detail)
+            if denial is not None:
+                return {"state": denial}
+            raw = descriptor_bytes
+        except Exception:  # noqa: BLE001
+            return {"state": "pending_descriptor_unavailable"}
+        denial = self._operation_scope_denial(detail)
+        if denial is not None:
+            return {"state": denial}
+        if raw != descriptor_bytes:
+            return {"state": "pending_descriptor_mismatch"}
+        try:
+            ledger.record_descriptor_complete(
+                operation_id,
+                descriptor_name=descriptor_name,
+                descriptor_sha256=hashlib.sha256(raw).hexdigest(),
+            )
+        except Exception:  # noqa: BLE001
+            return {"state": "pending_descriptor_write_failed"}
+        return {"state": "descriptor_complete"}
+
+    def _reconcile_relation_for_operation(
+        self,
+        detail: dict[str, Any],
+        client,
+        proof_cache: dict[str, tuple[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        import continuity_host
+        import continuity_relations as relations
+        import webdav_backup
+
+        ledger = self.continuity_store
+        operation_id = str(detail.get("operation_id") or "")
+        denial = self._operation_scope_denial(detail)
+        if denial is not None:
+            return {"state": denial}
+        frozen = detail.get("frozen") or {}
+        name = frozen.get("target_name")
+        snapshot_id = frozen.get("snapshot_id")
+        package_sha = frozen.get("package_sha256")
+        package_size = frozen.get("package_size")
+        change_seq = detail.get("n")
+        if (
+            ledger is None
+            or not isinstance(name, str)
+            or not isinstance(snapshot_id, str)
+            or not isinstance(package_sha, str)
+            or type(package_size) is not int
+            or type(change_seq) is not int
+        ):
+            return {"state": "pending_missing"}
+        try:
+            facts = ledger.scope_facts(
+                "webdav",
+                str(detail.get("target") or ""),
+                str(detail.get("config_generation") or ""),
+            )
+        except Exception:  # noqa: BLE001
+            return {"state": "pending_scope_unavailable"}
+        consent = facts.get("target_consent")
+        if not (isinstance(consent, dict) and consent.get("consented") is True):
+            return {"state": "pending_consent"}
+        point = self._frozen_verified_point(detail)
+        if point is None:
+            return {"state": "pending_relation", "reason": "FROZEN_INVALID"}
+
+        def _pending(reason: str) -> dict[str, Any]:
+            denial = self._operation_scope_denial(detail)
+            if denial is not None:
+                return {"state": denial}
+            try:
+                ledger.record_operation_relation(
+                    operation_id, state="pending", reason=reason
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            return {"state": "pending_relation", "reason": reason}
+
+        try:
+            discovery = self._relist_continuity_discovery(client)
+            listing = discovery.listing
+        except Exception:  # noqa: BLE001
+            return _pending("RELIST_FAILED")
+        denial = self._operation_scope_denial(detail)
+        if denial is not None:
+            return {"state": denial}
+        versions = {item.name: item for item in listing.versions}
+        if (
+            name not in versions
+            or listing.truncated
+            or not listing.complete
+            or discovery is None
+        ):
+            return _pending("FINAL_OBJECT_MISSING")
+        if not getattr(discovery, "complete", False):
+            return _pending("DISCOVERY_INCOMPLETE")
+        report = getattr(discovery, "report", None)
+        candidate = next(
+            (
+                item
+                for item in (getattr(report, "candidates", ()) or ())
+                if getattr(item, "package_name", None) == name
+            ),
+            None,
+        )
+        if candidate is None:
+            return _pending("DESCRIPTOR_MISSING")
+        try:
+            descriptor_check = relations.verify_descriptor(
+                candidate.descriptor, point
+            )
+        except Exception:  # noqa: BLE001
+            return _pending("DESCRIPTOR_INVALID")
+        if not descriptor_check.verified:
+            return _pending(descriptor_check.reason or "DESCRIPTOR_MISMATCH")
+        own_item = versions.get(name)
+        if (
+            own_item is not None
+            and int(getattr(own_item, "size", 0) or 0) > 0
+            and int(own_item.size) != package_size
+        ):
+            return _pending("REMOTE_SIZE_MISMATCH")
+        # Reuse the same reconcile round's actual byte proof when present;
+        # otherwise stream this object once before establishing continuation.
+        outcome, _proof = self._verify_remote_object_round(
+            client,
+            name,
+            expected_size=package_size,
+            expected_sha256=package_sha,
+            proof_cache=proof_cache,
+        )
+        denial = self._operation_scope_denial(detail)
+        if denial is not None:
+            return {"state": denial}
+        if outcome == "absent":
+            return _pending("PACKAGE_MISSING")
+        if outcome == "mismatch":
+            return _pending("PACKAGE_MISMATCH")
+        if outcome != "match":
+            return _pending("PACKAGE_UNVERIFIED")
+
+        known_ids = set((facts.get("verified_packages") or {}).keys())
+        visible_ids = set()
+        for item in listing.versions:
+            match = webdav_backup.FINAL_PATTERN.fullmatch(item.name)
+            if match is not None:
+                visible_ids.add(match.group(2))
+        third = bool(visible_ids - known_ids)
+        if third:
+            return _pending("THIRD_POINT")
+        denial = self._operation_scope_denial(detail)
+        if denial is not None:
+            return {"state": denial}
+        try:
+            ledger.record_operation_relation(
+                operation_id, state="complete", reason=None
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        coverage = (
+            facts.get("coverage")
+            if isinstance(facts.get("coverage"), dict)
+            else {}
+        )
+        current_k = coverage.get("k")
+        if (
+            type(current_k) is int
+            and current_k == change_seq
+            and coverage.get("snapshot_id") == snapshot_id
+            and coverage.get("package_sha256") == package_sha
+        ):
+            try:
+                source = (
+                    frozen.get("source")
+                    if isinstance(frozen.get("source"), dict)
+                    else {}
+                )
+                denial = self._operation_scope_denial(detail)
+                if denial is not None:
+                    return {"state": denial}
+                if facts.get("base") is None and source.get("state") == "root":
+                    ledger.record_base(
+                        "webdav",
+                        str(detail.get("target") or ""),
+                        str(detail.get("config_generation") or ""),
+                        snapshot_id=snapshot_id,
+                        package_sha256=package_sha,
+                        change_seq=int(change_seq),
+                    )
+                ledger.record_inherited_point(
+                    "webdav",
+                    str(detail.get("target") or ""),
+                    str(detail.get("config_generation") or ""),
+                    snapshot_id=snapshot_id,
+                    package_sha256=package_sha,
+                    change_seq=int(change_seq),
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        return {"state": "confirmed"}
+
+    def reconcile_webdav_pending_operation(
+        self, operation_id: str
+    ) -> dict[str, Any]:
+        """Explicit cold-reopen audit of one original operation id/name."""
+        self._require_operable()
+        ledger = self.continuity_store
+        if ledger is None:
+            raise MaintenanceHostError(
+                "CONTINUITY_LEDGER_UNAVAILABLE", "接续账本不可用"
+            )
+        import continuity_host
+        import continuity_store
+
+        detail = ledger.operation_detail(operation_id)
+        if detail.get("state") in ("unknown", "ledger_corrupt"):
+            return {
+                "state": "unknown",
+                "error_code": detail.get("error_code"),
+            }
+        with self._lock:
+            active = self._ops.get(operation_id)
+            if (
+                isinstance(active, dict)
+                and active.get("phase") not in _TERMINAL
+                and not active.get("_core_retired")
+            ):
+                return {"state": "pending_in_flight"}
+        if not continuity_store.is_operation_unresolved(detail):
+            if detail.get("package_verified") is True:
+                self._settle_reconciled_package(detail)
+            return {"state": "resolved", "stage": detail.get("stage")}
+        if detail.get("stage") in ("intent", "frozen"):
+            return {"state": "pending_in_flight"}
+        denial = self._operation_scope_denial(detail)
+        if denial is not None:
+            return {"state": denial}
+        if (
+            not detail.get("possibly_sent")
+            and detail.get("package_verified") is not True
+            and detail.get("stage") in ("stale", "failed", "canceled")
+        ):
+            ledger.retire_operations([operation_id], code="HOST_RETIRED_UNSENT")
+            return {"state": "retired_unsent"}
+        with self._lock:
+            self._require_continuity_ready("webdav")
+            endpoint, target, generation = self._webdav_target_identity_now()
+        if detail.get("target") != target:
+            return {"state": "pending_wrong_target"}
+        frozen = detail.get("frozen") or {}
+        name = frozen.get("target_name")
+        expected_sha = frozen.get("package_sha256")
+        expected_size = frozen.get("package_size")
+        if (
+            not isinstance(name, str)
+            or not isinstance(expected_sha, str)
+            or type(expected_size) is not int
+        ):
+            return {"state": "pending_missing"}
+        source = frozen.get("source") if isinstance(frozen.get("source"), dict) else {}
+        descriptor_required = bool(detail.get("descriptor_required")) or source.get(
+            "state"
+        ) in ("root", "parent")
+        client = self._webdav_client(endpoint)
+        proof_cache: dict[str, tuple[str, Any]] = {}
+        if detail.get("package_verified") is not True:
+            try:
+                listing = client.inspect_collection(
+                    timeout=max(self.check_timeout, 0.1)
+                )
+                if not listing.complete:
+                    return {"state": "pending_list_incomplete"}
+                names = {item.name for item in listing.versions}
+            except Exception:  # noqa: BLE001 - uncertainty never settles/retries
+                return {"state": "pending_unknown"}
+            if name not in names:
+                return {"state": "pending_missing"}
+            outcome, _proof = self._verify_remote_object_round(
+                client,
+                name,
+                expected_size=expected_size,
+                expected_sha256=expected_sha,
+                proof_cache=proof_cache,
+            )
+            if outcome == "absent":
+                return {"state": "pending_missing"}
+            if outcome == "unknown":
+                return {"state": "pending_unknown"}
+            if outcome == "mismatch":
+                return {"state": "pending_mismatch"}
+            denial = self._operation_scope_denial(detail)
+            if denial is not None:
+                return {"state": denial}
+            try:
+                result = ledger.record_upload_proof(
+                    operation_id,
+                    remote_name=name,
+                    remote_size=expected_size,
+                    remote_sha256=expected_sha,
+                    reconcile=True,
+                    descriptor_required=descriptor_required,
+                )
+            except Exception:  # noqa: BLE001
+                return {"state": "pending_ledger"}
+            if result.get("state") != "confirmed":
+                return {
+                    "state": str(result.get("state") or "pending"),
+                    "result": result,
+                }
+            detail = ledger.operation_detail(operation_id)
+        denial = self._operation_scope_denial(detail)
+        if denial is not None:
+            return {"state": denial}
+        # Package proof/K is now durable.  Settle series/plan before any
+        # descriptor work so a later descriptor failure never rolls it back.
+        self._settle_reconciled_package(detail)
+        denial = self._operation_scope_denial(detail)
+        if denial is not None:
+            return {"state": denial}
+        if descriptor_required and detail.get("descriptor_state") != "complete":
+            descriptor_result = self._reconcile_descriptor_for_operation(
+                detail, client, proof_cache=proof_cache
+            )
+            if descriptor_result.get("state") != "descriptor_complete":
+                return descriptor_result
+            detail = ledger.operation_detail(operation_id)
+            denial = self._operation_scope_denial(detail)
+            if denial is not None:
+                return {"state": denial}
+        relation_result = self._reconcile_relation_for_operation(
+            detail, client, proof_cache=proof_cache
+        )
+        denial = self._operation_scope_denial(detail)
+        if denial is not None:
+            return {"state": denial}
+        try:
+            with self._lock:
+                self._cancel_webdav_checks_locked(
+                    "WEBDAV_CHECK_INVALIDATED", "未决操作已核对，重新检查远端"
+                )
+            self._start_webdav_check(endpoint, force=True, retry_enabled=True)
+        except Exception:  # noqa: BLE001 - result stays reported
+            pass
+        return relation_result
 
     # -- WD2 startup/reconnect read-only check ----------------------------
     @staticmethod
@@ -1069,20 +3526,9 @@ class MaintenanceHost:
         operations = state.get("operations")
         if not isinstance(operations, dict):
             return []
-        pending_stages = {
-            "intent",
-            "frozen",
-            "uploading",
-            "pending_result",
-        }
-        expected_scope = (
-            scope[0],
-            scope[1],
-            scope[2],
-            "webdav",
-            scope[4],
-            scope[5],
-        )
+        import continuity_store
+
+        current_target = str(scope[4])
         pending: list[dict[str, Any]] = []
         for op_id, item in operations.items():
             if not isinstance(item, dict):
@@ -1096,18 +3542,27 @@ class MaintenanceHost:
             if (
                 str(item.get("kind") or "") != "backup"
                 or str(item.get("category") or "") != "webdav"
-                or str(item.get("stage") or "") not in pending_stages
             ):
                 continue
-            item_scope = (
-                str(item.get("device_id") or ""),
-                str(item.get("profile_id") or ""),
-                str(item.get("generation") or ""),
-                str(item.get("category") or ""),
-                str(item.get("target") or ""),
-                str(item.get("config_generation") or ""),
+            # Same D/F/G/T (including old config generation/re-credentialed
+            # entries) cannot be bypassed while any possibly-sent or
+            # descriptor/relation-pending operation remains unresolved.
+            if str(item.get("target") or "") != current_target:
+                continue
+            if (
+                str(item.get("device_id") or "") != str(scope[0])
+                or str(item.get("profile_id") or "") != str(scope[1])
+                or str(item.get("generation") or "") != str(scope[2])
+            ):
+                continue
+            checker = getattr(continuity_store, "is_operation_unresolved", None)
+            unresolved = (
+                bool(checker(item)) if callable(checker) else (
+                    str(item.get("stage") or "")
+                    in ("intent", "frozen", "uploading", "pending_result")
+                )
             )
-            if item_scope != expected_scope:
+            if not unresolved:
                 continue
             pending.append(
                 {
@@ -1295,6 +3750,7 @@ class MaintenanceHost:
                 "visible_count": None,
                 "partial_count": 0,
                 "unknown_count": 0,
+                "descriptor_count": 0,
                 "empty": None,
                 "missing_key_parent": None,
                 "visible_versions": [],
@@ -1477,7 +3933,7 @@ class MaintenanceHost:
         return "error"
 
     def _classify_webdav_check_listing(
-        self, listing, scope: tuple[str, ...]
+        self, listing, scope: tuple[str, ...], *, discovery=None
     ) -> dict[str, Any]:
         signature = self._listing_signature(listing)
         base = {
@@ -1487,6 +3943,7 @@ class MaintenanceHost:
             "visible_count": int(listing.visible_count),
             "partial_count": int(listing.partial_count),
             "unknown_count": int(listing.unknown_count),
+            "descriptor_count": int(getattr(listing, "descriptor_count", 0) or 0),
             "empty": bool(listing.empty),
             "visible_versions": list(listing.versions),
             "listing_signature": signature,
@@ -1513,6 +3970,46 @@ class MaintenanceHost:
                 ),
                 "missing_key_parent": missing_parent,
                 "decision": None,
+            }
+        if (
+            self.webdav_relation_decider is None
+            and self.continuity_store is not None
+        ):
+            evaluated, _facts = self._evaluate_production_check(
+                scope, listing, discovery
+            )
+            decision = {
+                "verdict": evaluated.get("verdict"),
+                "reason": evaluated.get("reason"),
+                "relation": evaluated.get("relation"),
+                "branches": list(evaluated.get("branches") or []),
+                "effective_base_snapshot_id": evaluated.get(
+                    "effective_base_snapshot_id"
+                ),
+            }
+            if evaluated.get("source") is not None:
+                decision["source"] = evaluated["source"]
+            self._record_production_relation(scope, evaluated, listing)
+            if evaluated.get("verdict") == "safe_same_source":
+                return {
+                    **base,
+                    "state": "complete",
+                    "classification": "safe_same_source",
+                    "code": None,
+                    "message": None,
+                    "reason": str(evaluated.get("reason") or "REAL_SAME_SOURCE"),
+                    "missing_key_parent": False,
+                    "decision": decision,
+                }
+            return {
+                **base,
+                "state": "blocked",
+                "classification": "needs_wd3",
+                "code": "WEBDAV_RELATION_UNKNOWN",
+                "message": "远端备份来源或版本关系待核对，未自动发布",
+                "reason": str(evaluated.get("reason") or "RELATION_UNKNOWN"),
+                "missing_key_parent": False,
+                "decision": decision,
             }
         context = {
             "category": "webdav",
@@ -1665,13 +4162,50 @@ class MaintenanceHost:
                 record["error_code"] = None
                 record["error_message"] = None
                 record["updated_at"] = self._utc_text_now()
+            discovery = None
             try:
                 client = self._webdav_client(endpoint)
-                listing = self._inspect_webdav_listing(
-                    client,
-                    cancel=record["cancel"],
-                    timeout=self.check_timeout,
-                )
+                if (
+                    self.webdav_relation_decider is None
+                    and self.continuity_store is not None
+                ):
+                    allow_descriptors = False
+                    if self.continuity_store is not None:
+                        try:
+                            facts = self.continuity_store.scope_facts(
+                                "webdav", record["scope"][4], record["scope"][5]
+                            )
+                            allow_descriptors = bool(
+                                isinstance(facts.get("target_consent"), dict)
+                                and facts["target_consent"].get("consented") is True
+                            )
+                        except Exception:  # noqa: BLE001 - unconsented/closed
+                            allow_descriptors = False
+                    inspect_continuity = getattr(
+                        client, "inspect_continuity_collection", None
+                    )
+                    if callable(inspect_continuity):
+                        discovery = inspect_continuity(
+                            allow_descriptors=allow_descriptors,
+                            cancel=record["cancel"],
+                            timeout=self.check_timeout,
+                            max_seconds=self.check_timeout,
+                        )
+                        listing = getattr(discovery, "listing", None)
+                        if listing is None:
+                            raise RuntimeError("continuity discovery listing missing")
+                    else:
+                        listing = self._inspect_webdav_listing(
+                            client,
+                            cancel=record["cancel"],
+                            timeout=self.check_timeout,
+                        )
+                else:
+                    listing = self._inspect_webdav_listing(
+                        client,
+                        cancel=record["cancel"],
+                        timeout=self.check_timeout,
+                    )
             except Exception as exc:  # noqa: BLE001 - transport boundary
                 if record["cancel"].is_set() or isinstance(
                     exc, webdav_backup.WebdavCancelled
@@ -1796,8 +4330,12 @@ class MaintenanceHost:
                     return
                 if not self._webdav_check_scope_current_locked(record, endpoint):
                     return
+            try:
+                self._sync_continuity_identity()
+            except Exception:  # noqa: BLE001 - evaluation stays closed
+                pass
             result = self._classify_webdav_check_listing(
-                listing, record["scope"]
+                listing, record["scope"], discovery=discovery
             )
             with self._lock:
                 if self._webdav_checks.get(record["scope"]) is not record:
@@ -2110,7 +4648,7 @@ class MaintenanceHost:
             self._assert_schedule_secret_binding(latest)
 
     def _verify_webdav_pre_publish(
-        self, op: dict[str, Any], client, store
+        self, op: dict[str, Any], client, store, *, password: str | None = None
     ) -> None:
         """Re-list and recheck the shared publish gate immediately before PUT.
 
@@ -2122,10 +4660,14 @@ class MaintenanceHost:
 
         if op.get("category") != "webdav":
             return
+        new_flow = bool(
+            self.webdav_relation_decider is None
+            and self.continuity_store is not None
+        )
         with self._lock:
             if self._retired:
                 raise MaintenanceHostError(
-                    "HOST_RETIRED", "宿主已退休，请重新打开应用"
+                    "HOST_RETIRED", "宿主正在退出，不能继续操作"
                 )
             if op["_cancel"].is_set():
                 raise webdav_backup.WebdavCancelled()
@@ -2161,35 +4703,95 @@ class MaintenanceHost:
             expected_signature = record.get("listing_signature")
             expected_self = self._self_published_entries_token(record)
             check_id = record.get("check_id")
-        try:
-            current_listing = self._inspect_webdav_listing(
-                client, cancel=op["_cancel"], timeout=self.check_timeout
+            if new_flow and (
+                not isinstance(op.get("_ledger_check_id"), str)
+                or op.get("_ledger_check_id") != check_id
+            ):
+                raise MaintenanceHostError(
+                    "WEBDAV_CHECK_BLOCKED",
+                    "发布绑定检查已变化，已停止发布",
+                )
+        discovery = None
+        normalized = None
+        listing = None
+        if new_flow:
+            self._sync_continuity_identity()
+            try:
+                discovery = self._relist_continuity_discovery(
+                    client, cancel=op["_cancel"]
+                )
+                listing = discovery.listing
+            except webdav_backup.WebdavCancelled:
+                raise
+            except Exception as exc:  # noqa: BLE001 - pre-publish refusal
+                raise MaintenanceHostError(
+                    "WEBDAV_CHECK_BLOCKED", "远端核对失败，未上传"
+                ) from exc
+            if listing.truncated or not listing.complete:
+                raise MaintenanceHostError(
+                    "WEBDAV_CHECK_BLOCKED",
+                    "远端备份列表不完整，已停止发布",
+                )
+            evaluated, _facts = self._evaluate_production_check(
+                record["scope"], listing, discovery
             )
-        except webdav_backup.WebdavCancelled:
-            raise
-        except Exception as exc:  # noqa: BLE001 - pre-publish refusal
-            message = str(
-                getattr(exc, "message", "") or "远端核对失败"
+            if evaluated.get("verdict") != "safe_same_source":
+                raise MaintenanceHostError(
+                    "WEBDAV_CHECK_BLOCKED",
+                    f"发布前关系复核未通过：{evaluated.get('reason') or 'UNKNOWN'}",
+                )
+            if evaluated.get("source") != op.get("_ledger_source"):
+                raise MaintenanceHostError(
+                    "WEBDAV_CHECK_BLOCKED",
+                    "发布前来源已变化，已停止发布",
+                )
+            if self._listing_signature(listing) != expected_signature:
+                raise MaintenanceHostError(
+                    "WEBDAV_CHECK_BLOCKED",
+                    "远端备份列表已变化，已停止发布",
+                )
+            normalized = webdav_backup.normalize_listing(listing)
+            if normalized.truncated or not normalized.complete:
+                raise MaintenanceHostError(
+                    "WEBDAV_CHECK_BLOCKED",
+                    "远端备份列表不完整，已停止发布",
+                )
+            if not self._webdav_listing_matches_check(record, normalized):
+                raise MaintenanceHostError(
+                    "WEBDAV_CHECK_BLOCKED",
+                    "远端备份列表已变化，已停止发布",
+                )
+            self._verify_required_publish_origins(
+                client,
+                source_spec=op.get("_ledger_source"),
+                facts=_facts,
             )
-            raise MaintenanceHostError(
-                "WEBDAV_CHECK_BLOCKED",
-                f"远端核对失败，未上传：{message}",
-            ) from exc
-        normalized = webdav_backup.normalize_listing(current_listing)
-        if normalized.truncated or not normalized.complete:
-            raise MaintenanceHostError(
-                "WEBDAV_CHECK_BLOCKED",
-                "远端备份列表不完整，已停止发布",
-            )
-        if not self._webdav_listing_matches_check(record, normalized):
-            raise MaintenanceHostError(
-                "WEBDAV_CHECK_BLOCKED",
-                "远端备份列表已变化，已停止发布",
-            )
+        else:
+            try:
+                current_listing = self._inspect_webdav_listing(
+                    client, cancel=op["_cancel"], timeout=self.check_timeout
+                )
+            except webdav_backup.WebdavCancelled:
+                raise
+            except Exception as exc:  # noqa: BLE001 - pre-publish refusal
+                raise MaintenanceHostError(
+                    "WEBDAV_CHECK_BLOCKED", "远端核对失败，未上传"
+                ) from exc
+            normalized = webdav_backup.normalize_listing(current_listing)
+            if normalized.truncated or not normalized.complete:
+                raise MaintenanceHostError(
+                    "WEBDAV_CHECK_BLOCKED",
+                    "远端备份列表不完整，已停止发布",
+                )
+            if not self._webdav_listing_matches_check(record, normalized):
+                raise MaintenanceHostError(
+                    "WEBDAV_CHECK_BLOCKED",
+                    "远端备份列表已变化，已停止发布",
+                )
         with self._lock:
             if self._retired:
                 raise MaintenanceHostError(
-                    "HOST_RETIRED", "宿主已退休，请重新打开应用"
+                    "HOST_RETIRED", "宿主正在退出，不能继续操作"
                 )
             if op["_cancel"].is_set():
                 raise webdav_backup.WebdavCancelled()
@@ -2228,6 +4830,23 @@ class MaintenanceHost:
                     "WEBDAV_CHECK_BLOCKED",
                     "远端核对已失效，已停止发布",
                 )
+            if new_flow:
+                evaluated2, _facts2 = self._evaluate_production_check(
+                    record2["scope"], listing, discovery
+                )
+                if (
+                    evaluated2.get("verdict") != "safe_same_source"
+                    or evaluated2.get("source") != op.get("_ledger_source")
+                ):
+                    raise MaintenanceHostError(
+                        "WEBDAV_CHECK_BLOCKED",
+                        "远端关系已失效，已停止发布",
+                    )
+                if self._listing_signature(listing) != expected_signature:
+                    raise MaintenanceHostError(
+                        "WEBDAV_CHECK_BLOCKED",
+                        "远端备份列表已变化，已停止发布",
+                    )
 
     # -- automatic backup schedule ----------------------------------------
     def forget_credentials(self) -> dict[str, int]:
@@ -3226,6 +5845,7 @@ class MaintenanceHost:
                 work = self._managed_selections.pop(selection_id, None)
                 self._selections.pop(selection_id, None)
                 self._remote_selections.pop(selection_id, None)
+                self._wd3_adopt_selections.pop(selection_id, None)
                 self._managed_consumed.discard(selection_id)
                 if work is not None:
                     removed.append(work)
@@ -3277,6 +5897,7 @@ class MaintenanceHost:
             work = self._managed_selections.pop(selection_id, None)
             self._selections.pop(selection_id, None)
             self._remote_selections.pop(selection_id, None)
+            self._wd3_adopt_selections.pop(selection_id, None)
             self._managed_consumed.discard(selection_id)
         if work is not None:
             try:
@@ -5734,6 +8355,13 @@ class MaintenanceHost:
                 "AI_PORTABLE_PASSWORD_REQUIRED",
                 "包含 AI 密钥的备份必须设置备份密码",
             )
+        new_flow = bool(
+            category == "webdav"
+            and self.webdav_relation_decider is None
+            and self.continuity_store is not None
+        )
+        ready_check_id = None
+        source_spec: dict[str, Any] | None = None
         with self._lock:
             payload = {
                 "password": password,
@@ -5792,16 +8420,58 @@ class MaintenanceHost:
                 target, config_generation = self._target_identity(
                     category, endpoint, store
                 )
+                if (
+                    category == "webdav"
+                    and self.webdav_relation_decider is None
+                    and self.continuity_store is not None
+                ):
+                    if self._unsaved_input:
+                        raise MaintenanceHostError(
+                            "CONTINUITY_UNSAVED_INPUT",
+                            "存在未保存输入，禁止发布远端备份",
+                        )
+                    facts = self.continuity_store.scope_facts(
+                        "webdav", target, config_generation
+                    )
+                    consent = facts.get("target_consent")
+                    if not (
+                        isinstance(consent, dict)
+                        and consent.get("consented") is True
+                    ):
+                        raise MaintenanceHostError(
+                            "WEBDAV_CONSENT_REQUIRED",
+                            "目标尚未取得连续备份明确许可，仅可只读查看旧列表",
+                        )
                 self._verify_schedule_binding_locked(
                     request_id, category, config_generation=config_generation
                 )
                 if category == "webdav":
-                    self._assert_webdav_check_ready_locked(
+                    ready_record = self._assert_webdav_check_ready_locked(
                         endpoint, store, config_generation
                     )
+                    ready_check_id = ready_record.get("check_id")
                     self._assert_no_unresolved_webdav_publish_locked(
                         endpoint, store
                     )
+                    if new_flow:
+                        import continuity_host
+
+                        webdav_scope = self._webdav_check_scope(
+                            endpoint, store
+                        )
+                        facts = self.continuity_store.scope_facts(
+                            "webdav", target, config_generation
+                        )
+                        source_spec = continuity_host.source_declaration_for_publish(
+                            facts,
+                            profile_id=facts.get("profile_id")
+                            or self._webdav_check_scope(endpoint, store)[1],
+                        )
+                        if source_spec is None:
+                            raise MaintenanceHostError(
+                                "CONTINUITY_SOURCE_UNRESOLVED",
+                                "无法确定本次快照的明确来源，未发布",
+                            )
             except MaintenanceHostError as exc:
                 if exc.code == "BACKUP_SCHEDULE_STALE":
                     raise
@@ -5821,6 +8491,12 @@ class MaintenanceHost:
             op["_include_ai_config"] = bool(include_ai_config)
             op["_ledger_target"] = target
             op["_ledger_config_generation"] = config_generation
+            op["_ledger_host_id"] = self._host_instance_id
+            op["_ledger_check_id"] = ready_check_id
+            op["_ledger_source"] = source_spec
+            op["_ledger_scope"] = (
+                webdav_scope if new_flow else None
+            )
             self._apply_schedule_binding(
                 op,
                 request_id,
@@ -5829,16 +8505,26 @@ class MaintenanceHost:
             )
             if self.continuity_store is not None:
                 try:
+                    begin_kwargs: dict[str, Any] = {
+                        "kind": "backup",
+                        "category": category,
+                        "target": target,
+                        "config_generation": config_generation,
+                        "trigger": "scheduled" if op.get("_scheduled") else "manual",
+                        "plan_revision": op.get("_schedule_revision"),
+                        "policy_generation": op.get("_schedule_policy_generation"),
+                        "request_id": request_id,
+                    }
+                    if new_flow:
+                        begin_kwargs.update(
+                            {
+                                "host_id": self._host_instance_id,
+                                "check_id": ready_check_id,
+                                "source": source_spec,
+                            }
+                        )
                     self.continuity_store.begin_operation(
-                        op["operation_id"],
-                        kind="backup",
-                        category=category,
-                        target=target,
-                        config_generation=config_generation,
-                        trigger="scheduled" if op.get("_scheduled") else "manual",
-                        plan_revision=op.get("_schedule_revision"),
-                        policy_generation=op.get("_schedule_policy_generation"),
-                        request_id=request_id,
+                        op["operation_id"], **begin_kwargs
                     )
                 except Exception as exc:  # noqa: BLE001 - fail before any snapshot/upload
                     code = str(
@@ -5894,6 +8580,103 @@ class MaintenanceHost:
             client = self._webdav_client(endpoint)
             package_path = work.path / f"{op['operation_id']}.kgmbackup"
             kind = "full"
+            new_flow = bool(
+                category == "webdav"
+                and self.webdav_relation_decider is None
+                and self.continuity_store is not None
+            )
+            source_spec: dict[str, Any] | None = None
+            snapshot_source_arg = None
+            if new_flow:
+                import continuity_host
+                from app.local import continuity as continuity_state
+
+                self._sync_continuity_identity()
+                ledger = self.continuity_store
+                with self._lock:
+                    if self._retired:
+                        raise MaintenanceHostError(
+                            "HOST_RETIRED", "宿主正在退出，不能继续操作"
+                        )
+                    if self._unsaved_input:
+                        raise MaintenanceHostError(
+                            "CONTINUITY_UNSAVED_INPUT", "存在未保存输入，禁止发布"
+                        )
+                    self._require_continuity_ready("webdav")
+                    current_scope = self._webdav_check_scope(
+                        endpoint, store or self.webdav_store
+                    )
+                    if (
+                        current_scope[4] != op.get("_ledger_target")
+                        or current_scope[5] != op.get("_ledger_config_generation")
+                    ):
+                        raise MaintenanceHostError(
+                            "WEBDAV_CHECK_BLOCKED", "目标或配置代已变化"
+                        )
+                    ready_record = self._webdav_checks.get(current_scope)
+                    if (
+                        not isinstance(ready_record, dict)
+                        or ready_record.get("state") != "complete"
+                        or ready_record.get("classification")
+                        != "safe_same_source"
+                        or ready_record.get("check_id")
+                        != op.get("_ledger_check_id")
+                    ):
+                        raise MaintenanceHostError(
+                            "WEBDAV_CHECK_BLOCKED", "发布绑定的检查已失效"
+                        )
+                facts = ledger.scope_facts(
+                    "webdav",
+                    str(op.get("_ledger_target") or ""),
+                    str(op.get("_ledger_config_generation") or ""),
+                )
+                alias_info_at_start = facts.get("device_alias")
+                source_alias = (
+                    alias_info_at_start.get("alias")
+                    if isinstance(alias_info_at_start, dict)
+                    else None
+                )
+                consent = facts.get("target_consent")
+                if not (
+                    isinstance(consent, dict)
+                    and consent.get("consented") is True
+                ):
+                    raise MaintenanceHostError(
+                        "WEBDAV_CONSENT_REQUIRED", "目标尚未取得明确许可"
+                    )
+                state = ledger.load()
+                source_spec = continuity_host.source_declaration_for_publish(
+                    facts,
+                    profile_id=str(
+                        facts.get("profile_id")
+                        or state.get("profile_id")
+                        or op.get("_ledger_profile")
+                        or ""
+                    )
+                    or None,
+                )
+                if source_spec is None:
+                    raise MaintenanceHostError(
+                        "CONTINUITY_SOURCE_UNRESOLVED",
+                        "无法确定本次快照的明确来源，未上传",
+                    )
+                if source_spec != op.get("_ledger_source"):
+                    raise MaintenanceHostError(
+                        "CONTINUITY_SCOPE_CHANGED",
+                        "本次操作冻结的来源已变化，未上传",
+                    )
+                if source_spec["state"] == "root":
+                    snapshot_source_arg = continuity_state.SnapshotSourceSpec(
+                        state="root"
+                    )
+                else:
+                    snapshot_source_arg = continuity_state.SnapshotSourceSpec(
+                        state="parent",
+                        parent_snapshot_id=source_spec["parent_snapshot_id"],
+                        parent_package_sha256=source_spec[
+                            "parent_package_sha256"
+                        ],
+                    )
             if requested == "incremental" and self._webdav_has_head(client, store):
                 kind = "incremental"
                 head_name = self._webdav_series_head(store)
@@ -5931,6 +8714,8 @@ class MaintenanceHost:
                     "cancel": op["_cancel"],
                     "progress": lambda value: self._progress(op, value),
                 }
+                if new_flow and snapshot_source_arg is not None:
+                    snapshot_kwargs["snapshot_source"] = snapshot_source_arg
                 ai_portable = self._snapshot_ai_portable(op, password)
                 if ai_portable is not None:
                     snapshot_kwargs["ai_portable"] = ai_portable
@@ -5955,6 +8740,8 @@ class MaintenanceHost:
                     "cancel": op["_cancel"],
                     "progress": lambda value: self._progress(op, value),
                 }
+                if new_flow and snapshot_source_arg is not None:
+                    snapshot_kwargs["snapshot_source"] = snapshot_source_arg
                 ai_portable = self._snapshot_ai_portable(op, password)
                 if ai_portable is not None:
                     snapshot_kwargs["ai_portable"] = ai_portable
@@ -6002,15 +8789,21 @@ class MaintenanceHost:
                         or actual_sha != freeze_info["sha256"]
                     ):
                         raise ValueError("package bytes differ from snapshot result")
+                    freeze_kwargs = {
+                        "snapshot_id": str(freeze_info["snapshot_id"]),
+                        "n": int(freeze_info["n"]),
+                        "package_sha256": str(freeze_info["sha256"]),
+                        "package_size": int(freeze_info["size"]),
+                        "target_name": target_name,
+                        "manifest_created_at": freeze_info.get("created_at"),
+                        "lineage_id": str(freeze_info["lineage_id"]),
+                    }
+                    if new_flow and source_spec is not None:
+                        freeze_kwargs["snapshot_source"] = source_spec
+                    if new_flow and isinstance(source_alias, str) and source_alias:
+                        freeze_kwargs["target_alias"] = source_alias
                     self.continuity_store.freeze_operation(
-                        op["operation_id"],
-                        snapshot_id=str(freeze_info["snapshot_id"]),
-                        n=int(freeze_info["n"]),
-                        package_sha256=str(freeze_info["sha256"]),
-                        package_size=int(freeze_info["size"]),
-                        target_name=target_name,
-                        manifest_created_at=freeze_info.get("created_at"),
-                        lineage_id=str(freeze_info["lineage_id"]),
+                        op["operation_id"], **freeze_kwargs
                     )
                 except Exception as exc:  # noqa: BLE001 - refusal before upload
                     code = str(
@@ -6029,9 +8822,15 @@ class MaintenanceHost:
                 raise webdav_backup.WebdavCancelled()
 
             if category == "webdav":
+                if new_flow:
+                    self._assert_host_scope_authorized(op)
                 # Re-enumerate/compare before mark_uploading/PUT; an abort here
                 # must not leave this operation in a false uploading state.
-                self._verify_webdav_pre_publish(op, client, store)
+                self._verify_webdav_pre_publish(
+                    op, client, store, password=password
+                )
+                if new_flow:
+                    self._assert_host_scope_authorized(op)
 
             if self.continuity_store is not None:
                 # Revalidate the original package and current scope right
@@ -6146,6 +8945,8 @@ class MaintenanceHost:
                         "CONTINUITY_SCOPE_CHANGED",
                         "远端结果已不属于当前目标或代次，未写入当前账本",
                     )
+            if new_flow:
+                self._assert_host_scope_authorized(op)
             proof_kind = str(getattr(upload, "proof_kind", "") or "")
             remote_sha = getattr(upload, "remote_sha256", None)
             remote_size = getattr(upload, "remote_size", None)
@@ -6170,12 +8971,16 @@ class MaintenanceHost:
                 )
                 if proof_confirmed:
                     try:
+                        proof_kwargs: dict[str, Any] = {
+                            "remote_name": upload.name,
+                            "remote_size": int(remote_size),
+                            "remote_sha256": str(remote_sha),
+                            "active_operation_ids": active_ids,
+                        }
+                        if new_flow:
+                            proof_kwargs["descriptor_required"] = True
                         ledger_result = self.continuity_store.record_upload_proof(
-                            op["operation_id"],
-                            remote_name=upload.name,
-                            remote_size=int(remote_size),
-                            remote_sha256=str(remote_sha),
-                            active_operation_ids=active_ids,
+                            op["operation_id"], **proof_kwargs
                         )
                     except Exception as exc:  # noqa: BLE001 - persistence unclear
                         code = str(
@@ -6318,6 +9123,371 @@ class MaintenanceHost:
                         "远端结果已不属于当前目标或代次，未写入当前账本",
                     )
             if (
+                new_flow
+                and proof_confirmed
+                and scope_current
+                and self.continuity_store is not None
+            ):
+                import continuity_actions
+                import continuity_host
+                import continuity_relations as relations
+                import webdav_backup
+
+                ledger = self.continuity_store
+                scope_target = str(op.get("_ledger_target") or "")
+                scope_config = str(op.get("_ledger_config_generation") or "")
+                created_at = str(
+                    (snapshot.manifest or {}).get("created_at")
+                    or freeze_info.get("created_at")
+                    or ""
+                )
+                alias = None
+                descriptor_bytes = None
+                descriptor_state = "pending"
+                try:
+                    if new_flow:
+                        self._assert_host_scope_authorized(op)
+                    facts_after = ledger.scope_facts(
+                        "webdav", scope_target, scope_config
+                    )
+                    alias_info = facts_after.get("device_alias")
+                    alias = (
+                        alias_info.get("alias")
+                        if isinstance(alias_info, dict)
+                        else None
+                    )
+                    if not isinstance(alias, str) or not alias:
+                        raise MaintenanceHostError(
+                            "WEBDAV_CONSENT_REQUIRED", "缺少目标随机别名"
+                        )
+                    descriptor_bytes = continuity_actions.descriptor_for_snapshot(
+                        snapshot_id=str(freeze_info["snapshot_id"]),
+                        family_id=str(freeze_info["lineage_id"]),
+                        device_id=alias,
+                        created_at=created_at,
+                        package_name=upload.name,
+                        package_bytes=int(freeze_info["size"]),
+                        package_sha256=str(freeze_info["sha256"]),
+                        source=dict(source_spec or {"state": "unknown"}),
+                    )
+                    with self._lock:
+                        if (
+                            self._retired
+                            or not self._host_scope_current_for_op(op, destination)
+                        ):
+                            raise MaintenanceHostError(
+                                "CONTINUITY_SCOPE_CHANGED",
+                                "目标或作用域已变化，未写接续说明",
+                            )
+                    try:
+                        if new_flow:
+                            self._assert_host_scope_authorized(op)
+                        desc_result = client.publish_descriptor(
+                            upload.name, descriptor_bytes, cancel=op["_cancel"]
+                        )
+                        if new_flow:
+                            self._assert_host_scope_authorized(op)
+                        ledger.record_descriptor_complete(
+                            op["operation_id"],
+                            descriptor_name=desc_result.name,
+                            descriptor_sha256=desc_result.sha256,
+                        )
+                        op["_descriptor_state"] = "complete"
+                        op["_descriptor_name"] = desc_result.name
+                        descriptor_state = "complete"
+                    except Exception as desc_exc:  # noqa: BLE001 - separate layer
+                        desc_code = str(
+                            getattr(desc_exc, "code", "WEBDAV_DESCRIPTOR_FAILED")
+                        )
+                        if desc_code in {
+                            "CONTINUITY_SCOPE_CHANGED",
+                            "WEBDAV_CONSENT_REQUIRED",
+                            "HOST_RETIRED",
+                        }:
+                            raise
+                        try:
+                            ledger.record_descriptor_failed(
+                                op["operation_id"], reason_code=desc_code
+                            )
+                        except Exception:  # noqa: BLE001
+                            pass
+                        op["_descriptor_state"] = "failed"
+                        op["_descriptor_error"] = desc_code
+                        descriptor_state = "failed"
+                except Exception as pre_desc_exc:  # noqa: BLE001 - package success stands
+                    desc_code = str(
+                        getattr(
+                            pre_desc_exc,
+                            "code",
+                            "WEBDAV_DESCRIPTOR_FAILED",
+                        )
+                    )
+                    if desc_code in {
+                        "CONTINUITY_SCOPE_CHANGED",
+                        "WEBDAV_CONSENT_REQUIRED",
+                        "HOST_RETIRED",
+                    }:
+                        raise
+                    try:
+                        ledger.record_descriptor_failed(
+                            op["operation_id"], reason_code=desc_code
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+                    op["_descriptor_state"] = "failed"
+                    op["_descriptor_error"] = desc_code
+                    descriptor_state = "failed"
+                if new_flow:
+                    self._assert_host_scope_authorized(op)
+                try:
+                    ledger.record_verified_package(
+                        "webdav",
+                        scope_target,
+                        scope_config,
+                        snapshot_id=str(freeze_info["snapshot_id"]),
+                        package_sha256=str(freeze_info["sha256"]),
+                        package_size=int(freeze_info["size"]),
+                        family_id=str(freeze_info["lineage_id"]),
+                        change_seq=int(freeze_info["n"]),
+                        created_at=created_at,
+                        source_state=str(
+                            (source_spec or {}).get("state") or "unknown"
+                        ),
+                        parent_snapshot_id=(source_spec or {}).get(
+                            "parent_snapshot_id"
+                        ),
+                        parent_package_sha256=(source_spec or {}).get(
+                            "parent_package_sha256"
+                        ),
+                    )
+                except Exception:  # noqa: BLE001 - package proof already durable
+                    pass
+                relation_pending = True
+                relation_reason = "FINAL_RELIST_FAILED"
+                third = False
+                op_relation_state = "pending"
+                try:
+                    if new_flow:
+                        self._assert_host_scope_authorized(op)
+                    final_discovery = self._relist_continuity_discovery(client)
+                    if new_flow:
+                        self._assert_host_scope_authorized(op)
+                    final_listing = final_discovery.listing
+                    if final_listing.truncated or not final_listing.complete:
+                        relation_reason = "LIST_INCOMPLETE"
+                    else:
+                        versions_now = {
+                            item.name: item for item in final_listing.versions
+                        }
+                        own_item = versions_now.get(upload.name)
+                        if own_item is None:
+                            relation_reason = "FINAL_OWN_MISSING"
+                        else:
+                            facts_after2 = ledger.scope_facts(
+                                "webdav", scope_target, scope_config
+                            )
+                            known = set(
+                                (facts_after2.get("verified_packages") or {}).keys()
+                            )
+                            visible_ids = set()
+                            for item in final_listing.versions:
+                                match = webdav_backup.FINAL_PATTERN.fullmatch(item.name)
+                                if match is not None:
+                                    visible_ids.add(match.group(2))
+                            third = bool(visible_ids - known)
+                            descriptor_complete = descriptor_state == "complete"
+                            discovery_complete = bool(
+                                getattr(final_discovery, "complete", False)
+                            )
+                            own_descriptor_ok = False
+                            probe_ok = False
+                            own_verify_reason = None
+                            if descriptor_complete and discovery_complete:
+                                try:
+                                    point = relations.VerifiedPoint(
+                                        snapshot_id=str(freeze_info["snapshot_id"]),
+                                        package_sha256=str(freeze_info["sha256"]),
+                                        package_bytes=int(freeze_info["size"]),
+                                        family_id=str(freeze_info["lineage_id"]),
+                                        change_seq=int(freeze_info["n"]),
+                                        created_at=created_at,
+                                        package_name=upload.name,
+                                        source_state=str(
+                                            (source_spec or {}).get("state")
+                                            or "unknown"
+                                        ),
+                                        parent_snapshot_id=(
+                                            source_spec or {}
+                                        ).get("parent_snapshot_id"),
+                                        parent_package_sha256=(
+                                            source_spec or {}
+                                        ).get("parent_package_sha256"),
+                                    )
+                                    report = getattr(final_discovery, "report", None)
+                                    candidate = next(
+                                        (
+                                            item
+                                            for item in (
+                                                getattr(report, "candidates", ())
+                                                or ()
+                                            )
+                                            if getattr(item, "package_name", None)
+                                            == upload.name
+                                        ),
+                                        None,
+                                    )
+                                    if candidate is None:
+                                        own_verify_reason = "DESCRIPTOR_MISSING_FINAL"
+                                    else:
+                                        verify_desc = relations.verify_descriptor(
+                                            candidate.descriptor, point
+                                        )
+                                        own_descriptor_ok = bool(verify_desc.verified)
+                                        if not own_descriptor_ok:
+                                            own_verify_reason = (
+                                                verify_desc.reason
+                                                or "DESCRIPTOR_MISMATCH"
+                                            )
+                                except Exception:  # noqa: BLE001
+                                    own_descriptor_ok = False
+                                    own_verify_reason = "DESCRIPTOR_VERIFY_FAILED"
+                            if own_descriptor_ok:
+                                listed_size = int(
+                                    getattr(own_item, "size", 0) or 0
+                                )
+                                if (
+                                    listed_size > 0
+                                    and listed_size != int(freeze_info["size"])
+                                ):
+                                    probe_ok = False
+                                    own_verify_reason = "REMOTE_SIZE_MISMATCH"
+                                else:
+                                    # The upload transport already performed
+                                    # the real post-MOVE GET SHA-256 proof
+                                    # bound to this frozen package/name; final
+                                    # relist + descriptor verification close
+                                    # the round without a second package GET.
+                                    probe_ok = bool(proof_confirmed)
+                            if new_flow:
+                                self._assert_host_scope_authorized(op)
+                            if own_descriptor_ok and probe_ok:
+                                current_scope = self._webdav_check_scope(
+                                    endpoint, store or self.webdav_store
+                                )
+                                with self._lock:
+                                    bucket = self._remote_verifications.setdefault(
+                                        tuple(current_scope), {}
+                                    )
+                                    bucket[upload.name] = {
+                                        "snapshot_id": str(freeze_info["snapshot_id"]),
+                                        "sha256": str(freeze_info["sha256"]),
+                                        "package_size": int(freeze_info["size"]),
+                                        "listed_size": int(own_item.size),
+                                        "modified_at": getattr(
+                                            own_item, "modified_at", None
+                                        ),
+                                    }
+                            if third:
+                                relation_pending = True
+                                relation_reason = "THIRD_POINT"
+                                op_relation_state = (
+                                    "complete"
+                                    if descriptor_complete
+                                    and discovery_complete
+                                    and own_descriptor_ok
+                                    and probe_ok
+                                    else "pending"
+                                )
+                            elif not descriptor_complete:
+                                relation_pending = True
+                                relation_reason = "DESCRIPTOR_PENDING"
+                            elif not discovery_complete:
+                                relation_pending = True
+                                relation_reason = "FINAL_RELIST_INCOMPLETE"
+                            elif not own_descriptor_ok:
+                                relation_pending = True
+                                relation_reason = (
+                                    own_verify_reason or "DESCRIPTOR_MISMATCH"
+                                )
+                            elif not probe_ok:
+                                relation_pending = True
+                                relation_reason = (
+                                    own_verify_reason
+                                    or "PACKAGE_POST_VERIFY_UNKNOWN"
+                                )
+                            else:
+                                relation_pending = False
+                                relation_reason = None
+                                op_relation_state = "complete"
+                                try:
+                                    facts_final = ledger.scope_facts(
+                                        "webdav", scope_target, scope_config
+                                    )
+                                    if (
+                                        not isinstance(
+                                            facts_final.get("base"), dict
+                                        )
+                                        and (source_spec or {}).get("state")
+                                        == "root"
+                                    ):
+                                        ledger.record_base(
+                                            "webdav",
+                                            scope_target,
+                                            scope_config,
+                                            snapshot_id=str(
+                                                freeze_info["snapshot_id"]
+                                            ),
+                                            package_sha256=str(
+                                                freeze_info["sha256"]
+                                            ),
+                                            change_seq=int(freeze_info["n"]),
+                                        )
+                                    ledger.record_inherited_point(
+                                        "webdav",
+                                        scope_target,
+                                        scope_config,
+                                        snapshot_id=str(freeze_info["snapshot_id"]),
+                                        package_sha256=str(freeze_info["sha256"]),
+                                        change_seq=int(freeze_info["n"]),
+                                    )
+                                except Exception:  # noqa: BLE001
+                                    pass
+                except Exception as rel_exc:  # noqa: BLE001 - final relist
+                    rel_code = str(
+                        getattr(rel_exc, "code", "RELIST_FAILED")
+                    )
+                    if rel_code in {
+                        "CONTINUITY_SCOPE_CHANGED",
+                        "WEBDAV_CONSENT_REQUIRED",
+                        "HOST_RETIRED",
+                    }:
+                        raise
+                    relation_pending = True
+                    relation_reason = rel_code
+                    op_relation_state = "pending"
+                if new_flow:
+                    self._assert_host_scope_authorized(op)
+                op["_continuity_third_point"] = third
+                op["_continuity_relation_pending"] = relation_pending
+                op["_continuity_relation_reason"] = relation_reason
+                try:
+                    ledger.record_operation_relation(
+                        op["operation_id"],
+                        state=op_relation_state,
+                        reason=relation_reason,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+                if new_flow:
+                    self._assert_host_scope_authorized(op)
+                if proof_confirmed and not self._host_scope_current_for_op(
+                    op, destination
+                ):
+                    raise MaintenanceHostError(
+                        "CONTINUITY_SCOPE_CHANGED",
+                        "远端结果已不属于当前目标或代次，未更新当前系列",
+                    )
+            if (
                 destination == "webdav"
                 and proof_confirmed
                 and scope_current
@@ -6346,17 +9516,31 @@ class MaintenanceHost:
                     )
                 ):
                     series_current = False
-            if upload.verified and scope_current:
+            if proof_confirmed and scope_current:
+                if new_flow:
+                    self._assert_host_scope_authorized(op)
                 if series_current:
                     self._record_webdav_series(upload.name, kind=kind, store=store)
-                if op.get("_scheduled"):
-                    self._record_scheduled_success(
-                        upload.name,
-                        destination=destination,
-                        full=kind == "full",
-                        revision=op.get("_schedule_revision"),
-                        operation_id=op["operation_id"],
-                    )
+                    if op.get("_scheduled"):
+                        self._record_scheduled_success(
+                            upload.name,
+                            destination=destination,
+                            full=kind == "full",
+                            revision=op.get("_schedule_revision"),
+                            operation_id=op["operation_id"],
+                        )
+                if new_flow:
+                    with self._lock:
+                        self._cancel_webdav_checks_locked(
+                            "WEBDAV_CHECK_INVALIDATED",
+                            "发布完成后需要重新核对远端集合",
+                        )
+                    try:
+                        self._start_webdav_check(
+                            endpoint, force=True, retry_enabled=True
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
             op["_actual_mode"] = kind
             op["_requested_mode"] = requested
             with self._lock:
@@ -6370,6 +9554,8 @@ class MaintenanceHost:
                         f"WebDAV 备份版本：{upload.name}。"
                         "远端已有版本不会被覆盖。"
                     )
+                    if op.get("_continuity_relation_pending"):
+                        notice += " 接续关系待核对。"
                 elif upload_verified:
                     notice = (
                         f"WebDAV 备份已发布：{upload.name}，"
@@ -6504,6 +9690,7 @@ class MaintenanceHost:
         request_id: str,
         version_name: str,
         endpoint_fingerprint: str,
+        wd3_adopt_binding: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             payload = {
@@ -6558,6 +9745,8 @@ class MaintenanceHost:
                 raise
             op = self._new_op(request_id, "restore", "downloading", fingerprint)
             op["category"] = category
+            if isinstance(wd3_adopt_binding, dict):
+                op["_wd3_adopt_binding"] = dict(wd3_adopt_binding)
             # Choosing a version replaces any previous handed-out staging.
             self._sweep_managed_staging(version_change=True)
             owner = f"host:{op['operation_id']}:{category}-download"
@@ -6631,6 +9820,17 @@ class MaintenanceHost:
                         "config_generation": origin_generation,
                         "target": origin_target,
                     }
+                    if isinstance(op.get("_wd3_adopt_binding"), dict):
+                        bound = dict(op["_wd3_adopt_binding"])
+                        bound.update(
+                            {
+                                "download_operation_id": op["operation_id"],
+                                "selection_id": selection_id,
+                                "download_sha256": download.sha256,
+                                "download_name": version_name,
+                            }
+                        )
+                        self._wd3_adopt_selections[selection_id] = bound
                     op["selection"] = {
                         "selection_id": selection_id,
                         "display_name": version_name,
@@ -6726,6 +9926,9 @@ class MaintenanceHost:
                 if selection_id in self._managed_selections
                 else "local_restore"
             )
+            bound = self._wd3_adopt_selections.get(selection_id)
+            if isinstance(bound, dict):
+                op["_wd3_adopt_binding"] = dict(bound)
             self._sweep_managed_staging()
             owner = f"host:{op['operation_id']}:verify"
             try:
@@ -6984,6 +10187,46 @@ class MaintenanceHost:
                 pass
         return rebuilt, work
 
+    def _snapshot_wd3_confirm_precheck(
+        self,
+        request_id: str,
+        operation_id: str,
+        generation: int,
+        confirmation_token: str,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            if request_id in self._by_request:
+                return None
+            op = self._ops.get(operation_id)
+            if (
+                not isinstance(op, dict)
+                or op.get("kind") != "restore"
+                or op.get("generation") != generation
+                or op.get("phase") != "preview"
+                or op.get("_cancelling") is True
+            ):
+                return None
+            preview = op.get("preview") or {}
+            if not isinstance(preview, dict):
+                return None
+            token = preview.get("preview_id")
+            if not token or token != confirmation_token:
+                return None
+            origin = self._remote_selections.get(op.get("_selection_id"))
+            if not isinstance(origin, dict) or origin.get("category") != "webdav":
+                return None
+            binding = self._wd3_adopt_binding_for_op(op)
+            if binding is None:
+                return None
+            snapshot_op = dict(op)
+            snapshot_op["preview"] = dict(preview)
+            return {
+                "op": snapshot_op,
+                "origin": dict(origin),
+                "binding": dict(binding),
+                "operation_id": operation_id,
+            }
+
     def confirm_restore(
         self,
         *,
@@ -6992,6 +10235,39 @@ class MaintenanceHost:
         generation: int,
         confirmation_token: str,
     ) -> dict[str, Any]:
+        # WD3-bound adopt confirmations re-read remote data and the choice
+        # outside self._lock; ordinary manual restores skip this entirely.
+        precheck_fingerprint = self._fingerprint(
+            "restore-confirm",
+            {
+                "operation_id": operation_id,
+                "generation": generation,
+                "confirmation_token": confirmation_token,
+            },
+        )
+        prechecked = None
+        try:
+            prechecked = self._snapshot_wd3_confirm_precheck(
+                request_id,
+                operation_id,
+                generation,
+                confirmation_token,
+            )
+            if prechecked is not None:
+                self._recheck_adopt_choice_before_confirm(
+                    prechecked["op"],
+                    prechecked["origin"],
+                    prechecked["binding"],
+                )
+        except MaintenanceHostError as exc:
+            self._record_rejection(
+                request_id,
+                "restore",
+                precheck_fingerprint,
+                exc,
+                diag_event="webdav_restore",
+            )
+            raise
         with self._lock:
             fingerprint = self._fingerprint(
                 "restore-confirm",
@@ -7026,6 +10302,20 @@ class MaintenanceHost:
                 origin = self._remote_selections.get(op.get("_selection_id"))
                 if origin is not None:
                     self._check_remote_origin(origin)
+                    binding = self._wd3_adopt_binding_for_op(op)
+                    if binding is not None:
+                        if (
+                            prechecked is None
+                            or prechecked.get("operation_id") != operation_id
+                            or prechecked.get("binding") != binding
+                        ):
+                            raise MaintenanceHostError(
+                                "CONTINUITY_CHOICE_STALE",
+                                "采用选择绑定已变化，请重新核对",
+                            )
+                        op["_wd3_adoption_verified_token"] = binding.get("token")
+                    else:
+                        op.pop("_wd3_adoption_verified_token", None)
                 if self.restore_core is None:
                     raise MaintenanceHostError("HOST_CORE_UNAVAILABLE", "恢复核心尚未就绪")
             except MaintenanceHostError as exc:
@@ -7100,6 +10390,7 @@ class MaintenanceHost:
             target = origin.get("target")
             config_generation = origin.get("config_generation")
             trusted = False
+            identity_matches = False
             if (
                 isinstance(target, str)
                 and target
@@ -7117,8 +10408,52 @@ class MaintenanceHost:
                     match = webdav_backup.FINAL_PATTERN.fullmatch(
                         origin["version_name"]
                     )
-                    if match is not None and match.group(2) == snapshot_id:
+                    identity_matches = bool(
+                        match is not None and match.group(2) == snapshot_id
+                    )
+                    if self.webdav_relation_decider is not None:
+                        # Legacy injected-decider path keeps its existing
+                        # explicit-verdict trust contract.
+                        trusted = identity_matches
+                    elif identity_matches and category == "webdav":
+                        binding = self._wd3_adopt_binding_for_op(op)
+                        bound_ok = False
+                        if isinstance(binding, dict):
+                            facts = ledger.scope_facts(
+                                "webdav", str(target), str(config_generation)
+                            )
+                            choice = facts.get("choice")
+                            bound_ok = bool(
+                                op.get("_wd3_adoption_verified_token")
+                                == binding.get("token")
+                                and binding.get("token")
+                                == (
+                                    choice.get("binding_token")
+                                    if isinstance(choice, dict)
+                                    else None
+                                )
+                                and isinstance(choice, dict)
+                                and choice.get("choice") == "adopt_remote"
+                                and not choice.get("invalidated")
+                                and binding.get("selected_snapshot_id")
+                                == snapshot_id
+                                and binding.get("version_name")
+                                == origin.get("version_name")
+                                and binding.get("package_sha256") == package_sha
+                                and origin.get("sha256") == package_sha
+                                and binding.get("target") == origin.get("target")
+                                and binding.get("config_generation")
+                                == origin.get("config_generation")
+                            )
+                        # Unproven ordinary manual restore is never a trusted
+                        # parent in the production WD3 path.
+                        trusted = bound_ok
+                    elif identity_matches:
+                        # Preserve the independent Nextcloud compatibility path.
                         trusted = True
+                    else:
+                        trusted = False
+                    if trusted:
                         context["target_name"] = origin["version_name"]
                 except Exception:  # noqa: BLE001 - unverified adoption stays isolated
                     trusted = False
@@ -7141,6 +10476,26 @@ class MaintenanceHost:
                     )
                 except Exception:  # noqa: BLE001 - target unavailable stays unscoped
                     pass
+            if (
+                category == "webdav"
+                and self.webdav_relation_decider is None
+                and not trusted
+                and op.get("_wd3_adopt_binding") is None
+                and self._wd3_adopt_selections.get(op.get("_selection_id")) is None
+                and identity_matches
+                and isinstance(package_sha, str)
+                and package_sha
+                and isinstance(package_bytes, int)
+                and package_bytes > 0
+                and origin.get("sha256") == package_sha
+                and target == origin.get("target")
+                and config_generation == origin.get("config_generation")
+            ):
+                # Preserve the exact manually installed WebDAV origin identity
+                # only; it is not trusted until explicit full verification with
+                # confirm_adopted_snapshot_id succeeds in this scope.
+                context["manual_origin"] = True
+                context["target_name"] = origin["version_name"]
             context.update(
                 {
                     "trusted": trusted,
