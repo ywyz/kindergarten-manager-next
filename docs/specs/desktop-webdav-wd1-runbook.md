@@ -1,6 +1,6 @@
 # WD1 本机修改与备份覆盖点运行单
 
-2026-12-31 · [WD1 G1 退修复审](../bootstrap/desktop-webdav-wd1-g1-rework-20261231.md)通过，G2 未启动 · [唯一执行提示词](../tasks/current.md) · [WD0 复现](../bootstrap/desktop-webdav-wd0-review.md) · [写入清单](../bootstrap/desktop-webdav-wd0-write-inventory.md) · [总方案](desktop-webdav-continuity.md) · [验收矩阵](desktop-webdav-continuity-acceptance.md)
+2027-01-01 · [WD1 G1 退修复审](../bootstrap/desktop-webdav-wd1-g1-rework-20261231.md)通过 · [WD1 G2 七批复核](../bootstrap/desktop-webdav-wd1-g2-20270101.md)完成，止于 G2 · [唯一执行提示词](../tasks/current.md) · [WD0 复现](../bootstrap/desktop-webdav-wd0-review.md) · [写入清单](../bootstrap/desktop-webdav-wd0-write-inventory.md) · [总方案](desktop-webdav-continuity.md) · [验收矩阵](desktop-webdav-continuity-acceptance.md)
 
 [差集和测试数据](desktop-webdav-wd1-test-matrix.md)列出 14 张空表、T01–07、K01–09、V01–04。G1 重开时、批 02 前评审 [ADR 0009 提案](../adr/0009-webdav-snapshot-lineage-proposal.md)是否影响新头。未定案时仅按获准的本机状态范围设计，后续若需来源字段再独立评审迁移。禁止提前加入未知清单字段、偷偷写说明或借提案开启联网。
 
@@ -12,7 +12,7 @@
 
 ## 首次核查与重新进入条件
 
-2026-12-31 已在 `dev@e6ccff9` 完成[重开评审](../bootstrap/desktop-webdav-wd1-reopen-20261231.md)和[WD1 G1 退修复审](../bootstrap/desktop-webdav-wd1-g1-rework-20261231.md)。R1 反馈事务、R2 计划身份和 R3 上传证明已有设计与失败回归判据，尚未修复。第 1、2 项记录首轮暂停及重开条件。第 3 项纳入下一轮 G2 批 02，迁移和跨版检查在同一轮完成。
+2026-12-31 在 `dev@e6ccff9` 完成[重开评审](../bootstrap/desktop-webdav-wd1-reopen-20261231.md)和[WD1 G1 退修复审](../bootstrap/desktop-webdav-wd1-g1-rework-20261231.md)，当时 R1–R3 仅有设计与失败回归判据。2027-01-01 已在候选树 `72530bae` 复核反馈事务、计划身份和上传证明。以下第 1、2 项保留首次暂停及重开条件，第 3 项在批 02 首次执行，批 07 同树复验。
 
 [结论](../bootstrap/desktop-webdav-wd1-g0-g1-review.md) · [来源与文件](../bootstrap/desktop-webdav-wd1-g0-baseline.md) · [实测](../bootstrap/desktop-webdav-wd1-g1-evidence.md) · [字段及资源](../bootstrap/desktop-webdav-wd1-g1-fields.md)
 
@@ -65,7 +65,7 @@
 
 ## G2 串行实施与批次交接
 
-**下一轮交付范围为批 01–07 全部内容。** 按[当前任务](../tasks/current.md#wd1-执行提示词)执行。批 01 是七批的起点，批 02 的本机迁移审查、实施和跨版复验纳入同轮。原 OpenCode 会话逐批交付，Codex 独立复核通过后直接接续下一批。未过项在原批保留首败、退修并另根复验，不能跳批。
+**批 01–07 已串行交付，见[WD1 G2 七批复核](../bootstrap/desktop-webdav-wd1-g2-20270101.md)。** 原 OpenCode 逐批实施，Codex 独立复核后交接下一批。各批保留首败并在新根复验。批 02 已完成本机单头迁移及首轮跨版检查。下表保留当轮分工及验收边界，后续以[当前任务](../tasks/current.md#wd1-执行提示词)为准。
 
 每批提交路径、修改前后 blob、实际事务、回滚点、测试原始结果和剩余风险。后批只用前批核准结果。下列相对路径中 L 为 `backend/app/local/`，D1 为 `frontend/src/d1/`。同一文件由原 OpenCode 串行维护。新增路径须在该批开始前明确，未在清单的文件停写并交差异。
 
