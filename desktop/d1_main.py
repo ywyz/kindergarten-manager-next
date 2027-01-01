@@ -8448,14 +8448,29 @@ def _build_maintenance_host(args, runtime, lifecycle, bundle):
     # Resolve a crash-interrupted restore only after the new host/window has
     # been constructed, before any scheduler or network work can begin.  A
     # normal startup has no notice and this is a no-op.
+    startup_reconcile: dict | None = None
     try:
-        host.reconcile_startup_restore()
+        result = host.reconcile_startup_restore()
+        if isinstance(result, dict):
+            startup_reconcile = result
     except Exception:  # noqa: BLE001 - pending ledger keeps old coverage isolated
-        pass
+        startup_reconcile = {"state": "recovery_pending"}
+    startup_blocked = isinstance(startup_reconcile, dict) and startup_reconcile.get(
+        "state"
+    ) in {"recovery_pending", "ledger_unavailable"}
+    # WD2: establish the read-only startup check after local restore/maintenance
+    # resolution and before the first scheduler tick can consider a WebDAV
+    # publish.  It never blocks window creation or the main thread and makes no
+    # request when WebDAV is unconfigured or local-only.
+    if not startup_blocked:
+        try:
+            host.start_startup_check()
+        except Exception:  # noqa: BLE001 - startup check is non-blocking
+            pass
     # The scheduler thread belongs to this host and this runtime only.  A
     # disabled or unconfigured schedule starts nothing; an enabled one wakes
     # on its poll interval and merges a missed slot into one catch-up run.
-    if schedule_store is not None:
+    if schedule_store is not None and not startup_blocked:
         try:
             host.start_schedule_worker()
         except Exception:  # noqa: BLE001 - never block startup on the timer

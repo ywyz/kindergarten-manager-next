@@ -95,10 +95,78 @@ class WebdavVersion:
     modified_at: str | None
 
 
+@dataclass(frozen=True)
+class CollectionListing:
+    """One read-only Depth 1 listing with completeness evidence.
+
+    ``versions`` is the legacy visible window (at most 200 final packages).
+    Completeness/counts are captured before that slice so a 201st valid item or
+    a truncated/oversized response cannot be mistaken for a complete listing.
+    """
+
+    versions: tuple[WebdavVersion, ...]
+    complete: bool
+    raw_valid_count: int
+    truncated: bool = False
+    partial_count: int = 0
+    unknown_count: int = 0
+
+    @property
+    def visible_count(self) -> int:
+        return len(self.versions)
+
+    @property
+    def empty(self) -> bool:
+        return (
+            self.complete
+            and self.raw_valid_count == 0
+            and self.partial_count == 0
+            and self.unknown_count == 0
+        )
+
+
+def normalize_listing(value: object) -> CollectionListing:
+    """Normalize a real inspection or a legacy test-double list result.
+
+    A bare list is accepted only for existing test doubles; because it carries
+    no raw-count/completeness metadata, exactly 200 returned items are not
+    treated as proof of completeness.
+    """
+    if isinstance(value, CollectionListing):
+        return value
+    if isinstance(value, (list, tuple)):
+        items = list(value)
+    else:
+        raw_items = getattr(value, "versions", ())
+        items = list(raw_items) if isinstance(raw_items, (list, tuple)) else []
+    truncated = bool(getattr(value, "truncated", False))
+    raw_count = getattr(value, "raw_count", None)
+    if type(raw_count) is not int or raw_count < len(items):
+        raw_count = len(items)
+    if raw_count > MAX_LIST_VERSIONS:
+        truncated = True
+    explicit_complete = getattr(value, "complete", None)
+    if isinstance(explicit_complete, bool):
+        complete = explicit_complete and not truncated
+    else:
+        complete = (not truncated) and raw_count < MAX_LIST_VERSIONS
+    partial_count = getattr(value, "partial_count", 0)
+    unknown_count = getattr(value, "unknown_count", 0)
+    return CollectionListing(
+        versions=tuple(items[:MAX_LIST_VERSIONS]),
+        complete=bool(complete),
+        raw_valid_count=int(raw_count),
+        truncated=bool(truncated),
+        partial_count=int(partial_count or 0),
+        unknown_count=int(unknown_count or 0),
+    )
+
+
 class _TruncatedVersions(list[WebdavVersion]):
     """The visible window cannot prove an absent parent is missing."""
 
     truncated = True
+    raw_count = 0
 
 
 @dataclass(frozen=True)
@@ -206,10 +274,13 @@ def _load_bundled_public_roots(context: ssl.SSLContext) -> None:
     context.load_verify_locations(cafile=certifi.where())
 
 
-def _read_body_bounded(response, limit: int) -> bytes:
+def _read_body_bounded(
+    response, limit: int, *, cancel: threading.Event | None = None
+) -> bytes:
     chunks: list[bytes] = []
     total = 0
     while True:
+        _check_cancel(cancel)
         chunk = response.read(min(65536, limit - total + 1))
         if not chunk:
             break
@@ -220,13 +291,17 @@ def _read_body_bounded(response, limit: int) -> bytes:
     return b"".join(chunks)
 
 
-def _parse_version_entries(body: bytes, collection_path: str) -> list[WebdavVersion]:
+def _parse_collection_entries(
+    body: bytes, collection_path: str
+) -> tuple[list[WebdavVersion], dict[str, int]]:
     try:
         root = ET.fromstring(body)
     except ET.ParseError as exc:
         raise WebdavError("WEBDAV_RESPONSE_INVALID", "WebDAV 版本列表格式不正确") from exc
     entries: list[WebdavVersion] = []
     seen: set[str] = set()
+    partial_count = 0
+    unknown_count = 0
     for response in root.iter(f"{{{DAV_NS}}}response"):
         href = response.findtext(f"{{{DAV_NS}}}href")
         if not href:
@@ -237,15 +312,25 @@ def _parse_version_entries(body: bytes, collection_path: str) -> list[WebdavVers
             # never used as a download path.
             continue
         name = urllib.parse.unquote(path[len(collection_path):])
-        if "/" in name or "\\" in name or name in ("", ".", ".."):
+        if name in ("", ".", ".."):
+            # The collection's own response is expected in a Depth 1 reply.
+            continue
+        if "/" in name or "\\" in name:
+            unknown_count += 1
             continue
         if not FINAL_PATTERN.fullmatch(name):
+            if PARTIAL_PATTERN.fullmatch(name):
+                partial_count += 1
+            else:
+                unknown_count += 1
             continue
         prop = response.find(f"{{{DAV_NS}}}propstat/{{{DAV_NS}}}prop")
         if prop is None:
+            unknown_count += 1
             continue
         resource_type = prop.find(f"{{{DAV_NS}}}resourcetype")
         if resource_type is not None and resource_type.find(f"{{{DAV_NS}}}collection") is not None:
+            unknown_count += 1
             continue
         size_text = prop.findtext(f"{{{DAV_NS}}}getcontentlength")
         try:
@@ -264,6 +349,214 @@ def _parse_version_entries(body: bytes, collection_path: str) -> list[WebdavVers
             )
         )
     entries.sort(key=lambda item: item.name, reverse=True)
+    return entries, {
+        "partial_count": partial_count,
+        "unknown_count": unknown_count,
+    }
+
+
+def _dav_status_code(text: object) -> int | None:
+    if not isinstance(text, str):
+        return None
+    match = re.search(r"HTTP/\d+(?:\.\d+)?\s+(\d{3})", text.strip())
+    if match is None:
+        return None
+    return int(match.group(1))
+
+
+def _strict_prop_from_propstats(
+    response: ET.Element, *, context: str, collection: bool = False
+) -> ET.Element:
+    """Return the successful prop element or raise a DAV error.
+
+    A 207 multistatus response with a 403 propstat (or no propstat/status/prop)
+    is not a complete readable result.  Missing fields never become a fake
+    empty listing or a complete entry.
+    """
+    status_elem = response.find(f"{{{DAV_NS}}}status")
+    direct_code = _dav_status_code(
+        status_elem.text if status_elem is not None else None
+    )
+    if direct_code is not None and not 200 <= direct_code < 300:
+        if direct_code in (401, 403):
+            raise WebdavError(
+                "WEBDAV_AUTH_FAILED", "WebDAV 用户名或密码不正确，或没有访问权限"
+            )
+        raise WebdavError(
+            "WEBDAV_RESPONSE_INVALID",
+            f"WebDAV {context}条目状态不可读取（{direct_code}）",
+        )
+    propstats = list(response.findall(f"{{{DAV_NS}}}propstat"))
+    if not propstats:
+        # A collection response with direct 2xx status but no propstat is
+        # missing the required DAV property fields.
+        raise WebdavError(
+            "WEBDAV_RESPONSE_INVALID",
+            f"WebDAV {context}响应缺少必要属性",
+        )
+    combined = ET.Element(f"{{{DAV_NS}}}prop")
+    selected_count = 0
+    failed_codes: list[int] = []
+    for propstat in propstats:
+        status = propstat.find(f"{{{DAV_NS}}}status")
+        prop = propstat.find(f"{{{DAV_NS}}}prop")
+        code = _dav_status_code(status.text if status is not None else None)
+        if code is None or prop is None:
+            raise WebdavError(
+                "WEBDAV_RESPONSE_INVALID",
+                f"WebDAV {context}响应缺少必要字段",
+            )
+        if 200 <= code < 300:
+            selected_count += 1
+            for child in list(prop):
+                combined.append(child)
+            continue
+        failed_codes.append(code)
+    if selected_count == 0:
+        if collection and any(code in (401, 403) for code in failed_codes):
+            raise WebdavError(
+                "WEBDAV_AUTH_FAILED", "WebDAV 用户名或密码不正确，或没有访问权限"
+            )
+        code = failed_codes[0] if failed_codes else 0
+        raise WebdavError(
+            "WEBDAV_RESPONSE_INVALID",
+            f"WebDAV {context}属性不可读取（{code}）",
+        )
+    # A failed propstat is only harmless if the successful propstate(s)
+    # actually supplied the required fields checked by the caller.
+    return combined
+
+
+def _parse_collection_entries_strict(
+    body: bytes, collection_path: str
+) -> tuple[list[WebdavVersion], dict[str, int]]:
+    try:
+        root = ET.fromstring(body)
+    except ET.ParseError as exc:
+        raise WebdavError(
+            "WEBDAV_RESPONSE_INVALID", "WebDAV 版本列表格式不正确"
+        ) from exc
+    if root.tag != f"{{{DAV_NS}}}multistatus":
+        raise WebdavError(
+            "WEBDAV_RESPONSE_INVALID",
+            "WebDAV 服务器返回的不是 DAV multistatus 响应",
+        )
+    base_path = urllib.parse.unquote(collection_path)
+    if not base_path.endswith("/"):
+        base_path += "/"
+    entries: list[WebdavVersion] = []
+    seen: set[str] = set()
+    partial_count = 0
+    unknown_count = 0
+    collection_seen = False
+    responses = list(root.iter(f"{{{DAV_NS}}}response"))
+    if not responses:
+        raise WebdavError(
+            "WEBDAV_RESPONSE_INVALID",
+            "WebDAV 版本列表响应为空且不完整",
+        )
+    for response in responses:
+        href_elem = response.find(f"{{{DAV_NS}}}href")
+        href = href_elem.text if href_elem is not None else None
+        if not isinstance(href, str) or not href.strip():
+            raise WebdavError(
+                "WEBDAV_RESPONSE_INVALID",
+                "WebDAV 版本列表响应缺少 href",
+            )
+        decoded_path = urllib.parse.unquote(
+            urllib.parse.urlsplit(href.strip()).path
+        )
+        if decoded_path.rstrip("/") == base_path.rstrip("/"):
+            collection_seen = True
+            prop = _strict_prop_from_propstats(
+                response, context="目录", collection=True
+            )
+            resource_type = prop.find(f"{{{DAV_NS}}}resourcetype")
+            if (
+                resource_type is None
+                or resource_type.find(f"{{{DAV_NS}}}collection") is None
+            ):
+                raise WebdavError(
+                    "WEBDAV_RESPONSE_INVALID",
+                    "WebDAV 目录响应缺少 collection 资源类型",
+                )
+            continue
+        if not decoded_path.startswith(base_path):
+            # Answers outside the configured collection are ignored, never
+            # used as a download path (legacy/defensive boundary).
+            continue
+        name = decoded_path[len(base_path):]
+        if "\\" in name or name.endswith("/") or "/" in name:
+            unknown_count += 1
+            continue
+        if not name or name in (".", ".."):
+            raise WebdavError(
+                "WEBDAV_RESPONSE_INVALID",
+                "WebDAV 版本列表包含不合法路径",
+            )
+        if not FINAL_PATTERN.fullmatch(name):
+            if PARTIAL_PATTERN.fullmatch(name):
+                partial_count += 1
+            else:
+                unknown_count += 1
+            continue
+        prop = _strict_prop_from_propstats(
+            response, context="备份条目", collection=False
+        )
+        resource_type = prop.find(f"{{{DAV_NS}}}resourcetype")
+        if resource_type is None:
+            raise WebdavError(
+                "WEBDAV_RESPONSE_INVALID",
+                "WebDAV 备份条目缺少 resourcetype 字段",
+            )
+        if resource_type.find(f"{{{DAV_NS}}}collection") is not None:
+            raise WebdavError(
+                "WEBDAV_RESPONSE_INVALID",
+                "WebDAV 备份条目不能是目录",
+            )
+        size_text = prop.findtext(f"{{{DAV_NS}}}getcontentlength")
+        if size_text is None:
+            raise WebdavError(
+                "WEBDAV_RESPONSE_INVALID",
+                "WebDAV 备份条目缺少大小字段",
+            )
+        try:
+            size_value = int(size_text.strip())
+            if size_value < 0:
+                raise ValueError
+        except (TypeError, ValueError) as exc:
+            raise WebdavError(
+                "WEBDAV_RESPONSE_INVALID",
+                "WebDAV 备份条目大小字段不合法",
+            ) from exc
+        modified = prop.findtext(f"{{{DAV_NS}}}getlastmodified")
+        if name in seen:
+            raise WebdavError(
+                "WEBDAV_RESPONSE_INVALID",
+                "远端备份列表存在同名版本，请保留整组文件并重新检查",
+            )
+        seen.add(name)
+        entries.append(
+            WebdavVersion(
+                name=name,
+                size=size_value,
+                modified_at=modified.strip() if modified else None,
+            )
+        )
+    if not collection_seen:
+        raise WebdavError(
+            "WEBDAV_RESPONSE_INVALID",
+            "WebDAV 版本列表缺少目录响应",
+        )
+    entries.sort(key=lambda item: item.name, reverse=True)
+    return entries, {
+        "partial_count": partial_count,
+        "unknown_count": unknown_count,
+    }
+
+
+def _parse_version_entries(body: bytes, collection_path: str) -> list[WebdavVersion]:
+    entries, _markers = _parse_collection_entries(body, collection_path)
     return entries
 
 
@@ -474,14 +767,22 @@ class WebdavClient:
             )
         return {"ok": True, "created": True}
 
-    def list_versions(self, *, cancel: threading.Event | None = None) -> list[WebdavVersion]:
+    def _fetch_collection_xml(
+        self,
+        *,
+        cancel: threading.Event | None = None,
+        timeout: float | None = None,
+    ) -> bytes:
         body = (
             b'<?xml version="1.0" encoding="utf-8"?>'
             b'<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/>'
             b"<d:getcontentlength/><d:getlastmodified/></d:prop></d:propfind>"
         )
         _check_cancel(cancel)
-        connection, path, guard = self._open("PROPFIND", None)
+        deadline = None if timeout is None else max(0.1, float(timeout))
+        connection, path, guard = self._open(
+            "PROPFIND", None, deadline=deadline
+        )
         response = None
         try:
             connection.putheader("Depth", "1")
@@ -502,7 +803,9 @@ class WebdavClient:
                 raise WebdavError(
                     "WEBDAV_HTTP_ERROR", f"WebDAV 服务器返回错误（{status}）"
                 )
-            raw = _read_body_bounded(response, MAX_MULTISTATUS_BYTES)
+            raw = _read_body_bounded(
+                response, MAX_MULTISTATUS_BYTES, cancel=cancel
+            )
         except WebdavError:
             raise
         except Exception as exc:  # noqa: BLE001 - transport boundary
@@ -510,10 +813,50 @@ class WebdavClient:
         finally:
             self._finish(connection, response, guard)
         _check_cancel(cancel)
-        entries = _parse_version_entries(raw, self._collection_path_quoted)
+        return raw
+
+    def inspect_collection(
+        self,
+        *,
+        cancel: threading.Event | None = None,
+        timeout: float | None = None,
+    ) -> CollectionListing:
+        """Read-only Depth 1 listing with strict completeness evidence.
+
+        Never creates the collection, uploads, or downloads package bodies.
+        ``timeout`` caps the whole-probe deadline for startup/reconnect checks.
+        Non-DAV/200 HTML, failed/missing responses, missing href/status/props
+        and invalid entry sizes are errors -- never a complete empty listing.
+        """
+        raw = self._fetch_collection_xml(
+            cancel=cancel, timeout=timeout
+        )
+        entries, markers = _parse_collection_entries_strict(
+            raw, self._collection_path_quoted
+        )
+        raw_count = len(entries)
+        truncated = raw_count > MAX_LIST_VERSIONS
+        visible = tuple(entries[:MAX_LIST_VERSIONS])
+        return CollectionListing(
+            versions=visible,
+            complete=not truncated,
+            raw_valid_count=raw_count,
+            truncated=truncated,
+            partial_count=int(markers.get("partial_count", 0)),
+            unknown_count=int(markers.get("unknown_count", 0)),
+        )
+
+    def list_versions(self, *, cancel: threading.Event | None = None) -> list[WebdavVersion]:
+        """Historical lenient display listing (download/LC compatibility)."""
+        raw = self._fetch_collection_xml(cancel=cancel)
+        entries, _markers = _parse_collection_entries(
+            raw, self._collection_path_quoted
+        )
         if len(entries) > MAX_LIST_VERSIONS:
-            return _TruncatedVersions(entries[:MAX_LIST_VERSIONS])
-        return entries
+            marker = _TruncatedVersions(entries[:MAX_LIST_VERSIONS])
+            marker.raw_count = len(entries)
+            return marker
+        return list(entries)
 
     def _propfind_status(
         self, body: bytes, *, depth: str, deadline: float

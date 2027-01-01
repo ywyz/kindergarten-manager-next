@@ -211,6 +211,14 @@ class _Store:
     def load(self):
         return self.loaded
 
+    def status(self):
+        return {
+            "configured": True,
+            "url": self.loaded.url,
+            "username": self.loaded.username,
+            "password_available": True,
+        }
+
 
 class _Client:
     def __init__(self):
@@ -220,6 +228,9 @@ class _Client:
         self.pre_upload_phase = None
         self.pre_upload_progress = None
         self.upload_progress_seen = []
+
+    def list_versions(self):
+        return []
 
     def upload(self, path, snapshot_id, *, created_at=None, cancel=None, progress=None):
         if self.host is not None and self.request_id is not None:
@@ -255,7 +266,13 @@ def _webdav_host(tmp_path, backup, client, request_id, *, nextcloud=False):
         **{store_key: _Store()},
         webdav_client_factory=lambda _endpoint: client,
         webdav_work_root=tmp_path / "webdav-work",
+        webdav_relation_decider=lambda _context: {
+            "verdict": "safe_same_source",
+            "reason": "weekly-diagnostics-fixture-explicit",
+        },
     )
+    if not nextcloud:
+        host.webdav_list_versions()
     backup.host = host
     backup.request_id = request_id
     client.host = host

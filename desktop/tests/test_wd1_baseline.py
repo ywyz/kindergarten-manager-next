@@ -73,6 +73,9 @@ def _host_with_schedule(tmp_path, *, client=None, backup=None):
         interval_hours=6,
     )
     schedule_store.save(schedule)
+    # The check is bound to the current schedule revision once the schedule
+    # store exists; prime it for this legacy R2 fixture.
+    host.webdav_list_versions()
     return host, backup_obj, store, client_obj, schedule_store
 
 
@@ -673,46 +676,38 @@ def test_wd0_order_fixture_gated_list_and_catch_up_publish(tmp_path, monkeypatch
                     return_value=UUID(hex=WD0_FIXED_IDS[2]),
                 ),
             ):
+                # WD2: the held read-only list is a pending check; the due
+                # schedule tick must refuse to publish before the list answer.
                 plan = host._run_schedule_tick(
                     now=datetime.fromisoformat(WD0_SCHEDULE_NOW)
                 )
-                assert plan is not None and plan["mode"] == "full"
+                assert plan is None
                 auto = [
                     op
                     for op in host._ops.values()
                     if op["request_id"].startswith("scheduled-")
                 ]
-                assert len(auto) == 1
-                status = _wait_phase(
-                    host, auto[0]["request_id"], {"completed", "error"}
-                )
-                assert status["phase"] == "completed", status
-            p2_files = [
-                p
+                assert auto == []
+            requests_while_held = [r["method"] for r in state.requests]
+            assert requests_while_held == [
+                "PROPFIND",
+                "PUT",
+                "MOVE",
+                "HEAD",
+                "PROPFIND",
+                "PUT",
+                "MOVE",
+                "HEAD",
+                "PROPFIND",
+            ]
+            assert not any(
+                "20261228T000000Z" in p.name
                 for p in (state.root / "dav").iterdir()
-                if "20261228T000000Z" in p.name
-            ]
-            assert len(p2_files) == 1
-            p2_path = p2_files[0]
-            p2_name = p2_path.name
-            p2_bytes = p2_path.read_bytes()
-            p2_sha = hashlib.sha256(p2_bytes).hexdigest()
-            requests_while_p2_done = [r["method"] for r in state.requests]
-            assert requests_while_p2_done == [
-                "PROPFIND",
-                "PUT",
-                "MOVE",
-                "HEAD",
-                "PROPFIND",
-                "PUT",
-                "MOVE",
-                "HEAD",
-                "PROPFIND",
-                "PROPFIND",
-                "PUT",
-                "MOVE",
-                "HEAD",
-            ]
+            )
+            unchanged_schedule = host.schedule_store.load()
+            assert unchanged_schedule.revision == 17
+            assert unchanged_schedule.last_success_name == up0.name
+            assert unchanged_schedule.failure_count == 0
 
             list_release.set()
             lister.join(timeout=10.0)
@@ -721,10 +716,21 @@ def test_wd0_order_fixture_gated_list_and_catch_up_publish(tmp_path, monkeypatch
             stale_names = [
                 item["name"] for item in list_result["listing"]["versions"]
             ]
+            assert stale_names == [up1.name, up0.name]
+            check_status = host.webdav_check_status()
+            assert check_status["state"] == "blocked"
+            assert check_status["classification"] == "needs_wd3"
+            # Default production relation is unknown: even after the list is
+            # released the due tick is refused, with no P2 package or write.
+            assert (
+                host._run_schedule_tick(
+                    now=datetime.fromisoformat(WD0_SCHEDULE_NOW)
+                )
+                is None
+            )
             fresh = host.webdav_list_versions()
             fresh_names = [item["name"] for item in fresh["versions"]]
-            assert stale_names == [up1.name, up0.name]
-            assert fresh_names == [p2_name, up1.name, up0.name]
+            assert fresh_names == [up1.name, up0.name]
             final_requests = [r["method"] for r in state.requests]
             assert final_requests == [
                 "PROPFIND",
@@ -737,20 +743,21 @@ def test_wd0_order_fixture_gated_list_and_catch_up_publish(tmp_path, monkeypatch
                 "HEAD",
                 "PROPFIND",
                 "PROPFIND",
-                "PUT",
-                "MOVE",
-                "HEAD",
-                "PROPFIND",
             ]
             assert "GET" not in final_requests
             assert "DELETE" not in final_requests
+            assert not any(
+                "20261228T000000Z" in p.name
+                for p in (state.root / "dav").iterdir()
+            )
             assert (state.root / "dav" / up0.name).read_bytes() == p0_bytes
             assert (state.root / "dav" / up1.name).read_bytes() == p1_bytes
 
             host.retire()
             host = None
             runtime_a.dispose()
-            # Cold reopen A and verify original P0/P1 and newest P2 contents.
+            # Cold reopen A and verify original P0/P1 contents; the WD2 gate
+            # refused the old-point P2 publication instead of preempting P1.
             reopened = LocalRuntime(
                 root_a / "data", credential_root=root_a / "cred"
             )
@@ -765,42 +772,30 @@ def test_wd0_order_fixture_gated_list_and_catch_up_publish(tmp_path, monkeypatch
                 )
                 p0_identity = _verified_package_identity(service, p0.path)
                 p1_identity = _verified_package_identity(service, p1.path)
-                p2_identity = _verified_package_identity(service, p2_path)
                 assert p0_identity["profile"] == "WD0 教师 A"
                 assert p0_identity["auto_save_minutes"] == 5
                 assert p0_identity["snapshot_id"] == WD0_FIXED_IDS[0]
                 assert p1_identity["profile"] == "WD0 教师 B"
                 assert p1_identity["auto_save_minutes"] == 10
                 assert p1_identity["snapshot_id"] == WD0_FIXED_IDS[1]
-                assert p2_identity["profile"] == "WD0 教师 A"
-                assert p2_identity["auto_save_minutes"] == 15
-                assert p2_identity["snapshot_id"] == WD0_FIXED_IDS[2]
-                assert p2_identity["format_version"] == 1
-                assert p2_identity["auto_save_minutes"] != p1_identity[
-                    "auto_save_minutes"
-                ]
-                assert p2_identity["profile"] != p1_identity["profile"]
+                assert p1_identity["format_version"] == 1
                 assert p0_identity["package_sha256"] == p0_local_sha
                 assert p1_identity["package_sha256"] == p1_local_sha
-                assert p2_identity["package_sha256"] == p2_sha
                 assert p0.path.read_bytes() == p0_local_bytes
                 assert p1.path.read_bytes() == p1_local_bytes
                 assert (state.root / "dav" / up0.name).read_bytes() == p0_bytes
                 assert (state.root / "dav" / up1.name).read_bytes() == p1_bytes
-                assert p2_identity["package_bytes"] == len(p2_bytes)
                 evidence = {
-                    "test": "wd0_order_fixture",
+                    "test": "wd2_wd0_gate_refusal",
                     "plan": plan,
                     "stale_list": stale_names,
                     "fresh_list": fresh_names,
                     "requests_final": final_requests,
                     "p0_sha256": p0_local_sha,
                     "p1_sha256": p1_local_sha,
-                    "p2_name": p2_name,
-                    "p2_sha256": p2_sha,
+                    "check_status": check_status,
                     "p0_identity": p0_identity,
                     "p1_identity": p1_identity,
-                    "p2_identity": p2_identity,
                     "cold_reopen_auto_save_minutes": reopened_pref,
                 }
                 print(

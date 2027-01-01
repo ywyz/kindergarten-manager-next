@@ -24,6 +24,10 @@ from app.local import credentials
 LINEAGE = "f" * 32
 
 
+def _safe_webdav_relation(_context):
+    return {"verdict": "safe_same_source", "reason": "wd1-fixture-explicit"}
+
+
 @pytest.fixture()
 def memory_dpapi(monkeypatch):
     vault: dict[bytes, bytes] = {}
@@ -188,6 +192,12 @@ class FakeRemoteClient:
                 "sha256": hashlib.sha256(data).hexdigest(),
             }
         )
+        if not any(item.name == name for item in self.versions):
+            self.versions.append(
+                wb.WebdavVersion(
+                    name=name, size=len(data), modified_at=None
+                )
+            )
         if progress is not None:
             progress({"stage": "upload", "done": len(data), "total": len(data)})
         if self.proof_kind == "sha256":
@@ -315,7 +325,11 @@ def _host(
         schedule_store=schedule_store,
         schedule_secret_store=None,
         continuity_store=ledger,
+        webdav_relation_decider=_safe_webdav_relation,
     )
+    # Legacy WD1 behaviour tests explicitly inject the trusted relation verdict
+    # and prime the safe check; production defaults to unknown/blocked.
+    host.webdav_list_versions()
     return SimpleNamespace(
         host=host,
         backup=backup,
@@ -646,6 +660,7 @@ def test_config_generation_pending_network_recheck_and_old_target_isolated(
         assert status["covered_change_seq"] is None
         assert status["confirmed_upload_at"] is None
         assert status["adopted_at"] is None
+        ctx.host.wait_webdav_check()
 
         # Network returns after an active operation began: recheck refuses save.
         ctx.backup.gate.clear()
@@ -1114,7 +1129,9 @@ def test_local_list_download_preview_and_cancel_do_not_change_k(
         assert status["has_unuploaded_changes"] is False
 
         listing = ctx.host.webdav_list_versions()
-        assert listing["versions"] == []
+        assert [item["name"] for item in listing["versions"]] == [
+            ctx.client.uploads[-1]["name"]
+        ]
         assert ctx.host.continuity_status()["covered_change_seq"] == 7
         assert ctx.host.continuity_status()["confirmed_upload_at"] == upload_time
 
@@ -1269,21 +1286,50 @@ def test_out_of_order_old_upload_cannot_regress_series_k_or_time(
         _set_n(ctx.db_path, 8)
         ctx.backup.n = 8
         ctx.client.upload_entered.clear()
+        # WD2: a same-scope operation with an unresolved uploading publish
+        # must refuse a second manual publish; no duplicate concurrent upload.
+        with pytest.raises(mh.MaintenanceHostError) as pending:
+            ctx.host.start_webdav_backup(
+                request_id="fast-8-blocked",
+                password="pw",
+                explicit_plaintext=False,
+            )
+        assert pending.value.code == "WEBDAV_PUBLISH_PENDING"
+        assert len(ctx.client.uploads) == 1
+        gate7.set()
+        assert _wait_phase(ctx.host, "slow-7", {"completed", "error"})[
+            "phase"
+        ] == "completed"
+        status7 = ctx.host.continuity_status()
+        assert status7["covered_change_seq"] == 7
+        assert len(ctx.client.uploads) == 2
+
+        # After the first operation is confirmed, the next publish is allowed
+        # and a late duplicate proof of the older point cannot regress K/time.
+        ctx.client.upload_entered.clear()
         ctx.host.start_webdav_backup(
             request_id="fast-8", password="pw", explicit_plaintext=False
         )
-        assert _wait_phase(ctx.host, "fast-8", {"completed", "error"})[
-            "phase"
-        ] == "completed"
+        fast8_status = _wait_phase(
+            ctx.host, "fast-8", {"completed", "error"}
+        )
+        assert fast8_status["phase"] == "completed", fast8_status.get("error")
         status8 = ctx.host.continuity_status()
         assert status8["covered_change_seq"] == 8
         time8 = status8["confirmed_upload_at"]
         series8 = ctx.host._webdav_series_head(ctx.store)
         assert series8 == ctx.client.uploads[-1]["name"]
-        gate7.set()
-        assert _wait_phase(ctx.host, "slow-7", {"completed", "error"})[
-            "phase"
-        ] == "completed"
+        slow_op = next(
+            op for op in ctx.host._ops.values() if op["request_id"] == "slow-7"
+        )
+        duplicate = ctx.ledger.record_upload_proof(
+            slow_op["operation_id"],
+            remote_name=ctx.client.uploads[1]["name"],
+            remote_size=len(ctx.client.uploads[1]["bytes"]),
+            remote_sha256=ctx.client.uploads[1]["sha256"],
+        )
+        assert duplicate["state"] == "confirmed"
+        assert duplicate["updated_k"] is False
         status = ctx.host.continuity_status()
         assert status["covered_change_seq"] == 8
         assert status["confirmed_upload_at"] == time8
@@ -1773,10 +1819,19 @@ def test_schedule_disable_and_same_revision_old_operation_late_result(
         completed = _wait_phase(
             ctx.host, op_a["request_id"], {"completed", "error"}
         )
-        assert completed["phase"] == "completed"
+        # WD2: disabling/changing the plan while the operation is in flight
+        # stops it before the first write; no coverage or plan success lands.
+        assert completed["phase"] == "error"
+        assert completed["error"]["code"] == "BACKUP_SCHEDULE_STALE"
+        assert ctx.client.uploads == []
         assert ctx.schedule_store.load().as_record() == disabled.as_record()
-        assert ctx.host.continuity_status()["covered_change_seq"] == 7
+        assert ctx.host.continuity_status()["covered_change_seq"] is None
         assert ctx.ledger.load()["plan_success"] is None
+        _wait_until(
+            lambda: ctx.ledger.load()["operations"][op_a["operation_id"]]["stage"]
+            == "failed",
+            label="failed scheduled op settled in ledger",
+        )
 
         # Restore rev17 and start a new operation.  An old operation's late
         # result must be rejected even though both report revision 17.
@@ -2410,7 +2465,9 @@ def test_schedule_password_policy_binding_interrupted_clear_and_recovered(
             schedule_store=ctx.schedule_store,
             schedule_secret_store=bss.ScheduleSecretStore(ctx.cred_root),
             continuity_store=cs.ContinuityStore(ctx.cred_root),
+            webdav_relation_decider=_safe_webdav_relation,
         )
+        host.webdav_list_versions()
         calls = []
 
         def capture(**kwargs):
@@ -2464,6 +2521,7 @@ def test_schedule_password_policy_binding_interrupted_clear_and_recovered(
         assert secret_after.binding()["policy_generation"] == (
             fixed_schedule.policy_generation
         )
+        recovered.webdav_list_versions()
         plan = recovered._run_schedule_tick(
             now=datetime(2026, 12, 31, 20, 0, tzinfo=timezone.utc)
         )
@@ -2500,6 +2558,7 @@ def test_schedule_password_policy_binding_interrupted_clear_and_recovered(
             }
 
         legacy.host.start_webdav_backup = capture_legacy  # type: ignore[method-assign]
+        legacy.host.webdav_list_versions()
         assert legacy.host._run_schedule_tick(
             now=datetime(2026, 12, 31, 20, 0, tzinfo=timezone.utc)
         ) is not None
@@ -2565,7 +2624,9 @@ def test_schedule_password_policy_binding_interrupted_clear_and_recovered(
             schedule_store=cleared.schedule_store,
             schedule_secret_store=bss.ScheduleSecretStore(cleared.cred_root),
             continuity_store=cs.ContinuityStore(cleared.cred_root),
+            webdav_relation_decider=_safe_webdav_relation,
         )
+        cold_cleared.webdav_list_versions()
         try:
             cold_cleared.start_webdav_backup = capture_cleared  # type: ignore[method-assign]
             assert cold_cleared._run_schedule_tick(
@@ -2583,6 +2644,7 @@ def test_schedule_password_policy_binding_interrupted_clear_and_recovered(
                 }
             )
             assert saved["ok"] is True
+            cold_cleared.webdav_list_versions()
             assert cold_cleared._run_schedule_tick(
                 now=datetime(2026, 12, 31, 20, 0, tzinfo=timezone.utc)
             ) is not None

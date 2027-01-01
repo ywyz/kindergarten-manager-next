@@ -1320,6 +1320,10 @@ class FakeUpload:
     size: int
     already_published: bool = False
     verified: bool = True
+    proof_kind: str = "sha256"
+    remote_sha256: str | None = None
+    remote_size: int | None = None
+    proof_name: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1475,7 +1479,24 @@ class FakeWebdavClient:
         if progress is not None:
             progress({"stage": "upload", "done": 1, "total": 1, "message": "上传备份"})
         name = f"kgm-backup-20261119T120000Z-{snapshot_id}.kgmbackup"
-        return FakeUpload(name=name, size=Path(path).stat().st_size)
+        data = Path(path).read_bytes()
+        if not any(item.name == name for item in self.versions):
+            import webdav_backup
+
+            self.versions.append(
+                webdav_backup.WebdavVersion(
+                    name=name, size=len(data), modified_at=None
+                )
+            )
+        digest = hashlib.sha256(data).hexdigest()
+        return FakeUpload(
+            name=name,
+            size=len(data),
+            proof_kind="sha256",
+            remote_sha256=digest,
+            remote_size=len(data),
+            proof_name=name,
+        )
 
     def download(self, name, destination, *, fd=None, progress=None, cancel=None):
         if self.download_error is not None:
@@ -1496,6 +1517,10 @@ class FakeWebdavClient:
         )
 
 
+def _safe_webdav_relation(_context):
+    return {"verdict": "safe_same_source", "reason": "synthetic-wd2-fixture"}
+
+
 def webdav_host(tmp_path: Path, *, store=None, client=None, backup=None):
     store = store or FakeWebdavStore()
     client = client or FakeWebdavClient(FakeWebdavEndpoint())
@@ -1507,10 +1532,18 @@ def webdav_host(tmp_path: Path, *, store=None, client=None, backup=None):
         webdav_store=store,
         webdav_client_factory=lambda _endpoint: client,
         webdav_work_root=tmp_path / "webdav-work",
+        webdav_relation_decider=_safe_webdav_relation,
     )
     host.test_endpoint_fingerprint = mh.MaintenanceHost._endpoint_fingerprint(
         store.load()
     )
+    # Explicitly inject the trusted relation verdict and establish the check
+    # synchronously for legacy host behaviour tests; default production stays
+    # blocked/unknown without a decider.
+    try:
+        host.webdav_list_versions()
+    except Exception:  # noqa: BLE001 - tests that expect list failures adapt
+        pass
     return host, backup, core, store, client
 
 
@@ -1854,8 +1887,10 @@ def test_webdav_operation_uses_captured_endpoint_not_later_config(tmp_path):
         webdav_store=store,
         webdav_client_factory=lambda endpoint: captured.append(endpoint) or client,
         webdav_work_root=tmp_path / "webdav-work",
+        webdav_relation_decider=_safe_webdav_relation,
     )
     original = store.load()
+    host.webdav_list_versions()
     host.backup_service.gate.clear()
     host.start_webdav_backup(request_id="webdav-capture", password="pw")
     # The teacher changes the endpoint while the snapshot/upload is running.

@@ -16,6 +16,7 @@ import logging
 import secrets
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -164,6 +165,24 @@ def _diagnostics_record(
 
 _TERMINAL = {"completed", "cancelled", "error", "recovery_required", "downloaded"}
 _TOO_LATE = {"switching", "reopening"}
+
+# WD2 startup/reconnect check policy.  The startup check is read-only and
+# bounded independently from the long transfer budget (1800 s).
+DEFAULT_WEBDAV_CHECK_TIMEOUT = 30.0
+DEFAULT_WEBDAV_CHECK_RETRY_DELAYS = (5.0, 30.0, 120.0)
+_WEBDAV_CHECK_RETRYABLE_CODES = {
+    "WEBDAV_TIMEOUT",
+    "WEBDAV_CONNECT_FAILED",
+    "WEBDAV_TRANSFER_INCOMPLETE",
+    "WEBDAV_HTTP_ERROR",
+}
+_WEBDAV_CHECK_SKIP_CODES = {
+    "WEBDAV_CHECK_PENDING",
+    "WEBDAV_CHECK_BLOCKED",
+    "WEBDAV_PUBLISH_PENDING",
+    "BACKUP_SCHEDULE_STALE",
+    "HOST_RETIRED",
+}
 # One chain-depth budget shared by *creating* and *restoring* a series.
 #
 # The bound is the container format's own member limit, not a policy choice:
@@ -398,6 +417,11 @@ class MaintenanceHost:
         nextcloud_store: Any = None,
         continuity_store: Any = None,
         continuity_ledger: Any = None,
+        webdav_relation_decider: Callable[[dict[str, Any]], Any] | None = None,
+        check_timeout: float = DEFAULT_WEBDAV_CHECK_TIMEOUT,
+        check_retry_delays: tuple[float, ...] | list[float] = (
+            DEFAULT_WEBDAV_CHECK_RETRY_DELAYS
+        ),
     ):
         self.backup_service = backup_service
         self.restore_core = restore_core
@@ -426,6 +450,16 @@ class MaintenanceHost:
         self.continuity_store = (
             continuity_store if continuity_store is not None else continuity_ledger
         )
+        self.webdav_relation_decider = webdav_relation_decider
+        self.check_timeout = max(0.1, float(check_timeout))
+        delays = [
+            max(0.0, float(value))
+            for value in list(check_retry_delays or ())[:3]
+        ]
+        self.check_retry_delays = tuple(delays)
+        self._host_instance_id = secrets.token_hex(12)
+        self._webdav_checks: dict[tuple[str, ...], dict[str, Any]] = {}
+        self._webdav_check_seq = 0
         self._continuity_corrupt: str | None = None
         self._schedule_authority = 0
         self._schedule_binding_local = threading.local()
@@ -559,6 +593,9 @@ class MaintenanceHost:
         with self._lock:
             with backup_chain.SCHEDULE_STORE_LOCK:
                 self._retired = True
+            self._cancel_webdav_checks_locked(
+                "HOST_RETIRED", "宿主已退休，请重新打开应用"
+            )
             staged_ops = list(self._ops.values())
             if self.continuity_store is not None:
                 active_ids = [
@@ -757,7 +794,18 @@ class MaintenanceHost:
                         "凭据已保存但配置代未确认，请重新保存配置",
                     ) from exc
             self._config_epoch += 1
-            return {"ok": True, "config": dict(status)}
+            if category == "webdav":
+                self._cancel_webdav_checks_locked(
+                    "WEBDAV_CONFIG_CHANGED",
+                    "目标配置已变化，旧检查结果已失效",
+                )
+            result = {"ok": True, "config": dict(status)}
+        if category == "webdav":
+            try:
+                self.start_startup_check()
+            except Exception:  # noqa: BLE001 - never block config save
+                pass
+        return result
 
     def save_nextcloud_config(self, *, url, username, password) -> dict:
         """Validate + connect-check + persist the independent Nextcloud target."""
@@ -846,16 +894,36 @@ class MaintenanceHost:
         )
 
     def webdav_list_versions(self) -> dict:
-        """List recoverable remote versions (synchronous, bounded)."""
+        """List recoverable remote versions (synchronous read-only check).
+
+        The manual refresh is also the teacher-facing retry/reconnect trigger:
+        it invalidates any previous WebDAV check for this scope, starts one
+        read-only Depth 1 check, waits for that check's result, and returns the
+        legacy version DTO.  Errors map to the same maintenance error shape as
+        before.  The check itself never creates a directory, uploads, downloads
+        or records schedule success.
+        """
         self._require_operable()
         self._require_webdav()
         import webdav_backup
 
         endpoint = self._load_endpoint()
-        try:
-            versions = self._webdav_client(endpoint).list_versions()
-        except webdav_backup.WebdavError as exc:
-            raise MaintenanceHostError(exc.code, exc.message) from exc
+        record = self._start_webdav_check(
+            endpoint, force=True, retry_enabled=False
+        )
+        if not record["done"].wait(timeout=max(self.check_timeout + 5.0, 5.0)):
+            record["cancel"].set()
+            raise MaintenanceHostError(
+                "WEBDAV_TIMEOUT", "WebDAV 操作超时，请稍后重试"
+            )
+        with self._lock:
+            err_code = record.get("error_code")
+            err_message = record.get("error_message")
+            versions = list(record.get("visible_versions") or ())
+        if err_code:
+            raise MaintenanceHostError(
+                str(err_code), str(err_message or "无法读取远端版本列表")
+            )
         return {
             "versions": [
                 {
@@ -868,6 +936,1298 @@ class MaintenanceHost:
             "endpoint_fingerprint": self._endpoint_fingerprint(endpoint),
             "config": dict(self.webdav_store.status()),
         }
+
+    # -- WD2 startup/reconnect read-only check ----------------------------
+    @staticmethod
+    def _utc_text_now() -> str:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+    @staticmethod
+    def _listing_entry_size(item) -> int:
+        value = getattr(item, "size", 0)
+        try:
+            return int(value or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    @staticmethod
+    def _listing_signature(listing) -> tuple:
+        return (
+            bool(listing.complete),
+            bool(listing.truncated),
+            int(listing.raw_valid_count),
+            int(listing.partial_count),
+            int(listing.unknown_count),
+            tuple(
+                sorted(
+                    (
+                        str(item.name),
+                        MaintenanceHost._listing_entry_size(item),
+                        getattr(item, "modified_at", None),
+                    )
+                    for item in listing.versions
+                )
+            ),
+        )
+
+    def _webdav_check_scope(self, endpoint, store=None) -> tuple[str, ...]:
+        import continuity_store
+
+        target = continuity_store.target_key(
+            "webdav",
+            str(getattr(endpoint, "url", "") or ""),
+            str(getattr(endpoint, "username", "") or ""),
+        )
+        generation = self._endpoint_config_generation(
+            endpoint, store or self.webdav_store
+        )
+        device_id = ""
+        profile_id = ""
+        run_generation = ""
+        ledger = self.continuity_store
+        if ledger is not None:
+            try:
+                state = ledger.load()
+                if isinstance(state, dict):
+                    device_id = str(state.get("device_id") or "")
+                    profile_id = str(state.get("profile_id") or "")
+                    run_generation = str(state.get("generation") or "")
+            except Exception:  # noqa: BLE001 - scope still distinct by target/config
+                device_id = profile_id = run_generation = ""
+        if not profile_id:
+            try:
+                identity = self._read_archive_identity()
+            except Exception:  # noqa: BLE001
+                identity = None
+            if isinstance(identity, dict):
+                profile_id = str(identity.get("lineage_id") or "")
+        return (
+            device_id,
+            profile_id,
+            run_generation,
+            "webdav",
+            target,
+            str(generation),
+        )
+
+    def _webdav_schedule_binding(self) -> dict[str, Any]:
+        store = self.schedule_store
+        if store is None:
+            return {
+                "revision": None,
+                "enabled": False,
+                "destination": "",
+                "policy_generation": "",
+                "local_time": "",
+                "interval_hours": None,
+            }
+        try:
+            schedule = store.load()
+        except Exception:  # noqa: BLE001 - unreadable schedule cannot validate
+            return {
+                "revision": None,
+                "enabled": False,
+                "destination": "",
+                "policy_generation": "",
+                "local_time": "",
+                "interval_hours": None,
+            }
+        try:
+            revision = int(getattr(schedule, "revision", 0) or 0)
+        except (TypeError, ValueError):
+            revision = 0
+        try:
+            interval = int(getattr(schedule, "interval_hours", 0) or 0)
+        except (TypeError, ValueError):
+            interval = 0
+        return {
+            "revision": revision,
+            "enabled": bool(getattr(schedule, "enabled", False)),
+            "destination": str(getattr(schedule, "destination", "") or ""),
+            "policy_generation": str(
+                getattr(schedule, "policy_generation", "") or ""
+            ),
+            "local_time": str(getattr(schedule, "local_time", "") or ""),
+            "interval_hours": interval,
+        }
+
+    def _unresolved_webdav_publish_operations_locked(
+        self,
+        scope: tuple[str, ...],
+        *,
+        exclude_operation_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        ledger = self.continuity_store
+        if ledger is None:
+            return []
+        try:
+            state = ledger.load()
+        except Exception:  # noqa: BLE001 - unreadable ledger fails closed
+            return [{"operation_id": "unreadable", "stage": "unreadable"}]
+        if not isinstance(state, dict):
+            return [{"operation_id": "unreadable", "stage": "unreadable"}]
+        operations = state.get("operations")
+        if not isinstance(operations, dict):
+            return []
+        pending_stages = {
+            "intent",
+            "frozen",
+            "uploading",
+            "pending_result",
+        }
+        expected_scope = (
+            scope[0],
+            scope[1],
+            scope[2],
+            "webdav",
+            scope[4],
+            scope[5],
+        )
+        pending: list[dict[str, Any]] = []
+        for op_id, item in operations.items():
+            if not isinstance(item, dict):
+                continue
+            if exclude_operation_id and (
+                str(op_id) == exclude_operation_id
+                or str(item.get("operation_id") or "")
+                == exclude_operation_id
+            ):
+                continue
+            if (
+                str(item.get("kind") or "") != "backup"
+                or str(item.get("category") or "") != "webdav"
+                or str(item.get("stage") or "") not in pending_stages
+            ):
+                continue
+            item_scope = (
+                str(item.get("device_id") or ""),
+                str(item.get("profile_id") or ""),
+                str(item.get("generation") or ""),
+                str(item.get("category") or ""),
+                str(item.get("target") or ""),
+                str(item.get("config_generation") or ""),
+            )
+            if item_scope != expected_scope:
+                continue
+            pending.append(
+                {
+                    "operation_id": str(op_id),
+                    "stage": str(item.get("stage") or ""),
+                }
+            )
+        return pending
+
+    def _assert_no_unresolved_webdav_publish_locked(
+        self,
+        endpoint,
+        store,
+        *,
+        exclude_operation_id: str | None = None,
+    ) -> None:
+        scope = self._webdav_check_scope(endpoint, store)
+        pending = self._unresolved_webdav_publish_operations_locked(
+            scope, exclude_operation_id=exclude_operation_id
+        )
+        if pending:
+            raise MaintenanceHostError(
+                "WEBDAV_PUBLISH_PENDING",
+                "相同目标存在尚未核实的发布记录，请先核对后再继续",
+            )
+
+    def _webdav_baseline_snapshot_id(self, scope: tuple[str, ...]) -> str | None:
+        ledger = self.continuity_store
+        if ledger is None:
+            return None
+        try:
+            state = ledger.load()
+        except Exception:  # noqa: BLE001
+            return None
+        scopes = state.get("scopes") if isinstance(state, dict) else None
+        if not isinstance(scopes, dict):
+            return None
+        for item in scopes.values():
+            if not isinstance(item, dict):
+                continue
+            if (
+                str(item.get("device_id") or "") != scope[0]
+                or str(item.get("profile_id") or "") != scope[1]
+                or str(item.get("generation") or "") != scope[2]
+                or str(item.get("target_kind") or "") != scope[3]
+                or str(item.get("target") or "") != scope[4]
+                or str(item.get("config_generation") or "") != scope[5]
+            ):
+                continue
+            coverage = item.get("coverage")
+            if isinstance(coverage, dict):
+                snapshot_id = coverage.get("snapshot_id")
+                if isinstance(snapshot_id, str) and snapshot_id:
+                    return snapshot_id
+            upload = item.get("last_confirmed_upload")
+            if isinstance(upload, dict):
+                snapshot_id = upload.get("snapshot_id")
+                if isinstance(snapshot_id, str) and snapshot_id:
+                    return snapshot_id
+        return None
+
+    def _invalidate_webdav_check_record_locked(
+        self, record: dict[str, Any], code: str, message: str
+    ) -> None:
+        record["cancel"].set()
+        if not record["done"].is_set():
+            record["state"] = "invalidated"
+            record["classification"] = "invalidated"
+            record["code"] = code
+            record["message"] = message
+            record["error_code"] = code
+            record["error_message"] = message
+            record["updated_at"] = self._utc_text_now()
+            record["completed_at"] = record["updated_at"]
+            record["done"].set()
+
+    def _invalidate_stale_check_locked(
+        self, record: dict[str, Any], code: str, message: str
+    ) -> None:
+        self._invalidate_webdav_check_record_locked(record, code, message)
+        scope = record.get("scope")
+        if self._webdav_checks.get(scope) is record:
+            self._webdav_checks.pop(scope, None)
+
+    def _webdav_check_scope_current_locked(
+        self, record: dict[str, Any], endpoint=None
+    ) -> bool:
+        """Re-read D/F/G/T/C from the real ledger/store without syncing it.
+
+        The in-flight transport endpoint passed by the worker is only a
+        snapshot of the request; current scope MUST re-read the configured
+        endpoint from the current store so a changed target URL/token or
+        config generation (even without a host save callback) invalidates the
+        old response.  No network is performed and no credential is included
+        in status/error text.
+        """
+        current = None
+        store = self.webdav_store
+        if store is not None:
+            try:
+                current_endpoint = self._load_endpoint_from(store)
+                current = self._webdav_check_scope(current_endpoint, store)
+            except Exception:  # noqa: BLE001 - unreadable target is never current
+                current = None
+        if current is None or current != record.get("scope"):
+            self._invalidate_stale_check_locked(
+                record,
+                "WEBDAV_SCOPE_CHANGED",
+                "当前档案、目标或配置作用域已变化，旧检查结果已失效",
+            )
+            return False
+        return True
+
+    def _cancel_webdav_checks_locked(self, code: str, message: str) -> None:
+        for record in list(self._webdav_checks.values()):
+            self._invalidate_webdav_check_record_locked(record, code, message)
+        self._webdav_checks.clear()
+
+    def _start_webdav_check(
+        self,
+        endpoint,
+        *,
+        force: bool,
+        retry_enabled: bool,
+    ) -> dict[str, Any]:
+        scope = self._webdav_check_scope(endpoint)
+        with self._lock:
+            schedule_binding = self._webdav_schedule_binding()
+            existing = self._webdav_checks.get(scope)
+            if not force and existing is not None:
+                if (
+                    existing.get("config_epoch") == self._config_epoch
+                    and existing.get("schedule_binding") == schedule_binding
+                ):
+                    return existing
+            if existing is not None:
+                self._invalidate_webdav_check_record_locked(
+                    existing,
+                    "WEBDAV_CHECK_INVALIDATED",
+                    "远端检查已被新的检查替代",
+                )
+            # Only one active WebDAV scope/check exists at a time.  Any older
+            # target/config scope is invalidated before a new worker starts.
+            for other_scope, other in list(self._webdav_checks.items()):
+                if other is not existing:
+                    self._invalidate_webdav_check_record_locked(
+                        other,
+                        "WEBDAV_CHECK_INVALIDATED",
+                        "远端检查已被新的检查替代",
+                    )
+                self._webdav_checks.pop(other_scope, None)
+            self._webdav_check_seq += 1
+            now = self._utc_text_now()
+            record: dict[str, Any] = {
+                "check_id": secrets.token_hex(12),
+                "seq": self._webdav_check_seq,
+                "host_id": self._host_instance_id,
+                "scope": scope,
+                "config_epoch": self._config_epoch,
+                "schedule_binding": schedule_binding,
+                "state": "checking",
+                "classification": "checking",
+                "code": None,
+                "message": None,
+                "reason": None,
+                "attempts": 0,
+                "max_attempts": 1 + (
+                    min(3, len(self.check_retry_delays))
+                    if retry_enabled
+                    else 0
+                ),
+                "retry_enabled": bool(retry_enabled),
+                "retry_delays": (
+                    tuple(self.check_retry_delays)
+                    if retry_enabled
+                    else ()
+                ),
+                "retry_at": None,
+                "created_at": now,
+                "updated_at": now,
+                "completed_at": None,
+                "complete": None,
+                "truncated": None,
+                "raw_valid_count": None,
+                "visible_count": None,
+                "partial_count": 0,
+                "unknown_count": 0,
+                "empty": None,
+                "missing_key_parent": None,
+                "visible_versions": [],
+                "self_published_entries": {},
+                "listing_signature": None,
+                "decision": None,
+                "error_code": None,
+                "error_message": None,
+                "cancel": threading.Event(),
+                "done": threading.Event(),
+            }
+            self._webdav_checks = {scope: record}
+            try:
+                thread = threading.Thread(
+                    target=self._webdav_check_worker,
+                    args=(record, endpoint),
+                    name=f"maintenance-webdav-check-{record['check_id'][:8]}",
+                    daemon=True,
+                )
+                thread.start()
+            except Exception:  # noqa: BLE001 - worker start is a value
+                record["state"] = "error"
+                record["classification"] = "worker_start_failed"
+                record["code"] = "WEBDAV_CHECK_FAILED"
+                record["message"] = "无法启动远端检查"
+                record["error_code"] = record["code"]
+                record["error_message"] = record["message"]
+                record["completed_at"] = now
+                record["done"].set()
+            return record
+
+    def start_startup_check(self) -> dict[str, Any] | None:
+        """Install/start the read-only startup check when a target is usable.
+
+        No request is made for an unconfigured target or while a local
+        restore/config transition is pending.  Duplicate startup requests reuse
+        the current in-flight or completed check for the same scope.
+        """
+        if self._retired or self._recovery_required:
+            return None
+        if self.webdav_store is None or self.webdav_work_root is None:
+            return None
+        if self.continuity_store is not None:
+            try:
+                state = self.continuity_store.load()
+            except Exception:  # noqa: BLE001 - pending/corrupt stays closed
+                return None
+            if isinstance(state, dict):
+                if state.get("restore") is not None:
+                    return None
+                transitions = state.get("config_transitions") or {}
+                if isinstance(transitions.get("webdav"), dict):
+                    return None
+        try:
+            endpoint = self._load_endpoint()
+        except Exception:  # noqa: BLE001 - unconfigured is no request
+            return None
+        try:
+            record = self._start_webdav_check(
+                endpoint, force=False, retry_enabled=True
+            )
+        except Exception:  # noqa: BLE001 - never block startup
+            return None
+        with self._lock:
+            return self._public_webdav_check_locked(record)
+
+    def webdav_check_status(self) -> dict[str, Any]:
+        """Display-safe read-only state of the current WebDAV check."""
+        with self._lock:
+            record = None
+            if self._webdav_checks:
+                record = max(
+                    self._webdav_checks.values(),
+                    key=lambda item: int(item.get("seq", 0)),
+                )
+            if record is None:
+                return {
+                    "available": self.webdav_store is not None,
+                    "state": "not_started",
+                    "classification": "not_started",
+                    "check_id": None,
+                    "attempts": 0,
+                    "max_attempts": 0,
+                    "complete": None,
+                    "truncated": None,
+                    "raw_valid_count": None,
+                    "visible_count": None,
+                    "partial_count": 0,
+                    "unknown_count": 0,
+                    "empty": None,
+                    "missing_key_parent": None,
+                    "decision": None,
+                    "code": None,
+                    "message": None,
+                    "error_code": None,
+                    "error_message": None,
+                }
+            return self._public_webdav_check_locked(record)
+
+    def wait_webdav_check(self, timeout: float = 5.0) -> dict[str, Any]:
+        with self._lock:
+            record = None
+            if self._webdav_checks:
+                record = max(
+                    self._webdav_checks.values(),
+                    key=lambda item: int(item.get("seq", 0)),
+                )
+            done = record["done"] if isinstance(record, dict) else None
+        if done is not None:
+            done.wait(timeout=max(0.0, float(timeout)))
+        return self.webdav_check_status()
+
+    @staticmethod
+    def _public_webdav_check_locked(record: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "available": True,
+            "check_id": record.get("check_id"),
+            "state": record.get("state"),
+            "classification": record.get("classification"),
+            "code": record.get("code"),
+            "message": record.get("message"),
+            "reason": record.get("reason"),
+            "attempts": int(record.get("attempts", 0) or 0),
+            "max_attempts": int(record.get("max_attempts", 0) or 0),
+            "retry_enabled": bool(record.get("retry_enabled", False)),
+            "retry_at": record.get("retry_at"),
+            "complete": record.get("complete"),
+            "truncated": record.get("truncated"),
+            "raw_valid_count": record.get("raw_valid_count"),
+            "visible_count": record.get("visible_count"),
+            "partial_count": int(record.get("partial_count", 0) or 0),
+            "unknown_count": int(record.get("unknown_count", 0) or 0),
+            "empty": record.get("empty"),
+            "missing_key_parent": record.get("missing_key_parent"),
+            "decision": (
+                dict(record["decision"])
+                if isinstance(record.get("decision"), dict)
+                else record.get("decision")
+            ),
+            "error_code": record.get("error_code"),
+            "error_message": record.get("error_message"),
+            "created_at": record.get("created_at"),
+            "updated_at": record.get("updated_at"),
+            "completed_at": record.get("completed_at"),
+        }
+
+    def _inspect_webdav_listing(
+        self,
+        client,
+        *,
+        cancel: threading.Event | None = None,
+        timeout: float | None = None,
+    ):
+        import webdav_backup
+
+        inspect = getattr(client, "inspect_collection", None)
+        if callable(inspect):
+            # Do not catch TypeError here: re-sending an unknown request after
+            # a TypeError from inside the call could duplicate network work.
+            value = inspect(cancel=cancel, timeout=timeout)
+            return webdav_backup.normalize_listing(value)
+        return webdav_backup.normalize_listing(client.list_versions())
+
+    @staticmethod
+    def _webdav_check_error_classification(code: str) -> str:
+        if code == "WEBDAV_AUTH_FAILED":
+            return "auth_failed"
+        if code == "WEBDAV_COLLECTION_FAILED":
+            return "collection_missing"
+        if code == "WEBDAV_TIMEOUT":
+            return "timeout"
+        if code in {
+            "WEBDAV_CONNECT_FAILED",
+            "WEBDAV_TRANSFER_INCOMPLETE",
+            "WEBDAV_HTTP_ERROR",
+        }:
+            return "offline"
+        if code == "WEBDAV_RESPONSE_INVALID":
+            return "response_invalid"
+        return "error"
+
+    def _classify_webdav_check_listing(
+        self, listing, scope: tuple[str, ...]
+    ) -> dict[str, Any]:
+        signature = self._listing_signature(listing)
+        base = {
+            "complete": bool(listing.complete),
+            "truncated": bool(listing.truncated),
+            "raw_valid_count": int(listing.raw_valid_count),
+            "visible_count": int(listing.visible_count),
+            "partial_count": int(listing.partial_count),
+            "unknown_count": int(listing.unknown_count),
+            "empty": bool(listing.empty),
+            "visible_versions": list(listing.versions),
+            "listing_signature": signature,
+        }
+        if listing.truncated or not listing.complete:
+            missing_parent = False
+            if listing.truncated:
+                baseline = self._webdav_baseline_snapshot_id(scope)
+                if baseline:
+                    missing_parent = not any(
+                        baseline in str(item.name)
+                        for item in listing.versions
+                    )
+            return {
+                **base,
+                "state": "blocked",
+                "classification": "list_incomplete",
+                "code": "WEBDAV_LIST_INCOMPLETE",
+                "message": "远端备份列表不完整，待核对",
+                "reason": (
+                    "TRUNCATED_OVER_200"
+                    if listing.truncated
+                    else "INCOMPLETE_LISTING"
+                ),
+                "missing_key_parent": missing_parent,
+                "decision": None,
+            }
+        context = {
+            "category": "webdav",
+            "scope": {
+                "device": scope[0],
+                "profile": scope[1],
+                "generation": scope[2],
+                "target": scope[4],
+                "config_generation": scope[5],
+            },
+            "listing": {
+                "complete": bool(listing.complete),
+                "empty": bool(listing.empty),
+                "raw_valid_count": int(listing.raw_valid_count),
+                "visible_count": int(listing.visible_count),
+                "truncated": bool(listing.truncated),
+                "partial_count": int(listing.partial_count),
+                "unknown_count": int(listing.unknown_count),
+                "versions": tuple(
+                    {
+                        "name": item.name,
+                        "size": item.size,
+                        "modified_at": item.modified_at,
+                    }
+                    for item in listing.versions
+                ),
+            },
+        }
+        decider = self.webdav_relation_decider
+        verdict = ""
+        reason = ""
+        if decider is not None:
+            try:
+                raw = decider(context)
+                if isinstance(raw, dict):
+                    verdict = str(
+                        raw.get("verdict") or raw.get("decision") or ""
+                    ).strip()
+                    reason = str(raw.get("reason") or "").strip()[:120]
+                elif isinstance(raw, str):
+                    verdict = raw.strip()
+            except Exception:  # noqa: BLE001 - decision failure stays closed
+                verdict = ""
+                reason = "DECIDER_ERROR"
+        else:
+            reason = (
+                "EMPTY_TARGET_UNCONFIRMED"
+                if listing.empty
+                else "RELATION_UNKNOWN"
+            )
+        if verdict == "safe_same_source":
+            return {
+                **base,
+                "state": "complete",
+                "classification": "safe_same_source",
+                "code": None,
+                "message": None,
+                "reason": reason or "EXPLICIT_SAFE_RELATION",
+                "missing_key_parent": False,
+                "decision": {
+                    "verdict": "safe_same_source",
+                    "reason": reason or "EXPLICIT_SAFE_RELATION",
+                },
+            }
+        return {
+            **base,
+            "state": "blocked",
+            "classification": "needs_wd3",
+            "code": "WEBDAV_RELATION_UNKNOWN",
+            "message": "远端备份来源或版本关系待核对，未自动发布",
+            "reason": reason or verdict[:80] or "RELATION_UNKNOWN",
+            "missing_key_parent": False,
+            "decision": {
+                "verdict": verdict or "unknown",
+                "reason": reason or verdict[:80] or "RELATION_UNKNOWN",
+            },
+        }
+
+    def _finish_webdav_check_locked(
+        self,
+        record: dict[str, Any],
+        *,
+        code: str,
+        message: str,
+        classification: str | None = None,
+        reason: str | None = None,
+    ) -> None:
+        record["state"] = "error" if code not in {
+            "WEBDAV_CHECK_CANCELLED",
+            "HOST_RETIRED",
+        } else "cancelled"
+        record["classification"] = (
+            classification or self._webdav_check_error_classification(code)
+        )
+        record["code"] = code
+        record["message"] = message
+        record["reason"] = reason or code
+        record["error_code"] = code
+        record["error_message"] = message
+        record["retry_at"] = None
+        record["updated_at"] = self._utc_text_now()
+        record["completed_at"] = record["updated_at"]
+        record["done"].set()
+
+    def _webdav_check_worker(self, record: dict[str, Any], endpoint) -> None:
+        import webdav_backup
+
+        delays = tuple(record.get("retry_delays") or ())
+        max_attempts = 1 + min(3, len(delays))
+        for attempt in range(1, max_attempts + 1):
+            with self._lock:
+                if self._webdav_checks.get(record["scope"]) is not record:
+                    return
+                if record["cancel"].is_set() or self._retired:
+                    self._finish_webdav_check_locked(
+                        record,
+                        code=(
+                            "HOST_RETIRED"
+                            if self._retired
+                            else "WEBDAV_CHECK_CANCELLED"
+                        ),
+                        message=(
+                            "宿主已退休，请重新打开应用"
+                            if self._retired
+                            else "远端检查已取消"
+                        ),
+                    )
+                    return
+                if record.get("config_epoch") != self._config_epoch:
+                    self._invalidate_stale_check_locked(
+                        record,
+                        "WEBDAV_CHECK_INVALIDATED",
+                        "目标配置已变化，旧检查结果已失效",
+                    )
+                    return
+                if record.get("schedule_binding") != self._webdav_schedule_binding():
+                    self._invalidate_stale_check_locked(
+                        record,
+                        "WEBDAV_SCHEDULE_CHANGED",
+                        "备份计划已变化，旧检查结果已失效",
+                    )
+                    return
+                if not self._webdav_check_scope_current_locked(record, endpoint):
+                    return
+                record["attempts"] = attempt
+                record["state"] = "checking"
+                record["classification"] = "checking"
+                record["code"] = None
+                record["message"] = None
+                record["error_code"] = None
+                record["error_message"] = None
+                record["updated_at"] = self._utc_text_now()
+            try:
+                client = self._webdav_client(endpoint)
+                listing = self._inspect_webdav_listing(
+                    client,
+                    cancel=record["cancel"],
+                    timeout=self.check_timeout,
+                )
+            except Exception as exc:  # noqa: BLE001 - transport boundary
+                if record["cancel"].is_set() or isinstance(
+                    exc, webdav_backup.WebdavCancelled
+                ):
+                    with self._lock:
+                        if self._webdav_checks.get(record["scope"]) is record:
+                            self._finish_webdav_check_locked(
+                                record,
+                                code=(
+                                    "HOST_RETIRED"
+                                    if self._retired
+                                    else "WEBDAV_CHECK_CANCELLED"
+                                ),
+                                message=(
+                                    "宿主已退休，请重新打开应用"
+                                    if self._retired
+                                    else "远端检查已取消"
+                                ),
+                            )
+                    return
+                code = str(
+                    getattr(exc, "code", "") or "WEBDAV_CHECK_FAILED"
+                )
+                message = str(
+                    getattr(exc, "message", "")
+                    or "远端备份列表核对失败"
+                )
+                retryable = code in _WEBDAV_CHECK_RETRYABLE_CODES
+                if retryable and attempt <= len(delays):
+                    delay = max(0.0, float(delays[attempt - 1]))
+                    with self._lock:
+                        if self._webdav_checks.get(record["scope"]) is not record:
+                            return
+                        if not self._webdav_check_scope_current_locked(
+                            record, endpoint
+                        ):
+                            return
+                        record["state"] = "retry_wait"
+                        record["classification"] = (
+                            self._webdav_check_error_classification(code)
+                        )
+                        record["code"] = code
+                        record["message"] = message
+                        record["error_code"] = code
+                        record["error_message"] = message
+                        record["retry_at"] = time.strftime(
+                            "%Y-%m-%dT%H:%M:%SZ",
+                            time.gmtime(time.time() + delay),
+                        )
+                        record["updated_at"] = self._utc_text_now()
+                    cancelled = record["cancel"].wait(delay)
+                    if cancelled:
+                        with self._lock:
+                            if self._webdav_checks.get(record["scope"]) is record:
+                                self._finish_webdav_check_locked(
+                                    record,
+                                    code=(
+                                        "HOST_RETIRED"
+                                        if self._retired
+                                        else "WEBDAV_CHECK_CANCELLED"
+                                    ),
+                                    message=(
+                                        "宿主已退休，请重新打开应用"
+                                        if self._retired
+                                        else "远端检查已取消"
+                                    ),
+                                )
+                        return
+                    continue
+                with self._lock:
+                    if self._webdav_checks.get(record["scope"]) is not record:
+                        return
+                    if not self._webdav_check_scope_current_locked(
+                        record, endpoint
+                    ):
+                        return
+                    self._finish_webdav_check_locked(
+                        record,
+                        code=code,
+                        message=message,
+                        classification=(
+                            "retry_exhausted"
+                            if retryable and delays
+                            else self._webdav_check_error_classification(
+                                code
+                            )
+                        ),
+                        reason=code,
+                    )
+                return
+            with self._lock:
+                if self._webdav_checks.get(record["scope"]) is not record:
+                    return
+                if record["cancel"].is_set() or self._retired:
+                    self._finish_webdav_check_locked(
+                        record,
+                        code=(
+                            "HOST_RETIRED"
+                            if self._retired
+                            else "WEBDAV_CHECK_CANCELLED"
+                        ),
+                        message=(
+                            "宿主已退休，请重新打开应用"
+                            if self._retired
+                            else "远端检查已取消"
+                        ),
+                    )
+                    return
+                if record.get("config_epoch") != self._config_epoch:
+                    self._invalidate_stale_check_locked(
+                        record,
+                        "WEBDAV_CHECK_INVALIDATED",
+                        "目标配置已变化，旧检查结果已失效",
+                    )
+                    return
+                if record.get("schedule_binding") != self._webdav_schedule_binding():
+                    self._invalidate_stale_check_locked(
+                        record,
+                        "WEBDAV_SCHEDULE_CHANGED",
+                        "备份计划已变化，旧检查结果已失效",
+                    )
+                    return
+                if not self._webdav_check_scope_current_locked(record, endpoint):
+                    return
+            result = self._classify_webdav_check_listing(
+                listing, record["scope"]
+            )
+            with self._lock:
+                if self._webdav_checks.get(record["scope"]) is not record:
+                    return
+                if record["cancel"].is_set() or self._retired:
+                    self._finish_webdav_check_locked(
+                        record,
+                        code=(
+                            "HOST_RETIRED"
+                            if self._retired
+                            else "WEBDAV_CHECK_CANCELLED"
+                        ),
+                        message=(
+                            "宿主已退休，请重新打开应用"
+                            if self._retired
+                            else "远端检查已取消"
+                        ),
+                    )
+                    return
+                if record.get("config_epoch") != self._config_epoch:
+                    self._invalidate_stale_check_locked(
+                        record,
+                        "WEBDAV_CHECK_INVALIDATED",
+                        "目标配置已变化，旧检查结果已失效",
+                    )
+                    return
+                if record.get("schedule_binding") != self._webdav_schedule_binding():
+                    self._invalidate_stale_check_locked(
+                        record,
+                        "WEBDAV_SCHEDULE_CHANGED",
+                        "备份计划已变化，旧检查结果已失效",
+                    )
+                    return
+                if not self._webdav_check_scope_current_locked(record, endpoint):
+                    return
+                record.update(result)
+                record["retry_at"] = None
+                record["code"] = result.get("code")
+                record["message"] = result.get("message")
+                # A completed listing (including one classified as blocked or
+                # incomplete) still preserves the legacy list display; only
+                # transport/cancel failures use error_code to fail the bridge.
+                record["error_code"] = None
+                record["error_message"] = None
+                record["updated_at"] = self._utc_text_now()
+                record["completed_at"] = record["updated_at"]
+                record["done"].set()
+                return
+
+    @staticmethod
+    def _self_published_entries_token(record: dict[str, Any]) -> tuple:
+        entries = record.get("self_published_entries") or {}
+        if not isinstance(entries, dict):
+            return ()
+        return tuple(
+            sorted(
+                (str(name), int(size))
+                for name, size in entries.items()
+                if isinstance(name, str) and name
+                and type(size) is int and size >= 0
+            )
+        )
+
+    @staticmethod
+    def _webdav_listing_matches_check(record: dict[str, Any], listing) -> bool:
+        """Compare a fresh complete listing with the check's expected set.
+
+        Only an already-confirmed (sha256-verified) published entry may be an
+        additional allowed object, and it must still be present in the fresh
+        listing with its exact size.  Names alone are never enough; any other
+        new object, missing object, size drift or changed partial/unknown count
+        refuses publish.
+        """
+        if listing.truncated or not listing.complete:
+            return False
+        if int(listing.partial_count) != int(record.get("partial_count", 0) or 0):
+            return False
+        if int(listing.unknown_count) != int(record.get("unknown_count", 0) or 0):
+            return False
+        expected_versions = record.get("visible_versions") or ()
+        expected = {
+            str(item.name): MaintenanceHost._listing_entry_size(item)
+            for item in expected_versions
+        }
+        raw_self = record.get("self_published_entries") or {}
+        self_entries = (
+            {
+                str(name): int(size)
+                for name, size in raw_self.items()
+                if isinstance(name, str) and name
+                and type(size) is int and size >= 0
+            }
+            if isinstance(raw_self, dict)
+            else {}
+        )
+        actual = {
+            str(item.name): MaintenanceHost._listing_entry_size(item)
+            for item in listing.versions
+        }
+        if not set(expected).issubset(actual):
+            return False
+        if not set(actual).issubset(set(expected) | set(self_entries)):
+            return False
+        for name, size in expected.items():
+            if actual.get(name) != size:
+                return False
+        for name, size in self_entries.items():
+            if actual.get(name) != size:
+                return False
+        return True
+
+    def _note_self_published_webdav(
+        self, endpoint, store, name: str, size: int
+    ) -> None:
+        if (
+            not isinstance(name, str)
+            or not name
+            or type(size) is not int
+            or size <= 0
+        ):
+            return
+        try:
+            scope = self._webdav_check_scope(endpoint, store)
+        except Exception:  # noqa: BLE001
+            return
+        with self._lock:
+            record = self._webdav_checks.get(scope)
+            if record is None:
+                return
+            if (
+                record.get("host_id") != self._host_instance_id
+                or record.get("config_epoch") != self._config_epoch
+            ):
+                return
+            entries = record.setdefault("self_published_entries", {})
+            if isinstance(entries, dict):
+                entries[name] = int(size)
+
+    def _assert_webdav_check_ready_locked(
+        self, endpoint, store, config_generation: str | None = None
+    ) -> dict[str, Any]:
+        scope = self._webdav_check_scope(endpoint, store)
+        if config_generation is not None and str(config_generation) != scope[5]:
+            raise MaintenanceHostError(
+                "WEBDAV_CHECK_BLOCKED",
+                "目标配置已变化，请重新检查后再备份",
+            )
+        record = self._webdav_checks.get(scope)
+        if record is None:
+            raise MaintenanceHostError(
+                "WEBDAV_CHECK_PENDING", "正在核对远端备份列表，请稍后再备份"
+            )
+        if (
+            record.get("host_id") != self._host_instance_id
+            or record.get("config_epoch") != self._config_epoch
+            or record["cancel"].is_set()
+        ):
+            raise MaintenanceHostError(
+                "WEBDAV_CHECK_PENDING", "正在核对远端备份列表，请稍后再备份"
+            )
+        if record.get("schedule_binding") != self._webdav_schedule_binding():
+            self._invalidate_stale_check_locked(
+                record,
+                "WEBDAV_SCHEDULE_CHANGED",
+                "备份计划已变化，旧检查结果已失效",
+            )
+            raise MaintenanceHostError(
+                "WEBDAV_CHECK_PENDING", "备份计划已变化，请重新检查"
+            )
+        state = str(record.get("state") or "")
+        if state in ("pending", "checking", "retry_wait"):
+            raise MaintenanceHostError(
+                "WEBDAV_CHECK_PENDING", "正在核对远端备份列表，请稍后再备份"
+            )
+        if (
+            state == "complete"
+            and record.get("classification") == "safe_same_source"
+            and isinstance(record.get("listing_signature"), tuple)
+            and record.get("complete") is True
+            and record.get("truncated") is False
+        ):
+            return record
+        message = str(
+            record.get("message") or "远端备份核对未通过，未自动发布"
+        )
+        raise MaintenanceHostError("WEBDAV_CHECK_BLOCKED", message)
+
+    def _verify_schedule_precheck(
+        self, schedule, decision_now=None
+    ) -> None:
+        import backup_chain
+
+        with backup_chain.SCHEDULE_STORE_LOCK:
+            if self._retired or self._recovery_required:
+                raise MaintenanceHostError(
+                    "BACKUP_SCHEDULE_STALE", "宿主状态已变化，本次计划不启动"
+                )
+            if self.schedule_store is None:
+                raise MaintenanceHostError(
+                    "BACKUP_SCHEDULE_STALE", "备份计划不可用，本次计划不启动"
+                )
+            latest = self.schedule_store.load()
+            expected_revision = int(
+                getattr(schedule, "revision", 0) or 0
+            )
+            if (
+                not bool(getattr(latest, "enabled", False))
+                or str(getattr(latest, "destination", "") or "")
+                != str(getattr(schedule, "destination", "") or "")
+                or int(getattr(latest, "revision", 0) or 0)
+                != expected_revision
+                or str(getattr(latest, "policy_generation", "") or "")
+                != str(getattr(schedule, "policy_generation", "") or "")
+            ):
+                raise MaintenanceHostError(
+                    "BACKUP_SCHEDULE_STALE", "备份计划已变更，本次不启动"
+                )
+            moment = (
+                decision_now
+                if decision_now is not None
+                else datetime.now(timezone.utc)
+            )
+            if latest.plan_next(now=moment) is None:
+                raise MaintenanceHostError(
+                    "BACKUP_SCHEDULE_STALE", "备份计划当前未到期"
+                )
+
+    def _precheck_webdav_publish(
+        self,
+        *,
+        schedule=None,
+        decision_now=None,
+    ) -> None:
+        if schedule is not None:
+            # Local schedule-record checks only; never hold a lock while any
+            # network request is made.
+            self._verify_schedule_precheck(schedule, decision_now)
+        if self.webdav_store is None or self.webdav_work_root is None:
+            raise MaintenanceHostError(
+                "WEBDAV_CHECK_BLOCKED", "本机未启用 WebDAV 备份"
+            )
+        endpoint = self._load_endpoint_from(self.webdav_store)
+        self.start_startup_check()
+        with self._lock:
+            self._assert_webdav_check_ready_locked(
+                endpoint, self.webdav_store
+            )
+            self._assert_no_unresolved_webdav_publish_locked(
+                endpoint, self.webdav_store
+            )
+
+    def _verify_scheduled_scope_for_upload_locked(
+        self, op: dict[str, Any], destination: str, config_generation: str
+    ) -> None:
+        if not op.get("_scheduled"):
+            return
+        import backup_chain
+
+        if (
+            int(op.get("_schedule_authority", -1) or -1)
+            != int(self._schedule_authority)
+        ):
+            raise MaintenanceHostError(
+                "BACKUP_SCHEDULE_STALE", "备份计划已变更，已停止发布"
+            )
+        with backup_chain.SCHEDULE_STORE_LOCK:
+            if self._retired or self._recovery_required:
+                raise MaintenanceHostError(
+                    "BACKUP_SCHEDULE_STALE", "宿主状态已变化，已停止发布"
+                )
+            if self.schedule_store is None:
+                raise MaintenanceHostError(
+                    "BACKUP_SCHEDULE_STALE", "备份计划不可用，已停止发布"
+                )
+            latest = self.schedule_store.load()
+            if (
+                not bool(getattr(latest, "enabled", False))
+                or str(getattr(latest, "destination", "") or "")
+                != destination
+                or int(getattr(latest, "revision", 0) or 0)
+                != int(op.get("_schedule_revision", -1))
+                or str(getattr(latest, "policy_generation", "") or "")
+                != str(op.get("_schedule_policy_generation", "") or "")
+                or str(getattr(latest, "destination", "") or "")
+                != str(op.get("_schedule_destination", "") or "")
+            ):
+                raise MaintenanceHostError(
+                    "BACKUP_SCHEDULE_STALE", "备份计划已变更，已停止发布"
+                )
+            if destination in ("webdav", "nextcloud"):
+                expected = str(
+                    op.get("_schedule_config_generation", "") or ""
+                )
+                if expected and expected != config_generation:
+                    raise MaintenanceHostError(
+                        "BACKUP_SCHEDULE_STALE",
+                        "目标配置已变化，已停止发布",
+                    )
+            decision_now = op.get("_schedule_decision_now")
+            if decision_now is not None:
+                try:
+                    due_now = latest.plan_next(now=decision_now)
+                except Exception:  # noqa: BLE001 - invalid clock/plan
+                    due_now = None
+                if due_now is None:
+                    raise MaintenanceHostError(
+                        "BACKUP_SCHEDULE_STALE",
+                        "备份计划当前未到期，已停止发布",
+                    )
+            self._assert_schedule_secret_binding(latest)
+
+    def _verify_webdav_pre_publish(
+        self, op: dict[str, Any], client, store
+    ) -> None:
+        """Re-list and recheck the shared publish gate immediately before PUT.
+
+        The network listing runs outside every host/business lock.  Any new
+        object, incomplete listing, config/host/scope/plan change, or cancelled
+        operation stops before the first write request.
+        """
+        import webdav_backup
+
+        if op.get("category") != "webdav":
+            return
+        with self._lock:
+            if self._retired:
+                raise MaintenanceHostError(
+                    "HOST_RETIRED", "宿主已退休，请重新打开应用"
+                )
+            if op["_cancel"].is_set():
+                raise webdav_backup.WebdavCancelled()
+            if store is None:
+                raise MaintenanceHostError(
+                    "WEBDAV_UNAVAILABLE", "本机未启用 WebDAV 备份"
+                )
+            endpoint_now = self._load_endpoint_from(store)
+            target_now, generation_now = self._target_identity(
+                "webdav", endpoint_now, store
+            )
+            if (
+                target_now != op.get("_ledger_target")
+                or generation_now != op.get("_ledger_config_generation")
+            ):
+                raise MaintenanceHostError(
+                    "BACKUP_SCHEDULE_STALE"
+                    if op.get("_scheduled")
+                    else "WEBDAV_CHECK_BLOCKED",
+                    "目标或配置代已变化，已停止发布",
+                )
+            self._verify_scheduled_scope_for_upload_locked(
+                op, "webdav", generation_now
+            )
+            self._assert_no_unresolved_webdav_publish_locked(
+                endpoint_now,
+                store,
+                exclude_operation_id=op.get("operation_id"),
+            )
+            record = self._assert_webdav_check_ready_locked(
+                endpoint_now, store, generation_now
+            )
+            expected_signature = record.get("listing_signature")
+            expected_self = self._self_published_entries_token(record)
+            check_id = record.get("check_id")
+        try:
+            current_listing = self._inspect_webdav_listing(
+                client, cancel=op["_cancel"], timeout=self.check_timeout
+            )
+        except webdav_backup.WebdavCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001 - pre-publish refusal
+            message = str(
+                getattr(exc, "message", "") or "远端核对失败"
+            )
+            raise MaintenanceHostError(
+                "WEBDAV_CHECK_BLOCKED",
+                f"远端核对失败，未上传：{message}",
+            ) from exc
+        normalized = webdav_backup.normalize_listing(current_listing)
+        if normalized.truncated or not normalized.complete:
+            raise MaintenanceHostError(
+                "WEBDAV_CHECK_BLOCKED",
+                "远端备份列表不完整，已停止发布",
+            )
+        if not self._webdav_listing_matches_check(record, normalized):
+            raise MaintenanceHostError(
+                "WEBDAV_CHECK_BLOCKED",
+                "远端备份列表已变化，已停止发布",
+            )
+        with self._lock:
+            if self._retired:
+                raise MaintenanceHostError(
+                    "HOST_RETIRED", "宿主已退休，请重新打开应用"
+                )
+            if op["_cancel"].is_set():
+                raise webdav_backup.WebdavCancelled()
+            endpoint_now = self._load_endpoint_from(store)
+            target_now, generation_now = self._target_identity(
+                "webdav", endpoint_now, store
+            )
+            if (
+                target_now != op.get("_ledger_target")
+                or generation_now != op.get("_ledger_config_generation")
+            ):
+                raise MaintenanceHostError(
+                    "BACKUP_SCHEDULE_STALE"
+                    if op.get("_scheduled")
+                    else "WEBDAV_CHECK_BLOCKED",
+                    "目标或配置代已变化，已停止发布",
+                )
+            self._verify_scheduled_scope_for_upload_locked(
+                op, "webdav", generation_now
+            )
+            self._assert_no_unresolved_webdav_publish_locked(
+                endpoint_now,
+                store,
+                exclude_operation_id=op.get("operation_id"),
+            )
+            record2 = self._assert_webdav_check_ready_locked(
+                endpoint_now, store, generation_now
+            )
+            if (
+                record2.get("check_id") != check_id
+                or record2.get("listing_signature") != expected_signature
+                or self._self_published_entries_token(record2) != expected_self
+                or not self._webdav_listing_matches_check(record2, normalized)
+            ):
+                raise MaintenanceHostError(
+                    "WEBDAV_CHECK_BLOCKED",
+                    "远端核对已失效，已停止发布",
+                )
 
     # -- automatic backup schedule ----------------------------------------
     def forget_credentials(self) -> dict[str, int]:
@@ -1271,6 +2631,14 @@ class MaintenanceHost:
                 getattr(exc, "code", "BACKUP_SCHEDULE_WRITE_FAILED"),
                 getattr(exc, "message", "无法保存自动备份计划"),
             ) from exc
+        with self._lock:
+            # Any accepted schedule edit advances its revision; old WebDAV
+            # check results are bound to the previous revision/validity and
+            # must be discarded.  A fresh startup/refresh/check is required.
+            self._cancel_webdav_checks_locked(
+                "WEBDAV_SCHEDULE_CHANGED",
+                "备份计划已变化，旧检查结果已失效",
+            )
         self._schedule_wake.set()
         return self.get_backup_schedule()
 
@@ -1428,7 +2796,10 @@ class MaintenanceHost:
             # tick.  The teacher can explicitly choose local/WebDAV in the
             # panel; that saved plan replaces this destination normally.
             return None
-        plan = schedule.plan_next(now=now)
+        decision_now = (
+            now if now is not None else datetime.now(timezone.utc)
+        )
+        plan = schedule.plan_next(now=decision_now)
         if plan is None:
             return None
         # A manual backup or restore in progress defers the scheduled run; it
@@ -1440,8 +2811,22 @@ class MaintenanceHost:
                 if op["kind"] in ("backup", "restore")
             ):
                 return None
+        if str(getattr(schedule, "destination", "") or "") == "webdav":
+            try:
+                self._precheck_webdav_publish(
+                    schedule=schedule, decision_now=decision_now
+                )
+            except MaintenanceHostError as exc:
+                self._schedule_last_plan = {
+                    "mode": plan["mode"],
+                    "reason": plan["reason"],
+                    "error": exc.code,
+                }
+                return None
         try:
-            started = self._start_scheduled_backup(schedule, plan)
+            started = self._start_scheduled_backup(
+                schedule, plan, decision_now=decision_now
+            )
         except MaintenanceHostError as exc:
             if exc.code in {
                 "BACKUP_SCHEDULE_STALE",
@@ -1452,6 +2837,9 @@ class MaintenanceHost:
                 "CONTINUITY_RESTORE_PENDING",
                 "CONTINUITY_LEDGER_CORRUPT",
                 "CONTINUITY_LEDGER_UNAVAILABLE",
+                "WEBDAV_CHECK_PENDING",
+                "WEBDAV_CHECK_BLOCKED",
+                "WEBDAV_PUBLISH_PENDING",
             }:
                 # The plan changed, the host is busy/retiring or the ledger is
                 # pending: drop this tick without penalizing the new state.
@@ -1489,7 +2877,13 @@ class MaintenanceHost:
         self._schedule_last_plan = dict(plan)
         return plan
 
-    def _start_scheduled_backup(self, schedule, plan: dict[str, Any]) -> dict:
+    def _start_scheduled_backup(
+        self,
+        schedule,
+        plan: dict[str, Any],
+        *,
+        decision_now=None,
+    ) -> dict:
         """Start one due scheduled backup through the normal operation path.
 
         The plan identity is validated and bound under host._lock ->
@@ -1678,6 +3072,7 @@ class MaintenanceHost:
                     "authority": self._schedule_authority,
                     "operation_id": None,
                     "plan": dict(plan),
+                    "decision_now": decision_now,
                 }
 
         self._schedule_binding_local.binding = binding
@@ -3348,6 +4743,7 @@ class MaintenanceHost:
         )
         op["_schedule_authority"] = binding.get("authority")
         op["_schedule_request_id"] = request_id
+        op["_schedule_decision_now"] = binding.get("decision_now")
         op["_schedule_settled"] = False
         op["_schedule_settled_result"] = None
         binding["operation_id"] = op["operation_id"]
@@ -4277,6 +5673,11 @@ class MaintenanceHost:
         incremental packages in the collection remain downloadable and
         restorable.
         """
+        try:
+            if not self._retired and not self._recovery_required:
+                self.start_startup_check()
+        except Exception:  # noqa: BLE001 - gate below still fails closed
+            pass
         return self._start_remote_backup(
             store=self.webdav_store,
             category="webdav",
@@ -4349,6 +5750,16 @@ class MaintenanceHost:
                     raise MaintenanceHostError("HOST_RETIRED", "宿主已退休，请重新打开应用")
                 self._require_operable()
                 self._require_continuity_ready(category)
+                if category == "webdav" and any(
+                    op["phase"] not in _TERMINAL
+                    and not op.get("_core_retired")
+                    and op.get("_scheduled")
+                    for op in self._ops.values()
+                    if op["kind"] in ("backup", "restore")
+                ):
+                    raise MaintenanceHostError(
+                        "WEBDAV_BUSY", "定时备份正在进行，请稍后再备份"
+                    )
                 if store is None or self.webdav_work_root is None:
                     raise MaintenanceHostError(
                         "WEBDAV_UNAVAILABLE"
@@ -4384,6 +5795,13 @@ class MaintenanceHost:
                 self._verify_schedule_binding_locked(
                     request_id, category, config_generation=config_generation
                 )
+                if category == "webdav":
+                    self._assert_webdav_check_ready_locked(
+                        endpoint, store, config_generation
+                    )
+                    self._assert_no_unresolved_webdav_publish_locked(
+                        endpoint, store
+                    )
             except MaintenanceHostError as exc:
                 if exc.code == "BACKUP_SCHEDULE_STALE":
                     raise
@@ -4544,6 +5962,17 @@ class MaintenanceHost:
 
             freeze_info = self._snapshot_freeze_info(snapshot, package_path)
             target_name = None
+            expected_upload_name = None
+            try:
+                if freeze_info.get("snapshot_id"):
+                    expected_upload_name = webdav_backup.remote_name_for(
+                        str(freeze_info["snapshot_id"]),
+                        now=webdav_backup._coerce_utc(
+                            freeze_info.get("created_at")
+                        ),
+                    )
+            except Exception:  # noqa: BLE001 - proof remains unconfirmed
+                expected_upload_name = None
             if self.continuity_store is not None:
                 try:
                     if not freeze_info.get("snapshot_id"):
@@ -4553,6 +5982,8 @@ class MaintenanceHost:
                         str(freeze_info["snapshot_id"]),
                         now=webdav_backup._coerce_utc(created_at),
                     )
+                    if target_name is None:
+                        raise ValueError("target name missing")
                     if (
                         freeze_info.get("n") is None
                         or not freeze_info.get("sha256")
@@ -4596,6 +6027,11 @@ class MaintenanceHost:
 
             if op["_cancel"].is_set():
                 raise webdav_backup.WebdavCancelled()
+
+            if category == "webdav":
+                # Re-enumerate/compare before mark_uploading/PUT; an abort here
+                # must not leave this operation in a false uploading state.
+                self._verify_webdav_pre_publish(op, client, store)
 
             if self.continuity_store is not None:
                 # Revalidate the original package and current scope right
@@ -4717,7 +6153,8 @@ class MaintenanceHost:
             upload_verified = bool(getattr(upload, "verified", False))
             proof_confirmed = (
                 upload_verified
-                and upload.name == target_name
+                and (target_name or expected_upload_name) is not None
+                and upload.name == (target_name or expected_upload_name)
                 and getattr(upload, "size", None) == freeze_info.get("size")
                 and proof_kind == "sha256"
                 and isinstance(remote_sha, str)
@@ -4880,6 +6317,20 @@ class MaintenanceHost:
                         "CONTINUITY_SCOPE_CHANGED",
                         "远端结果已不属于当前目标或代次，未写入当前账本",
                     )
+            if (
+                destination == "webdav"
+                and proof_confirmed
+                and scope_current
+            ):
+                # Only a sha256-confirmed publish (never a weak name or
+                # size-only receipt) may be recognised in a later pre-publish
+                # re-list, and only with its exact verified size.
+                self._note_self_published_webdav(
+                    endpoint,
+                    store,
+                    upload.name,
+                    int(remote_size),
+                )
             # Only a verified publish advances the WebDAV series head: an
             # upload the server could not confirm never becomes a parent.
             # A late/duplicate confirmation for an older frozen point must not
@@ -4969,7 +6420,11 @@ class MaintenanceHost:
                     op["error"] = self._error(code or "WEBDAV_BACKUP_FAILED", message)
                     outcome = ("failed", code or "WEBDAV_BACKUP_FAILED")
             if outcome is not None:
-                if op.get("_scheduled") and outcome[0] == "failed":
+                if (
+                    op.get("_scheduled")
+                    and outcome[0] == "failed"
+                    and outcome[1] not in _WEBDAV_CHECK_SKIP_CODES
+                ):
                     self._record_scheduled_failure(
                         outcome[1],
                         revision=op.get("_schedule_revision"),

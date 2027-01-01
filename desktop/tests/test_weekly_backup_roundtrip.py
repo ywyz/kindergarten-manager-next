@@ -1029,7 +1029,7 @@ def _make_host(
     runtime: LocalRuntime, endpoint: WebdavEndpoint, state, cert: Path, port: int, *,
     work_root: Path, schedule_store,
 ) -> mh.MaintenanceHost:
-    return mh.MaintenanceHost(
+    host = mh.MaintenanceHost(
         backup_service=SnapshotService(
             runtime, app_version=APP_VERSION, source_identity=SOURCE_IDENTITY
         ),
@@ -1041,7 +1041,15 @@ def _make_host(
         webdav_client_factory=_client_factory(state, cert, port, endpoint),
         webdav_work_root=work_root,
         schedule_store=schedule_store,
+        webdav_relation_decider=lambda _context: {
+            "verdict": "safe_same_source",
+            "reason": "roundtrip-fixture-explicit",
+        },
     )
+    # Explicit relation verdict for this positive roundtrip fixture only;
+    # production remains blocked/unknown without a trusted decider.
+    host.webdav_list_versions()
+    return host
 
 
 def _roundtrip_webdav(case, target: LocalRuntime, info: dict) -> None:

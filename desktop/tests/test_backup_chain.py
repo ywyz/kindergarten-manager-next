@@ -461,8 +461,8 @@ class FakeSnapshot:
     def __init__(self, path: Path):
         self.path = path
         self.snapshot_id = snapshot_id(9)
-        self.size = 1
-        self.sha256 = "0" * 64
+        self.size = Path(path).stat().st_size
+        self.sha256 = hashlib.sha256(Path(path).read_bytes()).hexdigest()
         self.manifest = {"created_at": "2026-11-28T10:30:00Z"}
         self.verified = True
 
@@ -531,11 +531,22 @@ class IdentityService(FakeService):
 
 
 class FakeUpload:
-    def __init__(self, name: str, verified: bool = True):
+    def __init__(
+        self,
+        name: str,
+        verified: bool = True,
+        *,
+        size: int = 1,
+        sha256: str = "0" * 64,
+    ):
         self.name = name
         self.verified = verified
-        self.size = 1
+        self.size = size
         self.already_published = False
+        self.proof_kind = "sha256"
+        self.remote_sha256 = sha256
+        self.remote_size = size
+        self.proof_name = name
 
 
 class FakeWebdavEndpoint:
@@ -573,17 +584,25 @@ class FakeWebdavClient:
                 self.size = size
                 self.modified_at = None
 
-        return [Entry(name, size) for name, size in sizes.items()]
+        return [
+            Entry(name, len(size) if isinstance(size, (bytes, bytearray)) else size)
+            for name, size in sizes.items()
+        ]
 
     def upload(self, package_path, snapshot_id, *, created_at=None, cancel=None, progress=None):
         data = Path(package_path).read_bytes()
         # Each publish needs its own immutable name, exactly like a real
         # server that never overwrites a final version.
-        suffix = f"{100 + len(self.uploaded):032x}"
-        name = bc.stamp_name(bc.NAME_PREFIX, suffix, now=STAMP)
+        created = (
+            datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+            if isinstance(created_at, str)
+            else STAMP
+        )
+        name = bc.stamp_name(bc.NAME_PREFIX, snapshot_id, now=created)
+        digest = hashlib.sha256(data).hexdigest()
         self.uploaded.append((name, data))
         self.uploads[name] = data
-        return FakeUpload(name)
+        return FakeUpload(name, size=len(data), sha256=digest)
 
     def download(self, name, destination, *, fd=None, cancel=None, progress=None):
         import os as _os
@@ -730,6 +749,10 @@ class SyntheticChain:
         return {"path": str(output)}
 
 
+def _safe_webdav_relation(_context):
+    return {"verdict": "safe_same_source", "reason": "chain-fixture-explicit"}
+
+
 def build_webdav_host(tmp_path, *, service, incremental, uploads):
     import backup_schedule_secret
 
@@ -745,7 +768,9 @@ def build_webdav_host(tmp_path, *, service, incremental, uploads):
         webdav_client_factory=lambda _endpoint: client,
         webdav_work_root=tmp_path / "webdav-work",
         incremental_module=incremental,
+        webdav_relation_decider=_safe_webdav_relation,
     )
+    host.webdav_list_versions()
     return host, client
 
 
@@ -770,7 +795,7 @@ def test_webdav_incremental_requests_now_publish_full_points(tmp_path):
             backup_mode="full" if index == 0 else "incremental",
         )
         status = wait_phase(host, f"dav-full-{index}", {"completed", "error"})
-        assert status["phase"] == "completed", status
+        assert status["phase"] == "completed", status.get("error")
     assert len(client.uploaded) == 3
     assert all(not data.startswith(b"DELTA") for _name, data in client.uploaded)
     assert incremental.calls == []
@@ -1633,7 +1658,14 @@ def test_scheduled_tick_starts_one_full_point_then_records_success(tmp_path):
 
 def test_scheduled_webdav_opt_in_survives_edits_and_rebuilds_after_rotate(tmp_path):
     host = build_host(tmp_path)
-    host.webdav_store = object()  # endpoint presence only; no request is made
+    # Explicit test-double check evidence; the upload call itself is captured
+    # below and no real network is used.
+    webdav_client = FakeWebdavClient()
+    host.webdav_store = FakeWebdavStore()
+    host.webdav_client_factory = lambda _endpoint: webdav_client
+    host.webdav_work_root = tmp_path / "webdav-work"
+    host.webdav_relation_decider = _safe_webdav_relation
+    host.webdav_list_versions()
     calls: list[dict] = []
 
     def fake_start_webdav(**kwargs):
@@ -1656,6 +1688,7 @@ def test_scheduled_webdav_opt_in_survives_edits_and_rebuilds_after_rotate(tmp_pa
             "include_ai_config": True,
         }
     )
+    host.webdav_list_versions()
     public = host.get_backup_schedule()["schedule"]
     assert public["include_ai_config"] is True
     assert public["encrypted"] is True
@@ -1693,6 +1726,7 @@ def test_scheduled_webdav_opt_in_survives_edits_and_rebuilds_after_rotate(tmp_pa
             "encrypted": True,
         }
     )
+    host.webdav_list_versions()
     assert host.get_backup_schedule()["schedule"]["include_ai_config"] is True
 
     # Rotating the backup password keeps the opt-in; every run is full, so a
@@ -1707,6 +1741,7 @@ def test_scheduled_webdav_opt_in_survives_edits_and_rebuilds_after_rotate(tmp_pa
             "password": "schedule-pw-2",
         }
     )
+    host.webdav_list_versions()
     rotated = store.load()
     assert rotated.include_ai_config is True
     plan = host._run_schedule_tick(now=later + timedelta(hours=13))

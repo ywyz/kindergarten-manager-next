@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import base64
 import dataclasses
+import hashlib
 import io
 import os
 import threading
@@ -417,6 +418,9 @@ class TestWebdavBackupEvents:
             def __init__(self):
                 self.uploads = 0
 
+            def list_versions(self):
+                return []
+
             def upload(self, path, snapshot_id, *, created_at=None, cancel=None, progress=None):
                 self.uploads += 1
                 if isinstance(upload_result, Exception):
@@ -436,6 +440,9 @@ class TestWebdavBackupEvents:
             def load(self):
                 return self.loaded
 
+            def status(self):
+                return {"configured": True, "password_available": True}
+
             def save(self, *, url, username, password):
                 return None
 
@@ -445,7 +452,12 @@ class TestWebdavBackupEvents:
             webdav_store=FakeStore(),
             webdav_client_factory=lambda _endpoint: client,
             webdav_work_root=tmp_path / "webdav-work",
+            webdav_relation_decider=lambda _context: {
+                "verdict": "safe_same_source",
+                "reason": "diagnostics-fixture-explicit",
+            },
         )
+        host.webdav_list_versions()
         return host
 
     def test_completed_webdav_backup_records_ok(self, tmp_path, bound_diagnostics):
@@ -590,7 +602,11 @@ class FakeRestoreCore:
 class FakeWebdavDownload:
     name: str
     size: int
-    sha256: str = "0" * 64
+    sha256: str = dataclasses.field(
+        default_factory=lambda: hashlib.sha256(
+            b"synthetic-remote-package"
+        ).hexdigest()
+    )
     encrypted: bool = True
 
 
@@ -630,8 +646,11 @@ class TestWebdavDownloadAndRestoreEvents:
             password = "secret"
 
         class FakeStore:
+            def __init__(self):
+                self._endpoint = FakeEndpoint()
+
             def load(self):
-                return FakeEndpoint()
+                return self._endpoint
 
             def status(self):
                 return {"configured": True, "password_available": True}
