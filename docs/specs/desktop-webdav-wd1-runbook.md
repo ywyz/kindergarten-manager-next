@@ -1,6 +1,6 @@
 # WD1 本机修改与备份覆盖点运行单
 
-2027-01-01 · [WD1 G1 退修复审](../bootstrap/desktop-webdav-wd1-g1-rework-20261231.md)通过 · [WD1 G2 七批复核](../bootstrap/desktop-webdav-wd1-g2-20270101.md)完成，止于 G2 · [唯一执行提示词](../tasks/current.md) · [WD0 复现](../bootstrap/desktop-webdav-wd0-review.md) · [写入清单](../bootstrap/desktop-webdav-wd0-write-inventory.md) · [总方案](desktop-webdav-continuity.md) · [验收矩阵](desktop-webdav-continuity-acceptance.md)
+2027-01-01 · [WD1 G1 退修复审](../bootstrap/desktop-webdav-wd1-g1-rework-20261231.md)通过 · [WD1 G2 七批复核](../bootstrap/desktop-webdav-wd1-g2-20270101.md)完成 · [WD1 G3 正式合成验收](../bootstrap/desktop-webdav-wd1-g3-20270101.md)通过，止于 G3 · [唯一执行提示词](../tasks/current.md) · [WD0 复现](../bootstrap/desktop-webdav-wd0-review.md) · [写入清单](../bootstrap/desktop-webdav-wd0-write-inventory.md) · [总方案](desktop-webdav-continuity.md) · [验收矩阵](desktop-webdav-continuity-acceptance.md)
 
 [差集和测试数据](desktop-webdav-wd1-test-matrix.md)列出 14 张空表、T01–07、K01–09、V01–04。G1 重开时、批 02 前评审 [ADR 0009 提案](../adr/0009-webdav-snapshot-lineage-proposal.md)是否影响新头。未定案时仅按获准的本机状态范围设计，后续若需来源字段再独立评审迁移。禁止提前加入未知清单字段、偷偷写说明或借提案开启联网。
 
@@ -12,7 +12,7 @@
 
 ## 首次核查与重新进入条件
 
-2026-12-31 在 `dev@e6ccff9` 完成[重开评审](../bootstrap/desktop-webdav-wd1-reopen-20261231.md)和[WD1 G1 退修复审](../bootstrap/desktop-webdav-wd1-g1-rework-20261231.md)，当时 R1–R3 仅有设计与失败回归判据。2027-01-01 已在候选树 `72530bae` 复核反馈事务、计划身份和上传证明。以下第 1、2 项保留首次暂停及重开条件，第 3 项在批 02 首次执行，批 07 同树复验。
+2026-12-31 在 `dev@e6ccff9` 完成[重开评审](../bootstrap/desktop-webdav-wd1-reopen-20261231.md)和[WD1 G1 退修复审](../bootstrap/desktop-webdav-wd1-g1-rework-20261231.md)，当时 R1–R3 仅有设计与失败回归判据。2027-01-01 已在候选树 `72530bae` 复核反馈事务、计划身份和上传证明。以下第 1、2 项保留首次暂停及重开条件，第 3 项在批 02 首次执行，批 07 和 G3 分别以新副本复验。
 
 [结论](../bootstrap/desktop-webdav-wd1-g0-g1-review.md) · [来源与文件](../bootstrap/desktop-webdav-wd1-g0-baseline.md) · [实测](../bootstrap/desktop-webdav-wd1-g1-evidence.md) · [字段及资源](../bootstrap/desktop-webdav-wd1-g1-fields.md)
 
@@ -95,6 +95,8 @@
 6. 测试 N=7 冻结后拦住 PUT，本地保存到 8，再放行 7。结果仅能覆盖 7，显示 8 未传。再确认新快照 8 后才消除。倒序返回 7、重复回调、换目标后回调均不可改写 8。该数值只用于同一作用域的合成断言。
 
 ## G3 验收运行顺序
+
+**[WD1 G3 正式合成验收](../bootstrap/desktop-webdav-wd1-g3-20270101.md)通过，未启动 G4。** 2027-01-01 在候选树 `72530bae` 依次完成 WD0 先行复现和同树分工验收。旧点仍可能抢先发布，普通 MOVE 只有长度时仍待核。下表保留运行与复验条件。
 
 先在独立副本重放 WD0。每行留存 E1 版本、E2 数据、E3 请求、E4 交互，写出样例代号、前置 F/G/T/C、N/K、动作、实际值、预期、证据路径与摘要、判定、首败和退修号。每行均含冷开。只读和不适用项不能空白。未跑实机时分列组件和宿主结果。
 
