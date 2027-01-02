@@ -6,7 +6,7 @@
 
 ## WD6　同一候选的整合回归
 
-[2027-01-02 同树联验](../bootstrap/desktop-webdav-wd6-review.md) · [逐格证据](../bootstrap/desktop-webdav-wd6-matrix.md)。`6823bf65` 未通过 G4。新候选须重做本节，并对照具名 CHECK 和恢复后新档上下文读取失败的反例。
+[首轮联验](../bootstrap/desktop-webdav-wd6-review.md)保留 `6823bf65` 的两个阻断项。退修后的 `62c0ca4e` 重新冻结并完成 6.1–6.6，见[重验结论](../bootstrap/desktop-webdav-wd6-retest.md)和[逐格证据](../bootstrap/desktop-webdav-wd6-retest-matrix.md)。以后换树仍须重做本节，包括显式事务与具名 CHECK、恢复后新档重读及失败隔离、待核时拒发。
 
 **G0** 固定 WD1–5 整合提交、树、依赖锁、唯一迁移头、模板、组件装配和原始 LC／UP 夹具索引。取独立只读源码副本及每组新数据根。不复用旧运行目录中的缓存、旧前端 dist 或既有活动库。先检前端受控依赖匹配，不能使用已知有差异的环境。
 

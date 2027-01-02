@@ -1,5 +1,7 @@
 # WD6 合成联验逐项记录
 
+> 本页保留 `6823bf65` 的首轮结论。修复后的另一棵树见[同树重验与交接](desktop-webdav-wd6-retest.md)和[重验逐项记录](desktop-webdav-wd6-retest-matrix.md)。
+
 [结论、阻断项与退修](desktop-webdav-wd6-review.md) · [6.1–6.6 运行单](../specs/desktop-webdav-wd6-wd8-runbook.md) · [验收标准](../specs/desktop-webdav-continuity-acceptance.md)
 
 2027-01-02，Windows 11 x64，UTC+8。下列 103 行与原会话 G1 表逐行对应。逐格记录 Codex 独立取证，原会话的执行范围及交叉复验见主报告。行数包括对照、同一套件的补充核对和明确排除的班务，不能当作通过项数。

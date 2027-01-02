@@ -1,5 +1,7 @@
 # WD6 同树合成联验与退修
 
+> 本页保留 `6823bf65` 的首轮结论。修复后的另一棵树见[同树重验与交接](desktop-webdav-wd6-retest.md)和[重验逐项记录](desktop-webdav-wd6-retest-matrix.md)。
+
 [逐项记录](desktop-webdav-wd6-matrix.md) · [验收标准](../specs/desktop-webdav-continuity-acceptance.md) · [运行单](../specs/desktop-webdav-wd6-wd8-runbook.md) · [当前任务](../tasks/current.md#wd6-执行提示词)
 
 **2027-01-02　G4 未放行。** `dev@6823bf65` 撤出 WD7 候选，保留开发线原提交、合成故障现场和保护点。WD6 本轮只取证。两项退修须在实施轮处理，之后在同一新树上重做联验。本轮未修改源码、仓库测试、迁移、锁或模板，未开始 WD7。
