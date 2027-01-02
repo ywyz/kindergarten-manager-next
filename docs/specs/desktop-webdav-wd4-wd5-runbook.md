@@ -1,10 +1,12 @@
 # WD4、WD5　工作台状态与换机接续运行单
 
-[实施方案](desktop-webdav-continuity.md) · [验收](desktop-webdav-continuity-acceptance.md) · [WD2、WD3](desktop-webdav-wd2-wd3-runbook.md) · [WD4 提示词](../tasks/current.md#wd4-执行提示词) · [WD5 提示词](../tasks/current.md#wd5-执行提示词)
+[实施方案](desktop-webdav-continuity.md) · [验收](desktop-webdav-continuity-acceptance.md) · [WD2、WD3](desktop-webdav-wd2-wd3-runbook.md) · [WD4 交接](../tasks/current.md#wd4-执行提示词) · [WD5 提示词](../tasks/current.md#wd5-执行提示词)
 
 遵循[共同执行条件](../bootstrap/desktop-development-readiness-20261227.md)。下列文案为候选文案。教师看到的原生界面、模拟组件和脚本结果各自记录。
 
 ## WD4　让教师读懂当前状态
+
+[4.1–4.4 复验与整合](../bootstrap/desktop-webdav-wd4-review.md)记录实际桥接、显示和未验范围。下表的操作包括后续接续目标。WD4 只开放受限检查、目标许可和完整空目录起点确认，保留原备份与人工恢复。空起点没有内容证据时提示首次手动备份。
 
 ### G0、G1 输入与范围
 

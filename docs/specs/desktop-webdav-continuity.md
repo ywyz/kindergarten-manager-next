@@ -1,6 +1,6 @@
 # WebDAV 跨电脑接续与版本保护实施方案
 
-**2027-01-01　LC、UP、[WD1 G4](../bootstrap/desktop-webdav-wd1-g4-20270101.md)和 [WD2 G4](../bootstrap/desktop-webdav-wd2-review.md) 已合入开发线。[WD3 六项决定](../bootstrap/desktop-webdav-wd3-g0-g1-review.md)已确认，[WD3 来源判定与保护](../bootstrap/desktop-webdav-wd3-review.md)已合入开发线。教师端操作入口、双机及发行另验。** [ADR 0008](../adr/0008-windows-local-first-and-webdav.md) · [现行 WebDAV 规格](desktop-webdav-and-online-feedback.md) · [备份与恢复](desktop-backup-restore.md) · [验收矩阵](desktop-webdav-continuity-acceptance.md)
+**2027-01-02　LC、UP、[WD1 G4](../bootstrap/desktop-webdav-wd1-g4-20270101.md)和 [WD2 G4](../bootstrap/desktop-webdav-wd2-review.md) 已合入开发线。[WD3 六项决定](../bootstrap/desktop-webdav-wd3-g0-g1-review.md)已确认，[WD3 来源判定与保护](../bootstrap/desktop-webdav-wd3-review.md)已合入开发线。[WD4 教师工作台](../bootstrap/desktop-webdav-wd4-review.md)已合入开发线，确认接续、双机及发行另验。** [ADR 0008](../adr/0008-windows-local-first-and-webdav.md) · [现行 WebDAV 规格](desktop-webdav-and-online-feedback.md) · [备份与恢复](desktop-backup-restore.md) · [验收矩阵](desktop-webdav-continuity-acceptance.md)
 
 ## 阶段执行索引
 
@@ -111,6 +111,8 @@ WD0 取只含虚构资料的 A/B 两个新档案根及隔离 WebDAV，记录 P0�
 **确定继续使用的一份。** 明示哪些版本只作历史保留。选本机则重新核对远端集合后发布独立完整点，选远端则走 WD5。显式处理结果同时记录已核对的分支及最终选用的内容来源，不能将放弃的一方伪装成已合并。涉及未上传的一方必须先保全。若发布期间又出现分支，回到待核。选择一次旧恢复点不等于批准覆盖其他设备的进度。
 
 ## WD4–WD5　工作台与接续
+
+WD4 已接入同代状态读取、未保存提示、重新检查、当前目标许可和完整空目录起点确认。当前档案最近保存取自已核实档案的业务修改记录，可能随恢复带入。最近一次确认上传按设备、档案、代次、目标与配置代归属，按核验顺序更新。同一保存位置再次上传成功也更新最近上传，覆盖位置保持不变。证据不足时留空，历史记录仍保留在原作用域。教师确认接续与换档留待 WD5。
 
 工作台简短显示“本机有修改未上传”“另一台电脑有新版本”“两边都有修改”等文字，配上时间，颜色仅作辅助。在详情展示本机最后保存、本机 WebDAV 最近确认成功及触发方式、最近远端检查和结果、最近失败与重试。下载成功、空检查、本地文件夹成功和远端别人的上传不能替代本机上传成功。目标有变更时分开显示历史。日期用当地时间，设备时钟不一致提示以来源为准。
 
