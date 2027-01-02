@@ -109,7 +109,8 @@ const emit = defineEmits<{
   (e: 'busy', value: boolean): void
   (e: 'blocking', value: boolean): void
   (e: 'completed', value: MaintenanceCompletion): void
-  (e: 'recovered', pending: boolean): void
+  (e: 'recovered', pending: boolean, operationKey?: string): void
+  (e: 'recovery-blocked', pending: boolean, code: string, operationKey?: string): void
   (e: 'workbench-refresh'): void
   (e: 'workbench-invalidated'): void
   (e: 'workbench-check'): void
@@ -1632,6 +1633,21 @@ function adoptStatus(status: MaintenanceStatus): void {
             ? 'reopen_failed'
             : 'failed'
         : 'none'
+    if (
+      kind.value === 'restore' &&
+      status.error?.committed === true &&
+      status.reopened !== true
+    ) {
+      const blockedCode = code || 'REOPEN_FAILED'
+      emit(
+        'recovery-blocked',
+        blockedCode === 'CONTINUITY_COMMIT_PENDING' ||
+          blockedCode === 'CONTINUITY_COMMIT_STALE' ||
+          restoreOutcome.value === 'restored_pending',
+        blockedCode,
+        operationKeyOf(status),
+      )
+    }
     void reloadContinuityStatus()
     return
   }
@@ -1670,6 +1686,10 @@ function aiWarningText(warnings: string[], kind: 'backup' | 'restore'): string {
     : '备份已完成，但部分附加项目未包含，请在设置中核对'
 }
 
+function operationKeyOf(status: MaintenanceStatus): string {
+  return `${status.operationId ?? status.requestId}:${status.generation}`
+}
+
 function complete(status: MaintenanceStatus): void {
   clearPoll()
   password.value = ''
@@ -1695,6 +1715,7 @@ function complete(status: MaintenanceStatus): void {
       committed: true,
       nextAction: 'restart_app',
     }
+    emit('recovery-blocked', false, 'REOPEN_FAILED', operationKeyOf(status))
     void reloadContinuityStatus({ invalidate: true })
     return
   }
@@ -1725,7 +1746,14 @@ function complete(status: MaintenanceStatus): void {
   if (warnings.length) completion.warnings = warnings
   emit('completed', completion)
   if (completion.kind === 'restore' && completion.reopened) {
-    emit('recovered', restoreOutcome.value === 'restored_pending')
+    // The parent owns the single post-restore identity/workbench handoff.
+    emit(
+      'recovered',
+      restoreOutcome.value === 'restored_pending',
+      operationKeyOf(status),
+    )
+    void reloadContinuityStatus({ invalidate: true })
+    return
   }
   void reloadContinuityStatus({
     invalidate: completion.kind === 'restore',

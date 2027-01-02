@@ -14,6 +14,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
 from app.local import daily_plan_service, profile_service
+from app.local.continuity import ContinuityTransactionRequired
 from app.local.errors import LocalDatabaseStateError
 from app.local.migrate import alembic_config, ensure_local_schema, head_revision
 from app.local.normalize import normalize_initialization
@@ -23,6 +24,7 @@ from app.local.sqlite import (
     connection_settings,
     create_local_engine,
 )
+from app.local.tx import begin_immediate, rollback
 from tests.local.support import (
     BACKEND_DIR,
     LocalTestCase,
@@ -716,25 +718,87 @@ class MigrationTests(LocalTestCase):
 
     def test_named_check_constraints_are_enforced(self):
         runtime = self.make_runtime()
-        with runtime.engine.connect() as connection:
-            with self.assertRaises(IntegrityError):
+        cases = (
+            (
+                "local_profile",
                 # singleton CHECK is 1
-                connection.exec_driver_sql(
-                    "INSERT INTO local_profile "
-                    "(id, singleton, display_name, created_at, updated_at) "
-                    "VALUES ('singleton-2', 2, 'name', "
-                    "'2026-01-01 00:00:00', '2026-01-01 00:00:00')"
-                )
-            connection.rollback()
-            with self.assertRaises(IntegrityError):
+                "INSERT INTO local_profile "
+                "(id, singleton, display_name, created_at, updated_at) "
+                "VALUES ('singleton-2', 2, 'name', "
+                "'2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+                "ck_local_profile_singleton",
+            ),
+            (
+                "local_classes",
                 # name length CHECK is 1..80 (native length(), no trim trick)
-                connection.exec_driver_sql(
-                    "INSERT INTO local_classes "
-                    "(id, name, grade, created_at, updated_at) "
-                    "VALUES ('empty-name', '', 'middle', "
-                    "'2026-01-01 00:00:00', '2026-01-01 00:00:00')"
+                "INSERT INTO local_classes "
+                "(id, name, grade, created_at, updated_at) "
+                "VALUES ('empty-name', '', 'middle', "
+                "'2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+                "ck_local_classes_name",
+            ),
+        )
+
+        def assert_tables_empty():
+            for table, _sql, _constraint in cases:
+                self.assertEqual(
+                    query_scalar(
+                        runtime.db_path, f"SELECT count(*) AS n FROM {table}"
+                    ),
+                    0,
                 )
-            connection.rollback()
+
+        # Without a supported explicit write transaction the business guard
+        # still refuses each write before SQLite sees it.
+        for _table, sql, _constraint in cases:
+            with runtime.engine.connect() as connection:
+                with self.assertRaises(ContinuityTransactionRequired):
+                    connection.exec_driver_sql(sql)
+                connection.rollback()
+            assert_tables_empty()
+
+        # The supported explicit write transaction reaches SQLite's named
+        # CHECK constraints; each failure rolls back without leaving dirty rows.
+        for table, sql, constraint in cases:
+            session = runtime.session()
+            try:
+                begin_immediate(session)
+                with self.assertRaises(IntegrityError) as caught:
+                    session.connection().exec_driver_sql(sql)
+                orig = caught.exception.orig
+                self.assertIsInstance(orig, sqlite3.IntegrityError)
+                self.assertEqual(
+                    getattr(orig, "sqlite_errorname", ""),
+                    "SQLITE_CONSTRAINT_CHECK",
+                )
+                self.assertEqual(
+                    getattr(orig, "sqlite_errorcode", None),
+                    sqlite3.SQLITE_CONSTRAINT_CHECK,
+                )
+                self.assertEqual(
+                    str(orig), f"CHECK constraint failed: {constraint}"
+                )
+                rollback(session)
+                self.assertFalse(session.in_transaction())
+            finally:
+                session.close()
+            assert_tables_empty()
+
+        # A fresh supported transaction still reads normally after rollbacks.
+        followup = runtime.session()
+        try:
+            begin_immediate(followup)
+            for table, _sql, _constraint in cases:
+                self.assertEqual(
+                    followup.connection()
+                    .exec_driver_sql(f"SELECT count(*) AS n FROM {table}")
+                    .scalar_one(),
+                    0,
+                )
+            rollback(followup)
+            self.assertFalse(followup.in_transaction())
+        finally:
+            followup.close()
 
     def test_app_factory_refuses_unmanageable_database(self):
         self.data_dir.mkdir(parents=True, exist_ok=True)

@@ -7,10 +7,10 @@
  * (close / switch date / switch term / back to calendar / settings) go
  * through one coordinator; a failed or conflicted save keeps the page.
  */
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { apiGet, ApiError, apiPatch, setSessionToken } from './client'
-import { todoStore } from './todos'
+import { createTodoStore } from './todos'
 import { createTodoSyncRunner } from './todoSyncRunner'
 import { createTodoSyncStore, rememberWorkbenchSyncStatus } from './todoSync'
 import { desktopPreferences } from './desktopPreferences'
@@ -100,13 +100,30 @@ type View =
   | { name: 'settings'; section?: 'collaboration' | 'feedback'; focusPrompt?: string }
 
 let pageTicket = ''
-const bootState = ref<'connecting' | 'uninitialized' | 'ready' | 'error'>(
-  'connecting',
-)
+const bootState = ref<
+  | 'connecting'
+  | 'uninitialized'
+  | 'ready'
+  | 'error'
+  | 'recovering'
+  | 'recovery_blocked'
+>('connecting')
 const bootError = ref('')
 /** The one host instance captured by this page realm; never a later global. */
 const pageHost = ref<HostApi | null>(null)
 const context = ref<LocalContext | null>(null)
+type RecoveryBlockKind = 'context' | 'installed'
+const recoveryState = ref<'idle' | 'reloading' | 'blocked'>('idle')
+const recoveryBlockKind = ref<RecoveryBlockKind | null>(null)
+const recoveryBlockCode = ref('')
+const recoveryPending = ref(false)
+const recoveryError = ref('')
+const recoveryAttempt = ref(0)
+let contextReloadSeq = 0
+let lastRecoveryKey = ''
+let recoveryCompleted = false
+let recoveryInFlight: Promise<void> | null = null
+let recoveryDisposed = false
 /**
  * The Windows setup offers one optional component ("Nextcloud 文件备份与待办同步",
  * unchecked on a fresh install).  Its registration is read from the install
@@ -118,7 +135,14 @@ const context = ref<LocalContext | null>(null)
 const nextcloudInstalled = ref(false)
 const view = ref<View>({ name: 'workbench', panel: 'home' })
 const guidanceView = computed(() => {
-  if (bootState.value === 'connecting' || bootState.value === 'error') return ''
+  if (
+    bootState.value === 'connecting' ||
+    bootState.value === 'error' ||
+    bootState.value === 'recovering' ||
+    bootState.value === 'recovery_blocked'
+  ) {
+    return ''
+  }
   if (bootState.value === 'uninitialized') return 'setup'
   if (view.value.name === 'settings' && view.value.section === 'collaboration') {
     return 'settings-collaboration'
@@ -226,6 +250,21 @@ const maintenanceBlocking = ref(false)
 const maintenanceLocked = computed(
   () => maintenanceBusy.value || maintenanceBlocking.value,
 )
+const pageFrozen = computed(
+  () =>
+    closeLocked.value ||
+    closeFinalAllowed.value ||
+    maintenanceLocked.value ||
+    recoveryState.value !== 'idle',
+)
+const recoveryBlockTitle = computed(() => {
+  if (recoveryBlockKind.value === 'installed') {
+    return recoveryPending.value
+      ? '资料已安装，接续状态待核对'
+      : '资料已安装，重新打开失败'
+  }
+  return '恢复后读取资料失败'
+})
 const maintenanceMode = computed<'setup' | 'settings'>(() =>
   bootState.value === 'uninitialized' ? 'setup' : 'settings',
 )
@@ -249,7 +288,9 @@ const currentArchiveLabel = computed(() => {
   return parts.join(' · ')
 })
 /** Page-level auto-save and optional Nextcloud todo sync runners. */
-const todoSyncRunnerStore = createTodoSyncStore()
+let todoSyncRunnerStore = createTodoSyncStore()
+let nextcloudRunnerEpoch = 0
+const todoStore = shallowRef(createTodoStore())
 let autoSaveRunner: ReturnType<typeof createEditorAutoSave> | null = null
 let todoSyncRunner: ReturnType<typeof createTodoSyncRunner> | null = null
 
@@ -330,7 +371,11 @@ const themeController = createThemeController({
 const themeMode = computed<ThemeMode>(() => themeController.mode.value)
 const themeStatus = computed<ThemeStatus>(() => themeController.status.value)
 const themeDisabled = computed(
-  () => bootState.value === 'connecting' || bootState.value === 'error',
+  () =>
+    bootState.value === 'connecting' ||
+    bootState.value === 'error' ||
+    bootState.value === 'recovering' ||
+    bootState.value === 'recovery_blocked',
 )
 
 function initializeTheme(next: LocalContext): void {
@@ -386,7 +431,7 @@ const curriculumEditorBusy = ref(false)
 const curriculumEditorRef = ref<{ resetForContext: () => void } | null>(null)
 let curriculumEditorBridge: LeaveEditor | null = null
 let curriculumEditorOwner: string | null = null
-const workbenchBusy = computed(() => todoStore.busy.value)
+const workbenchBusy = computed(() => todoStore.value.busy.value)
 const pageBusy = computed(
   () =>
     workbenchBusy.value ||
@@ -748,6 +793,7 @@ function focusSettingsTarget(target: SettingsDraftTarget): void {
 }
 
 function currentBlockingDraft(): BlockingDraft | null {
+  if (recoveryState.value !== 'idle') return null
   const workbenchDraft = workbenchRef.value?.blockingDraft?.()
   if (workbenchDraft) return workbenchDraft
   if (observationsBusy.value) {
@@ -841,7 +887,14 @@ function isEditableShortcutTarget(target: EventTarget | null): boolean {
  * IME composition; outside a text control it dispatches an optional app undo.
  */
 async function saveCurrentDocumentShortcut(): Promise<void> {
-  if (closeLocked.value || pageBusy.value || maintenanceLocked.value) return
+  if (
+    closeLocked.value ||
+    pageBusy.value ||
+    maintenanceLocked.value ||
+    recoveryState.value !== 'idle'
+  ) {
+    return
+  }
   if (editorBridge) {
     const outcome = await editorBridge.saveCurrent()
     if (outcome === 'saved' || outcome === 'unchanged') {
@@ -1211,6 +1264,17 @@ function updateContext(next: LocalContext): void {
   }
 }
 
+/** Stale SetupView initialisation must not overwrite recovery/new identity. */
+function onSetupInitialized(next: LocalContext): void {
+  if (
+    recoveryState.value !== 'idle' ||
+    bootState.value !== 'uninitialized'
+  ) {
+    return
+  }
+  updateContext(next)
+}
+
 /**
  * Start the optional Nextcloud background todo sync exactly once, and only when
  * the component is installed.  A deselected component leaves no timer and no
@@ -1218,24 +1282,33 @@ function updateContext(next: LocalContext): void {
  */
 function startNextcloudRunnerIfInstalled(): void {
   if (!nextcloudInstalled.value || todoSyncRunner !== null) return
+  const runnerEpoch = nextcloudRunnerEpoch
+  const runnerStore = todoSyncRunnerStore
+  const runnerTodoStore = todoStore.value
   todoSyncRunner = createTodoSyncRunner({
-    store: todoSyncRunnerStore,
+    store: runnerStore,
     intervalMinutes: () => desktopPreferences.state.todoSyncMinutes,
     onSynced: async () => {
-      if (todoSyncRunnerStore.state.status) {
-        rememberWorkbenchSyncStatus(todoSyncRunnerStore.state.status)
+      if (runnerEpoch !== nextcloudRunnerEpoch) return
+      if (runnerStore.state.status) {
+        rememberWorkbenchSyncStatus(runnerStore.state.status)
       }
-      if (context.value?.profile?.id) await todoStore.load(context.value.profile.id)
+      if (runnerEpoch !== nextcloudRunnerEpoch) return
+      const profileId = context.value?.profile?.id
+      if (profileId) await runnerTodoStore.load(profileId)
     },
   })
   todoSyncRunner.start()
 }
 
-async function reloadContext(): Promise<LocalContext> {
-  const next = await apiGet<LocalContext>('/api/local/context')
-  await loadOptionalComponents()
-  updateContext(next)
-  return next
+function stopNextcloudRunnerForRecovery(): void {
+  nextcloudRunnerEpoch += 1
+  todoSyncRunner?.stop()
+  todoSyncRunner = null
+  todoSyncRunnerStore.resetLocal()
+  todoSyncRunnerStore.state.status = null
+  todoSyncRunnerStore = createTodoSyncStore()
+  rememberWorkbenchSyncStatus(null)
 }
 
 interface OptionalComponentsPayload {
@@ -1243,50 +1316,249 @@ interface OptionalComponentsPayload {
   nextcloud_installed?: boolean
 }
 
-/** Read the install-time optional-component registration (display-safe). */
-async function loadOptionalComponents(): Promise<void> {
+async function readOptionalComponents(): Promise<OptionalComponentsPayload | null> {
   try {
-    const payload = await apiGet<OptionalComponentsPayload>('/api/local/components')
-    nextcloudInstalled.value = payload.nextcloud_installed === true
-    startNextcloudRunnerIfInstalled()
+    return await apiGet<OptionalComponentsPayload>('/api/local/components')
   } catch {
     // A missing/failed probe keeps the component hidden; it never invents use.
-    nextcloudInstalled.value = false
+    return null
   }
 }
 
-async function onMaintenanceRecovered(pending: boolean = false): Promise<void> {
-  const pendingRecovery = pending === true
-  try {
-    continuationRef.value = null
-    // A restore discards the old profile's theme intent/queue and weekly
-    // editor requests; the reload below reads the restored profile in a new
-    // epoch. resetForContext itself never reads the retired runtime.
-    weeklyEditorRef.value?.resetForContext()
-    listeningEditorRef.value?.resetForContext()
-    listeningListRef.value?.resetForContext()
-    curriculumEditorRef.value?.resetForContext()
-    resetTheme('restore')
-    setupReplayOpen.value = false
-    await reloadContext()
-    if (context.value?.profile?.id) {
-      await desktopPreferences.load(context.value.profile.id, true)
+function applyOptionalComponents(payload: OptionalComponentsPayload | null): void {
+  const installed = payload?.nextcloud_installed === true
+  nextcloudInstalled.value = installed
+  if (!installed) stopNextcloudRunnerForRecovery()
+  else startNextcloudRunnerIfInstalled()
+}
+
+async function reloadContext(): Promise<LocalContext> {
+  // Ordinary reload/old settings callbacks must not allocate a new token or
+  // overwrite recovering/recovery-blocked identity; bootstrap stays idle.
+  if (
+    recoveryState.value !== 'idle' ||
+    recoveryDisposed ||
+    bootState.value === 'recovering' ||
+    bootState.value === 'recovery_blocked'
+  ) {
+    throw new Error('RECOVERY_IN_PROGRESS')
+  }
+  const seq = ++contextReloadSeq
+  const next = await apiGet<LocalContext>('/api/local/context')
+  if (seq !== contextReloadSeq) return next
+  const components = await readOptionalComponents()
+  if (seq !== contextReloadSeq) return next
+  applyOptionalComponents(components)
+  updateContext(next)
+  return next
+}
+
+/**
+ * Immediately detach the old profile's UI/draft/write/status handles before any
+ * post-restore read.  Keeping this synchronous is what makes slow/failed
+ * recovery reads unable to fall back to an old-ready parent.
+ */
+function prepareRecoveryIsolation(): void {
+  contextReloadSeq += 1
+  recoveryAttempt.value += 1
+  view.value = { name: 'workbench', panel: 'home' }
+  todoStore.value = createTodoStore()
+  desktopPreferences.clear()
+  continuationRef.value = null
+  for (const target of [
+    weeklyEditorRef.value,
+    listeningEditorRef.value,
+    listeningListRef.value,
+    curriculumEditorRef.value,
+  ]) {
+    try {
+      target?.resetForContext()
+    } catch {
+      // An old editor reset failure must not keep the old identity ready.
     }
-    maintenanceNotice.value = ''
-    workbenchController.clearStatus()
-    if (pageTicket) void workbenchController.refresh({ force: true })
+  }
+  clearWeeklyState()
+  clearListeningState()
+  clearCurriculumState()
+  editorBridge = null
+  editorBridgeOwner = null
+  observationsBusy.value = false
+  editorBusy.value = false
+  weeklyListBusy.value = false
+  weeklyCreatePreset.value = null
+  settingsDraftActive.value = false
+  settingsDraftTargets.value = []
+  blockedDraftNotice.value = null
+  resetTheme('restore')
+  setupReplayOpen.value = false
+  setupReplayBusy.value = false
+  maintenanceOpen.value = false
+  maintenanceNotice.value = ''
+  maintenanceBusy.value = false
+  maintenanceBlocking.value = false
+  actualUnsavedInput.value = false
+  nextcloudInstalled.value = false
+  stopNextcloudRunnerForRecovery()
+  workbenchController.clearStatus()
+  workbenchController.holdRefresh(true)
+  context.value = null
+  recoveryError.value = ''
+  recoveryBlockKind.value = null
+  recoveryBlockCode.value = ''
+}
+
+async function runRecoveryReload(pending: boolean): Promise<void> {
+  const attempt = ++recoveryAttempt.value
+  const token = ++contextReloadSeq
+  const current = () =>
+    !recoveryDisposed &&
+    recoveryState.value === 'reloading' &&
+    recoveryAttempt.value === attempt &&
+    contextReloadSeq === token
+  try {
+    const next = await apiGet<LocalContext>('/api/local/context')
+    if (!current()) return
+    const components = await readOptionalComponents()
+    if (!current()) return
+    if (next.status === 'ready' && next.profile?.id) {
+      await desktopPreferences.load(next.profile.id, true)
+      if (!current()) return
+    } else {
+      desktopPreferences.clear()
+      if (!current()) return
+    }
+    if (pageTicket) {
+      await workbenchController.refresh({ force: true })
+      if (!current()) return
+    }
+    const installed = components?.nextcloud_installed === true
+    nextcloudInstalled.value = installed
+    updateContext(next)
+    recoveryState.value = 'idle'
+    recoveryBlockKind.value = null
+    recoveryBlockCode.value = ''
+    recoveryError.value = ''
+    recoveryPending.value = pending === true
+    recoveryCompleted = true
+    workbenchController.holdRefresh(false)
     refreshUnsavedInput()
     maintenanceOpen.value = false
-    if (pendingRecovery) {
+    if (pending) {
       maintenanceNotice.value = '已恢复，接续状态待核对'
       ElMessage.warning('已恢复，接续状态待核对')
     } else {
       maintenanceNotice.value = '已从所选版本恢复'
       ElMessage.success('已从所选版本恢复')
     }
+    if (installed) startNextcloudRunnerIfInstalled()
   } catch (err) {
+    if (!current()) return
+    recoveryState.value = 'blocked'
+    recoveryBlockKind.value = 'context'
+    recoveryBlockCode.value = ''
+    bootState.value = 'recovery_blocked'
+    context.value = null
+    recoveryError.value =
+      '恢复后读取资料失败。已安装的资料与恢复前保护副本保留；请重试读取，或安全关闭应用后重新打开。不会再次安装或上传备份。'
+    maintenanceNotice.value = ''
+    workbenchController.clearStatus()
+    workbenchController.holdRefresh(true)
     ElMessage.error(`恢复后读取资料失败：${String(err)}`)
   }
+}
+
+function startRecoveryReload(pending: boolean): Promise<void> {
+  if (recoveryInFlight) return recoveryInFlight
+  let wrapped: Promise<void>
+  wrapped = runRecoveryReload(pending).finally(() => {
+    if (recoveryInFlight === wrapped) recoveryInFlight = null
+  })
+  recoveryInFlight = wrapped
+  return wrapped
+}
+
+async function onMaintenanceRecovered(
+  pending: boolean = false,
+  operationKey: string = '',
+): Promise<void> {
+  if (recoveryInFlight) return recoveryInFlight
+  if (recoveryState.value !== 'idle') return
+  if (
+    operationKey &&
+    operationKey === lastRecoveryKey &&
+    bootState.value === 'ready'
+  ) {
+    return
+  }
+  if (!operationKey && recoveryCompleted) return
+  if (operationKey) lastRecoveryKey = operationKey
+  recoveryCompleted = false
+  prepareRecoveryIsolation()
+  recoveryPending.value = pending === true
+  recoveryState.value = 'reloading'
+  bootState.value = 'recovering'
+  await startRecoveryReload(pending === true)
+}
+
+function onMaintenanceRecoveryBlocked(
+  pending: boolean = false,
+  code: string = 'REOPEN_FAILED',
+  operationKey: string = '',
+): void {
+  if (
+    recoveryState.value === 'blocked' &&
+    recoveryBlockKind.value === 'installed' &&
+    operationKey &&
+    operationKey === lastRecoveryKey
+  ) {
+    return
+  }
+  if (
+    operationKey &&
+    operationKey === lastRecoveryKey &&
+    recoveryState.value === 'idle' &&
+    bootState.value === 'ready'
+  ) {
+    return
+  }
+  if (operationKey) lastRecoveryKey = operationKey
+  recoveryCompleted = false
+  prepareRecoveryIsolation()
+  recoveryPending.value = pending === true
+  recoveryBlockKind.value = 'installed'
+  recoveryBlockCode.value = code
+  recoveryState.value = 'blocked'
+  bootState.value = 'recovery_blocked'
+  recoveryError.value = pending
+    ? '资料已安装但接续状态待核对；请安全重启应用后核对当前档案。不会再次安装或上传，也不会提前进入工作台。'
+    : '资料已安装但重新打开失败；请安全重启应用后核对当前档案。不会再次安装或上传，也不会提前进入工作台。'
+  maintenanceNotice.value = ''
+  ElMessage.warning(recoveryError.value)
+}
+
+async function retryRecoveryContext(): Promise<void> {
+  if (
+    recoveryState.value !== 'blocked' ||
+    recoveryBlockKind.value !== 'context' ||
+    closeLocked.value ||
+    closeFinalAllowed.value
+  ) {
+    return
+  }
+  if (recoveryInFlight) return recoveryInFlight
+  recoveryBlockKind.value = null
+  recoveryBlockCode.value = ''
+  recoveryError.value = ''
+  recoveryState.value = 'reloading'
+  bootState.value = 'recovering'
+  await startRecoveryReload(recoveryPending.value === true)
+}
+
+function disposeRecovery(): void {
+  recoveryDisposed = true
+  recoveryAttempt.value += 1
+  contextReloadSeq += 1
+  recoveryInFlight = null
 }
 
 function onMaintenanceCompleted(completion: {
@@ -1301,13 +1573,13 @@ function onMaintenanceCompleted(completion: {
           ? 'Nextcloud 备份操作已结束，请在备份状态中核对结果'
           : '完整本地备份已创建',
     )
+    void workbenchController.refresh({ force: true })
   }
-  void workbenchController.refresh({ force: true })
 }
 
 /** Open the panel only from a stable page: an unconfirmed draft blocks it. */
 function openMaintenance(): void {
-  if (maintenanceLocked.value) return
+  if (maintenanceLocked.value || recoveryState.value !== 'idle') return
   const draft = currentBlockingDraft()
   if (draft) {
     notifyBlockedDraft(draft)
@@ -1328,7 +1600,13 @@ function computeActualUnsavedInput(): boolean {
 }
 
 function refreshUnsavedInput(): void {
-  if (closeLocked.value || closeFinalAllowed.value) return
+  if (
+    closeLocked.value ||
+    closeFinalAllowed.value ||
+    recoveryState.value !== 'idle'
+  ) {
+    return
+  }
   const next = computeActualUnsavedInput()
   actualUnsavedInput.value = next
   workbenchController.setUnsavedInput(next)
@@ -1372,7 +1650,13 @@ function startWorkbenchTimers(): void {
   if (workbenchPollTimer === null) {
     workbenchPollTimer = setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return
-      if (closeLocked.value || closeFinalAllowed.value) return
+      if (
+        closeLocked.value ||
+        closeFinalAllowed.value ||
+        recoveryState.value !== 'idle'
+      ) {
+        return
+      }
       void workbenchController.refresh()
     }, WORKBENCH_STATUS_REFRESH_MS)
   }
@@ -1391,26 +1675,51 @@ function bindWorkbenchPage(): void {
 }
 
 function handleWorkbenchRefresh(): void {
-  if (closeLocked.value || closeFinalAllowed.value) return
+  if (
+    closeLocked.value ||
+    closeFinalAllowed.value ||
+    recoveryState.value !== 'idle'
+  ) {
+    return
+  }
   void workbenchController.refresh({ force: true })
 }
 
 function handleWorkbenchInvalidated(): void {
+  if (recoveryState.value !== 'idle') return
   workbenchController.clearStatus()
 }
 
 function handleWorkbenchCheck(): void {
-  if (closeLocked.value || closeFinalAllowed.value) return
+  if (
+    closeLocked.value ||
+    closeFinalAllowed.value ||
+    recoveryState.value !== 'idle'
+  ) {
+    return
+  }
   void workbenchController.startCheck()
 }
 
 function handleWorkbenchConsent(binding: string): void {
-  if (closeLocked.value || closeFinalAllowed.value) return
+  if (
+    closeLocked.value ||
+    closeFinalAllowed.value ||
+    recoveryState.value !== 'idle'
+  ) {
+    return
+  }
   void workbenchController.confirmConsent(binding)
 }
 
 function handleWorkbenchEmptyRoot(binding: string): void {
-  if (closeLocked.value || closeFinalAllowed.value) return
+  if (
+    closeLocked.value ||
+    closeFinalAllowed.value ||
+    recoveryState.value !== 'idle'
+  ) {
+    return
+  }
   void workbenchController.confirmEmptyRoot(binding)
 }
 
@@ -1418,7 +1727,13 @@ function handleWorkbenchVerifyRemote(
   binding: string,
   password: string | null,
 ): void {
-  if (closeLocked.value || closeFinalAllowed.value) return
+  if (
+    closeLocked.value ||
+    closeFinalAllowed.value ||
+    recoveryState.value !== 'idle'
+  ) {
+    return
+  }
   void workbenchController.verifyRemote(binding, password)
 }
 
@@ -1426,7 +1741,8 @@ async function handleWorkbenchContinueWork(binding: string): Promise<void> {
   if (
     closeLocked.value ||
     closeFinalAllowed.value ||
-    maintenanceBusy.value
+    maintenanceBusy.value ||
+    recoveryState.value !== 'idle'
   ) {
     return
   }
@@ -1454,6 +1770,7 @@ function onMaintenanceOpen(value: boolean): void {
 }
 
 function handleWorkbenchHoldRefresh(held: boolean): void {
+  if (recoveryState.value !== 'idle') return
   workbenchController.holdRefresh(held === true)
 }
 
@@ -1487,7 +1804,8 @@ function openWorkbenchMaintenance(): void {
   if (
     maintenanceLocked.value ||
     closeLocked.value ||
-    closeFinalAllowed.value
+    closeFinalAllowed.value ||
+    recoveryState.value !== 'idle'
   ) {
     return
   }
@@ -1576,6 +1894,10 @@ async function requestLeave(
   }
   if (maintenanceLocked.value) {
     ElMessage.warning('备份/恢复操作进行中：请先完成或取消当前维护面板')
+    return 'stayed'
+  }
+  if (action.kind !== 'close' && recoveryState.value !== 'idle') {
+    ElMessage.warning('恢复后资料正在重新读取或待核对，请先处理当前恢复状态')
     return 'stayed'
   }
   if (
@@ -2992,6 +3314,7 @@ async function bootstrap(): Promise<void> {
 }
 
 onBeforeUnmount(() => {
+  disposeRecovery()
   if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
     window.removeEventListener('keydown', onShortcutKeydown, true)
     window.removeEventListener('focus', onWindowFocusUnsaved)
@@ -3045,6 +3368,7 @@ onMounted(() => {
         closeLocked.value
         || pageBusy.value
         || maintenanceLocked.value
+        || recoveryState.value !== 'idle'
         || currentBlockingDraft() !== null,
     })
     autoSaveRunner.start()
@@ -3094,6 +3418,15 @@ onMounted(() => {
     workbench: () => workbenchState.value,
     unsavedInput: () => actualUnsavedInput.value,
     refreshUnsavedInput,
+    recovery: () => ({
+      state: recoveryState.value,
+      kind: recoveryBlockKind.value,
+      code: recoveryBlockCode.value,
+      pending: recoveryPending.value,
+      error: recoveryError.value,
+      contextProfileId: context.value?.profile?.id ?? null,
+    }),
+    retryRecoveryContext: () => void retryRecoveryContext(),
   }
   ;(window as unknown as { __d1AppCloseChoice?: object }).__d1AppCloseChoice = {
     visible: () => closeChoiceVisible.value,
@@ -3127,7 +3460,13 @@ onMounted(() => {
       </el-button>
     </div>
     <el-alert
-      v-if="maintenanceNotice && bootState !== 'connecting' && bootState !== 'error'"
+      v-if="
+        maintenanceNotice &&
+        bootState !== 'connecting' &&
+        bootState !== 'error' &&
+        bootState !== 'recovering' &&
+        bootState !== 'recovery_blocked'
+      "
       type="success"
       :closable="false"
       show-icon
@@ -3145,12 +3484,43 @@ onMounted(() => {
       :sub-title="bootError"
       data-d1="boot-error"
     />
+    <div
+      v-else-if="bootState === 'recovering'"
+      class="centered"
+      data-d1="recovery-loading"
+    >
+      正在读取恢复后的资料…
+    </div>
+    <el-result
+      v-else-if="bootState === 'recovery_blocked'"
+      icon="warning"
+      :title="recoveryBlockTitle"
+      :sub-title="recoveryError"
+      data-d1="recovery-blocked"
+      :data-recovery-kind="recoveryBlockKind ?? ''"
+    >
+      <template #extra>
+        <el-button
+          v-if="recoveryBlockKind === 'context'"
+          type="primary"
+          class="kgm-primary-action"
+          :disabled="closeLocked || closeFinalAllowed"
+          data-d1="recovery-retry"
+          @click="() => void retryRecoveryContext()"
+        >
+          重试读取
+        </el-button>
+        <p class="muted" data-d1="recovery-exit-hint">
+          资料与恢复前保护副本已保留；不会再次安装或上传备份。可安全关闭本窗口后重新打开应用核对当前档案。
+        </p>
+      </template>
+    </el-result>
     <SetupView
       v-else-if="bootState === 'uninitialized'"
       :context="context"
       :setup-services-seen="setupServicesSeen"
       :nextcloud-installed="nextcloudInstalled"
-      @initialized="updateContext"
+      @initialized="onSetupInitialized"
       @open-maintenance="openMaintenance"
       @services-seen="() => void markSetupServicesSeen()"
     />
@@ -3312,7 +3682,7 @@ onMounted(() => {
         :context="context!"
         :nextcloud-installed="nextcloudInstalled"
         :panel="view.panel ?? 'home'"
-        :frozen="closeLocked"
+        :frozen="pageFrozen"
         :todo-store="todoStore"
         :workbench-view="workbenchView"
         :workbench-loading="workbenchLoading"
@@ -3345,7 +3715,7 @@ onMounted(() => {
       <ObservationsView
         v-else-if="view.name === 'observations'"
         :context="context!"
-        :frozen="closeLocked"
+        :frozen="pageFrozen"
         :preselect="observationsPreselect"
         @open-observation="openObservationFromList"
         @back="() => (view = { name: 'workbench', panel: 'home' })"
@@ -3357,7 +3727,7 @@ onMounted(() => {
         :key="view.observationId"
         :context="context!"
         :observation-id="view.observationId"
-        :frozen="closeLocked"
+        :frozen="pageFrozen"
         :navigation-target="PAGE_NAVIGATION_TARGET"
         @register-editor="registerEditor"
         @request-export="requestObservationExport"
@@ -3370,8 +3740,8 @@ onMounted(() => {
         ref="listeningListRef"
         :context="context!"
         :initial-term-id="view.termId ?? listeningTermId"
-        :frozen="closeLocked"
-        :disabled="closeLocked || maintenanceLocked"
+        :frozen="pageFrozen"
+        :disabled="pageFrozen"
         :profile-epoch="profileEpoch"
         @open-record="(recordId) => void openListeningRecordFromList(recordId)"
         @back="() => void backFromListeningList()"
@@ -3385,8 +3755,8 @@ onMounted(() => {
         :key="view.recordId"
         :context="context!"
         :record-id="view.recordId"
-        :frozen="closeLocked"
-        :disabled="closeLocked || maintenanceLocked"
+        :frozen="pageFrozen"
+        :disabled="pageFrozen"
         :profile-epoch="profileEpoch"
         :navigation-target="PAGE_NAVIGATION_TARGET"
         @register-editor="registerListeningEditor"
@@ -3396,8 +3766,8 @@ onMounted(() => {
       />
       <CurriculumPlansView
         v-else-if="view.name === 'curriculum-plans'"
-        :frozen="closeLocked"
-        :disabled="closeLocked || maintenanceLocked"
+        :frozen="pageFrozen"
+        :disabled="pageFrozen"
         :profile-epoch="profileEpoch"
         @back="() => void backFromCurriculumList()"
         @open-record="openCurriculumRecord"
@@ -3409,8 +3779,8 @@ onMounted(() => {
         :record-id="view.recordId"
         :is-new="view.isNew"
         :initial-defaults="view.defaults ?? null"
-        :frozen="closeLocked"
-        :disabled="closeLocked || maintenanceLocked"
+        :frozen="pageFrozen"
+        :disabled="pageFrozen"
         :profile-epoch="profileEpoch"
         :default-age-group="context?.class?.grade ?? ''"
         :navigation-target="PAGE_NAVIGATION_TARGET"
@@ -3422,13 +3792,13 @@ onMounted(() => {
         <el-button
           class="d1-page-back"
           data-d1="weekly-back"
-          :disabled="closeLocked || maintenanceLocked"
+          :disabled="pageFrozen"
           @click="() => void leaveForAction('calendar', goWorkbench)"
         >
           返回工作台
         </el-button>
         <WeeklyPlansView
-          :disabled="closeLocked || maintenanceLocked"
+          :disabled="pageFrozen"
           :create-preset="weeklyCreatePreset"
           @open="(planId) => void openWeeklyEditorFromList(planId)"
           @busy="onWeeklyListBusy"
@@ -3440,7 +3810,7 @@ onMounted(() => {
         :key="view.planId"
         ref="weeklyEditorRef"
         :plan-id="view.planId"
-        :disabled="closeLocked || maintenanceLocked"
+        :disabled="pageFrozen"
         :profile-epoch="profileEpoch"
         :host="pageHost"
         :navigation-target="PAGE_NAVIGATION_TARGET"
@@ -3456,7 +3826,7 @@ onMounted(() => {
         :plan-date="view.planDate"
         :initial-mode="view.mode"
         :plan-id="view.planId"
-        :frozen="closeLocked"
+        :frozen="pageFrozen"
         :navigation-target="PAGE_NAVIGATION_TARGET"
         @register-editor="registerEditor"
         @leave="(kind, run) => void leaveForAction(kind, run)"
@@ -3469,7 +3839,7 @@ onMounted(() => {
         v-else-if="view.name === 'settings'"
         ref="settingsViewRef"
         :context="context!"
-        :frozen="closeLocked"
+        :frozen="pageFrozen"
         :section="view.section ?? null"
         :focus-prompt="view.focusPrompt ?? ''"
         :reload-context="reloadContext"
@@ -3526,6 +3896,7 @@ onMounted(() => {
             @busy="maintenanceBusy = $event"
             @blocking="maintenanceBlocking = $event"
             @recovered="onMaintenanceRecovered"
+            @recovery-blocked="onMaintenanceRecoveryBlocked"
             @completed="onMaintenanceCompleted"
           />
         </template>
@@ -3588,6 +3959,7 @@ onMounted(() => {
       @busy="maintenanceBusy = $event"
       @blocking="maintenanceBlocking = $event"
       @recovered="onMaintenanceRecovered"
+      @recovery-blocked="onMaintenanceRecoveryBlocked"
       @completed="onMaintenanceCompleted"
     />
 

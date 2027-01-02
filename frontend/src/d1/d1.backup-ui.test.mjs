@@ -2576,6 +2576,252 @@ async function testWorkbenchPanelSharesStatusAndEmitsRefreshOnTargetChange() {
   ok('backup panel shares workbench props/events, skips hidden WD1 reads and explains blocked actions')
 }
 
+async function testRestoreHandoffAndRecoveryBlockedEvents() {
+  // Restored+reopened: hand off to the parent once; no panel-owned workbench refresh.
+  {
+    const fake = makeHost()
+    const { state, emitted, unmount } = await mountPanel({
+      host: fake.host,
+      view: 'local-restore',
+    })
+    state.kind.value = 'restore'
+    state.operation.value = {
+      requestId: 'req-1',
+      operationId: 'restore-op',
+      generation: 1,
+    }
+    fake.setStatus(
+      status({
+        requestId: 'req-1',
+        operationId: 'restore-op',
+        generation: 1,
+        kind: 'restore',
+        phase: 'completed',
+        reopened: true,
+        warnings: ['receipt_archive_pending'],
+      }),
+    )
+    await state.refreshStatus()
+    assert.equal(state.phase.value, 'completed')
+    assert.equal(state.restoreOutcome.value, 'restored_pending')
+    const completed = emitted.filter(([event]) => event === 'completed')
+    assert.equal(completed.length, 1)
+    assert.equal(completed[0][1].reopened, true)
+    const recovered = emitted.filter(([event]) => event === 'recovered')
+    assert.equal(recovered.length, 1)
+    assert.equal(recovered[0][1], true)
+    assert.equal(recovered[0][2], 'restore-op:1')
+    assert.equal(
+      emitted.some(
+        ([event]) =>
+          event === 'workbench-invalidated' || event === 'workbench-refresh',
+      ),
+      false,
+      'restore handoff leaves workbench refresh to the parent',
+    )
+    assert.equal(
+      emitted.filter(([event]) => event === 'recovery-blocked').length,
+      0,
+    )
+    assert.equal(state.canClose.value, true)
+    state.close()
+    assert.deepEqual(emitted.filter(([event]) => event === 'update:open').at(-1), [
+      'update:open',
+      false,
+    ])
+    assert.equal(state.phase.value, 'idle')
+    unmount()
+  }
+
+  // A completed status whose reopened flag is missing/false is also installed
+  // but unconfirmed and must isolate old identity without being called success.
+  {
+    const fake = makeHost()
+    const { state, emitted, unmount } = await mountPanel({
+      host: fake.host,
+      view: 'local-restore',
+    })
+    state.kind.value = 'restore'
+    state.operation.value = {
+      requestId: 'req-closed',
+      operationId: 'restore-op',
+      generation: 2,
+    }
+    fake.setStatus(
+      status({
+        requestId: 'req-closed',
+        operationId: 'restore-op',
+        generation: 2,
+        kind: 'restore',
+        phase: 'completed',
+        reopened: false,
+      }),
+    )
+    await state.refreshStatus()
+    assert.equal(state.phase.value, 'error')
+    assert.equal(state.error.value?.code, 'REOPEN_FAILED')
+    assert.equal(state.error.value?.committed, true)
+    const blocked = emitted.filter(([event]) => event === 'recovery-blocked')
+    assert.equal(blocked.length, 1)
+    assert.equal(blocked[0][1], false)
+    assert.equal(blocked[0][2], 'REOPEN_FAILED')
+    assert.equal(blocked[0][3], 'restore-op:2')
+    assert.equal(
+      emitted.some(
+        ([event]) =>
+          event === 'recovered' ||
+          event === 'completed' ||
+          event === 'workbench-refresh',
+      ),
+      false,
+    )
+    assert.equal(state.canClose.value, true)
+    unmount()
+  }
+
+  // Backup completion keeps the existing panel refresh behavior.
+  {
+    const fake = makeHost()
+    const { state, emitted, unmount } = await mountPanel({ host: fake.host })
+    state.kind.value = 'backup'
+    state.operation.value = {
+      requestId: 'req-b',
+      operationId: 'backup-op',
+      generation: 1,
+    }
+    fake.setStatus(
+      status({
+        requestId: 'req-b',
+        operationId: 'backup-op',
+        generation: 1,
+        kind: 'backup',
+        phase: 'completed',
+      }),
+    )
+    await state.refreshStatus()
+    await flush()
+    assert.equal(state.phase.value, 'completed')
+    assert.equal(
+      emitted.filter(([event]) => event === 'completed').length,
+      1,
+    )
+    assert.equal(
+      emitted.filter(([event]) => event === 'recovered').length,
+      0,
+    )
+    assert.equal(
+      emitted.filter(([event]) => event === 'workbench-refresh').length,
+      1,
+    )
+    unmount()
+  }
+
+  // Installed committed errors that did NOT reopen must block the old identity.
+  for (const [code, pending] of [
+    ['REOPEN_FAILED', false],
+    ['CONTINUITY_COMMIT_PENDING', true],
+  ]) {
+    const fake = makeHost()
+    const { state, emitted, unmount } = await mountPanel({
+      host: fake.host,
+      view: 'local-restore',
+    })
+    state.kind.value = 'restore'
+    state.operation.value = {
+      requestId: 'req-1',
+      operationId: 'restore-op',
+      generation: 3,
+    }
+    fake.setStatus(
+      status({
+        requestId: 'req-1',
+        operationId: 'restore-op',
+        generation: 3,
+        kind: 'restore',
+        phase: 'error',
+        error: {
+          code,
+          message: 'host raw detail',
+          committed: true,
+          nextAction: 'restart_app',
+        },
+      }),
+    )
+    await state.refreshStatus()
+    assert.equal(state.phase.value, 'error')
+    const blocked = emitted.filter(([event]) => event === 'recovery-blocked')
+    assert.equal(blocked.length, 1, `${code} emits one blocked handoff`)
+    assert.equal(blocked[0][1], pending, `${code} pending marker`)
+    assert.equal(blocked[0][2], code)
+    assert.equal(blocked[0][3], 'restore-op:3')
+    assert.equal(
+      emitted.some(
+        ([event]) => event === 'recovered' || event === 'completed',
+      ),
+      false,
+      `${code} is not reported as normal success/recovered`,
+    )
+    assert.equal(state.canClose.value, true)
+    state.close()
+    assert.deepEqual(emitted.filter(([event]) => event === 'update:open').at(-1), [
+      'update:open',
+      false,
+    ])
+    assert.equal(state.phase.value, 'idle')
+    unmount()
+  }
+
+  // Uninstalled failures and cancellation preserve the old identity: no handoff.
+  for (const terminal of [
+    status({
+      requestId: 'req-1',
+      operationId: 'restore-op',
+      generation: 1,
+      kind: 'restore',
+      phase: 'error',
+      error: {
+        code: 'RESTORE_FAILED',
+        message: '未安装失败',
+        committed: false,
+        nextAction: 'retry',
+      },
+    }),
+    status({
+      requestId: 'req-1',
+      operationId: 'restore-op',
+      generation: 1,
+      kind: 'restore',
+      phase: 'cancelled',
+    }),
+  ]) {
+    const fake = makeHost()
+    const { state, emitted, unmount } = await mountPanel({
+      host: fake.host,
+      view: 'local-restore',
+    })
+    state.kind.value = 'restore'
+    state.operation.value = {
+      requestId: 'req-1',
+      operationId: 'restore-op',
+      generation: 1,
+    }
+    fake.setStatus(terminal)
+    await state.refreshStatus()
+    assert.equal(
+      emitted.some(
+        ([event]) =>
+          event === 'recovery-blocked' ||
+          event === 'recovered' ||
+          event === 'completed',
+      ),
+      false,
+      'no recovery handoff for an uninstalled failure or cancellation',
+    )
+    assert.equal(state.canClose.value, true)
+    unmount()
+  }
+}
+
 async function main() {
   const tests = [
     testSetupOnlyOffersRestoreAndCancelLeavesIdle,
@@ -2621,6 +2867,7 @@ async function main() {
     testContinuityPanelReloadsOnConfigAndCompletion,
     testContinuityPanelModesViewsSetupAndOldHost,
     testWorkbenchPanelSharesStatusAndEmitsRefreshOnTargetChange,
+    testRestoreHandoffAndRecoveryBlockedEvents,
   ]
   for (const test of tests) {
     await test()

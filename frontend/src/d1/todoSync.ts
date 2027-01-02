@@ -323,7 +323,7 @@ export type TodoSyncStore = ReturnType<typeof createTodoSyncStore>
 /** Module-level store shared by the settings panel and the workbench. */
 const workbenchSyncStatus = ref<TodoSyncStatusView | null>(null)
 
-export function rememberWorkbenchSyncStatus(status: TodoSyncStatusView): void {
+export function rememberWorkbenchSyncStatus(status: TodoSyncStatusView | null): void {
   workbenchSyncStatus.value = status
 }
 
