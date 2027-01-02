@@ -28,7 +28,7 @@
 | 双方修改 WD3 | 同基点、并列或第三点 → [版本判定](../specs/desktop-webdav-wd2-wd3-runbook.md) | H、W、B | 3.1–3.8，`WD3/关系组/操作号` |
 | 最近成功 WD4 | 状态组合与时钟序列 → [首页和详情](../specs/desktop-webdav-wd4-wd5-runbook.md) | H、U | 4.1–4.4，`WD4/状态/界面` |
 | 接续与取消 WD5 | 可信后继及有歧义的旧点 → [预览到重开](../specs/desktop-webdav-wd4-wd5-runbook.md) | B、H、U | 5.1–5.5，`WD5/选点/切换阶段` |
-| 整合回归 WD6 | 同树全套 → [兼容和故障](../specs/desktop-webdav-wd6-wd8-runbook.md) | 已核候选只读 | 6.1–6.6，`WD6/组合/套件` |
+| 整合回归 WD6 | 同树全套 → [兼容和故障](../specs/desktop-webdav-wd6-wd8-runbook.md) | 候选只读 | [6.1–6.6 与退修](desktop-webdav-wd6-review.md) · [逐项记录](desktop-webdav-wd6-matrix.md)。R1、R2 阻断，须同树重验 |
 | 实际换机 WD7 | 两台 Windows 受控目标 → [互换角色](../specs/desktop-webdav-wd6-wd8-runbook.md) | 同版实机 | 7.1–7.3，`WD7/场景/设备代号` |
 | 交付判定 WD8 | 新制品、原版升级 → [发行前核对](../specs/desktop-webdav-wd6-wd8-runbook.md) | 独立制品证据 | 8.1–8.2，`WD8/候选/环境` |
 | 班务 M0、M1 | [设计来源](../specs/desktop-classroom-implementation.md) → [第十轮复验](../specs/desktop-classroom-runbook.md) | 来源只读 | R10-01–17、A0，`M1/来源/编号` |

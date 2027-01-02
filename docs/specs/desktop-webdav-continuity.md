@@ -1,6 +1,6 @@
 # WebDAV 跨电脑接续与版本保护实施方案
 
-**2027-01-02　LC、UP、[WD1 G4](../bootstrap/desktop-webdav-wd1-g4-20270101.md)和 [WD2 G4](../bootstrap/desktop-webdav-wd2-review.md) 已合入开发线。[WD3 六项决定](../bootstrap/desktop-webdav-wd3-g0-g1-review.md)已确认，[WD3 来源判定与保护](../bootstrap/desktop-webdav-wd3-review.md)已合入开发线。[WD4 教师工作台](../bootstrap/desktop-webdav-wd4-review.md)及 [WD5 确认接续](../bootstrap/desktop-webdav-wd5-review.md)已合入开发线。全量联验、双机及发行另验。** [ADR 0008](../adr/0008-windows-local-first-and-webdav.md) · [现行 WebDAV 规格](desktop-webdav-and-online-feedback.md) · [备份与恢复](desktop-backup-restore.md) · [验收矩阵](desktop-webdav-continuity-acceptance.md)
+**2027-01-02　LC、UP、[WD1 G4](../bootstrap/desktop-webdav-wd1-g4-20270101.md)和 [WD2 G4](../bootstrap/desktop-webdav-wd2-review.md) 已合入开发线。[WD3 六项决定](../bootstrap/desktop-webdav-wd3-g0-g1-review.md)已确认，[WD3 来源判定与保护](../bootstrap/desktop-webdav-wd3-review.md)已合入开发线。[WD4 教师工作台](../bootstrap/desktop-webdav-wd4-review.md)及 [WD5 确认接续](../bootstrap/desktop-webdav-wd5-review.md)已合入开发线。[WD6 合成联验](../bootstrap/desktop-webdav-wd6-review.md)未通过，须处理迁移测试与恢复后读取失败，再以同一新候选重验。双机及发行待验。** [ADR 0008](../adr/0008-windows-local-first-and-webdav.md) · [现行 WebDAV 规格](desktop-webdav-and-online-feedback.md) · [备份与恢复](desktop-backup-restore.md) · [验收矩阵](desktop-webdav-continuity-acceptance.md)
 
 ## 阶段执行索引
 
