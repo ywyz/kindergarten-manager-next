@@ -2,7 +2,7 @@
 
 ## 2027-01-02　每次完成一个大项
 
-**[WD4 教师工作台与状态提示](../bootstrap/desktop-webdav-wd4-review.md)已结项。下一大项为 [WD5 确认接续](#wd5-执行提示词)，尚未启动。** [WebDAV 剩余大项](#正式使用前的范围与预览版升级)按顺序推进，班务按[专项队列](#专项队列)另排。
+**[WD4 教师工作台与状态提示](../bootstrap/desktop-webdav-wd4-review.md)已结项。下一大项为 [WD5 确认接续](#wd5-执行提示词)，尚未启动。** [WebDAV 剩余大项](#正式使用前的范围与预览版升级)按顺序推进，班务与[学期资料中心](../specs/semester-materials-roadmap.md)按[专项队列](#专项队列)另排。
 
 WD4、WD5 各算一项，班务 M1、M2 等也各算一项。G0–G4 和各验收编号都在本项内完成。获准执行整项后，逐关核查，发现问题就在本项内退修、复验，直到验收和交接完成。用户指定停点、需要新决定或缺少必要条件时，记录当前进度和待解决事项。
 
@@ -173,12 +173,15 @@ WD8 按实际在用的预览版、随装更新助手和正式版分别列支持�
 
 ### 专项队列
 
-两个专项均已编制方案和验收标准。以下保留后续顺序和跨专项边界。不得用 P2、P3 归档源码或提示词开启实施，也不接管黑客松工作区的在途修复。
+WebDAV 与班务已有方案和验收标准。学期资料中心已完成模板整理与产品设计，列入后续专项。不得用 P2、P3 归档源码或提示词开启实施，也不接管黑客松工作区的在途修复。
 
 | 优先次序 | 入口 | 下一步与交付 |
 | --- | --- | --- |
 | 1　WebDAV | [WD0–WD8 实施方案](../specs/desktop-webdav-continuity.md) · [验收标准](../specs/desktop-webdav-continuity-acceptance.md) | LC、UP、WD1、WD2、WD3、WD4 已合入 dev。余项按 WD5 → WD6 → WD7 → WD8 逐项交接 |
 | 2　幼见明天 | [班务合同和表格范围](../modules/desktop-classroom.md) · [M0–M6 实施方案](../specs/desktop-classroom-implementation.md) · [验收标准](../specs/desktop-classroom-acceptance.md) | M0 文档完成。M1 等第十轮交付及冻结，独立复验 R10-01–17 和 A0。M2 前单列私密资料备份、园方规则、正式模板与迁移范围。禁止带入演示库和访客服务 |
+| 3　学期资料中心 | [S1–S8 开发计划与验收](../specs/semester-materials-roadmap.md) · [138 份模板与清单](../templates/semester-materials/README.md) · [三项试填](../specs/semester-materials-child-trial.md) | 尚未启动。先复用班务名册、关联观察和倾听、积累随手记，再依次实现班03 期中测评、班01 评估手册、班25 个体档案、交接合册和可选 AI 辅助 |
+
+学期资料的首批目标是从系统内填写到按幼儿导出 Word，保留按项目合册。每项分别选 5 人。两位教师同班定稿互读、各自选人及在线交接已列为[产品需求](../specs/semester-materials-teacher-reuse.md)。按 ADR 0008，新增在线能力待架构与权限范围确认后再实施。当前只入库空白文档和匿名设计资料，不导入真实成稿或调整客户端资源。
 
 ### 共同核查
 
