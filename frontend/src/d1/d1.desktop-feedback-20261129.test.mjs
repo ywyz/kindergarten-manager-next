@@ -248,7 +248,41 @@ function ok(name) {
   assert.match(app, /@replay-setup="setupReplayOpen = true"/)
   assert.match(app, /<SetupServicesStep[\s\S]{0,120}mode="replay"/)
   assert.match(app, /desktopPreferences\.setProfile/)
-  assert.match(app, /desktopPreferences\.load\(context\.value\.profile\.id, true\)/)
+  const recoveryStart = app.indexOf('async function runRecoveryReload(')
+  const recoveryEnd = app.indexOf('function startRecoveryReload(', recoveryStart)
+  assert.ok(
+    recoveryStart >= 0 && recoveryEnd > recoveryStart,
+    'recovery reload function must remain present',
+  )
+  const recoveryReload = app.slice(recoveryStart, recoveryEnd)
+  const forcedLoadIndex = recoveryReload.indexOf(
+    'await desktopPreferences.load(next.profile.id, true)',
+  )
+  const publishContextIndex = recoveryReload.indexOf('updateContext(next)')
+  assert.ok(
+    forcedLoadIndex >= 0,
+    'recovery must force-load preferences from the new profile',
+  )
+  assert.ok(
+    forcedLoadIndex < publishContextIndex,
+    'new-profile preference load must complete before updateContext(next)',
+  )
+  assert.match(
+    recoveryReload,
+    /await desktopPreferences\.load\(next\.profile\.id, true\)[\s\S]*?if \(!current\(\)\) return[\s\S]*?updateContext\(next\)/,
+    'new-profile preference load must be guarded by the recovery token before publishing context',
+  )
+  const isolationStart = app.indexOf('function prepareRecoveryIsolation(): void {')
+  const isolationEnd = app.indexOf('async function runRecoveryReload(', isolationStart)
+  assert.ok(
+    isolationStart >= 0 && isolationEnd > isolationStart,
+    'recovery isolation function must remain present',
+  )
+  assert.match(
+    app.slice(isolationStart, isolationEnd),
+    /desktopPreferences\.clear\(\)/,
+    'recovery isolation must clear old-profile preferences before reload',
+  )
   const prefs = read('desktopPreferences.ts')
   assert.match(prefs, /PREFERENCE_ROOT = '\/api\/local\/todos\/desktop-preferences'/)
   assert.match(prefs, /apiPut/)
