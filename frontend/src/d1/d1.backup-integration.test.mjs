@@ -287,7 +287,6 @@ function baseStatus(overrides = {}) {
     plans: 4,
     observations: 5,
     photos: 6,
-    others: 0,
   })
   assert.equal(byRequest.status.preview.credentialAvailability, 'needs_reentry')
   assert.equal(

@@ -1449,6 +1449,13 @@ class RestoreCore:
             fenced = True
             barrier.acquire_exclusive(lease, cancel=cancel)
             barrier.validate_exclusive_lease(lease)
+            # Final local-binding check belongs inside the exclusive barrier
+            # and before any protection copy or live switch.  The host can
+            # refuse a save/unsaved/target change that raced the long remote
+            # confirmation recheck, without introducing another switch.
+            verify_binding = getattr(hooks, "verify_install_binding", None)
+            if callable(verify_binding):
+                verify_binding(cancel)
             old_assets_manifest = tree_manifest(
                 restore_group.live_assets_path(paths), strict_regular=False
             )

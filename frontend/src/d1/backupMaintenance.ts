@@ -180,11 +180,19 @@ export interface RestorePreviewView {
   classLabel?: string
   termLabel?: string
   counts: {
-    plans: number
-    observations: number
-    photos: number
-    others?: number
+    plans?: number | null
+    observations?: number | null
+    photos?: number | null
+    listeningRecords?: number | null
+    listeningPhotos?: number | null
+    others?: number | null
   }
+  profilePresent?: boolean
+  sourceRevision?: string
+  targetRevision?: string
+  credentialConfigured?: boolean
+  credentialReady?: boolean
+  warnings?: string[]
   credentialAvailability: 'available' | 'needs_reentry' | 'unknown'
   /** The encrypted package carries an opted-in AI key that will be re-sealed. */
   credentialPortable: boolean
@@ -219,6 +227,8 @@ export interface MaintenanceStatus {
   reopened?: boolean
   /** WebDAV download: private staging selection handed to this panel. */
   selection?: RestoreSelection
+  /** Fixed non-fatal host warning keys; rendered only through a whitelist. */
+  warnings?: string[]
 }
 
 export interface MaintenanceCompletion {
@@ -269,6 +279,14 @@ export interface BackupRestoreHost {
   }): Promise<unknown>
   confirmBackupWorkbenchEmptyTargetRoot?(input: {
     confirmed: true
+    binding: string
+  }): Promise<unknown>
+  /** WD5 restricted continuation actions (old hosts may omit). */
+  verifyBackupWorkbenchRemote?(input: {
+    binding: string
+    password?: string | null
+  }): Promise<unknown>
+  startBackupWorkbenchContinuation?(input: {
     binding: string
   }): Promise<unknown>
   chooseBackupTarget(): Promise<
@@ -372,9 +390,20 @@ export function progressLabel(progress?: MaintenanceProgress): string {
   return progress.message ? `${base}：${progress.message}` : base
 }
 
+export const RESTORE_RECOVERED_PENDING_TITLE = '资料已恢复，接续状态待核对'
+export const REOPEN_FAILED_DESCRIPTION =
+  '资料已写入恢复内容，但重新打开失败；请重启应用核对当前档案。不会自动重装，也不会自动上传。'
+export const RESTORE_PENDING_DESCRIPTION =
+  '资料已恢复并重新打开，但接续状态待核对：接续基准或账本尚未确认；请重启应用后核对当前档案与备份状态，不会自动重装，也不会自动上传。'
+
+export function isRestorePendingCode(code: string | undefined): boolean {
+  return code === 'CONTINUITY_COMMIT_PENDING' || code === 'CONTINUITY_COMMIT_STALE'
+}
+
 export function errorText(error?: MaintenanceErrorView): string {
   if (!error) return ''
   if (error.code === 'REOPEN_FAILED') return REOPEN_FAILED_MESSAGE
+  if (isRestorePendingCode(error.code)) return RESTORE_RECOVERED_PENDING_TITLE
   if (error.code === 'WRONG_PASSWORD') {
     return error.message || '密码不正确，请重新输入'
   }
@@ -520,6 +549,37 @@ export class WebdavHostError extends Error {
   }
 }
 
+/** Fixed teacher-facing messages; raw host text is never rendered. */
+export const WEBDAV_ERROR_MESSAGES: Readonly<Record<string, string>> = {
+  WEBDAV_AUTH_FAILED: 'WebDAV 用户名或密码不正确，或没有访问权限',
+  WEBDAV_UNAVAILABLE: '本机未启用 WebDAV 备份',
+  WEBDAV_NOT_CONFIGURED: '尚未配置 WebDAV',
+  WEBDAV_CONNECT_FAILED: '无法连接 WebDAV，请检查地址和网络后重试',
+  WEBDAV_COLLECTION_FAILED: '未找到 WebDAV 目录，请检查地址或访问权限',
+  WEBDAV_TIMEOUT: '连接 WebDAV 超时，请稍后重试',
+  WEBDAV_RESPONSE_INVALID: 'WebDAV 返回内容不完整，请稍后重试',
+  WEBDAV_VERSION_COLLISION: '远端版本冲突，请重新核对',
+  WEBDAV_BUSY: '已有 WebDAV 操作正在进行，请稍后重试',
+  NEXTCLOUD_UNAVAILABLE: '本机未启用 Nextcloud 备份',
+  NEXTCLOUD_BUSY: '已有 Nextcloud 操作正在进行，请稍后重试',
+  BACKUP_SCHEDULE_UNAVAILABLE: '本机未启用自动备份计划',
+  BACKUP_SCHEDULE_ERROR: '自动备份计划操作失败，请稍后重试',
+  WEBDAV_HOST_ERROR: 'WebDAV 操作未得到有效结果，请稍后重试',
+}
+
+export function webdavErrorText(err: unknown): string {
+  const code =
+    err &&
+    typeof err === 'object' &&
+    typeof (err as { code?: unknown }).code === 'string'
+      ? (err as { code: string }).code
+      : ''
+  return (
+    WEBDAV_ERROR_MESSAGES[code] ??
+    'WebDAV 操作失败，请检查地址、用户名或密码后重试'
+  )
+}
+
 function webdavRawConfig(raw: unknown): WebdavConfigView {
   const value = (raw ?? {}) as Record<string, unknown>
   const config: WebdavConfigView = {
@@ -536,9 +596,10 @@ function webdavRawConfig(raw: unknown): WebdavConfigView {
 
 function webdavRawError(raw: Record<string, unknown>): never {
   const error = (raw.error ?? {}) as Record<string, unknown>
+  const code = String(error.code ?? 'WEBDAV_HOST_ERROR')
   throw new WebdavHostError(
-    String(error.code ?? 'WEBDAV_HOST_ERROR'),
-    String(error.message ?? 'WebDAV 操作失败，请稍后重试'),
+    code,
+    WEBDAV_ERROR_MESSAGES[code] ?? 'WebDAV 操作失败，请稍后重试',
   )
 }
 

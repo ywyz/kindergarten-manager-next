@@ -1624,7 +1624,7 @@ async function testBackupVersionDatesUseChineseFormatter() {
     'the WebDAV version rows format their date',
   )
   assert.doesNotMatch(source, /\{\{\s*version\.modifiedAt\s*\}\}/)
-  assert.match(source, /formatBackupDisplayDate\(preview\.createdAt\)/)
+  assert.match(source, /formatBackupDisplayDate\(preview(?:\.value\?\.|\.)createdAt\)/)
   assert.match(source, /formatBackupDisplayDate\(schedule\.last_success\)/)
   const { formatBackupDisplayDate } = await import('./backupMaintenance.ts')
   const rendered = formatBackupDisplayDate('Wed, 19 Nov 2026 12:00:00 GMT')

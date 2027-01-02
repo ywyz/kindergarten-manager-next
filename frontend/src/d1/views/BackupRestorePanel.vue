@@ -26,7 +26,11 @@ import {
   phaseText,
   progressLabel,
   progressPercent,
+  REOPEN_FAILED_DESCRIPTION,
   REOPEN_FAILED_MESSAGE,
+  RESTORE_PENDING_DESCRIPTION,
+  RESTORE_RECOVERED_PENDING_TITLE,
+  isRestorePendingCode,
   resolveBackupContinuityHost,
   resolveBackupScheduleHost,
   resolveWebdavHost,
@@ -47,6 +51,7 @@ import {
   type RestoreSelection,
   type WebdavConfigView,
   type WebdavVersionView,
+  webdavErrorText,
 } from '../backupMaintenance'
 
 const props = withDefaults(
@@ -82,9 +87,19 @@ const props = withDefaults(
     workbenchLoading?: boolean
     workbenchReadFailed?: boolean
     workbenchUnsavedInput?: boolean
-    workbenchBusyAction?: 'check' | 'consent' | 'empty' | null
+    workbenchBusyAction?:
+      | 'check'
+      | 'consent'
+      | 'empty'
+      | 'verify'
+      | 'continue'
+      | null
     workbenchNotice?: string
     workbenchError?: string
+    /** One already-started continuation download operation from the workbench. */
+    initialOperationRef?: MaintenanceOperationRef | null
+    /** Display-safe current archive summary for the replacement preview. */
+    currentArchiveLabel?: string
   }>(),
   { view: 'all', showWorkbenchStatus: false },
 )
@@ -94,14 +109,17 @@ const emit = defineEmits<{
   (e: 'busy', value: boolean): void
   (e: 'blocking', value: boolean): void
   (e: 'completed', value: MaintenanceCompletion): void
-  (e: 'recovered'): void
+  (e: 'recovered', pending: boolean): void
   (e: 'workbench-refresh'): void
   (e: 'workbench-invalidated'): void
   (e: 'workbench-check'): void
   (e: 'workbench-consent', binding: string): void
   (e: 'workbench-empty-root', binding: string): void
+  (e: 'workbench-verify-remote', binding: string, password: string | null): void
+  (e: 'workbench-continue-work', binding: string): void
   (e: 'workbench-open-settings'): void
   (e: 'workbench-hold-refresh', held: boolean): void
+  (e: 'continuation-consumed'): void
 }>()
 
 const POLL_MS = 350
@@ -134,6 +152,11 @@ const operation = ref<MaintenanceOperationRef | null>(null)
 const pendingRequestId = ref('')
 const startUnconfirmed = ref(false)
 const cancelRequested = ref(false)
+const continuationActive = ref(false)
+const restoreOutcome = ref<
+  'none' | 'restored' | 'restored_pending' | 'reopen_failed' | 'failed'
+>('none')
+let consumedInitialOperationKey = ''
 
 // WebDAV (remote backup / cross-machine restore).  The endpoint password is
 // only ever held in these local input refs until the host stores it with
@@ -293,6 +316,13 @@ const canStartRestore = computed(
 const canCancel = computed(
   () => props.open && !props.frozen && canCancelPhase(phase.value),
 )
+const cancelButtonDisabled = computed(
+  () =>
+    props.frozen ||
+    !canCancel.value ||
+    phase.value === 'switching' ||
+    phase.value === 'reopening',
+)
 const canClose = computed(
   () =>
     props.open &&
@@ -300,13 +330,15 @@ const canClose = computed(
     canClosePhase(phase.value) &&
     pendingRequestId.value === '',
 )
+const previewUnsavedBlocked = computed(() => props.workbenchUnsavedInput === true)
 const canConfirmPreview = computed(
   () =>
     phase.value === 'preview' &&
     preview.value !== null &&
     confirmChecked.value &&
     operation.value !== null &&
-    !props.frozen,
+    !props.frozen &&
+    !previewUnsavedBlocked.value,
 )
 const canSubmitCredentials = computed(() => {
   if (props.frozen) return false
@@ -367,6 +399,12 @@ const errorDescriptionValue = computed(() => {
   const current = error.value
   if (!current) return ''
   const message = current.message || ''
+  if (isRestorePendingCode(current.code)) {
+    return RESTORE_PENDING_DESCRIPTION
+  }
+  if (current.code === 'REOPEN_FAILED') {
+    return REOPEN_FAILED_DESCRIPTION
+  }
   if (ERROR_OUTCOME_UNKNOWN_CODES.has(current.code)) {
     return ERROR_OUTCOME_UNKNOWN_DESCRIPTION
   }
@@ -391,6 +429,7 @@ const title = computed(() => {
 })
 const operationLabel = computed(() => {
   if (kind.value === 'backup') return '完整备份'
+  if (continuationActive.value) return '接续工作'
   return webdavSelectionId.value || currentView.value === 'webdav-restore'
     ? '从 WebDAV 恢复'
     : '从本地备份恢复'
@@ -407,8 +446,128 @@ const credentialLabel = computed(() => {
     case 'needs_reentry':
       return 'AI 凭据需重新填写'
     default:
-      return 'AI 凭据可用性未知'
+      return 'AI 凭据可用性待核对（不代表本机未配置）'
   }
+})
+
+function countLabel(value: unknown): string {
+  return typeof value === 'number' &&
+    Number.isFinite(value) &&
+    value >= 0 &&
+    Number.isSafeInteger(value)
+    ? String(value)
+    : '待核对'
+}
+
+function previewCountString(key: keyof RestorePreviewView['counts']): string {
+  return countLabel(preview.value?.counts?.[key])
+}
+
+const previewPhotoTotal = computed<number | null>(() => {
+  const photos = preview.value?.counts?.photos
+  const listening = preview.value?.counts?.listeningPhotos
+  if (
+    typeof photos === 'number' &&
+    Number.isFinite(photos) &&
+    photos >= 0 &&
+    typeof listening === 'number' &&
+    Number.isFinite(listening) &&
+    listening >= 0
+  ) {
+    return photos + listening
+  }
+  return null
+})
+const previewSourceText = computed(() => {
+  if (continuationActive.value) {
+    return '来源：可信唯一后继（另一台电脑的 WebDAV 备份）'
+  }
+  if (webdavSelectionId.value || currentView.value === 'webdav-restore') {
+    return '来源：WebDAV 远端备份'
+  }
+  return '来源：本机备份文件'
+})
+const previewDisplayCreatedAt = computed(
+  () =>
+    formatBackupDisplayDate(preview.value?.createdAt) ||
+    '待核对',
+)
+const previewScopeText = computed(() => {
+  const current = preview.value
+  if (!current) return '待核对'
+  const profile =
+    current.profileLabel ||
+    (current.profilePresent === false
+      ? '空档（备份不含档案资料）'
+      : '待核对')
+  return `档案：${profile} · 班级：${current.classLabel || '待核对'} · 学期：${current.termLabel || '待核对'}`
+})
+const previewDiffText = computed(() => '新旧差异：逐项差异待核对。')
+const PREVIEW_WARNING_TEXTS: Readonly<Record<string, string>> = {
+  legacy_schema_migrated: '旧版备份格式将升级，恢复后请核对资料。',
+  empty_profile: '该备份为空档，不包含档案资料。',
+  credential_unavailable:
+    '备份配置了 AI 凭据，但本机无法解开；恢复后需要重新填写。',
+  ai_key_needs_password:
+    '备份含 AI 密钥，但本次没有可用密码，未恢复密钥；恢复后需要重新填写。',
+}
+const previewWarningLines = computed(() => {
+  const warnings = preview.value?.warnings ?? []
+  const lines: string[] = []
+  for (const item of warnings) {
+    const text = PREVIEW_WARNING_TEXTS[item]
+    if (text && !lines.includes(text)) lines.push(text)
+    if (lines.length >= 6) break
+  }
+  return lines
+})
+const previewClassroomText = computed(() => {
+  const note = '班务说明：此版本暂未接入班务，旧包不含班务资料。'
+  if (preview.value?.profilePresent === false) {
+    return `${note}该备份为空档，不包含档案资料。`
+  }
+  return note
+})
+const currentArchiveText = computed(() => {
+  const label =
+    typeof props.currentArchiveLabel === 'string'
+      ? props.currentArchiveLabel.trim()
+      : ''
+  if (label) return label
+  const saved = props.workbenchView?.lastLocalSaveAt
+  if (saved) return `本机当前档案（最近保存 ${saved}）`
+  return '本机当前档案（名称待核对）'
+})
+const confirmButtonText = computed(() => '确认恢复这份备份')
+const confirmBoundaryText = computed(
+  () =>
+    '确认后将先为当前整组档案创建并核验恢复前完整保护副本，再整组替换并重新打开。保护副本自动保留、不会自动删除；进入切换或重开后不能取消，也不会自动上传备份。',
+)
+const restoreCompletionTitle = computed(() => {
+  if (kind.value !== 'restore') return '备份操作已结束'
+  if (restoreOutcome.value === 'restored_pending') return '已恢复，接续状态待核对'
+  if (restoreOutcome.value === 'reopen_failed') {
+    return REOPEN_FAILED_MESSAGE
+  }
+  return '已从所选版本恢复'
+})
+const restoreCompletionSubtitle = computed(() => {
+  if (kind.value !== 'restore') {
+    return '本次备份操作已结束；是否已确认覆盖请以当前备份状态为准。'
+  }
+  if (restoreOutcome.value === 'restored_pending') {
+    return '资料已恢复并重新打开，但接续基准或账本尚未确认；请重新打开工作台核对当前备份状态，不会自动重装或上传。'
+  }
+  return '资料已从所选版本恢复并重新打开；不会自动上传备份，请在当前档案中核对后继续。'
+})
+const switchBoundaryText = computed(() => {
+  if (phase.value === 'waiting' || phase.value === 'protection') {
+    return '当前档案尚未替换；即将进行整组保护和切换。进入切换后不能取消，也不会自动上传备份。'
+  }
+  if (phase.value === 'switching' || phase.value === 'reopening') {
+    return '已进入整组替换/重开边界，不能取消；请保持应用打开，不要重复操作或关闭窗口。'
+  }
+  return ''
 })
 
 watch(
@@ -427,6 +586,15 @@ watch(
     else resetLocal()
   },
   { immediate: true },
+)
+
+watch(
+  () => props.initialOperationRef,
+  (ref) => {
+    if (ref && props.open && phase.value === 'idle') {
+      attachContinuation(ref)
+    }
+  },
 )
 
 // Switching an idle Settings tab starts that operation area cleanly.  An
@@ -475,6 +643,33 @@ watch(
 )
 
 watch(
+  () => props.workbenchView?.scopeCode ?? null,
+  (next, previous) => {
+    if (
+      previous !== null &&
+      next !== null &&
+      previous !== next &&
+      phase.value === 'preview'
+    ) {
+      epoch += 1
+      clearPoll()
+      password.value = ''
+      preview.value = null
+      confirmChecked.value = false
+      restoreOutcome.value = 'failed'
+      phase.value = 'error'
+      error.value = {
+        code: 'CONTINUITY_SCOPE_CHANGED',
+        message: '当前目标或状态已变化，旧预览已失效，请重新选择',
+        committed: false,
+        nextAction: 'retry',
+      }
+      emit('workbench-invalidated')
+    }
+  },
+)
+
+watch(
   () => phase.value,
   (value) => {
     if (value === 'idle') workbenchLocalError.value = ''
@@ -512,6 +707,61 @@ function releaseHeldWebdavSelection(): void {
   void webdav.releaseWebdavSelection(selectionId).catch(() => undefined)
 }
 
+function attachContinuation(ref: unknown): void {
+  if (disposed || !props.open) return
+  const value = ref as Partial<MaintenanceOperationRef> | null
+  if (
+    !value ||
+    typeof value.requestId !== 'string' ||
+    !value.requestId ||
+    typeof value.operationId !== 'string' ||
+    !value.operationId ||
+    typeof value.generation !== 'number' ||
+    !Number.isSafeInteger(value.generation) ||
+    value.generation <= 0 ||
+    phase.value !== 'idle' ||
+    pendingRequestId.value !== '' ||
+    operation.value !== null
+  ) {
+    emit('continuation-consumed')
+    return
+  }
+  const key = `${value.operationId}:${value.generation}:${value.requestId}`
+  if (key === consumedInitialOperationKey) return
+  consumedInitialOperationKey = key
+  releaseHeldWebdavSelection()
+  epoch += 1
+  clearPoll()
+  cancelInFlight = null
+  kind.value = 'restore'
+  continuationActive.value = true
+  restoreOutcome.value = 'none'
+  startupDetail.value = ''
+  progress.value = { stage: '正在下载远端备份…', indeterminate: true }
+  preview.value = null
+  protection.value = null
+  error.value = null
+  backupTarget.value = null
+  selection.value = null
+  password.value = ''
+  passwordChoice.value = null
+  plaintextAcknowledged.value = false
+  confirmChecked.value = false
+  pendingRequestId.value = ''
+  startUnconfirmed.value = false
+  cancelRequested.value = false
+  webdavPlaintextNotice.value = ''
+  completionWarning.value = ''
+  operation.value = {
+    requestId: value.requestId,
+    operationId: value.operationId,
+    generation: value.generation,
+  }
+  phase.value = 'downloading'
+  emit('continuation-consumed')
+  schedulePoll()
+}
+
 function resetWebdavView(): void {
   webdavView.value = 'none'
   webdavLoading.value = false
@@ -547,6 +797,9 @@ function resetLocal(): void {
   pendingRequestId.value = ''
   startUnconfirmed.value = false
   cancelRequested.value = false
+  continuationActive.value = false
+  restoreOutcome.value = 'none'
+  consumedInitialOperationKey = ''
   webdavPlaintextNotice.value = ''
   completionWarning.value = ''
   resetWebdavView()
@@ -629,7 +882,10 @@ async function initialize(): Promise<void> {
     if (state.state === 'recovery_required') {
       phase.value = 'recovery_required'
       startupDetail.value = state.detail ?? ''
+      if (props.initialOperationRef) emit('continuation-consumed')
+      return
     }
+    if (props.initialOperationRef) attachContinuation(props.initialOperationRef)
   } catch {
     if (!active(myEpoch)) return
     phase.value = 'error'
@@ -919,17 +1175,9 @@ async function startWebdavBackup(): Promise<void> {
 }
 
 function webdavErrorMessage(err: unknown): string {
-  // Cross-realm safe: the host adapter and this panel may not share an Error
-  // constructor, but every host error carries a teacher-facing message.
-  if (
-    err &&
-    typeof err === 'object' &&
-    typeof (err as { message?: unknown }).message === 'string' &&
-    (err as { message: string }).message
-  ) {
-    return (err as { message: string }).message
-  }
-  return 'WebDAV 操作失败，请稍后重试'
+  // Never interpolate arbitrary host text into a teacher-facing error; use
+  // the fixed code-to-text map and a conservative fallback.
+  return webdavErrorText(err)
 }
 
 function formatSize(bytes: number): string {
@@ -1299,6 +1547,7 @@ function adoptStatus(status: MaintenanceStatus): void {
     error.value = status.error
     operation.value = null
     pendingRequestId.value = ''
+    restoreOutcome.value = 'none'
     clearPoll()
     return
   }
@@ -1325,6 +1574,7 @@ function adoptStatus(status: MaintenanceStatus): void {
     selection.value = handed
     webdavSelectionId.value = handed.selectionId
     kind.value = 'restore'
+    restoreOutcome.value = 'none'
     if (handed.encrypted) {
       webdavPlaintextNotice.value = ''
       phase.value = 'password'
@@ -1343,6 +1593,7 @@ function adoptStatus(status: MaintenanceStatus): void {
   phase.value = status.phase
   if (status.phase === 'preview') {
     clearPoll()
+    restoreOutcome.value = 'none'
     return
   }
   if (status.phase === 'completed') {
@@ -1352,14 +1603,35 @@ function adoptStatus(status: MaintenanceStatus): void {
   if (status.phase === 'cancelled') {
     clearPoll()
     password.value = ''
+    preview.value = null
+    confirmChecked.value = false
     operation.value = null
     pendingRequestId.value = ''
+    selection.value = null
+    releaseHeldWebdavSelection()
+    continuationActive.value = false
+    restoreOutcome.value = 'none'
     void reloadContinuityStatus()
     return
   }
   if (status.phase === 'error') {
     clearPoll()
     password.value = ''
+    preview.value = null
+    confirmChecked.value = false
+    pendingRequestId.value = ''
+    selection.value = null
+    releaseHeldWebdavSelection()
+    continuationActive.value = false
+    const code = status.error?.code
+    restoreOutcome.value =
+      kind.value === 'restore'
+        ? isRestorePendingCode(code)
+          ? 'restored_pending'
+          : code === 'REOPEN_FAILED'
+            ? 'reopen_failed'
+            : 'failed'
+        : 'none'
     void reloadContinuityStatus()
     return
   }
@@ -1384,13 +1656,17 @@ function aiWarningText(warnings: string[], kind: 'backup' | 'restore'): string {
       '备份中的 AI 密钥不属于恢复后的档案，未写入；请在设置中重新填写',
     credential_unavailable:
       '本机保存的 AI 密钥不可用，请在设置中重新填写',
+    continuity_state_pending:
+      '接续状态待核对，请以当前备份状态为准；不会自动重装或上传',
+    receipt_archive_pending:
+      '恢复完成记录待核对，请以当前备份状态为准；不会自动重装或上传',
   }
   const known = warnings
     .map((key) => labels[key])
     .filter((text): text is string => typeof text === 'string')
-  if (known.length) return known.join('；')
+  if (known.length) return [...new Set(known)].join('；')
   return kind === 'restore'
-    ? '恢复已完成，但部分附加项目未恢复，请在设置中核对'
+    ? '恢复已完成，但部分附加项目待核对，请在设置中核对'
     : '备份已完成，但部分附加项目未包含，请在设置中核对'
 }
 
@@ -1408,6 +1684,10 @@ function complete(status: MaintenanceStatus): void {
     ? aiWarningText(warnings, kind.value)
     : ''
   if (kind.value === 'restore' && status.reopened !== true) {
+    restoreOutcome.value = 'reopen_failed'
+    preview.value = null
+    confirmChecked.value = false
+    releaseHeldWebdavSelection()
     phase.value = 'error'
     error.value = {
       code: 'REOPEN_FAILED',
@@ -1418,6 +1698,18 @@ function complete(status: MaintenanceStatus): void {
     void reloadContinuityStatus({ invalidate: true })
     return
   }
+  const restorePendingWarning =
+    kind.value === 'restore' &&
+    warnings.some(
+      (item) =>
+        item === 'continuity_state_pending' || item === 'receipt_archive_pending',
+    )
+  restoreOutcome.value =
+    kind.value === 'restore'
+      ? restorePendingWarning
+        ? 'restored_pending'
+        : 'restored'
+      : 'none'
   phase.value = 'completed'
   const completion: MaintenanceCompletion = {
     kind: kind.value,
@@ -1433,7 +1725,7 @@ function complete(status: MaintenanceStatus): void {
   if (warnings.length) completion.warnings = warnings
   emit('completed', completion)
   if (completion.kind === 'restore' && completion.reopened) {
-    emit('recovered')
+    emit('recovered', restoreOutcome.value === 'restored_pending')
   }
   void reloadContinuityStatus({
     invalidate: completion.kind === 'restore',
@@ -1583,6 +1875,8 @@ async function cancel(): Promise<void> {
     webdavBackupChoiceOpen.value = false
     webdavPlaintextNotice.value = ''
     backupTargetKind.value = 'local'
+    continuationActive.value = false
+    restoreOutcome.value = 'none'
     return
   }
   if (cancelInFlight) return cancelInFlight
@@ -1666,8 +1960,13 @@ async function performCancel(
       clearPoll()
       password.value = ''
       preview.value = null
+      confirmChecked.value = false
       operation.value = null
       pendingRequestId.value = ''
+      selection.value = null
+      releaseHeldWebdavSelection()
+      continuationActive.value = false
+      restoreOutcome.value = 'none'
       progress.value = undefined
       return
     }
@@ -1775,6 +2074,8 @@ function onDialogValue(value: boolean): void {
               @check="emit('workbench-check')"
               @confirm-consent="(binding) => emit('workbench-consent', binding)"
               @confirm-empty-root="(binding) => emit('workbench-empty-root', binding)"
+              @verify-remote="(binding, password) => emit('workbench-verify-remote', binding, password)"
+              @continue-work="(binding) => emit('workbench-continue-work', binding)"
               @manual-backup="onWorkbenchManualBackup"
               @open-settings="onWorkbenchOpenSettings"
               @hold-refresh="(held) => emit('workbench-hold-refresh', held)"
@@ -2182,7 +2483,9 @@ function onDialogValue(value: boolean): void {
             <p v-else-if="kind === 'backup'" class="muted sheet-note">
               请选择本次备份是否使用密码。密码丢失后无法找回；不加密文件包含可读业务和照片。
             </p>
-            <p v-else class="muted sheet-note">该备份使用密码加密，请输入密码。</p>
+            <p v-else class="muted sheet-note" data-d1="backup-restore-password-hint">
+              该备份使用密码加密，请输入创建备份时使用的密码；密码仅用于本次校验，提交或取消后会清除，不会保存。
+            </p>
             <p v-if="kind === 'backup' && passwordChoice === null" class="muted sheet-note" data-d1="backup-password-choose">
               请选择是否使用密码加密。
             </p>
@@ -2211,6 +2514,14 @@ function onDialogValue(value: boolean): void {
               :title="kind === 'restore' ? '恢复前保护副本' : '备份文件'"
               :description="protection.displayText"
             />
+            <el-alert
+              v-if="kind === 'restore' && switchBoundaryText"
+              type="warning"
+              :closable="false"
+              data-d1="backup-switch-boundary"
+              title="恢复边界说明"
+              :description="switchBoundaryText"
+            />
             <p v-if="cancelRequested" class="muted sheet-note" data-d1="backup-cancel-requested">
               已请求取消；若已进入完成阶段，将等待真实终态，不报假取消。
             </p>
@@ -2219,34 +2530,67 @@ function onDialogValue(value: boolean): void {
           <div v-else-if="phase === 'preview' && preview" class="kgm-sheet">
             <div class="kgm-sheet-header">恢复预览（尚未替换）</div>
             <div class="preview" data-d1="backup-preview">
-              <p><strong>{{ preview.displayName }}</strong></p>
-              <p class="muted">
-                创建时间 {{ formatBackupDisplayDate(preview.createdAt) }} · 应用 {{ preview.appVersion }} ·
-                格式 {{ preview.formatVersion }} · 数据库 {{ preview.dbRevision }}
+              <p data-d1="backup-preview-source"><strong>{{ previewSourceText }}</strong></p>
+              <p>备份文件：{{ preview.displayName || '待核对' }}</p>
+              <p class="muted" data-d1="backup-preview-created">
+                生成时间：{{ previewDisplayCreatedAt }} · 应用版本：{{ preview.appVersion || '待核对' }} ·
+                格式版本：{{ preview.formatVersion || '待核对' }} · 数据库版本：{{ preview.dbRevision || '待核对' }}
               </p>
-              <p v-if="preview.profileLabel">档案：{{ preview.profileLabel }}</p>
-              <p v-if="preview.classLabel">班级：{{ preview.classLabel }}</p>
-              <p v-if="preview.termLabel">学期：{{ preview.termLabel }}</p>
-              <p>
-                日计划 {{ preview.counts.plans }} · 观察 {{ preview.counts.observations }} ·
-                照片 {{ preview.counts.photos }}<span v-if="preview.counts.others"> · 其他 {{ preview.counts.others }}</span>
+              <p data-d1="backup-preview-scope">资料范围：{{ previewScopeText }}</p>
+              <p data-d1="backup-preview-counts">
+                日计划 {{ countLabel(preview.counts?.plans) }} ·
+                观察记录 {{ countLabel(preview.counts?.observations) }} ·
+                照片合计 {{ previewPhotoTotal === null ? '待核对' : previewPhotoTotal }}
+                （观察照片 {{ previewCountString('photos') }} · 倾听照片 {{ previewCountString('listeningPhotos') }}）
               </p>
-              <p class="muted">{{ credentialLabel }}</p>
+              <p data-d1="backup-preview-listening">
+                倾听记录 {{ previewCountString('listeningRecords') }}
+                <span v-if="preview.counts?.others !== undefined"> · 其他资料 {{ previewCountString('others') }}</span>
+              </p>
+              <p data-d1="backup-preview-current">
+                当前档案（将替换）：{{ currentArchiveText }}
+              </p>
+              <p data-d1="backup-preview-diff">{{ previewDiffText }}</p>
+              <p data-d1="backup-preview-classroom">{{ previewClassroomText }}</p>
+              <p
+                v-for="(line, index) in previewWarningLines"
+                :key="index"
+                class="muted"
+                :data-d1="`backup-preview-warning-${index}`"
+              >
+                {{ line }}
+              </p>
+              <p data-d1="backup-preview-credential">凭据：{{ credentialLabel }}</p>
             </div>
-            <el-checkbox v-model="confirmChecked" :disabled="props.frozen" data-d1="backup-confirm-check">
-              我了解将替换当前档案；恢复前完整保护副本会保留，且不自动删除。
+            <el-alert
+              v-if="previewUnsavedBlocked || props.workbenchUnsavedInput === true"
+              type="warning"
+              :closable="false"
+              data-d1="backup-confirm-unsaved"
+              title="还有输入未保存"
+              description="请先保存或处理未保存输入，再确认恢复这份备份；先保存产生变化时旧预览会失效并需要重新校验。"
+            />
+            <el-alert
+              type="warning"
+              :closable="false"
+              data-d1="backup-confirm-boundary"
+              title="确认前请核对整组保护与不可取消边界"
+              :description="confirmBoundaryText"
+            />
+            <el-checkbox
+              v-model="confirmChecked"
+              :disabled="props.frozen || previewUnsavedBlocked"
+              data-d1="backup-confirm-check"
+            >
+              我了解将整组替换当前档案；恢复前会创建并核验完整保护副本且保留、不自动删除；进入切换后不可取消。
             </el-checkbox>
           </div>
 
-          <div v-else-if="phase === 'completed'" class="kgm-sheet">
+          <div v-else-if="phase === 'completed'" class="kgm-sheet" data-d1="backup-completed" :data-restore-outcome="restoreOutcome">
             <el-result
               icon="success"
-              :title="kind === 'restore' ? '恢复完成' : '备份操作已结束'"
-              :sub-title="
-                kind === 'restore'
-                  ? '资料已恢复并重新打开；接续状态请以当前备份状态为准。'
-                  : '本次备份操作已结束；是否已确认覆盖请以当前备份状态为准。'
-              "
+              :title="restoreCompletionTitle"
+              :sub-title="restoreCompletionSubtitle"
             />
             <el-alert
               v-if="protection"
@@ -2283,7 +2627,14 @@ function onDialogValue(value: boolean): void {
             />
           </div>
 
-          <div v-else-if="phase === 'error'" class="kgm-sheet">
+          <div v-else-if="phase === 'error'" class="kgm-sheet" data-d1="backup-error-state" :data-restore-outcome="restoreOutcome">
+            <p
+              v-if="kind === 'restore' && restoreOutcome !== 'none' && restoreOutcome !== 'failed'"
+              class="muted"
+              data-d1="backup-restore-outcome"
+            >
+              {{ restoreOutcome === 'restored_pending' ? RESTORE_RECOVERED_PENDING_TITLE : '已恢复，重新打开失败' }}
+            </p>
             <el-alert
               type="error"
               :closable="false"
@@ -2453,7 +2804,7 @@ function onDialogValue(value: boolean): void {
                 查询结果
               </el-button>
               <el-button
-                :disabled="props.frozen || !canCancel"
+                :disabled="cancelButtonDisabled"
                 data-d1="backup-cancel"
                 @click="cancel"
               >
@@ -2469,7 +2820,7 @@ function onDialogValue(value: boolean): void {
                 data-d1="backup-confirm-restore"
                 @click="confirmRestoreAction"
               >
-                确认替换当前档案
+                {{ confirmButtonText }}
               </el-button>
               <el-button :disabled="props.frozen" data-d1="backup-preview-cancel" @click="cancel">
                 取消
@@ -2510,6 +2861,72 @@ function onDialogValue(value: boolean): void {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.backup-panel :deep(.kgm-page-layout),
+.backup-panel :deep(.kgm-page-main),
+.backup-panel :deep(.kgm-page-rail),
+.backup-panel :deep(.kgm-rail-panel),
+.backup-panel :deep(.kgm-sheet) {
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.backup-panel :deep(.el-checkbox) {
+  display: flex;
+  align-items: flex-start;
+  width: 100%;
+  max-width: 100%;
+  height: auto;
+  min-height: 0;
+  margin-right: 0;
+  white-space: normal;
+}
+.backup-panel :deep(.el-checkbox__input) {
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
+.backup-panel :deep(.el-checkbox__label) {
+  display: inline-block;
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  height: auto;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  line-height: 1.55;
+  vertical-align: top;
+}
+.backup-panel :deep(.el-alert),
+.backup-panel :deep(.el-result) {
+  min-width: 0;
+  max-width: 100%;
+  height: auto;
+  box-sizing: border-box;
+}
+.backup-panel :deep(.el-alert__title),
+.backup-panel :deep(.el-alert__description),
+.backup-panel :deep(.el-result__title),
+.backup-panel :deep(.el-result__subtitle) {
+  height: auto;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  line-height: 1.5;
+}
+.backup-panel :deep(.el-button) {
+  max-width: 100%;
+  height: auto;
+  min-height: 32px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  line-height: 1.4;
 }
 .sheet-note {
   margin: 0;
@@ -2546,13 +2963,29 @@ function onDialogValue(value: boolean): void {
   padding: 10px 12px;
   border: 1px solid var(--kgm-border);
   border-radius: 6px;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.preview p {
+  margin: 4px 0;
 }
 /* Embedded Settings layout: no second framed sidebar, and one column when
    the window is narrow. The operation status stays above the sections. */
 .backup-panel-embedded .kgm-page-layout {
   grid-template-columns: minmax(0, 1fr) 220px;
   gap: 12px;
+  width: 100%;
+}
+.backup-panel-embedded .kgm-page-main,
+.backup-panel-embedded .kgm-page-rail,
+.backup-panel-embedded .preview {
+  min-width: 0;
+  max-width: 100%;
 }
 .backup-panel-embedded .kgm-rail-panel {
   padding: 0;
@@ -2566,6 +2999,10 @@ function onDialogValue(value: boolean): void {
 @media (max-width: 1280px) {
   .backup-panel-embedded .kgm-page-layout {
     grid-template-columns: minmax(0, 1fr);
+  }
+  .backup-panel-embedded .kgm-page-rail {
+    width: 100%;
+    max-width: 100%;
   }
   .backup-panel-embedded .kgm-page-rail {
     position: static;

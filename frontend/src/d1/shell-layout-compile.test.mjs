@@ -141,13 +141,45 @@ assert.match(
   /<BackupRestorePanel[\s\S]{0,200}embedded/,
   'the Settings slot mounts the real panel in embedded mode',
 )
+const standalonePanel =
+  appSource.match(/<BackupRestorePanel\s+v-if="maintenanceOpen"[\s\S]*?\/>/)?.[0] ?? ''
+assert.ok(standalonePanel, 'standalone setup/home recovery keeps its own dialog path')
+assert.match(
+  standalonePanel,
+  /:open="maintenanceOpen"/,
+  'standalone panel follows maintenanceOpen for setup and existing profiles',
+)
+assert.match(
+  standalonePanel,
+  /:mode="maintenanceMode"/,
+  'standalone panel receives setup/settings mode from the current boot state',
+)
+assert.match(
+  standalonePanel,
+  /:show-workbench-status="maintenanceMode === 'settings'"/,
+  'standalone workbench status is shown only in settings mode',
+)
+assert.equal(
+  standalonePanel.includes('embedded'),
+  false,
+  'standalone panel keeps its dialog path rather than the Settings embedded mount',
+)
+assert.equal(
+  (appSource.match(/:mode="maintenanceMode"/g) ?? []).length,
+  2,
+  'both Settings-embedded and standalone panels receive maintenanceMode',
+)
 assert.match(
   appSource,
-  /v-if="maintenanceOpen && bootState === 'uninitialized'"/,
-  'standalone setup recovery keeps its own dialog path',
+  /const maintenanceMode = computed<'setup' \| 'settings'>\(\(\) =>\s*bootState\.value === 'uninitialized' \? 'setup' : 'settings',?\s*\)/,
+  'maintenanceMode maps uninitialized setup to setup and existing profiles to settings',
 )
-assert.ok(
-  appSource.includes('@open-maintenance="openMaintenance"'),
+const setupBranch =
+  appSource.match(/<SetupView\s+v-else-if="bootState === 'uninitialized'"[\s\S]*?\/>/)?.[0] ?? ''
+assert.ok(setupBranch, 'uninitialized setup keeps its own branch')
+assert.match(
+  setupBranch,
+  /@open-maintenance="openMaintenance"/,
   'standalone setup still opens the same maintenance controller',
 )
 const setupSource = fs.readFileSync(path.join(d1Dir, 'views/SetupView.vue'), 'utf8')
@@ -168,6 +200,87 @@ assert.match(
 assert.ok(
   panelSource.includes("props.embedded ? 'div' : 'el-dialog'"),
   'embedded mode renders inline while the standalone dialog path remains',
+)
+
+const openMaintenance =
+  appSource.match(/function openMaintenance\(\): void \{[\s\S]*?\n\}/)?.[0] ?? ''
+assert.ok(openMaintenance, 'standalone maintenance opener remains present')
+assert.match(
+  openMaintenance,
+  /const draft = currentBlockingDraft\(\)/,
+  'standalone opener still checks the blocking draft',
+)
+assert.match(
+  openMaintenance,
+  /if \(draft\) \{[\s\S]*?return[\s\S]*?\}/,
+  'standalone opener still refuses to drop a draft',
+)
+assert.match(
+  openMaintenance,
+  /maintenanceOpen\.value = true/,
+  'standalone opener still sets maintenanceOpen',
+)
+const workbenchOpen =
+  appSource.match(/function openWorkbenchMaintenance\(\): void \{[\s\S]*?\n\}/)?.[0] ?? ''
+assert.ok(workbenchOpen, 'existing-profile workbench opener remains present')
+assert.match(
+  workbenchOpen,
+  /currentBlockingDraft\(\)/,
+  'existing-profile home opener still checks drafts',
+)
+assert.match(
+  workbenchOpen,
+  /leaveForAction\('calendar', \(\) => \{[\s\S]*?maintenanceOpen\.value = true/,
+  'existing-profile home opener still opens through the leave coordinator',
+)
+assert.match(
+  appSource,
+  /function handleWorkbenchOpenDetail\(\): void \{\s*openWorkbenchMaintenance\(\)\s*\}/,
+  'home detail restore entry still opens the standalone panel',
+)
+assert.match(
+  appSource,
+  /@workbench-open-detail="handleWorkbenchOpenDetail"/,
+  'workbench view still forwards the home detail restore entry',
+)
+const homeSource = fs.readFileSync(
+  path.join(d1Dir, 'views/WorkbenchHomePanel.vue'),
+  'utf8',
+)
+assert.match(
+  homeSource,
+  /@open-detail="emit\('workbench-open-detail'\)"/,
+  'home backup status still emits its detail restore entry',
+)
+assert.match(
+  appSource,
+  /async function handleWorkbenchContinueWork\([\s\S]*?const draft = currentBlockingDraft\(\)[\s\S]*?if \(draft\) \{[\s\S]*?return[\s\S]*?\}[\s\S]*?workbenchController\.continueWork/,
+  'continuation hand-off still blocks on unsaved drafts before continuing',
+)
+assert.match(
+  appSource,
+  /function handleWorkbenchContinueWork[\s\S]*?continuationRef\.value = result\.ref[\s\S]*?maintenanceOpen\.value = true/,
+  'continuation hand-off keeps the operation ref and opens the panel outside Settings',
+)
+assert.match(
+  appSource,
+  /function onMaintenanceOpen\(value: boolean\): void \{[\s\S]*?if \(!value\) continuationRef\.value = null/,
+  'closing maintenance still clears the hand-off operation ref',
+)
+assert.equal(
+  (appSource.match(/:initial-operation-ref="continuationRef"/g) ?? []).length,
+  2,
+  'both Settings-embedded and standalone panels receive the continuation ref',
+)
+assert.equal(
+  (appSource.match(/@continuation-consumed="continuationRef = null"/g) ?? []).length,
+  2,
+  'both Settings-embedded and standalone panels clear the consumed hand-off ref',
+)
+assert.equal(
+  (appSource.match(/@update:open="onMaintenanceOpen"/g) ?? []).length,
+  2,
+  'both Settings-embedded and standalone panels route close through onMaintenanceOpen',
 )
 
 const todo = fs.readFileSync(path.join(d1Dir, 'views/WorkbenchTodoPanel.vue'), 'utf8')

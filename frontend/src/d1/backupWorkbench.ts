@@ -29,6 +29,8 @@ export interface WorkbenchActions {
   manualCheck: WorkbenchActionOffer
   targetConsent: WorkbenchActionOffer
   emptyTargetRoot: WorkbenchActionOffer
+  verifyRemote: WorkbenchActionOffer
+  continueWork: WorkbenchActionOffer
 }
 
 export interface WorkbenchRelationView {
@@ -103,13 +105,20 @@ export interface BackupWorkbenchHost {
     confirmed: true
     binding: string
   }): Promise<unknown>
+  verifyBackupWorkbenchRemote?(input: {
+    binding: string
+    password?: string | null
+  }): Promise<unknown>
+  startBackupWorkbenchContinuation?(input: {
+    binding: string
+  }): Promise<unknown>
 }
 
 export interface BackupWorkbenchState {
   view: BackupWorkbenchView | null
   loading: boolean
   readFailed: boolean
-  busyAction: 'check' | 'consent' | 'empty' | null
+  busyAction: 'check' | 'consent' | 'empty' | 'verify' | 'continue' | null
   actionNotice: string
   actionError: string
   unsavedInput: boolean
@@ -146,8 +155,8 @@ const MAIN_DETAILS: Record<string, string> = {
   no_trusted_base: '尚无已核实的基准点；请先核对当前目标并选择接续来源，不会自动发布。',
   upload_unknown: '上次上传结果尚未核验；历史成功记录与未上传修改会分别保留。',
   diverged: '本机与远端都有修改或存在多个分支；请先分别保留两份。',
-  external_clue: '仅发现尚未核实的远端版本线索；不会自动确认后继，请核对来源。',
-  remote_successor: '发现可信唯一后继；自动接续尚未开放，请按现有流程核对。',
+  external_clue: '仅发现尚未核实的远端版本线索；请点击“核对来源”显式核实，不会自动确认后继。',
+  remote_successor: '发现可信唯一后继；点击“接续工作”可直接下载并进入预览，不会自动安装。',
   local_unuploaded: '本机已保存位置有修改尚未被当前目标有效覆盖；可手动备份或另存本地。',
   relation_unknown: '版本关系或原件尚未核对完整；请手动预览、重查或输入备份密码。',
   checking: '本机仍可继续工作，稍后会自动刷新检查结果。',
@@ -186,6 +195,7 @@ const REASON_DETAILS: Record<string, string> = {
   BOTH_MODIFIED: '两边都有修改，请先保留两份。',
   MULTIPLE_BRANCHES: '存在多个来源分支，请先保留两份。',
   UNSAVED_INPUT: '还有输入未保存；未保存输入不会进入备份，请先保存。',
+  UNIQUE_SUCCESSOR: '已核实唯一后继，可接续工作。',
 }
 
 const PARALLEL_TEXTS: Record<string, string> = {
@@ -243,6 +253,13 @@ const ACTION_ERROR_TEXTS: Record<string, string> = {
   CONTINUITY_RESTORE_PENDING: '恢复尚未确认完成，请先完成恢复核对。',
   CONTINUITY_CONFIG_PENDING: '目标配置保存尚未确认，请重新保存配置。',
   RECOVERY_REQUIRED: '上次恢复需要处理，请重启应用。',
+  PASSWORD_REQUIRED: '请输入创建备份时使用的密码。',
+  CONTINUITY_UNSAVED_INPUT: '还有输入未保存，请先保存或处理后再继续。',
+  CONTINUITY_CHOICE_STALE: '候选已变化，请刷新状态后重新核对。',
+  CONTINUITY_SCOPE_CHANGED: '当前档案或目标已变化，请刷新状态后重试。',
+  RESTORE_BUSY: '已有维护操作正在进行，请稍后再试。',
+  WEBDAV_CHECK_BLOCKED: '无法核对远端内容，请稍后重新检查。',
+  WORKBENCH_SHORTCUT_UNAVAILABLE: '当前宿主不支持快捷核对或接续，请使用原有手动恢复流程。',
 }
 
 const STATUS_VALUES = new Set(Object.keys(MAIN_TEXTS))
@@ -416,6 +433,18 @@ function actionOffer(raw: unknown): WorkbenchActionOffer {
   return { available: true, binding: raw.binding }
 }
 
+function boundActionOffer(raw: unknown): WorkbenchActionOffer {
+  if (
+    !isRecord(raw) ||
+    raw.available !== true ||
+    typeof raw.binding !== 'string' ||
+    !TOKEN.test(raw.binding)
+  ) {
+    return { available: false, binding: null }
+  }
+  return { available: true, binding: raw.binding }
+}
+
 function normalizeActions(raw: unknown): WorkbenchActions {
   const value = isRecord(raw) ? raw : {}
   const manual = isRecord(value.manual_check)
@@ -434,6 +463,16 @@ function normalizeActions(raw: unknown): WorkbenchActions {
       isRecord(value.empty_target_root)
         ? value.empty_target_root
         : value.emptyTargetRoot,
+    ),
+    verifyRemote: boundActionOffer(
+      isRecord(value.verify_remote)
+        ? value.verify_remote
+        : value.verifyRemote,
+    ),
+    continueWork: boundActionOffer(
+      isRecord(value.continue_work)
+        ? value.continue_work
+        : value.continueWork,
     ),
   }
 }
@@ -466,9 +505,17 @@ function normalizeRelation(raw: unknown): WorkbenchRelationView | null {
 export function workbenchCheckResultText(
   state: string,
   result: string,
+  reason?: string | null,
 ): string {
   if (state === 'pending' || state === 'checking' || state === 'retry_wait') {
     return '正在检查远端备份'
+  }
+  if (
+    result === 'needs_wd3' &&
+    reason === 'UNIQUE_SUCCESSOR' &&
+    (state === 'blocked' || state === 'complete')
+  ) {
+    return '已核实唯一后继，可接续工作'
   }
   if (state === 'complete') {
     switch (result) {
@@ -525,6 +572,8 @@ function emptyActions(): WorkbenchActions {
     manualCheck: { available: false, binding: null },
     targetConsent: { available: false, binding: null },
     emptyTargetRoot: { available: false, binding: null },
+    verifyRemote: { available: false, binding: null },
+    continueWork: { available: false, binding: null },
   }
 }
 
@@ -918,6 +967,7 @@ export function normalizeBackupWorkbenchStatus(
     lastCheckResultText: workbenchCheckResultText(
       lastCheckStateVisible,
       lastCheckResultVisible,
+      attributableTarget ? checkReason : null,
     ),
     lastCheckReason: attributableTarget ? checkReason : null,
     lastFailure: lastFailureVisible,
@@ -1149,7 +1199,7 @@ export function createBackupWorkbenchController(options: {
   }
 
   const beginAction = (
-    action: 'check' | 'consent' | 'empty',
+    action: 'check' | 'consent' | 'empty' | 'verify' | 'continue',
   ): ActionToken | null => {
     if (state.busyAction !== null) return null
     const token = ++actionSeq
@@ -1304,6 +1354,174 @@ export function createBackupWorkbenchController(options: {
     }
   }
 
+  interface ContinuationResult {
+    ok: boolean
+    ref?: { requestId: string; operationId: string; generation: number }
+  }
+
+  const verifyRemote = async (
+    binding: string,
+    password?: string | null,
+  ): Promise<{
+    ok: boolean
+    verified?: boolean
+    state?: string
+    passwordRequired?: boolean
+  }> => {
+    const offered = state.view?.actions.verifyRemote
+    if (
+      !host ||
+      !pageTicket ||
+      state.view?.mainStatus !== 'external_clue' ||
+      offered?.available !== true ||
+      offered.binding === null ||
+      offered.binding !== binding ||
+      typeof binding !== 'string' ||
+      !TOKEN.test(binding)
+    ) {
+      setState({
+        actionError:
+          offered?.available === true && typeof binding === 'string'
+            ? '确认已失效，请刷新状态后再核对。'
+            : '当前状态不能核对远端来源，请刷新状态后再试。',
+      })
+      return { ok: false }
+    }
+    if (typeof host.verifyBackupWorkbenchRemote !== 'function') {
+      setState({ actionError: ACTION_ERROR_TEXTS.WORKBENCH_SHORTCUT_UNAVAILABLE })
+      return { ok: false }
+    }
+    const secret =
+      typeof password === 'string' && password.length > 0 ? password : undefined
+    const action = beginAction('verify')
+    if (!action) return { ok: false }
+    try {
+      const raw = await host.verifyBackupWorkbenchRemote({
+        binding,
+        ...(secret === undefined ? {} : { password: secret }),
+      })
+      if (!actionValid(action)) return { ok: false }
+      if (!isRecord(raw) || raw.ok !== true || isRecord(raw.error)) {
+        finishAction(action, { actionError: workbenchActionErrorText(raw) })
+        return { ok: false }
+      }
+      const allowedStates = new Set([
+        'successor',
+        'reviewed',
+        'password_required',
+        'pending',
+      ])
+      const nextState =
+        typeof raw.state === 'string' && allowedStates.has(raw.state)
+          ? raw.state
+          : 'pending'
+      const verified = raw.verified === true
+      const passwordRequired =
+        raw.password_required === true || nextState === 'password_required'
+      const notice = passwordRequired
+        ? '远端备份已加密，请输入创建备份时使用的密码后再核对。'
+        : verified && nextState === 'successor'
+          ? '来源已核实，可点击“接续工作”。'
+          : verified
+            ? '来源已核实，请按当前状态提示继续。'
+            : '来源尚未核实完成，请稍后重新检查。'
+      if (!finishAction(action, { actionNotice: notice })) {
+        return { ok: false }
+      }
+      if (actionValid(action)) await refresh({ force: true })
+      return {
+        ok: true,
+        verified,
+        state: nextState,
+        passwordRequired,
+      }
+    } catch {
+      if (actionValid(action)) {
+        finishAction(action, { actionError: workbenchActionErrorText(null) })
+      }
+      return { ok: false }
+    }
+  }
+
+  const continueWork = async (binding: string): Promise<ContinuationResult> => {
+    const offered = state.view?.actions.continueWork
+    if (
+      !host ||
+      !pageTicket ||
+      state.view?.mainStatus !== 'remote_successor' ||
+      offered?.available !== true ||
+      offered.binding === null ||
+      offered.binding !== binding ||
+      typeof binding !== 'string' ||
+      !TOKEN.test(binding)
+    ) {
+      setState({
+        actionError:
+          offered?.available === true && typeof binding === 'string'
+            ? '确认已失效，请刷新状态后再接续。'
+            : '当前状态不能直接接续，请刷新状态后再试。',
+      })
+      return { ok: false }
+    }
+    if (state.unsavedInput || state.view?.hasUnsavedInput === true) {
+      setState({
+        actionError: '还有输入未保存，请先保存或处理后再接续。',
+      })
+      return { ok: false }
+    }
+    if (typeof host.startBackupWorkbenchContinuation !== 'function') {
+      setState({ actionError: ACTION_ERROR_TEXTS.WORKBENCH_SHORTCUT_UNAVAILABLE })
+      return { ok: false }
+    }
+    const action = beginAction('continue')
+    if (!action) return { ok: false }
+    try {
+      const raw = await host.startBackupWorkbenchContinuation({ binding })
+      if (!actionValid(action)) return { ok: false }
+      if (!isRecord(raw) || raw.ok !== true || isRecord(raw.error)) {
+        finishAction(action, { actionError: workbenchActionErrorText(raw) })
+        return { ok: false }
+      }
+      let ref: ContinuationResult['ref']
+      if (isRecord(raw.ref)) {
+        const rawRef = raw.ref as Record<string, unknown>
+        if (
+          typeof rawRef.requestId === 'string' &&
+          rawRef.requestId &&
+          typeof rawRef.operationId === 'string' &&
+          rawRef.operationId &&
+          typeof rawRef.generation === 'number' &&
+          Number.isSafeInteger(rawRef.generation) &&
+          rawRef.generation > 0
+        ) {
+          ref = {
+            requestId: rawRef.requestId,
+            operationId: rawRef.operationId,
+            generation: rawRef.generation,
+          }
+        }
+      }
+      if (!ref) {
+        finishAction(action, { actionError: workbenchActionErrorText(null) })
+        return { ok: false }
+      }
+      if (
+        !finishAction(action, {
+          actionNotice: '已开始接续下载，请在恢复面板核对下载进度与预览。',
+        })
+      ) {
+        return { ok: false }
+      }
+      if (actionValid(action)) await refresh({ force: true })
+      return { ok: true, ref }
+    } catch {
+      if (actionValid(action)) {
+        finishAction(action, { actionError: workbenchActionErrorText(null) })
+      }
+      return { ok: false }
+    }
+  }
+
   function unsavedBackoffMs(): number {
     const exp = Math.max(0, Math.min(unsavedRetryCount - 1, 8))
     return Math.min(
@@ -1413,6 +1631,8 @@ export function createBackupWorkbenchController(options: {
     startCheck,
     confirmConsent,
     confirmEmptyRoot,
+    verifyRemote,
+    continueWork,
     setUnsavedInput,
     clearActionMessages,
   }

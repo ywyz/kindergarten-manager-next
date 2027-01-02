@@ -244,6 +244,14 @@ export interface HostApi {
     confirmed: true
     binding: string
   }) => Promise<unknown>
+  /** WD5 restricted continuation actions (old hosts may omit). */
+  verify_backup_workbench_remote?: (payload: {
+    binding: string
+    password?: string
+  }) => Promise<unknown>
+  start_backup_workbench_continuation?: (payload: {
+    binding: string
+  }) => Promise<unknown>
   /** Page-side write barrier for close/update (observation create/import/…). */
   set_page_busy?: (payload: {
     busy: boolean
@@ -555,35 +563,102 @@ function toOperationRef(value: unknown): MaintenanceOperationRef {
   }
 }
 
+function optionalCount(value: unknown): number | undefined {
+  return typeof value === 'number' &&
+    Number.isFinite(value) &&
+    value >= 0 &&
+    Number.isSafeInteger(value)
+    ? value
+    : undefined
+}
+
+function safeWarningKeys(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const result: string[] = []
+  for (const item of value.slice(0, 32)) {
+    if (
+      typeof item === 'string' &&
+      /^[a-z][a-z0-9_]{0,63}$/.test(item) &&
+      !result.includes(item)
+    ) {
+      result.push(item)
+      if (result.length >= 16) break
+    }
+  }
+  return result
+}
+
+function safeBridgeErrorCode(value: unknown): string {
+  return typeof value === 'string' && /^[A-Z][A-Z0-9_]{1,79}$/.test(value)
+    ? value
+    : 'WORKBENCH_ACTION_FAILED'
+}
+
 function toPreview(raw: Record<string, unknown>): RestorePreviewView {
-  const counts = (raw.counts as Record<string, number> | undefined) ?? {}
-  const configured = raw.credential_configured === true
-  const ready = raw.credential_ready === true
-  return {
-    displayName: String(raw.package_name ?? ''),
-    createdAt: String(raw.created_at ?? ''),
-    appVersion: String(raw.app_version ?? ''),
+  const rawCounts =
+    raw.counts && typeof raw.counts === 'object' && !Array.isArray(raw.counts)
+      ? (raw.counts as Record<string, unknown>)
+      : {}
+  const counts: RestorePreviewView['counts'] = {}
+  const plans = optionalCount(rawCounts.daily_plans)
+  if (plans !== undefined) counts.plans = plans
+  const observations = optionalCount(rawCounts.observations)
+  if (observations !== undefined) counts.observations = observations
+  const photos = optionalCount(rawCounts.assets)
+  if (photos !== undefined) counts.photos = photos
+  const listeningRecords = optionalCount(rawCounts.listening_records)
+  if (listeningRecords !== undefined) counts.listeningRecords = listeningRecords
+  const listeningPhotos = optionalCount(rawCounts.listening_assets)
+  if (listeningPhotos !== undefined) counts.listeningPhotos = listeningPhotos
+  const others = optionalCount(rawCounts.others)
+  if (others !== undefined) counts.others = others
+  const configured =
+    typeof raw.credential_configured === 'boolean'
+      ? raw.credential_configured
+      : undefined
+  const ready =
+    typeof raw.credential_ready === 'boolean' ? raw.credential_ready : undefined
+  const preview: RestorePreviewView = {
+    displayName: typeof raw.package_name === 'string' ? raw.package_name : '',
+    createdAt: typeof raw.created_at === 'string' ? raw.created_at : '',
+    appVersion: typeof raw.app_version === 'string' ? raw.app_version : '',
     formatVersion: 1,
-    dbRevision: String(raw.source_revision ?? ''),
-    confirmationToken: String(raw.preview_id ?? ''),
-    profileLabel: raw.profile_name ? String(raw.profile_name) : undefined,
-    classLabel: raw.class_name ? String(raw.class_name) : undefined,
+    dbRevision: typeof raw.source_revision === 'string' ? raw.source_revision : '',
+    confirmationToken: typeof raw.preview_id === 'string' ? raw.preview_id : '',
+    profileLabel:
+      typeof raw.profile_name === 'string' && raw.profile_name
+        ? raw.profile_name
+        : undefined,
+    classLabel:
+      typeof raw.class_name === 'string' && raw.class_name
+        ? raw.class_name
+        : undefined,
     termLabel: Array.isArray(raw.term_names)
       ? raw.term_names.map(String).join('、') || undefined
       : undefined,
-    counts: {
-      plans: Number(counts.daily_plans ?? 0),
-      observations: Number(counts.observations ?? 0),
-      photos: Number(counts.assets ?? 0),
-      others: 0,
-    },
-    credentialAvailability: ready
-      ? 'available'
-      : configured
-        ? 'needs_reentry'
-        : 'unknown',
+    counts,
+    credentialAvailability:
+      ready === true
+        ? 'available'
+        : configured === true
+          ? 'needs_reentry'
+          : 'unknown',
     credentialPortable: raw.credential_portable === true,
   }
+  if (typeof raw.profile_present === 'boolean') {
+    preview.profilePresent = raw.profile_present
+  }
+  if (typeof raw.source_revision === 'string') {
+    preview.sourceRevision = raw.source_revision
+  }
+  if (typeof raw.target_revision === 'string') {
+    preview.targetRevision = raw.target_revision
+  }
+  if (configured !== undefined) preview.credentialConfigured = configured
+  if (ready !== undefined) preview.credentialReady = ready
+  const warnings = safeWarningKeys(raw.warnings)
+  if (warnings !== undefined) preview.warnings = warnings
+  return preview
 }
 
 function toStatus(raw: Record<string, unknown>): MaintenanceStatus {
@@ -592,7 +667,7 @@ function toStatus(raw: Record<string, unknown>): MaintenanceStatus {
   const protection = raw.protection as { display_text?: string } | undefined
   const error = raw.error as Record<string, unknown> | undefined
   const selection = raw.selection as Record<string, unknown> | undefined
-  return {
+  const status: MaintenanceStatus = {
     requestId: String(raw.request_id ?? ''),
     operationId: raw.operation_id ? String(raw.operation_id) : null,
     generation: Number(raw.generation ?? 0),
@@ -632,6 +707,9 @@ function toStatus(raw: Record<string, unknown>): MaintenanceStatus {
     stale: raw.stale === true,
     reopened: raw.reopened === true,
   }
+  const warnings = safeWarningKeys(raw.warnings)
+  if (warnings !== undefined) status.warnings = warnings
+  return status
 }
 
 function lookupPayload(ref: MaintenanceLookupRef): Record<string, unknown> {
@@ -802,6 +880,122 @@ export function createBackupRestoreHost(): BackupRestoreHost {
         confirmed: true,
         binding: input.binding,
       })
+    },
+    async verifyBackupWorkbenchRemote(input) {
+      const api = hostGlobal()?.api
+      if (!api || typeof api.verify_backup_workbench_remote !== 'function') {
+        return { ok: false, error: { code: 'BRIDGE_NOT_READY' } }
+      }
+      if (
+        !input ||
+        typeof input.binding !== 'string' ||
+        !input.binding
+      ) {
+        return { ok: false, error: { code: 'INVALID_PAYLOAD' } }
+      }
+      const payload: { binding: string; password?: string } = {
+        binding: input.binding,
+      }
+      if (typeof input.password === 'string' && input.password.length > 0) {
+        payload.password = input.password
+      }
+      let raw: unknown
+      try {
+        raw = await api.verify_backup_workbench_remote(payload)
+      } catch {
+        return { ok: false, error: { code: 'WORKBENCH_ACTION_FAILED' } }
+      }
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return { ok: false, error: { code: 'WORKBENCH_ACTION_FAILED' } }
+      }
+      const record = raw as Record<string, unknown>
+      if (record.error !== undefined && record.error !== null) {
+        const error = record.error
+        return {
+          ok: false,
+          error: {
+            code:
+              error && typeof error === 'object' && !Array.isArray(error)
+                ? safeBridgeErrorCode((error as Record<string, unknown>).code)
+                : 'WORKBENCH_ACTION_FAILED',
+          },
+        }
+      }
+      if (record.ok !== true) {
+        return { ok: false, error: { code: 'WORKBENCH_ACTION_FAILED' } }
+      }
+      const allowed = new Set([
+        'successor',
+        'reviewed',
+        'password_required',
+        'pending',
+      ])
+      const state =
+        typeof record.state === 'string' && allowed.has(record.state)
+          ? record.state
+          : 'pending'
+      const passwordRequired =
+        record.password_required === true || state === 'password_required'
+      return {
+        ok: true,
+        verified: record.verified === true,
+        state,
+        password_required: passwordRequired,
+      }
+    },
+    async startBackupWorkbenchContinuation(input) {
+      const api = hostGlobal()?.api
+      if (!api || typeof api.start_backup_workbench_continuation !== 'function') {
+        return { ok: false, error: { code: 'BRIDGE_NOT_READY' } }
+      }
+      if (!input || typeof input.binding !== 'string' || !input.binding) {
+        return { ok: false, error: { code: 'INVALID_PAYLOAD' } }
+      }
+      let raw: unknown
+      try {
+        raw = await api.start_backup_workbench_continuation({
+          binding: input.binding,
+        })
+      } catch {
+        return { ok: false, error: { code: 'WORKBENCH_ACTION_FAILED' } }
+      }
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return { ok: false, error: { code: 'WORKBENCH_ACTION_FAILED' } }
+      }
+      const record = raw as Record<string, unknown>
+      if (record.error !== undefined && record.error !== null) {
+        const error = record.error
+        return {
+          ok: false,
+          error: {
+            code:
+              error && typeof error === 'object' && !Array.isArray(error)
+                ? safeBridgeErrorCode((error as Record<string, unknown>).code)
+                : 'WORKBENCH_ACTION_FAILED',
+          },
+        }
+      }
+      if (record.ok !== true) {
+        return { ok: false, error: { code: 'WORKBENCH_ACTION_FAILED' } }
+      }
+      const requestId = record.request_id
+      const operationId = record.operation_id
+      const generation = record.generation
+      if (
+        typeof requestId !== 'string' ||
+        !requestId ||
+        typeof operationId !== 'string' ||
+        !operationId ||
+        typeof generation !== 'number' ||
+        !Number.isSafeInteger(generation) ||
+        generation <= 0
+      ) {
+        return { ok: false, error: { code: 'WORKBENCH_ACTION_FAILED' } }
+      }
+      return {
+        ok: true,
+        ref: { requestId, operationId, generation },
+      }
     },
   }
 }

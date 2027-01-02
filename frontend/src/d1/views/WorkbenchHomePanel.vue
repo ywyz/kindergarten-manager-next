@@ -51,7 +51,13 @@ const props = withDefaults(defineProps<{
   workbenchLoading?: boolean
   workbenchReadFailed?: boolean
   workbenchUnsavedInput?: boolean
-  workbenchBusyAction?: 'check' | 'consent' | 'empty' | null
+  workbenchBusyAction?:
+    | 'check'
+    | 'consent'
+    | 'empty'
+    | 'verify'
+    | 'continue'
+    | null
   workbenchNotice?: string
   workbenchError?: string
 }>(), {
@@ -78,6 +84,8 @@ const emit = defineEmits<{
   (e: 'workbench-check'): void
   (e: 'workbench-consent', binding: string): void
   (e: 'workbench-empty-root', binding: string): void
+  (e: 'workbench-verify-remote', binding: string, password: string | null): void
+  (e: 'workbench-continue-work', binding: string): void
   (e: 'workbench-manual-backup'): void
   (e: 'workbench-open-settings'): void
   (e: 'workbench-open-detail'): void
@@ -554,6 +562,8 @@ defineExpose({
         @check="emit('workbench-check')"
         @confirm-consent="(binding) => emit('workbench-consent', binding)"
         @confirm-empty-root="(binding) => emit('workbench-empty-root', binding)"
+        @verify-remote="(binding, password) => emit('workbench-verify-remote', binding, password)"
+        @continue-work="(binding) => emit('workbench-continue-work', binding)"
         @manual-backup="emit('workbench-manual-backup')"
         @open-settings="emit('workbench-open-settings')"
         @open-detail="emit('workbench-open-detail')"

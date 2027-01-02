@@ -954,7 +954,7 @@ def build_backup_workbench_status(
         main_detail = _relation_detail(actual_reason)
     elif remote_successor:
         main_status = "remote_successor"
-        main_detail = "发现可信唯一后继；自动接续尚未开放，请按现有流程核对。"
+        main_detail = "发现可信唯一后继；可预览并确认后接续工作，未保存输入需先处理。"
     elif has_unuploaded is True:
         main_status = "local_unuploaded"
         main_detail = "本机已保存位置的修改尚未被当前目标有效覆盖。"

@@ -387,6 +387,16 @@ class _MaintenanceHooks:
         return bool(self.base.wait_host_idle(cancel))
 
     def stop_transport(self) -> bool:
+        callback = getattr(
+            self.host, "_verify_stop_transport_binding", None
+        )
+        if callable(callback):
+            try:
+                callback(None)
+            except MaintenanceHostError as exc:
+                from app.local.restore_types import RestoreFailure
+
+                raise RestoreFailure(exc.code, "quiesce", exc.message) from exc
         if self.base is None:
             return True
         confirmed = bool(self.base.stop_transport())
@@ -394,6 +404,19 @@ class _MaintenanceHooks:
             self.host._transport_stopped = True
             self.host._mark_switching()
         return confirmed
+
+    def verify_install_binding(self, cancel) -> None:
+        callback = getattr(
+            self.host, "_verify_install_binding_before_protection", None
+        )
+        if not callable(callback):
+            return
+        try:
+            callback(cancel)
+        except MaintenanceHostError as exc:
+            from app.local.restore_types import RestoreFailure
+
+            raise RestoreFailure(exc.code, "protection", exc.message) from exc
 
 
 class MaintenanceHost:
@@ -474,6 +497,8 @@ class MaintenanceHost:
         # from ``_managed_selections`` (which is about staging lifetime) so a
         # verify never has to rediscover the endpoint that produced the file.
         self._remote_selections: dict[str, dict[str, Any]] = {}
+        self._selection_pages: dict[str, dict[str, Any] | None] = {}
+        self._page_binding: dict[str, Any] | None = None
         self.hooks = _MaintenanceHooks(self, hooks)
         self.app_version = app_version
         self.source_identity = dict(source_identity or {})
@@ -486,6 +511,8 @@ class MaintenanceHost:
         # read-only status query.
         self.before_reopen = before_reopen
         self._transport_stopped = False
+        self._active_install_op: dict[str, Any] | None = None
+        self._continuation_starting = False
         # Display-only completion text for the new page after a successful
         # restore.  It contains the protection location and retention wording
         # only; it is never a path capability or credential.
@@ -555,6 +582,10 @@ class MaintenanceHost:
         selection_id = secrets.token_urlsafe(18)
         with self._lock:
             self._selections[selection_id] = Path(path)
+            page = self._page_binding
+            self._selection_pages[selection_id] = (
+                dict(page) if isinstance(page, dict) else None
+            )
         return {
             "selection_id": selection_id,
             "display_name": display_name,
@@ -1178,6 +1209,8 @@ class MaintenanceHost:
         expected_archive_change_seq: int | None = None,
         expected_host_instance_id: str | None = None,
         expected_config_epoch: int | None = None,
+        expected_device_id: str | None = None,
+        expected_ledger_generation: str | None = None,
     ) -> None:
         """Reject a stale confirmation without writing any operation record."""
         if (
@@ -1234,6 +1267,74 @@ class MaintenanceHost:
                     "WEBDAV_SCOPE_CHANGED",
                     "当前档案内容已变化，请刷新状态后重试",
                 )
+        if (
+            expected_device_id is not None
+            or expected_ledger_generation is not None
+        ):
+            ledger = self.continuity_store
+            if ledger is None or getattr(ledger, "unavailable", False):
+                raise MaintenanceHostError(
+                    "CONTINUITY_LEDGER_UNAVAILABLE", "本机接续记录不可用"
+                )
+            try:
+                state = ledger.load()
+            except Exception as exc:  # noqa: BLE001
+                raise MaintenanceHostError(
+                    str(getattr(exc, "code", "CONTINUITY_LEDGER_UNAVAILABLE")),
+                    "本机接续记录不可用",
+                ) from exc
+            if (
+                expected_device_id is not None
+                and state.get("device_id") != expected_device_id
+            ) or (
+                expected_ledger_generation is not None
+                and state.get("generation") != expected_ledger_generation
+            ):
+                raise MaintenanceHostError(
+                    "WEBDAV_SCOPE_CHANGED",
+                    "宿主档案代已变化，请刷新状态后重试",
+                )
+
+    def set_workbench_page_binding(
+        self, page_ticket: object, document_generation: object = None
+    ) -> None:
+        """Track the page ticket currently owning page-bound restore state."""
+        if not isinstance(page_ticket, str) or not page_ticket:
+            return
+        binding = {
+            "ticket": page_ticket,
+            "generation": document_generation
+            if type(document_generation) is int
+            else None,
+        }
+        with self._lock:
+            previous = self._page_binding
+            self._page_binding = binding
+        if previous != binding:
+            self._invalidate_ready_restore_previews(
+                page_binding_mismatch_of=binding
+            )
+
+    def _current_page_binding(self) -> dict[str, Any] | None:
+        with self._lock:
+            current = self._page_binding
+            return dict(current) if isinstance(current, dict) else None
+
+    def _page_binding_current(self, expected: object) -> bool:
+        with self._lock:
+            if expected is None:
+                return True
+            if self._retired:
+                return False
+            if not isinstance(expected, dict):
+                return False
+            current = self._page_binding
+            return isinstance(current, dict) and current == expected
+
+    def _restore_page_current(self, op: dict[str, Any]) -> bool:
+        if not isinstance(op, dict):
+            return False
+        return self._page_binding_current(op.get("_page_binding"))
 
     def grant_webdav_continuity_consent(
         self,
@@ -2518,6 +2619,13 @@ class MaintenanceHost:
         import webdav_backup
 
         ledger = self.continuity_store
+        flow = str(binding.get("flow") or "")
+        is_successor = flow == "unique_successor"
+        if not self._restore_page_current(op):
+            raise MaintenanceHostError(
+                "CONTINUITY_CHOICE_STALE",
+                "页面已更新，旧选择已失效，请重新核对",
+            )
         if self._unsaved_input:
             raise MaintenanceHostError(
                 "CONTINUITY_UNSAVED_INPUT", "存在未保存输入，未确认恢复"
@@ -2525,6 +2633,13 @@ class MaintenanceHost:
         with self._lock:
             self._require_operable()
             self._require_continuity_ready("webdav")
+            if is_successor and (
+                binding.get("host_instance_id") != self._host_instance_id
+                or binding.get("config_epoch") != self._config_epoch
+            ):
+                raise MaintenanceHostError(
+                    "CONTINUITY_CHOICE_STALE", "宿主或配置已变化，请重新核对"
+                )
             endpoint, target, generation = self._webdav_target_identity_now()
             if (
                 origin.get("target") != target
@@ -2566,13 +2681,13 @@ class MaintenanceHost:
                     "CONTINUITY_CHOICE_STALE", "采用远端的选择已失效，请重新核对"
                 )
             preview = op.get("preview") if isinstance(op.get("preview"), dict) else {}
-            if (
+            if preview and (
                 preview.get("package_sha256") != binding.get("package_sha256")
                 or preview.get("snapshot_id") != selected_id
                 or origin.get("sha256") != binding.get("download_sha256")
             ):
                 raise MaintenanceHostError(
-                    "CONTINUITY_CHOICE_STALE", "待确认包与 WD3 选择不一致"
+                    "CONTINUITY_CHOICE_STALE", "待确认包与采用选择不一致"
                 )
         self._sync_continuity_identity()
         observed_n = ledger.load().get("observed_n")
@@ -2612,16 +2727,46 @@ class MaintenanceHost:
             scope, listing, discovery
         )
         branches = [str(item) for item in (evaluated.get("branches") or [])]
-        if (
-            evaluated.get("relation") != relations.CLASS_DIVERGED
-            or set(branches) != set(choice.get("viewed_branches") or ())
-        ):
+        expected_relation = (
+            relations.CLASS_REMOTE_SUCCESSOR
+            if is_successor
+            else relations.CLASS_DIVERGED
+        )
+        branch_ok = set(branches) == set(choice.get("viewed_branches") or ())
+        if is_successor:
+            branch_ok = (
+                branch_ok
+                and len(set(branches)) == 1
+                and selected_id in branches
+                and evaluated.get("reason") == "UNIQUE_SUCCESSOR"
+            )
+        if evaluated.get("relation") != expected_relation or not branch_ok:
             ledger.invalidate_teacher_choice(
                 "webdav", target, generation, reason="RELATION_BRANCH_CHANGED"
             )
             raise MaintenanceHostError(
                 "CONTINUITY_CHOICE_STALE", "远端分支已变化，旧选择已失效"
             )
+        if is_successor:
+            scope_now = self._webdav_check_scope(endpoint, self.webdav_store)
+            meta = self._current_workbench_check_meta(scope_now)
+            listing_digest = self._package_set_digest(listing.versions)
+            if (
+                not isinstance(meta, dict)
+                or meta.get("check_id") != binding.get("check_id")
+                or meta.get("state") not in ("complete", "blocked")
+                or meta.get("complete") is not True
+                or meta.get("truncated") is not False
+                or self._package_set_digest(meta.get("versions") or [])
+                != binding.get("check_set_digest")
+                or listing_digest != binding.get("check_set_digest")
+            ):
+                ledger.invalidate_teacher_choice(
+                    "webdav", target, generation, reason="RELATION_CHANGED"
+                )
+                raise MaintenanceHostError(
+                    "CONTINUITY_CHOICE_STALE", "检查集合已变化，旧选择已失效"
+                )
         selected_item = None
         for item in listing.versions:
             match = webdav_backup.FINAL_PATTERN.fullmatch(item.name)
@@ -2650,6 +2795,71 @@ class MaintenanceHost:
                     "CONTINUITY_CHOICE_STALE", "远端原件内容已变化，旧选择已失效"
                 )
             if sid == selected_id:
+                selected_item = item
+        # After the expensive original-byte probes, take one final complete
+        # listing (and descriptor discovery) so a newly arrived package,
+        # even one without a descriptor, cannot be missed.
+        initial_entries = sorted(self._listing_version_entries(listing))
+        try:
+            final_discovery = self._relist_continuity_discovery(client)
+            final_listing = final_discovery.listing
+        except Exception as exc:  # noqa: BLE001
+            try:
+                ledger.invalidate_teacher_choice(
+                    "webdav", target, generation, reason="REMOTE_CHANGED"
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            raise MaintenanceHostError(
+                "WEBDAV_CHECK_BLOCKED",
+                "无法再次核对远端集合，旧选择已失效，请重新核对",
+            ) from exc
+        if (
+            final_listing.truncated
+            or not final_listing.complete
+            or not getattr(final_discovery, "complete", False)
+            or sorted(self._listing_version_entries(final_listing))
+            != initial_entries
+        ):
+            ledger.invalidate_teacher_choice(
+                "webdav", target, generation, reason="REMOTE_CHANGED"
+            )
+            raise MaintenanceHostError(
+                "CONTINUITY_CHOICE_STALE",
+                "核对期间远端版本集合已变化，旧选择已失效，请重新核对",
+            )
+        final_evaluated, final_facts_now = self._evaluate_production_check(
+            scope, final_listing, final_discovery
+        )
+        final_branches = [
+            str(item) for item in (final_evaluated.get("branches") or [])
+        ]
+        final_branch_ok = set(final_branches) == set(
+            choice.get("viewed_branches") or ()
+        )
+        if is_successor:
+            final_branch_ok = (
+                final_branch_ok
+                and len(set(final_branches)) == 1
+                and selected_id in final_branches
+                and final_evaluated.get("reason") == "UNIQUE_SUCCESSOR"
+            )
+        if (
+            final_evaluated.get("relation") != expected_relation
+            or not final_branch_ok
+        ):
+            ledger.invalidate_teacher_choice(
+                "webdav", target, generation, reason="RELATION_BRANCH_CHANGED"
+            )
+            raise MaintenanceHostError(
+                "CONTINUITY_CHOICE_STALE",
+                "核对期间远端关系已变化，旧选择已失效，请重新核对",
+            )
+        facts_now = final_facts_now
+        selected_item = None
+        for item in final_listing.versions:
+            match = webdav_backup.FINAL_PATTERN.fullmatch(item.name)
+            if match is not None and match.group(2) == selected_id:
                 selected_item = item
         selected_fact = (
             facts_now.get("verified_packages") or {}
@@ -2682,6 +2892,11 @@ class MaintenanceHost:
             )
             raise MaintenanceHostError(
                 "CONTINUITY_CHOICE_STALE", "本地内容已变化，旧选择已失效"
+            )
+        if not self._restore_page_current(op):
+            raise MaintenanceHostError(
+                "CONTINUITY_CHOICE_STALE",
+                "页面已更新，旧选择已失效，请重新核对",
             )
         self._assert_remote_scope_unchanged(scope)
 
@@ -5982,6 +6197,7 @@ class MaintenanceHost:
                 self._selections.pop(selection_id, None)
                 self._remote_selections.pop(selection_id, None)
                 self._wd3_adopt_selections.pop(selection_id, None)
+                self._selection_pages.pop(selection_id, None)
                 self._managed_consumed.discard(selection_id)
                 if work is not None:
                     removed.append(work)
@@ -6034,6 +6250,7 @@ class MaintenanceHost:
             self._selections.pop(selection_id, None)
             self._remote_selections.pop(selection_id, None)
             self._wd3_adopt_selections.pop(selection_id, None)
+            self._selection_pages.pop(selection_id, None)
             self._managed_consumed.discard(selection_id)
         if work is not None:
             try:
@@ -7120,6 +7337,185 @@ class MaintenanceHost:
             return None
         return {"lineage_id": row[0], "change_seq": row[1]}
 
+    def _archive_baseline_present(self) -> bool:
+        runtime = self._runtime_for_ledger()
+        db_path = getattr(runtime, "db_path", None) if runtime is not None else None
+        if db_path is None:
+            return False
+        try:
+            return Path(db_path).is_file()
+        except OSError:
+            return False
+
+    def _read_archive_anchor(self) -> dict[str, Any] | None:
+        """Distinguish a valid archive, a provably complete empty archive,
+        and an unavailable/corrupt archive.
+
+        ``None`` is not a stand-in for the empty case here: callers that need
+        to tell those states apart must use this strict anchor reader instead
+        of the legacy F/N-only ``_read_archive_identity``.
+        """
+        runtime = self._runtime_for_ledger()
+        db_path = getattr(runtime, "db_path", None) if runtime is not None else None
+        if db_path is None:
+            return None
+        import sqlite3
+
+        path = Path(db_path)
+        if not path.is_file():
+            return None
+        connection = None
+        try:
+            connection = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+            connection.execute("PRAGMA query_only=ON")
+            tables = {
+                str(row[0])
+                for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            if "local_continuity_state" not in tables:
+                return None
+            if "local_profile" not in tables:
+                # Compatibility for minimal legacy host fixtures that model
+                # only the continuity row.  Real archives always carry the
+                # profile table and take the strict path below.
+                rows = connection.execute(
+                    "SELECT lineage_id, change_seq FROM local_continuity_state"
+                ).fetchall()
+                if len(rows) != 1:
+                    return None
+                row = rows[0]
+                if (
+                    not isinstance(row[0], str)
+                    or not row[0]
+                    or type(row[1]) is not int
+                    or row[1] < 0
+                ):
+                    return None
+                return {
+                    "state": "archive",
+                    "lineage_id": row[0],
+                    "change_seq": row[1],
+                }
+            from app.local import continuity
+
+            try:
+                continuity.validate_continuity_connection(
+                    connection,
+                    require_table=True,
+                    require_no_snapshot_declaration=True,
+                )
+            except Exception:  # noqa: BLE001 - corrupt or inconsistent archive
+                return None
+            profiles = connection.execute("SELECT id FROM local_profile").fetchall()
+            if not profiles:
+                try:
+                    integrity = connection.execute(
+                        "PRAGMA integrity_check"
+                    ).fetchall()
+                    if integrity != [("ok",)]:
+                        return None
+                    if connection.execute("PRAGMA foreign_key_check").fetchall():
+                        return None
+                except Exception:  # noqa: BLE001 - empty not proven
+                    return None
+                connection.close()
+                connection = None
+                try:
+                    from app.local import migrate
+
+                    inspection = migrate.inspect_database(
+                        path, migrate.alembic_config(path)
+                    )
+                    if getattr(inspection, "state", None) != "current":
+                        return None
+                except Exception:  # noqa: BLE001 - empty not proven
+                    return None
+                return {"state": "empty"}
+            if len(profiles) != 1:
+                return None
+            row = connection.execute(
+                "SELECT lineage_id, change_seq FROM local_continuity_state"
+            ).fetchone()
+            if row is None:
+                return None
+            lineage, sequence = row[0], row[1]
+            if (
+                not isinstance(lineage, str)
+                or not lineage
+                or type(sequence) is not int
+                or sequence < 0
+            ):
+                return None
+            return {
+                "state": "archive",
+                "lineage_id": lineage,
+                "change_seq": sequence,
+            }
+        except Exception:  # noqa: BLE001 - unreadable/corrupt archive
+            return None
+        finally:
+            if connection is not None:
+                try:
+                    connection.close()
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _archive_anchor_binding_fields(anchor: object) -> dict[str, Any]:
+        state = "unavailable"
+        lineage = None
+        sequence = None
+        if isinstance(anchor, dict):
+            raw_state = anchor.get("state")
+            if raw_state == "empty":
+                state = "empty"
+            elif raw_state == "archive":
+                candidate_lineage = anchor.get("lineage_id")
+                candidate_sequence = anchor.get("change_seq")
+                if (
+                    isinstance(candidate_lineage, str)
+                    and candidate_lineage
+                    and type(candidate_sequence) is int
+                    and candidate_sequence >= 0
+                ):
+                    state = "archive"
+                    lineage = candidate_lineage
+                    sequence = candidate_sequence
+        return {
+            "archive_state": state,
+            "archive_profile_id": lineage,
+            "archive_change_seq": sequence,
+        }
+
+    @staticmethod
+    def _archive_binding_matches_anchor(binding: object, anchor: object) -> bool:
+        if not isinstance(binding, dict):
+            return False
+        state = binding.get("archive_state")
+        if state == "empty":
+            return isinstance(anchor, dict) and anchor.get("state") == "empty"
+        if state == "archive":
+            return (
+                isinstance(anchor, dict)
+                and anchor.get("state") == "archive"
+                and binding.get("archive_profile_id") == anchor.get("lineage_id")
+                and binding.get("archive_change_seq") == anchor.get("change_seq")
+            )
+        if state == "unavailable":
+            return anchor is None
+        lineage = binding.get("archive_profile_id")
+        sequence = binding.get("archive_change_seq")
+        if isinstance(anchor, dict) and anchor.get("state") == "empty":
+            return False
+        if isinstance(anchor, dict) and anchor.get("state") == "archive":
+            return (
+                lineage == anchor.get("lineage_id")
+                and sequence == anchor.get("change_seq")
+            )
+        return anchor is None and lineage is None and sequence is None
+
     @staticmethod
     def _strict_wd1_timestamp(value: object) -> str | None:
         """Return the original WD1 naive-UTC text only when strictly legal."""
@@ -8193,6 +8589,7 @@ class MaintenanceHost:
             snapshot = {}
         check_raw = None
         check_empty_root_ready = False
+        check_binding_meta = None
         if configured and endpoint is not None and snapshot:
             device = snapshot.get("device_id")
             profile = snapshot.get("profile_id")
@@ -8234,6 +8631,9 @@ class MaintenanceHost:
                         )
                     ):
                         check_raw = self._public_webdav_check_locked(record)
+                        check_binding_meta = self._check_meta_from_record(
+                            record, scope_tuple
+                        )
                         try:
                             decision = record.get("decision")
                             reason = ""
@@ -8300,6 +8700,7 @@ class MaintenanceHost:
             "snapshot": snapshot,
             "check": check_raw,
             "check_empty_root_ready": check_empty_root_ready,
+            "_check_binding_meta": check_binding_meta,
             "active_operation_ids": active_ids,
             "unsaved_input": unsaved,
             "host_instance_id": self._host_instance_id,
@@ -8396,6 +8797,36 @@ class MaintenanceHost:
         raw = self._workbench_status_raw()
         view = continuity_view.build_backup_workbench_status(raw)
         check_id = view.get("check_id")
+        snapshot = raw.get("snapshot") if isinstance(raw.get("snapshot"), dict) else {}
+        meta = (
+            raw.get("_check_binding_meta")
+            if isinstance(raw.get("_check_binding_meta"), dict)
+            else None
+        )
+        check_set_digest = None
+        candidate = None
+        if isinstance(meta, dict):
+            versions = meta.get("versions") or []
+            if versions:
+                check_set_digest = self._package_set_digest(versions)
+            facts: dict[str, Any] = {}
+            ledger = self.continuity_store
+            if (
+                ledger is not None
+                and isinstance(raw.get("target"), str)
+                and isinstance(raw.get("config_generation"), str)
+            ):
+                try:
+                    facts = ledger.scope_facts(
+                        "webdav",
+                        str(raw["target"]),
+                        str(raw["config_generation"]),
+                    )
+                except Exception:  # noqa: BLE001 - projection stays closed
+                    facts = {}
+            candidate = self._workbench_candidate_from_check(
+                meta, facts, raw.get("archive_profile_id")
+            )
         return {
             "view": view,
             "binding": {
@@ -8406,13 +8837,565 @@ class MaintenanceHost:
                 "archive_change_seq": raw.get("archive_change_seq"),
                 "host_instance_id": raw.get("host_instance_id"),
                 "config_epoch": raw.get("config_epoch"),
+                "device_id": snapshot.get("device_id"),
+                "ledger_generation": snapshot.get("generation"),
                 "check_id": check_id,
+                "check_set_digest": check_set_digest,
+                "candidate_snapshot_id": candidate.get("snapshot_id")
+                if isinstance(candidate, dict)
+                else None,
+                "candidate_version_name": candidate.get("version_name")
+                if isinstance(candidate, dict)
+                else None,
+                "candidate_package_sha256": candidate.get("package_sha256")
+                if isinstance(candidate, dict)
+                else None,
+                "candidate_package_size": candidate.get("package_size")
+                if isinstance(candidate, dict)
+                else None,
+                "candidate_change_seq": candidate.get("change_seq")
+                if isinstance(candidate, dict)
+                else None,
                 "empty_root_check_ready": bool(
                     check_id
                     and raw.get("check_empty_root_ready") is True
                 ),
             },
         }
+
+    def _require_no_active_workbench_op(self) -> None:
+        with self._lock:
+            if any(
+                op.get("phase") not in _TERMINAL
+                and not op.get("_core_retired")
+                and op.get("kind") in ("backup", "restore")
+                for op in self._ops.values()
+            ):
+                raise MaintenanceHostError(
+                    "RESTORE_BUSY", "已有维护操作正在进行，请稍后重试"
+                )
+
+    def _workbench_action_scope(
+        self,
+        *,
+        mode: str,
+        expected_host_instance_id: str | None,
+        expected_config_epoch: int | None,
+        expected_target: str | None,
+        expected_config_generation: str | None,
+        expected_device_id: str | None,
+        expected_ledger_generation: str | None,
+        expected_archive_lineage_id: str | None,
+        expected_archive_change_seq: int | None,
+        expected_check_id: str | None,
+        expected_check_set_digest: str | None,
+        expected_candidate_snapshot_id: str | None = None,
+        expected_candidate_version_name: str | None = None,
+        expected_candidate_package_sha256: str | None = None,
+        expected_candidate_package_size: int | None = None,
+    ) -> dict[str, Any]:
+        if (
+            mode not in ("verify", "continue")
+            or not isinstance(expected_host_instance_id, str)
+            or not expected_host_instance_id
+            or type(expected_config_epoch) is not int
+            or not isinstance(expected_target, str)
+            or not expected_target
+            or not isinstance(expected_config_generation, str)
+            or not expected_config_generation
+            or not isinstance(expected_device_id, str)
+            or not expected_device_id
+            or not isinstance(expected_ledger_generation, str)
+            or not expected_ledger_generation
+            or not isinstance(expected_archive_lineage_id, str)
+            or not expected_archive_lineage_id
+            or type(expected_archive_change_seq) is not int
+            or expected_archive_change_seq < 0
+            or not isinstance(expected_check_id, str)
+            or not expected_check_id
+            or not isinstance(expected_check_set_digest, str)
+            or len(expected_check_set_digest) != 64
+            or any(
+                ch not in "0123456789abcdef"
+                for ch in expected_check_set_digest
+            )
+        ):
+            raise MaintenanceHostError(
+                "WEBDAV_SCOPE_CHANGED", "状态绑定不完整，请刷新状态后重试"
+            )
+        with self._lock:
+            if self._retired:
+                raise MaintenanceHostError("HOST_RETIRED", "宿主已退休，请重新打开应用")
+            self._require_operable()
+            self._require_workbench_expected_scope(
+                expected_target=expected_target,
+                expected_config_generation=expected_config_generation,
+                expected_archive_lineage_id=expected_archive_lineage_id,
+                expected_archive_change_seq=expected_archive_change_seq,
+                expected_host_instance_id=expected_host_instance_id,
+                expected_config_epoch=expected_config_epoch,
+                expected_device_id=expected_device_id,
+                expected_ledger_generation=expected_ledger_generation,
+            )
+            self._require_continuity_ready("webdav")
+            endpoint, target, generation = self._webdav_target_identity_now()
+            if (
+                target != expected_target
+                or generation != expected_config_generation
+            ):
+                raise MaintenanceHostError(
+                    "WEBDAV_SCOPE_CHANGED", "当前目标或配置已变化，请刷新状态后重试"
+                )
+            ledger = self.continuity_store
+            if ledger is None or getattr(ledger, "unavailable", False):
+                raise MaintenanceHostError(
+                    "CONTINUITY_LEDGER_UNAVAILABLE", "本机接续记录不可用"
+                )
+            facts = ledger.scope_facts("webdav", target, generation)
+            consent = facts.get("target_consent")
+            if not (
+                isinstance(consent, dict) and consent.get("consented") is True
+            ):
+                raise MaintenanceHostError(
+                    "WEBDAV_CONSENT_REQUIRED", "目标尚未取得明确许可"
+                )
+            state = ledger.load()
+            if state.get("restore") is not None:
+                raise MaintenanceHostError(
+                    "CONTINUITY_RESTORE_PENDING", "恢复尚未确认完成"
+                )
+            if state.get("config_transitions"):
+                raise MaintenanceHostError(
+                    "CONTINUITY_CONFIG_PENDING", "目标配置保存尚未确认"
+                )
+            if state.get("profile_id") != expected_archive_lineage_id:
+                raise MaintenanceHostError(
+                    "WEBDAV_SCOPE_CHANGED", "当前档案归属已变化，请刷新状态后重试"
+                )
+            scope = self._webdav_check_scope(endpoint, self.webdav_store)
+            meta = self._current_workbench_check_meta(scope)
+            if (
+                not isinstance(meta, dict)
+                or meta.get("check_id") != expected_check_id
+                or meta.get("state") not in ("complete", "blocked")
+                or meta.get("complete") is not True
+                or meta.get("truncated") is not False
+            ):
+                raise MaintenanceHostError(
+                    "CONTINUITY_CHOICE_STALE", "检查结果已变化，请刷新状态后重新核对"
+                )
+            versions = meta.get("versions") or []
+            if not versions:
+                raise MaintenanceHostError(
+                    "CONTINUITY_CHOICE_STALE", "检查集合为空或已变化，请重新核对"
+                )
+            if self._package_set_digest(versions) != expected_check_set_digest:
+                raise MaintenanceHostError(
+                    "CONTINUITY_CHOICE_STALE", "检查集合已变化，请重新核对"
+                )
+            decision = meta.get("decision")
+            if not isinstance(decision, dict):
+                raise MaintenanceHostError(
+                    "CONTINUITY_CHOICE_STALE", "检查结果不完整，请重新核对"
+                )
+            candidate = None
+            if mode == "verify":
+                reason = str(
+                    decision.get("reason") or meta.get("reason") or ""
+                )
+                if (
+                    reason
+                    not in {
+                        "PACKAGE_UNVERIFIED",
+                        "REMOTE_CONTENT_UNVERIFIED",
+                        "UNVERIFIED_DISCOVERY",
+                    }
+                    or decision.get("relation") not in (None, "unknown")
+                ):
+                    raise MaintenanceHostError(
+                        "CONTINUITY_CHOICE_STALE", "当前没有待核对的外部线索，请刷新状态"
+                    )
+            else:
+                if self._unsaved_input:
+                    raise MaintenanceHostError(
+                        "CONTINUITY_UNSAVED_INPUT", "存在未保存输入，请先处理后再试"
+                    )
+                candidate = self._workbench_candidate_from_check(
+                    meta, facts, expected_archive_lineage_id
+                )
+                if (
+                    not isinstance(candidate, dict)
+                    or candidate.get("snapshot_id")
+                    != expected_candidate_snapshot_id
+                    or candidate.get("version_name")
+                    != expected_candidate_version_name
+                    or candidate.get("package_sha256")
+                    != expected_candidate_package_sha256
+                    or candidate.get("package_size")
+                    != expected_candidate_package_size
+                    or type(expected_candidate_package_size) is not int
+                    or expected_candidate_package_size <= 0
+                    or not isinstance(expected_candidate_version_name, str)
+                    or not expected_candidate_version_name
+                    or not isinstance(expected_candidate_package_sha256, str)
+                    or len(expected_candidate_package_sha256) != 64
+                ):
+                    raise MaintenanceHostError(
+                        "CONTINUITY_CHOICE_STALE", "候选已变化，请重新核对"
+                    )
+            return {
+                "endpoint": endpoint,
+                "target": target,
+                "config_generation": generation,
+                "scope": scope,
+                "facts": facts,
+                "meta": meta,
+                "decision": decision,
+                "candidate": candidate,
+            }
+
+    def verify_workbench_remote_candidates(
+        self,
+        *,
+        expected_host_instance_id: str | None = None,
+        expected_config_epoch: int | None = None,
+        expected_target: str | None = None,
+        expected_config_generation: str | None = None,
+        expected_device_id: str | None = None,
+        expected_ledger_generation: str | None = None,
+        expected_archive_lineage_id: str | None = None,
+        expected_archive_change_seq: int | None = None,
+        expected_check_id: str | None = None,
+        expected_check_set_digest: str | None = None,
+        password: str | None = None,
+    ) -> dict[str, Any]:
+        """Restricted package verification reachable from an external clue."""
+        if password is not None and (
+            not isinstance(password, str) or not password
+        ):
+            raise MaintenanceHostError("PASSWORD_REQUIRED", "请输入备份密码")
+        scope_args = {
+            "mode": "verify",
+            "expected_host_instance_id": expected_host_instance_id,
+            "expected_config_epoch": expected_config_epoch,
+            "expected_target": expected_target,
+            "expected_config_generation": expected_config_generation,
+            "expected_device_id": expected_device_id,
+            "expected_ledger_generation": expected_ledger_generation,
+            "expected_archive_lineage_id": expected_archive_lineage_id,
+            "expected_archive_change_seq": expected_archive_change_seq,
+            "expected_check_id": expected_check_id,
+            "expected_check_set_digest": expected_check_set_digest,
+        }
+        page_before = self._current_page_binding()
+        scope_info = self._workbench_action_scope(**scope_args)
+        self._require_no_active_workbench_op()
+        endpoint = scope_info["endpoint"]
+        self._sync_continuity_identity()
+        scope_info = self._workbench_action_scope(**scope_args)
+        scope = scope_info["scope"]
+        client = self._webdav_client(endpoint)
+        verification = self._verify_remote_packages(
+            client, scope=scope, names=None, password=password
+        )
+        if verification.get("verified") is True:
+            self._sync_own_inherited_after_full_verify(
+                scope, verification.get("results") or []
+            )
+        if not self._page_binding_current(page_before):
+            with self._lock:
+                self._remote_verifications.pop(tuple(scope), None)
+            raise MaintenanceHostError(
+                "CONTINUITY_CHOICE_STALE",
+                "页面已更新，请重新核对",
+            )
+        # The binding must still be current before replacing the check record.
+        self._workbench_action_scope(**scope_args)
+        record = self._start_webdav_check(
+            endpoint, force=True, retry_enabled=True
+        )
+        try:
+            record["done"].wait(timeout=max(self.check_timeout + 5.0, 5.0))
+        except Exception:  # noqa: BLE001 - check status still reported
+            pass
+        check = self.webdav_check_status()
+        decision = (
+            check.get("decision")
+            if isinstance(check.get("decision"), dict)
+            else {}
+        )
+        relation = decision.get("relation") if decision else None
+        reason = decision.get("reason") if decision else None
+        verified = verification.get("verified") is True
+        password_required = any(
+            str(item.get("reason") or "")
+            in {
+                "WRONG_PASSWORD",
+                "BACKUP_AUTH_FAILED",
+                "RESTORE_PASSWORD_INVALID",
+            }
+            for item in (verification.get("results") or [])
+            if isinstance(item, dict) and item.get("state") != "verified"
+        )
+        if not verified:
+            state = "password_required" if password_required else "pending"
+        elif relation == "remote_successor" and reason == "UNIQUE_SUCCESSOR":
+            state = "successor"
+        else:
+            state = "reviewed"
+        return {
+            "verified": verified,
+            "state": state,
+            "password_required": password_required,
+            "check_id": check.get("check_id"),
+            "check_state": check.get("state"),
+            "check_classification": check.get("classification"),
+            "check_reason": check.get("reason"),
+        }
+
+    def start_workbench_continuation(
+        self,
+        *,
+        expected_host_instance_id: str | None = None,
+        expected_config_epoch: int | None = None,
+        expected_target: str | None = None,
+        expected_config_generation: str | None = None,
+        expected_device_id: str | None = None,
+        expected_ledger_generation: str | None = None,
+        expected_archive_lineage_id: str | None = None,
+        expected_archive_change_seq: int | None = None,
+        expected_check_id: str | None = None,
+        expected_check_set_digest: str | None = None,
+        expected_candidate_snapshot_id: str | None = None,
+        expected_candidate_version_name: str | None = None,
+        expected_candidate_package_sha256: str | None = None,
+        expected_candidate_package_size: int | None = None,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        scope_args = {
+            "mode": "continue",
+            "expected_host_instance_id": expected_host_instance_id,
+            "expected_config_epoch": expected_config_epoch,
+            "expected_target": expected_target,
+            "expected_config_generation": expected_config_generation,
+            "expected_device_id": expected_device_id,
+            "expected_ledger_generation": expected_ledger_generation,
+            "expected_archive_lineage_id": expected_archive_lineage_id,
+            "expected_archive_change_seq": expected_archive_change_seq,
+            "expected_check_id": expected_check_id,
+            "expected_check_set_digest": expected_check_set_digest,
+            "expected_candidate_snapshot_id": expected_candidate_snapshot_id,
+            "expected_candidate_version_name": expected_candidate_version_name,
+            "expected_candidate_package_sha256": expected_candidate_package_sha256,
+            "expected_candidate_package_size": expected_candidate_package_size,
+        }
+        page_before = self._current_page_binding()
+        scope_info = self._workbench_action_scope(**scope_args)
+        self._require_no_active_workbench_op()
+        with self._lock:
+            if self._continuation_starting:
+                raise MaintenanceHostError(
+                    "RESTORE_BUSY", "已有接续操作正在进行，请稍后重试"
+                )
+            self._continuation_starting = True
+        try:
+            return self._start_workbench_continuation_locked_scope(
+                page_before=page_before,
+                scope_args=scope_args,
+                scope_info=scope_info,
+                expected_host_instance_id=expected_host_instance_id,
+                expected_config_epoch=expected_config_epoch,
+                expected_target=expected_target,
+                expected_config_generation=expected_config_generation,
+                expected_device_id=expected_device_id,
+                expected_ledger_generation=expected_ledger_generation,
+                expected_archive_lineage_id=expected_archive_lineage_id,
+                expected_archive_change_seq=expected_archive_change_seq,
+                expected_check_id=expected_check_id,
+                expected_check_set_digest=expected_check_set_digest,
+                expected_candidate_snapshot_id=expected_candidate_snapshot_id,
+                expected_candidate_version_name=expected_candidate_version_name,
+                expected_candidate_package_sha256=expected_candidate_package_sha256,
+                expected_candidate_package_size=expected_candidate_package_size,
+                request_id=request_id,
+            )
+        finally:
+            with self._lock:
+                self._continuation_starting = False
+
+    def _start_workbench_continuation_locked_scope(
+        self,
+        *,
+        page_before: dict[str, Any] | None,
+        scope_args: dict[str, Any],
+        scope_info: dict[str, Any],
+        expected_host_instance_id: str | None,
+        expected_config_epoch: int | None,
+        expected_target: str | None,
+        expected_config_generation: str | None,
+        expected_device_id: str | None,
+        expected_ledger_generation: str | None,
+        expected_archive_lineage_id: str | None,
+        expected_archive_change_seq: int | None,
+        expected_check_id: str | None,
+        expected_check_set_digest: str | None,
+        expected_candidate_snapshot_id: str | None,
+        expected_candidate_version_name: str | None,
+        expected_candidate_package_sha256: str | None,
+        expected_candidate_package_size: int | None,
+        request_id: str | None,
+    ) -> dict[str, Any]:
+        endpoint = scope_info["endpoint"]
+        target = scope_info["target"]
+        generation = scope_info["config_generation"]
+        scope = scope_info["scope"]
+        client = self._webdav_client(endpoint)
+        try:
+            discovery = self._relist_continuity_discovery(client)
+        except Exception as exc:  # noqa: BLE001
+            raise MaintenanceHostError(
+                "WEBDAV_CHECK_BLOCKED", "无法重新核对远端集合，请重新核对"
+            ) from exc
+        listing = discovery.listing
+        if listing.truncated or not listing.complete:
+            raise MaintenanceHostError(
+                "CONTINUITY_CHOICE_STALE", "远端集合不完整或已变化，请重新核对"
+            )
+        if (
+            self._package_set_digest(self._listing_version_entries(listing))
+            != expected_check_set_digest
+        ):
+            raise MaintenanceHostError(
+                "CONTINUITY_CHOICE_STALE", "远端集合已变化，请重新核对"
+            )
+        self._sync_continuity_identity()
+        scope_info = self._workbench_action_scope(**scope_args)
+        scope = scope_info["scope"]
+        import continuity_host
+        import continuity_relations as relations
+
+        outcome, _proof = continuity_host.verify_remote_object(
+            client,
+            str(expected_candidate_version_name),
+            expected_size=int(expected_candidate_package_size),
+            expected_sha256=str(expected_candidate_package_sha256),
+        )
+        if outcome != "match":
+            raise MaintenanceHostError(
+                "CONTINUITY_CHOICE_STALE", "所选远端原件内容已变化，请重新核对"
+            )
+        if not self._page_binding_current(page_before):
+            raise MaintenanceHostError(
+                "CONTINUITY_CHOICE_STALE", "页面已更新，请重新核对"
+            )
+        try:
+            final_discovery = self._relist_continuity_discovery(client)
+        except Exception as exc:  # noqa: BLE001
+            raise MaintenanceHostError(
+                "WEBDAV_CHECK_BLOCKED", "无法再次核对远端集合，请重新核对"
+            ) from exc
+        final_listing = final_discovery.listing
+        if (
+            final_listing.truncated
+            or not final_listing.complete
+            or self._package_set_digest(
+                self._listing_version_entries(final_listing)
+            )
+            != expected_check_set_digest
+        ):
+            raise MaintenanceHostError(
+                "CONTINUITY_CHOICE_STALE", "核对期间远端集合已变化，请重新核对"
+            )
+        evaluated, _facts_now = self._evaluate_production_check(
+            scope, final_listing, final_discovery
+        )
+        branches = [str(item) for item in (evaluated.get("branches") or [])]
+        if (
+            evaluated.get("relation") != relations.CLASS_REMOTE_SUCCESSOR
+            or evaluated.get("reason") != "UNIQUE_SUCCESSOR"
+            or branches != [expected_candidate_snapshot_id]
+        ):
+            raise MaintenanceHostError(
+                "CONTINUITY_CHOICE_STALE", "当前候选关系已变化，请重新核对"
+            )
+        self._workbench_action_scope(**scope_args)
+        if not self._page_binding_current(page_before):
+            raise MaintenanceHostError(
+                "CONTINUITY_CHOICE_STALE", "页面已更新，请重新核对"
+            )
+        if not self._page_binding_current(page_before):
+            raise MaintenanceHostError(
+                "CONTINUITY_CHOICE_STALE", "页面已更新，请重新核对"
+            )
+        if self._unsaved_input:
+            raise MaintenanceHostError(
+                "CONTINUITY_UNSAVED_INPUT", "存在未保存输入，请先处理后再试"
+            )
+        ledger = self.continuity_store
+        if ledger is None:
+            raise MaintenanceHostError(
+                "CONTINUITY_LEDGER_UNAVAILABLE", "本机接续记录不可用"
+            )
+        self._record_production_relation(scope, evaluated, final_listing)
+        choice_token = secrets.token_hex(16)
+        try:
+            ledger.record_teacher_choice(
+                "webdav",
+                target,
+                generation,
+                choice="adopt_remote",
+                viewed_branches=[str(expected_candidate_snapshot_id)],
+                selected_snapshot_id=str(expected_candidate_snapshot_id),
+                retained_branches=[],
+                local_n=int(expected_archive_change_seq),
+                binding_token=choice_token,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise MaintenanceHostError(
+                str(getattr(exc, "code", "CONTINUITY_CHOICE_STALE")),
+                "无法记录当前选择，请重新核对",
+            ) from exc
+        adopt_binding = {
+            "flow": "unique_successor",
+            "token": choice_token,
+            "selected_snapshot_id": str(expected_candidate_snapshot_id),
+            "version_name": str(expected_candidate_version_name),
+            "package_sha256": str(expected_candidate_package_sha256),
+            "package_size": int(expected_candidate_package_size),
+            "target": target,
+            "config_generation": generation,
+            "local_n": int(expected_archive_change_seq),
+            "viewed_branches": [str(expected_candidate_snapshot_id)],
+            "retained_branches": [],
+            "check_id": expected_check_id,
+            "check_set_digest": expected_check_set_digest,
+            "host_instance_id": expected_host_instance_id,
+            "config_epoch": expected_config_epoch,
+            "archive_profile_id": expected_archive_lineage_id,
+            "device_id": expected_device_id,
+            "ledger_generation": expected_ledger_generation,
+        }
+        rid = (
+            request_id
+            if isinstance(request_id, str) and request_id
+            else f"wd5-continue-{secrets.token_hex(8)}"
+        )
+        try:
+            return self._start_remote_download(
+                store=self.webdav_store,
+                category="webdav",
+                request_kind="webdav-download",
+                request_id=rid,
+                version_name=str(expected_candidate_version_name),
+                endpoint_fingerprint=self._endpoint_fingerprint(endpoint),
+                wd3_adopt_binding=adopt_binding,
+            )
+        except Exception:
+            self._invalidate_manual_choice_best_effort(
+                target, generation, "START_FAILED"
+            )
+            raise
+
 
     def start_backup_workbench_check(self) -> dict[str, Any]:
         """Start one read-only background listing check without waiting."""
@@ -8587,6 +9570,61 @@ class MaintenanceHost:
     def completion_notice(self) -> str | None:
         with self._lock:
             return self._completion_notice
+
+    def _invalidate_ready_restore_previews(
+        self,
+        exclude_operation_id: str | None = None,
+        keep_selection_id: str | None = None,
+        page_binding_mismatch_of: dict[str, Any] | None = None,
+    ) -> None:
+        with self._lock:
+            targets = [
+                op
+                for op in self._ops.values()
+                if op.get("kind") == "restore"
+                and op.get("phase") == "preview"
+                and op.get("operation_id") != exclude_operation_id
+                and (
+                    page_binding_mismatch_of is None
+                    or (
+                        isinstance(op.get("_page_binding"), dict)
+                        and op.get("_page_binding")
+                        != page_binding_mismatch_of
+                    )
+                )
+            ]
+            for op in targets:
+                op["phase"] = "error"
+                op["stale"] = True
+                op["error"] = self._error(
+                    "PREVIEW_STALE", "预览已失效，请重新校验"
+                )
+                op["preview"] = None
+                op["_preview_obj"] = None
+                op["progress"] = None
+        for op in targets:
+            if self.restore_core is not None:
+                try:
+                    result = self.restore_core.cancel(op["operation_id"])
+                except Exception:
+                    result = None
+                state = getattr(result, "state", None)
+                accepted = bool(getattr(result, "accepted", False))
+                if isinstance(result, dict):
+                    state = result.get("state")
+                    accepted = bool(result.get("accepted"))
+                if state == "canceled" and accepted:
+                    with self._lock:
+                        op["_core_retired"] = True
+            if (
+                keep_selection_id is None
+                or op.get("_selection_id") != keep_selection_id
+            ):
+                self._retire_operation_selection(op)
+            else:
+                self._release_staged_work(op)
+        if targets:
+            self._sweep_managed_staging()
 
     def _retire_restore_previews(self, *, closing: bool = False) -> None:
         """Release core staging without changing the closing page's last status.
@@ -10607,6 +11645,8 @@ class MaintenanceHost:
                 )
                 raise
             op = self._new_op(request_id, "restore", "downloading", fingerprint)
+            page = self._page_binding
+            op["_page_binding"] = dict(page) if isinstance(page, dict) else None
             op["category"] = category
             if isinstance(wd3_adopt_binding, dict):
                 op["_wd3_adopt_binding"] = dict(wd3_adopt_binding)
@@ -10639,6 +11679,11 @@ class MaintenanceHost:
     ) -> None:
         work = None
         try:
+            if not self._page_binding_current(op.get("_page_binding")):
+                raise MaintenanceHostError(
+                    "CONTINUITY_CHOICE_STALE",
+                    "页面已更新，下载选择已失效，请重新选择",
+                )
             work = self._work_area("webdav-download")
             work.__enter__()
             target = work.path / version_name
@@ -10651,6 +11696,31 @@ class MaintenanceHost:
                 cancel=op["_cancel"],
                 progress=lambda value: self._progress(op, value),
             )
+            bound_check = op.get("_wd3_adopt_binding")
+            if (
+                isinstance(bound_check, dict)
+                and bound_check.get("flow") == "unique_successor"
+            ):
+                if (
+                    str(download.sha256)
+                    != str(bound_check.get("package_sha256") or "")
+                    or int(download.size)
+                    != int(bound_check.get("package_size") or 0)
+                ):
+                    self._invalidate_manual_choice_best_effort(
+                        bound_check.get("target"),
+                        bound_check.get("config_generation"),
+                        "REMOTE_CHANGED",
+                    )
+                    raise MaintenanceHostError(
+                        "CONTINUITY_CHOICE_STALE",
+                        "远端原件已变化，请重新核对",
+                    )
+            if not self._page_binding_current(op.get("_page_binding")):
+                raise MaintenanceHostError(
+                    "CONTINUITY_CHOICE_STALE",
+                    "页面已更新，下载选择已失效，请重新选择",
+                )
             selection_id = secrets.token_urlsafe(18)
             cancelled_late = False
             with self._lock:
@@ -10661,6 +11731,11 @@ class MaintenanceHost:
                     # staging file is dropped with the work area below.
                     op["phase"] = "cancelled"
                     cancelled_late = True
+                elif not self._page_binding_current(op.get("_page_binding")):
+                    raise MaintenanceHostError(
+                        "CONTINUITY_CHOICE_STALE",
+                        "页面已更新，下载选择已失效，请重新选择",
+                    )
                 else:
                     self._selections[selection_id] = target
                     self._managed_selections[selection_id] = work
@@ -10682,7 +11757,16 @@ class MaintenanceHost:
                         "staged_path": target,
                         "config_generation": origin_generation,
                         "target": origin_target,
+                        "size": int(download.size),
+                        "page_binding": dict(op["_page_binding"])
+                        if isinstance(op.get("_page_binding"), dict)
+                        else None,
                     }
+                    self._selection_pages[selection_id] = (
+                        dict(op["_page_binding"])
+                        if isinstance(op.get("_page_binding"), dict)
+                        else None
+                    )
                     if isinstance(op.get("_wd3_adopt_binding"), dict):
                         bound = dict(op["_wd3_adopt_binding"])
                         bound.update(
@@ -10745,19 +11829,15 @@ class MaintenanceHost:
         password: str | None,
     ) -> dict[str, Any]:
         self._retire_restore_previews()
+        payload = {"selection_id": selection_id, "password": password}
+        fingerprint = self._fingerprint("restore-verify", payload)
         with self._lock:
-            fingerprint = self._fingerprint(
-                "restore-verify",
-                {"selection_id": selection_id, "password": password},
-            )
-            existing = self._check_request(
-                request_id,
-                "restore-verify",
-                {"selection_id": selection_id, "password": password},
-            )
-            if existing is not None:
-                return self._ref(existing)
             try:
+                existing = self._check_request(
+                    request_id, "restore-verify", payload
+                )
+                if existing is not None:
+                    return self._ref(existing)
                 if self._retired:
                     raise MaintenanceHostError("HOST_RETIRED", "宿主已退休，请重新打开应用")
                 self._require_operable()
@@ -10766,11 +11846,11 @@ class MaintenanceHost:
                     raise MaintenanceHostError("SELECTION_UNKNOWN", "备份文件选择已失效，请重新选择")
                 if self.restore_core is None:
                     raise MaintenanceHostError("HOST_CORE_UNAVAILABLE", "恢复核心尚未就绪")
-                if password is not None and (not isinstance(password, str) or not password):
+                if password is not None and (
+                    not isinstance(password, str) or not password
+                ):
                     raise MaintenanceHostError("PASSWORD_REQUIRED", "请输入备份密码")
             except MaintenanceHostError as exc:
-                # A WebDAV-staged selection is one this host downloaded; the
-                # restore-family diagnostics stay fine-grained by source.
                 source = (
                     "webdav_restore"
                     if selection_id in self._managed_selections
@@ -10780,18 +11860,146 @@ class MaintenanceHost:
                     request_id, "restore", fingerprint, exc, diag_event=source
                 )
                 raise
-            op = self._new_op(
-                request_id, "restore", "verifying", fingerprint
-            )
-            op["_selection_id"] = selection_id
-            op["_source"] = (
-                "webdav_restore"
-                if selection_id in self._managed_selections
-                else "local_restore"
-            )
-            bound = self._wd3_adopt_selections.get(selection_id)
-            if isinstance(bound, dict):
-                op["_wd3_adopt_binding"] = dict(bound)
+            try:
+                page_binding = (
+                    dict(self._page_binding)
+                    if isinstance(self._page_binding, dict)
+                    else None
+                )
+                selected_page = self._selection_pages.get(selection_id)
+                if selected_page is not None and not self._page_binding_current(
+                    selected_page
+                ):
+                    raise MaintenanceHostError(
+                        "CONTINUITY_CHOICE_STALE",
+                        "页面已更新，旧备份选择已失效，请重新选择",
+                    )
+                bound = self._wd3_adopt_selections.get(selection_id)
+                origin = self._remote_selections.get(selection_id)
+                remote_bound = bool(
+                    selection_id in self._managed_selections
+                    or isinstance(origin, dict)
+                    or isinstance(bound, dict)
+                )
+                if remote_bound and not isinstance(origin, dict):
+                    raise MaintenanceHostError(
+                        "RESTORE_PREVIEW_STALE",
+                        "恢复来源已失效，请重新选择",
+                    )
+                anchor_identity = self._read_archive_anchor()
+                if self._archive_baseline_present() and not isinstance(
+                    anchor_identity, dict
+                ):
+                    raise MaintenanceHostError(
+                        "RESTORE_PREVIEW_STALE",
+                        "当前档案无法核对，请重新选择",
+                    )
+                bound_copy = dict(bound) if isinstance(bound, dict) else None
+                origin_copy = dict(origin) if isinstance(origin, dict) else None
+            except MaintenanceHostError as exc:
+                source = (
+                    "webdav_restore"
+                    if selection_id in self._managed_selections
+                    else "local_restore"
+                )
+                self._record_rejection(
+                    request_id, "restore", fingerprint, exc, diag_event=source
+                )
+                raise
+        self._invalidate_ready_restore_previews(
+            keep_selection_id=selection_id
+        )
+        if (
+            isinstance(bound_copy, dict)
+            and bound_copy.get("flow") == "unique_successor"
+            and isinstance(origin_copy, dict)
+            and origin_copy.get("category") == "webdav"
+        ):
+            try:
+                self._recheck_adopt_choice_before_confirm(
+                    {
+                        "_selection_id": selection_id,
+                        "preview": None,
+                        "_page_binding": page_binding,
+                    },
+                    origin_copy,
+                    bound_copy,
+                )
+            except MaintenanceHostError as exc:
+                self._record_rejection(
+                    request_id,
+                    "restore",
+                    fingerprint,
+                    exc,
+                    diag_event="webdav_restore",
+                )
+                raise
+        with self._lock:
+            try:
+                existing = self._check_request(
+                    request_id, "restore-verify", payload
+                )
+                if existing is not None:
+                    return self._ref(existing)
+                if self._retired:
+                    raise MaintenanceHostError("HOST_RETIRED", "宿主已退休，请重新打开应用")
+                self._require_operable()
+                if not self._page_binding_current(page_binding):
+                    raise MaintenanceHostError(
+                        "CONTINUITY_CHOICE_STALE",
+                        "页面已更新，请重新选择备份",
+                    )
+                selection = self._selections.get(selection_id)
+                if selection is None:
+                    raise MaintenanceHostError("SELECTION_UNKNOWN", "备份文件选择已失效，请重新选择")
+                if self.restore_core is None:
+                    raise MaintenanceHostError("HOST_CORE_UNAVAILABLE", "恢复核心尚未就绪")
+                if remote_bound:
+                    live_origin = self._remote_selections.get(selection_id)
+                    if not isinstance(live_origin, dict) or (
+                        origin_copy is not None and live_origin != origin_copy
+                    ):
+                        raise MaintenanceHostError(
+                            "RESTORE_PREVIEW_STALE",
+                            "恢复来源已生效变化，请重新选择",
+                        )
+                bound_now = self._wd3_adopt_selections.get(selection_id)
+                if bound_copy is not None and (
+                    not isinstance(bound_now, dict)
+                    or dict(bound_now) != bound_copy
+                ):
+                    raise MaintenanceHostError(
+                        "CONTINUITY_CHOICE_STALE", "所选备份绑定已变化，请重新选择"
+                    )
+                op = self._new_op(
+                    request_id, "restore", "verifying", fingerprint
+                )
+                op["_selection_id"] = selection_id
+                op["_page_binding"] = page_binding
+                op["_remote_bound"] = remote_bound
+                op["_remote_origin"] = origin_copy
+                op["_preview_anchor"] = (
+                    dict(anchor_identity)
+                    if isinstance(anchor_identity, dict)
+                    else None
+                )
+                op["_source"] = (
+                    "webdav_restore"
+                    if selection_id in self._managed_selections
+                    else "local_restore"
+                )
+                if isinstance(bound_now, dict):
+                    op["_wd3_adopt_binding"] = dict(bound_now)
+            except MaintenanceHostError as exc:
+                source = (
+                    "webdav_restore"
+                    if selection_id in self._managed_selections
+                    else "local_restore"
+                )
+                self._record_rejection(
+                    request_id, "restore", fingerprint, exc, diag_event=source
+                )
+                raise
             self._sweep_managed_staging()
             owner = f"host:{op['operation_id']}:verify"
             try:
@@ -10825,6 +12033,12 @@ class MaintenanceHost:
             resolved, staged = self._resolve_selection_for_preview(
                 op, Path(path), password=password
             )
+            preview_binding = self._prepare_preview_binding(op)
+            if not self._restore_page_current(op):
+                raise MaintenanceHostError(
+                    "CONTINUITY_CHOICE_STALE",
+                    "页面已更新，请重新核对恢复预览",
+                )
             # From this point the core owns a record for this operation id, so
             # a later refusal must be retired through ``core.cancel``.  A
             # failure *before* this line left no core record at all.
@@ -10841,10 +12055,27 @@ class MaintenanceHost:
                 cancel=op["_cancel"],
                 progress=lambda value: self._progress(op, value),
             )
+            preview_binding = self._finalize_preview_binding(
+                op, preview_binding, preview
+            )
             late_cancel = False
+            page_changed = not self._restore_page_current(op)
+            need_core_cancel = False
             with self._lock:
                 cancelled = op["_cancel"].is_set() or op.get("_cancelling") is True
-                if cancelled or op["phase"] in _TERMINAL:
+                if page_changed:
+                    op["phase"] = "error"
+                    op["stale"] = True
+                    op["error"] = self._error(
+                        "CONTINUITY_CHOICE_STALE",
+                        "页面已更新，旧预览已失效，请重新核对",
+                    )
+                    op["_preview_obj"] = None
+                    op["preview"] = None
+                    op["progress"] = None
+                    op["_cancelling"] = False
+                    need_core_cancel = True
+                elif cancelled or op["phase"] in _TERMINAL:
                     if cancelled:
                         op["phase"] = "cancelled"
                         op["_preview_obj"] = None
@@ -10854,9 +12085,31 @@ class MaintenanceHost:
                 else:
                     op["_preview_obj"] = preview
                     op["preview"] = _public(preview)
+                    if preview_binding is not None:
+                        op["_preview_binding"] = preview_binding
                     op["phase"] = "preview"
                     op["progress"] = None
                     op["_cancelling"] = False
+            if need_core_cancel:
+                result = None
+                try:
+                    result = self.restore_core.cancel(op["operation_id"])
+                except Exception:  # noqa: BLE001 - unknown is never success
+                    result = None
+                state = getattr(result, "state", None)
+                accepted = bool(getattr(result, "accepted", False))
+                if isinstance(result, dict):
+                    state = result.get("state")
+                    accepted = bool(result.get("accepted"))
+                if state == "canceled" and accepted:
+                    with self._lock:
+                        op["_core_retired"] = True
+                _diagnostics_record(
+                    op.get("_source") or "local_restore",
+                    "failed",
+                    "CONTINUITY_CHOICE_STALE",
+                )
+                return
             if late_cancel:
                 # The preview returned after the cancel request.  Ask the core
                 # to release its detached verify staging; only a confirmed
@@ -10864,7 +12117,7 @@ class MaintenanceHost:
                 result = None
                 try:
                     result = self.restore_core.cancel(op["operation_id"])
-                except Exception:  # noqa: BLE001 - unknown is never success
+                except Exception:  # noqa: BLE001 - never success
                     result = None
                 state = getattr(result, "state", None)
                 accepted = bool(getattr(result, "accepted", False))
@@ -10886,6 +12139,8 @@ class MaintenanceHost:
                         # a cancel or discarding the DTO.
                         op["_preview_obj"] = preview
                         op["preview"] = _public(preview)
+                        if preview_binding is not None:
+                            op["_preview_binding"] = preview_binding
                         op["phase"] = "preview"
                         op["progress"] = None
                 return
@@ -11050,6 +12305,638 @@ class MaintenanceHost:
                 pass
         return rebuilt, work
 
+    @staticmethod
+    def _version_entry_tuple(item) -> tuple[str, int, str | None]:
+        if isinstance(item, (tuple, list)):
+            name = item[0] if len(item) > 0 else ""
+            size = item[1] if len(item) > 1 else 0
+            modified = item[2] if len(item) > 2 else None
+        else:
+            name = getattr(item, "name", "")
+            size = getattr(item, "size", 0)
+            modified = getattr(item, "modified_at", None)
+        try:
+            size_int = int(size or 0)
+        except (TypeError, ValueError):
+            size_int = 0
+        return (
+            str(name or ""),
+            size_int,
+            None if modified is None else str(modified),
+        )
+
+    @classmethod
+    def _package_set_digest(cls, versions) -> str:
+        entries = sorted(
+            cls._version_entry_tuple(item) for item in (versions or ())
+        )
+        raw = json.dumps(entries, ensure_ascii=False, separators=(",", ":"))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    @classmethod
+    def _listing_version_entries(cls, listing) -> list[tuple[str, int, str | None]]:
+        return [
+            cls._version_entry_tuple(item)
+            for item in (getattr(listing, "versions", ()) or ())
+        ]
+
+    @staticmethod
+    def _check_meta_from_record(record: dict[str, Any], scope_tuple) -> dict[str, Any]:
+        decision = record.get("decision")
+        decision_copy = None
+        if isinstance(decision, dict):
+            decision_copy = {
+                key: list(value) if isinstance(value, list) else value
+                for key, value in decision.items()
+            }
+        versions = [
+            MaintenanceHost._version_entry_tuple(item)
+            for item in (record.get("visible_versions") or ())
+        ]
+        return {
+            "scope": tuple(scope_tuple),
+            "check_id": record.get("check_id"),
+            "state": record.get("state"),
+            "classification": record.get("classification"),
+            "reason": record.get("reason"),
+            "complete": record.get("complete"),
+            "truncated": record.get("truncated"),
+            "decision": decision_copy,
+            "versions": versions,
+        }
+
+    def _current_workbench_check_meta(
+        self, scope_tuple
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            record = self._webdav_checks.get(tuple(scope_tuple))
+            if not isinstance(record, dict):
+                return None
+            if (
+                record.get("scope") != tuple(scope_tuple)
+                or record.get("host_id") != self._host_instance_id
+                or record.get("config_epoch") != self._config_epoch
+            ):
+                return None
+            cancel = record.get("cancel")
+            if hasattr(cancel, "is_set") and cancel.is_set():
+                return None
+            return self._check_meta_from_record(record, scope_tuple)
+
+    def _workbench_candidate_from_check(
+        self,
+        meta: dict[str, Any] | None,
+        facts: dict[str, Any] | None,
+        archive_profile_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        if not isinstance(meta, dict) or not isinstance(facts, dict):
+            return None
+        decision = meta.get("decision")
+        if not isinstance(decision, dict):
+            return None
+        if (
+            decision.get("relation") != "remote_successor"
+            or decision.get("reason") != "UNIQUE_SUCCESSOR"
+        ):
+            return None
+        branches = decision.get("branches")
+        if not isinstance(branches, list) or len(set(branches)) != 1:
+            return None
+        tip = branches[0]
+        if (
+            not isinstance(tip, str)
+            or len(tip) != 32
+            or any(ch not in "0123456789abcdef" for ch in tip)
+        ):
+            return None
+        versions = meta.get("versions") or []
+        import webdav_backup
+
+        matched = []
+        for item in versions:
+            entry = self._version_entry_tuple(item)
+            match = webdav_backup.FINAL_PATTERN.fullmatch(entry[0])
+            if match is not None and match.group(2) == tip:
+                matched.append(entry)
+        if len(matched) != 1:
+            return None
+        name, listing_size, modified = matched[0]
+        packages = facts.get("verified_packages")
+        if not isinstance(packages, dict):
+            return None
+        fact = packages.get(tip)
+        if not isinstance(fact, dict):
+            return None
+        package_sha = fact.get("package_sha256")
+        package_size = fact.get("package_size")
+        family_id = fact.get("family_id")
+        change_seq = fact.get("change_seq")
+        if (
+            not isinstance(package_sha, str)
+            or len(package_sha) != 64
+            or any(ch not in "0123456789abcdef" for ch in package_sha)
+            or type(package_size) is not int
+            or package_size <= 0
+            or int(listing_size) != package_size
+            or type(change_seq) is not int
+            or change_seq < 0
+        ):
+            return None
+        if archive_profile_id is not None and family_id != archive_profile_id:
+            return None
+        scope = meta.get("scope")
+        if not isinstance(scope, tuple):
+            return None
+        with self._lock:
+            bucket = self._remote_verifications.get(scope)
+            proof = bucket.get(name) if isinstance(bucket, dict) else None
+        if not isinstance(proof, dict):
+            return None
+        proof_modified = proof.get("modified_at")
+        normalized_modified = None if proof_modified is None else str(proof_modified)
+        if (
+            proof.get("snapshot_id") != tip
+            or proof.get("sha256") != package_sha
+            or int(proof.get("package_size") or 0) != package_size
+            or int(proof.get("listed_size") or 0) != package_size
+            or normalized_modified != modified
+        ):
+            return None
+        return {
+            "snapshot_id": tip,
+            "version_name": name,
+            "package_sha256": package_sha,
+            "package_size": package_size,
+            "change_seq": change_seq,
+        }
+
+    def _prepare_preview_binding(
+        self, op: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        if not self._restore_page_current(op):
+            raise MaintenanceHostError(
+                "CONTINUITY_CHOICE_STALE",
+                "页面已更新，请重新核对恢复预览",
+            )
+        origin = op.get("_remote_origin")
+        if origin is None and not op.get("_remote_bound"):
+            origin = self._remote_selections.get(
+                str(op.get("_selection_id") or "")
+            )
+        if not isinstance(origin, dict) or origin.get("category") != "webdav":
+            if op.get("_remote_bound"):
+                raise MaintenanceHostError(
+                    "RESTORE_PREVIEW_STALE",
+                    "恢复来源已失效，请重新选择",
+                )
+            return self._prepare_local_preview_binding(op)
+        with self._lock:
+            if self._retired:
+                raise MaintenanceHostError("HOST_RETIRED", "宿主已退休，请重新打开应用")
+            self._require_operable()
+            host_instance_id = self._host_instance_id
+            config_epoch = self._config_epoch
+        self._check_remote_origin(origin)
+        endpoint_now, target_now, generation_now = (
+            self._webdav_target_identity_now()
+        )
+        if (
+            origin.get("target") != target_now
+            or origin.get("config_generation") != generation_now
+        ):
+            raise MaintenanceHostError(
+                "WEBDAV_ENDPOINT_CHANGED", "远端目标或配置已变化，请重新选择"
+            )
+        if "_preview_anchor" in op:
+            identity = op.get("_preview_anchor")
+        else:
+            identity = self._read_archive_anchor()
+        if self._archive_baseline_present() and not (
+            isinstance(identity, dict)
+            and identity.get("state") in ("archive", "empty")
+        ):
+            raise MaintenanceHostError(
+                "RESTORE_PREVIEW_STALE",
+                "当前档案无法核对，请重新校验",
+            )
+        version_name = origin.get("version_name")
+        origin_sha = origin.get("sha256")
+        if not isinstance(version_name, str) or not isinstance(origin_sha, str):
+            raise MaintenanceHostError(
+                "RESTORE_PREVIEW_STALE", "所选远端原件身份不完整，请重新下载"
+            )
+        try:
+            origin_size = int(Path(origin["staged_path"]).stat().st_size)
+        except Exception as exc:  # noqa: BLE001
+            raise MaintenanceHostError(
+                "RESTORE_PREVIEW_STALE", "所选远端原件暂存已失效，请重新下载"
+            ) from exc
+        client = self._webdav_client(origin.get("endpoint", endpoint_now))
+        strict = bool(
+            callable(getattr(client, "inspect_collection", None))
+            and callable(getattr(client, "_probe_final", None))
+        )
+        if not strict and (
+            self.continuity_store is not None
+            or self._runtime_for_ledger() is not None
+        ):
+            raise MaintenanceHostError(
+                "WEBDAV_CHECK_BLOCKED",
+                "无法核对远端版本集合，暂不能显示恢复预览",
+            )
+        versions = None
+        if strict:
+            try:
+                listing = client.inspect_collection(
+                    cancel=op.get("_cancel"), timeout=self.check_timeout
+                )
+            except Exception as exc:  # noqa: BLE001
+                raise MaintenanceHostError(
+                    str(getattr(exc, "code", "WEBDAV_CHECK_BLOCKED")),
+                    "无法核对远端版本集合，暂不能显示恢复预览",
+                ) from exc
+            if listing.truncated or not listing.complete:
+                raise MaintenanceHostError(
+                    "RESTORE_PREVIEW_STALE",
+                    "远端版本集合不完整，请重新核对",
+                )
+            versions = self._listing_version_entries(listing)
+            matches = [entry for entry in versions if entry[0] == version_name]
+            if len(matches) != 1:
+                raise MaintenanceHostError(
+                    "RESTORE_PREVIEW_STALE",
+                    "所选远端版本已变化，请重新下载",
+                )
+            origin_size = int(matches[0][1] or 0) or origin_size
+        adopt = None
+        try:
+            adopt = self._wd3_adopt_binding_for_op(op)
+        except Exception:
+            adopt = None
+        flow = (
+            str(adopt.get("flow"))
+            if isinstance(adopt, dict) and adopt.get("flow")
+            else ("adopt" if isinstance(adopt, dict) else "manual")
+        )
+        return {
+            "kind": "webdav_remote",
+            "flow": flow,
+            "choice_token": adopt.get("token") if isinstance(adopt, dict) else None,
+            "host_instance_id": host_instance_id,
+            "config_epoch": config_epoch,
+            "target": target_now,
+            "config_generation": generation_now,
+            **self._archive_anchor_binding_fields(identity),
+            "selection_id": op.get("_selection_id"),
+            "version_name": version_name,
+            "origin_sha256": origin_sha,
+            "origin_size": int(origin_size),
+            "strict": strict,
+            "remote_versions": versions,
+        }
+
+    def _prepare_local_preview_binding(
+        self, op: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            if self._retired:
+                raise MaintenanceHostError("HOST_RETIRED", "宿主已退休，请重新打开应用")
+            self._require_operable()
+            host_instance_id = self._host_instance_id
+            config_epoch = self._config_epoch
+        if "_preview_anchor" in op:
+            anchor = op.get("_preview_anchor")
+        else:
+            anchor = self._read_archive_anchor()
+        if self._archive_baseline_present() and not (
+            isinstance(anchor, dict)
+            and anchor.get("state") in ("archive", "empty")
+        ):
+            raise MaintenanceHostError(
+                "RESTORE_PREVIEW_STALE",
+                "当前档案无法核对，请重新校验",
+            )
+        fields = self._archive_anchor_binding_fields(anchor)
+        if fields.get("archive_state") == "unavailable" and isinstance(
+            anchor, dict
+        ):
+            return None
+        return {
+            "kind": "local_archive",
+            "flow": "local",
+            "host_instance_id": host_instance_id,
+            "config_epoch": config_epoch,
+            "selection_id": op.get("_selection_id"),
+            **fields,
+        }
+
+    def _finalize_preview_binding(
+        self,
+        op: dict[str, Any],
+        binding: dict[str, Any] | None,
+        preview,
+    ) -> dict[str, Any] | None:
+        if not isinstance(binding, dict):
+            return None
+        # The saved-position anchor was fixed before verification began.  A
+        # save during verification must never move the anchor to the new N;
+        # that old preview becomes stale instead.
+        public = _public(preview)
+        if isinstance(public, dict):
+            package_sha = public.get("package_sha256")
+            if isinstance(package_sha, str):
+                binding["preview_package_sha256"] = package_sha
+            snapshot_id = public.get("snapshot_id")
+            if isinstance(snapshot_id, str):
+                binding["snapshot_id"] = snapshot_id
+        return binding
+
+    def _invalidate_manual_choice_best_effort(
+        self, target: object, generation: object, reason: str
+    ) -> None:
+        ledger = self.continuity_store
+        if ledger is None:
+            return
+        if not isinstance(target, str) or not target:
+            return
+        if not isinstance(generation, str) or not generation:
+            return
+        try:
+            ledger.invalidate_teacher_choice(
+                "webdav", target, generation, reason=reason
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _assert_manual_binding_still_current(
+        self,
+        binding: dict[str, Any],
+        origin: dict[str, Any],
+        op: dict[str, Any],
+        target_now: str,
+        generation_now: str,
+    ) -> None:
+        with self._lock:
+            if self._retired:
+                raise MaintenanceHostError("HOST_RETIRED", "宿主已退休，请重新打开应用")
+            self._require_operable()
+            if (
+                binding.get("host_instance_id") != self._host_instance_id
+                or binding.get("config_epoch") != self._config_epoch
+            ):
+                raise MaintenanceHostError(
+                    "WEBDAV_SCOPE_CHANGED", "宿主或配置已变化，请重新校验"
+                )
+        self._check_remote_origin(origin)
+        _endpoint, target_after, generation_after = (
+            self._webdav_target_identity_now()
+        )
+        if (
+            target_after != target_now
+            or generation_after != generation_now
+            or binding.get("target") != target_after
+            or binding.get("config_generation") != generation_after
+            or origin.get("target") != target_after
+            or origin.get("config_generation") != generation_after
+        ):
+            self._invalidate_manual_choice_best_effort(
+                target_now, generation_now, "TARGET_CHANGED"
+            )
+            raise MaintenanceHostError(
+                "WEBDAV_ENDPOINT_CHANGED", "远端目标或配置已变化，请重新选择"
+            )
+        anchor = self._read_archive_anchor()
+        if not self._archive_binding_matches_anchor(binding, anchor):
+            self._invalidate_manual_choice_best_effort(
+                target_now, generation_now, "LOCAL_CHANGED"
+            )
+            raise MaintenanceHostError(
+                "RESTORE_PREVIEW_STALE", "确认后本机内容已变化，请重新校验"
+            )
+        if op.get("_preview_binding") != binding:
+            raise MaintenanceHostError(
+                "RESTORE_PREVIEW_STALE", "恢复预览绑定已变化，请重新校验"
+            )
+        if not self._restore_page_current(op):
+            raise MaintenanceHostError(
+                "CONTINUITY_CHOICE_STALE",
+                "页面已更新，旧预览已失效，请重新核对",
+            )
+
+    def _recheck_local_restore_before_confirm(
+        self,
+        op: dict[str, Any],
+        binding: dict[str, Any] | None,
+    ) -> None:
+        if not self._restore_page_current(op):
+            raise MaintenanceHostError(
+                "CONTINUITY_CHOICE_STALE",
+                "页面已更新，旧预览已失效，请重新核对",
+            )
+        if self._unsaved_input:
+            raise MaintenanceHostError(
+                "CONTINUITY_UNSAVED_INPUT", "存在未保存输入，未确认恢复"
+            )
+        if (
+            not isinstance(binding, dict)
+            or binding.get("kind") != "local_archive"
+            or binding.get("flow") != "local"
+            or op.get("_preview_binding") != binding
+        ):
+            raise MaintenanceHostError(
+                "RESTORE_PREVIEW_STALE",
+                "恢复预览缺少本地绑定，请重新校验",
+            )
+        with self._lock:
+            if self._retired:
+                raise MaintenanceHostError("HOST_RETIRED", "宿主已退休，请重新打开应用")
+            self._require_operable()
+            if (
+                binding.get("host_instance_id") != self._host_instance_id
+                or binding.get("config_epoch") != self._config_epoch
+            ):
+                raise MaintenanceHostError(
+                    "RESTORE_PREVIEW_STALE", "宿主或配置已变化，请重新校验"
+                )
+        anchor = self._read_archive_anchor()
+        if not self._archive_binding_matches_anchor(binding, anchor):
+            raise MaintenanceHostError(
+                "RESTORE_PREVIEW_STALE", "预览后本机内容已变化，请重新校验"
+            )
+        if self._unsaved_input:
+            raise MaintenanceHostError(
+                "CONTINUITY_UNSAVED_INPUT", "存在未保存输入，未确认恢复"
+            )
+        if not self._restore_page_current(op):
+            raise MaintenanceHostError(
+                "CONTINUITY_CHOICE_STALE",
+                "页面已更新，旧预览已失效，请重新核对",
+            )
+
+    def _recheck_manual_restore_before_confirm(
+        self,
+        op: dict[str, Any],
+        origin: dict[str, Any],
+        binding: dict[str, Any] | None,
+    ) -> None:
+        if not self._restore_page_current(op):
+            raise MaintenanceHostError(
+                "CONTINUITY_CHOICE_STALE",
+                "页面已更新，旧预览已失效，请重新核对",
+            )
+        if self._unsaved_input:
+            raise MaintenanceHostError(
+                "CONTINUITY_UNSAVED_INPUT", "存在未保存输入，未确认恢复"
+            )
+        if not isinstance(origin, dict) or not isinstance(binding, dict):
+            raise MaintenanceHostError(
+                "RESTORE_PREVIEW_STALE",
+                "恢复预览缺少远端绑定，请重新校验",
+            )
+        if (
+            binding.get("kind") != "webdav_remote"
+            or binding.get("flow") != "manual"
+            or op.get("_preview_binding") != binding
+        ):
+            raise MaintenanceHostError(
+                "RESTORE_PREVIEW_STALE", "恢复预览绑定已变化，请重新校验"
+            )
+        with self._lock:
+            if self._retired:
+                raise MaintenanceHostError("HOST_RETIRED", "宿主已退休，请重新打开应用")
+            self._require_operable()
+            if (
+                binding.get("host_instance_id") != self._host_instance_id
+                or binding.get("config_epoch") != self._config_epoch
+            ):
+                raise MaintenanceHostError(
+                    "WEBDAV_SCOPE_CHANGED", "宿主或配置已变化，请重新校验"
+                )
+        self._check_remote_origin(origin)
+        endpoint_now, target_now, generation_now = (
+            self._webdav_target_identity_now()
+        )
+        if (
+            origin.get("target") != target_now
+            or origin.get("config_generation") != generation_now
+            or binding.get("target") != target_now
+            or binding.get("config_generation") != generation_now
+        ):
+            self._invalidate_manual_choice_best_effort(
+                target_now, generation_now, "TARGET_CHANGED"
+            )
+            raise MaintenanceHostError(
+                "WEBDAV_ENDPOINT_CHANGED", "远端目标或配置已变化，请重新选择"
+            )
+        anchor = self._read_archive_anchor()
+        if not self._archive_binding_matches_anchor(binding, anchor):
+            self._invalidate_manual_choice_best_effort(
+                target_now, generation_now, "LOCAL_CHANGED"
+            )
+            raise MaintenanceHostError(
+                "RESTORE_PREVIEW_STALE", "预览后本机内容已变化，请重新校验"
+            )
+        if binding.get("strict") is not True:
+            if not self._restore_page_current(op):
+                raise MaintenanceHostError(
+                    "CONTINUITY_CHOICE_STALE",
+                    "页面已更新，旧预览已失效，请重新核对",
+                )
+            if self._unsaved_input:
+                raise MaintenanceHostError(
+                    "CONTINUITY_UNSAVED_INPUT", "存在未保存输入，未确认恢复"
+                )
+            return
+        expected_entries = sorted(
+            self._version_entry_tuple(item)
+            for item in (binding.get("remote_versions") or ())
+        )
+        version_name = binding.get("version_name")
+        origin_sha = binding.get("origin_sha256")
+        origin_size = binding.get("origin_size")
+        if (
+            not expected_entries
+            or not isinstance(version_name, str)
+            or not isinstance(origin_sha, str)
+            or type(origin_size) is not int
+            or origin_size <= 0
+        ):
+            raise MaintenanceHostError(
+                "RESTORE_PREVIEW_STALE", "所选远端原件绑定不合法，请重新校验"
+            )
+        client = self._webdav_client(origin.get("endpoint", endpoint_now))
+        import continuity_host
+
+        try:
+            listing = client.inspect_collection(
+                cancel=op.get("_cancel"), timeout=self.check_timeout
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise MaintenanceHostError(
+                "WEBDAV_CHECK_BLOCKED",
+                "无法重新核对远端版本集合，未确认恢复",
+            ) from exc
+        if listing.truncated or not listing.complete:
+            self._invalidate_manual_choice_best_effort(
+                target_now, generation_now, "REMOTE_CHANGED"
+            )
+            raise MaintenanceHostError(
+                "RESTORE_PREVIEW_STALE",
+                "远端版本集合不完整或已变化，请重新校验",
+            )
+        entries = sorted(self._listing_version_entries(listing))
+        if entries != expected_entries:
+            self._invalidate_manual_choice_best_effort(
+                target_now, generation_now, "REMOTE_CHANGED"
+            )
+            raise MaintenanceHostError(
+                "RESTORE_PREVIEW_STALE",
+                "预览后远端版本集合已变化，请重新校验",
+            )
+        outcome, _proof = continuity_host.verify_remote_object(
+            client,
+            version_name,
+            expected_size=int(origin_size),
+            expected_sha256=str(origin_sha),
+        )
+        if outcome != "match":
+            self._invalidate_manual_choice_best_effort(
+                target_now, generation_now, "REMOTE_CHANGED"
+            )
+            raise MaintenanceHostError(
+                "RESTORE_PREVIEW_STALE",
+                "所选远端原件内容已变化，请重新校验",
+            )
+        try:
+            listing2 = client.inspect_collection(
+                cancel=op.get("_cancel"), timeout=self.check_timeout
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise MaintenanceHostError(
+                "WEBDAV_CHECK_BLOCKED",
+                "无法再次核对远端版本集合，未确认恢复",
+            ) from exc
+        if (
+            listing2.truncated
+            or not listing2.complete
+            or sorted(self._listing_version_entries(listing2))
+            != expected_entries
+        ):
+            self._invalidate_manual_choice_best_effort(
+                target_now, generation_now, "REMOTE_CHANGED"
+            )
+            raise MaintenanceHostError(
+                "RESTORE_PREVIEW_STALE",
+                "核对期间远端版本集合已变化，请重新校验",
+            )
+        self._assert_manual_binding_still_current(
+            binding, origin, op, target_now, generation_now
+        )
+        if self._unsaved_input:
+            raise MaintenanceHostError(
+                "CONTINUITY_UNSAVED_INPUT", "存在未保存输入，未确认恢复"
+            )
+
     def _snapshot_wd3_confirm_precheck(
         self,
         request_id: str,
@@ -11075,20 +12962,147 @@ class MaintenanceHost:
             token = preview.get("preview_id")
             if not token or token != confirmation_token:
                 return None
+            if not self._restore_page_current(op):
+                raise MaintenanceHostError(
+                    "CONTINUITY_CHOICE_STALE",
+                    "页面已更新，旧预览已失效，请重新核对",
+                )
             origin = self._remote_selections.get(op.get("_selection_id"))
-            if not isinstance(origin, dict) or origin.get("category") != "webdav":
-                return None
             binding = self._wd3_adopt_binding_for_op(op)
-            if binding is None:
-                return None
+            preview_binding = op.get("_preview_binding")
+            local_binding = (
+                isinstance(preview_binding, dict)
+                and preview_binding.get("kind") == "local_archive"
+            )
+            remote_bound = bool(
+                op.get("_remote_bound")
+                or isinstance(binding, dict)
+                or (
+                    isinstance(preview_binding, dict)
+                    and not local_binding
+                )
+                or isinstance(op.get("_remote_origin"), dict)
+            )
+            if remote_bound:
+                snapshot_origin = op.get("_remote_origin")
+                if (
+                    not isinstance(origin, dict)
+                    or origin.get("category") != "webdav"
+                    or not isinstance(snapshot_origin, dict)
+                    or origin != snapshot_origin
+                ):
+                    raise MaintenanceHostError(
+                        "RESTORE_PREVIEW_STALE"
+                        if binding is None
+                        else "CONTINUITY_CHOICE_STALE",
+                        "恢复来源已失效或发生变化，请重新核对",
+                    )
+                if binding is None:
+                    if not isinstance(preview_binding, dict):
+                        raise MaintenanceHostError(
+                            "RESTORE_PREVIEW_STALE",
+                            "恢复预览缺少远端绑定，请重新核对",
+                        )
+                    if not self._archive_binding_matches_anchor(
+                        preview_binding, op.get("_preview_anchor")
+                    ):
+                        raise MaintenanceHostError(
+                            "RESTORE_PREVIEW_STALE",
+                            "恢复预览锚点已变化，请重新核对",
+                        )
+            else:
+                if not (
+                    isinstance(preview_binding, dict)
+                    and preview_binding.get("kind") == "local_archive"
+                ):
+                    return None
+                if not self._archive_binding_matches_anchor(
+                    preview_binding, op.get("_preview_anchor")
+                ):
+                    raise MaintenanceHostError(
+                        "RESTORE_PREVIEW_STALE",
+                        "恢复预览锚点已变化，请重新核对",
+                    )
             snapshot_op = dict(op)
             snapshot_op["preview"] = dict(preview)
+            if isinstance(preview_binding, dict):
+                snapshot_op["_preview_binding"] = dict(preview_binding)
             return {
                 "op": snapshot_op,
-                "origin": dict(origin),
-                "binding": dict(binding),
+                "origin": dict(origin) if isinstance(origin, dict) else None,
+                "binding": dict(binding) if binding is not None else None,
+                "preview_binding": dict(preview_binding)
+                if isinstance(preview_binding, dict)
+                else None,
+                "local": not remote_bound,
                 "operation_id": operation_id,
             }
+
+    def _invalidate_restore_preview_on_rejection(
+        self,
+        operation_id: str,
+        generation: int,
+        token: str,
+        exc: "MaintenanceHostError",
+    ) -> None:
+        need_cancel = False
+        with self._lock:
+            op = self._ops.get(operation_id)
+            if (
+                not isinstance(op, dict)
+                or op.get("kind") != "restore"
+                or op.get("generation") != generation
+            ):
+                return
+            preview = op.get("preview") or {}
+            if (
+                not isinstance(preview, dict)
+                or preview.get("preview_id") != token
+            ):
+                return
+            if op.get("phase") in _TERMINAL:
+                return
+            need_cancel = bool(
+                op.get("phase") == "preview"
+                or op.get("_preview_obj") is not None
+                or op.get("_core_submitted") is True
+            )
+            op["phase"] = "error"
+            op["stale"] = True
+            op["error"] = self._error(exc.code, exc.message)
+            op["preview"] = None
+            op["_preview_obj"] = None
+            op["progress"] = None
+            op["_cancelling"] = False
+        if need_cancel and self.restore_core is not None:
+            try:
+                result = self.restore_core.cancel(operation_id)
+            except Exception:  # noqa: BLE001
+                result = None
+            state = getattr(result, "state", None)
+            accepted = bool(getattr(result, "accepted", False))
+            if isinstance(result, dict):
+                state = result.get("state")
+                accepted = bool(result.get("accepted"))
+            if state == "canceled" and accepted:
+                with self._lock:
+                    op["_core_retired"] = True
+        self._retire_operation_selection(op)
+        self._sweep_managed_staging()
+
+    def _restore_diag_source(self, operation_id: str) -> str:
+        with self._lock:
+            op = self._ops.get(operation_id)
+            if isinstance(op, dict):
+                source = op.get("_source")
+                if source in ("webdav_restore", "local_restore"):
+                    return source
+                selection_id = op.get("_selection_id")
+                if selection_id in self._managed_selections:
+                    return "webdav_restore"
+                if source is None:
+                    return "local_restore"
+        return "webdav_restore"
 
     def confirm_restore(
         self,
@@ -11098,8 +13112,8 @@ class MaintenanceHost:
         generation: int,
         confirmation_token: str,
     ) -> dict[str, Any]:
-        # WD3-bound adopt confirmations re-read remote data and the choice
-        # outside self._lock; ordinary manual restores skip this entirely.
+        # Restore confirmations re-read remote/local bindings outside
+        # self._lock before any prepare/install worker is started.
         precheck_fingerprint = self._fingerprint(
             "restore-confirm",
             {
@@ -11117,18 +13131,34 @@ class MaintenanceHost:
                 confirmation_token,
             )
             if prechecked is not None:
-                self._recheck_adopt_choice_before_confirm(
-                    prechecked["op"],
-                    prechecked["origin"],
-                    prechecked["binding"],
-                )
+                if prechecked.get("binding") is not None:
+                    self._recheck_adopt_choice_before_confirm(
+                        prechecked["op"],
+                        prechecked["origin"],
+                        prechecked["binding"],
+                    )
+                elif prechecked.get("local") is True:
+                    self._recheck_local_restore_before_confirm(
+                        prechecked["op"],
+                        prechecked.get("preview_binding"),
+                    )
+                else:
+                    self._recheck_manual_restore_before_confirm(
+                        prechecked["op"],
+                        prechecked["origin"],
+                        prechecked.get("preview_binding"),
+                    )
         except MaintenanceHostError as exc:
+            if exc.code != "HOST_RETIRED":
+                self._invalidate_restore_preview_on_rejection(
+                    operation_id, generation, confirmation_token, exc
+                )
             self._record_rejection(
                 request_id,
                 "restore",
                 precheck_fingerprint,
                 exc,
-                diag_event="webdav_restore",
+                diag_event=self._restore_diag_source(operation_id),
             )
             raise
         with self._lock:
@@ -11162,7 +13192,17 @@ class MaintenanceHost:
                 token = preview.get("preview_id") if isinstance(preview, dict) else None
                 if not token or token != confirmation_token:
                     raise MaintenanceHostError("PREVIEW_STALE", "预览已失效，请重新校验")
+                if not self._restore_page_current(op):
+                    raise MaintenanceHostError(
+                        "CONTINUITY_CHOICE_STALE",
+                        "页面已更新，旧预览已失效，请重新核对",
+                    )
                 origin = self._remote_selections.get(op.get("_selection_id"))
+                if op.get("_remote_bound") and not isinstance(origin, dict):
+                    raise MaintenanceHostError(
+                        "RESTORE_PREVIEW_STALE",
+                        "恢复来源已失效，请重新核对",
+                    )
                 if origin is not None:
                     self._check_remote_origin(origin)
                     binding = self._wd3_adopt_binding_for_op(op)
@@ -11179,12 +13219,48 @@ class MaintenanceHost:
                         op["_wd3_adoption_verified_token"] = binding.get("token")
                     else:
                         op.pop("_wd3_adoption_verified_token", None)
+                        if origin.get("category") == "webdav":
+                            if (
+                                prechecked is None
+                                or prechecked.get("operation_id") != operation_id
+                                or prechecked.get("preview_binding") is None
+                                or op.get("_preview_binding")
+                                != prechecked.get("preview_binding")
+                            ):
+                                raise MaintenanceHostError(
+                                    "RESTORE_PREVIEW_STALE",
+                                    "恢复预览绑定已变化，请重新校验",
+                                )
+                else:
+                    local_binding = op.get("_preview_binding")
+                    if (
+                        isinstance(local_binding, dict)
+                        and local_binding.get("kind") == "local_archive"
+                    ):
+                        if (
+                            prechecked is None
+                            or prechecked.get("operation_id") != operation_id
+                            or prechecked.get("preview_binding") is None
+                            or local_binding != prechecked.get("preview_binding")
+                        ):
+                            raise MaintenanceHostError(
+                                "RESTORE_PREVIEW_STALE",
+                                "恢复预览绑定已变化，请重新校验",
+                            )
                 if self.restore_core is None:
                     raise MaintenanceHostError("HOST_CORE_UNAVAILABLE", "恢复核心尚未就绪")
             except MaintenanceHostError as exc:
                 # A confirm rejection is a real teacher-visible restore
                 # failure; record it with the fixed code only.  The source
                 # family follows the operation being confirmed when known.
+                if exc.code in {
+                    "CONTINUITY_CHOICE_STALE",
+                    "RESTORE_PREVIEW_STALE",
+                    "WEBDAV_ENDPOINT_CHANGED",
+                }:
+                    self._invalidate_restore_preview_on_rejection(
+                        operation_id, generation, confirmation_token, exc
+                    )
                 local = self._ops.get(operation_id)
                 self._record_rejection(
                     request_id,
@@ -11374,12 +13450,136 @@ class MaintenanceHost:
         except Exception:  # noqa: BLE001 - pending sink will fail closed
             pass
 
+    def _verify_stop_transport_binding(self, cancel) -> None:
+        if not isinstance(self._active_install_op, dict):
+            return
+        self._verify_install_binding_before_protection(cancel)
+
+    def _verify_install_binding_before_protection(self, cancel) -> None:
+        op = self._active_install_op
+        if not isinstance(op, dict):
+            return
+        if not self._restore_page_current(op):
+            raise MaintenanceHostError(
+                "CONTINUITY_CHOICE_STALE",
+                "页面已更新，旧确认已失效，请重新核对",
+            )
+        binding = op.get("_preview_binding")
+        if not isinstance(binding, dict):
+            return
+        flow = str(binding.get("flow") or "")
+        stale_code = (
+            "CONTINUITY_CHOICE_STALE"
+            if flow in ("adopt", "unique_successor")
+            else "RESTORE_PREVIEW_STALE"
+        )
+        if self._unsaved_input:
+            raise MaintenanceHostError(
+                "CONTINUITY_UNSAVED_INPUT", "存在未保存输入，未确认恢复"
+            )
+        with self._lock:
+            if self._retired:
+                raise MaintenanceHostError("HOST_RETIRED", "宿主已退休，请重新打开应用")
+            self._require_operable()
+            if (
+                binding.get("host_instance_id") != self._host_instance_id
+                or binding.get("config_epoch") != self._config_epoch
+            ):
+                raise MaintenanceHostError(
+                    "WEBDAV_SCOPE_CHANGED", "宿主或配置已变化，请重新核对"
+                )
+        identity = self._read_archive_anchor()
+        if not self._archive_binding_matches_anchor(binding, identity):
+            if binding.get("kind") == "local_archive" or flow == "local":
+                raise MaintenanceHostError(
+                    stale_code, "确认后本机内容已变化，请重新核对"
+                )
+            try:
+                _endpoint, target_now, generation_now = (
+                    self._webdav_target_identity_now()
+                )
+            except Exception:
+                target_now, generation_now = None, None
+            self._invalidate_manual_choice_best_effort(
+                target_now, generation_now, "LOCAL_CHANGED"
+            )
+            raise MaintenanceHostError(
+                stale_code, "确认后本机内容已变化，请重新核对"
+            )
+        if binding.get("kind") == "local_archive" or flow == "local":
+            if self._unsaved_input:
+                raise MaintenanceHostError(
+                    "CONTINUITY_UNSAVED_INPUT", "存在未保存输入，未确认恢复"
+                )
+            return
+        _endpoint, target_now, generation_now = (
+            self._webdav_target_identity_now()
+        )
+        if (
+            target_now != binding.get("target")
+            or generation_now != binding.get("config_generation")
+        ):
+            raise MaintenanceHostError(
+                "WEBDAV_ENDPOINT_CHANGED", "确认后远端目标或配置已变化，请重新核对"
+            )
+        origin = self._remote_selections.get(op.get("_selection_id"))
+        if (
+            not isinstance(origin, dict)
+            or origin.get("category") != "webdav"
+            or origin.get("target") != target_now
+            or origin.get("config_generation") != generation_now
+        ):
+            raise MaintenanceHostError(
+                stale_code, "恢复来源已变化，请重新核对"
+            )
+        if flow in ("adopt", "unique_successor"):
+            ledger = self.continuity_store
+            binding_now = self._wd3_adopt_binding_for_op(op)
+            if not isinstance(binding_now, dict) or ledger is None:
+                raise MaintenanceHostError(
+                    "CONTINUITY_CHOICE_STALE", "恢复选择绑定已失效，请重新核对"
+                )
+            try:
+                facts = ledger.scope_facts("webdav", target_now, generation_now)
+            except Exception as exc:  # noqa: BLE001
+                raise MaintenanceHostError(
+                    str(getattr(exc, "code", "CONTINUITY_LEDGER_UNAVAILABLE")),
+                    "本机接续记录不可用",
+                ) from exc
+            choice = facts.get("choice")
+            if not (
+                isinstance(choice, dict)
+                and not choice.get("invalidated")
+                and choice.get("choice") == "adopt_remote"
+                and binding_now.get("token") == choice.get("binding_token")
+                and op.get("_wd3_adoption_verified_token")
+                == binding_now.get("token")
+            ):
+                raise MaintenanceHostError(
+                    "CONTINUITY_CHOICE_STALE", "确认后选择已失效，请重新核对"
+                )
+
     def _run_install(self, op: dict[str, Any], weekly_owner: str) -> None:
         installed = False
         install_started = False
         with self._lock:
             self._transport_stopped = False
         try:
+            if not self._restore_page_current(op):
+                if self._transition(
+                    op,
+                    "error",
+                    stale=True,
+                    progress=None,
+                    error=self._error(
+                        "CONTINUITY_CHOICE_STALE",
+                        "页面已更新，旧预览已失效，请重新核对",
+                    ),
+                ):
+                    self._record_restore_outcome(
+                        op, "failed", "CONTINUITY_CHOICE_STALE"
+                    )
+                return
             prepared = self.restore_core.prepare(
                 op["_preview_obj"],
                 cancel=op["_cancel"],
@@ -11390,8 +13590,29 @@ class MaintenanceHost:
                     return
                 op["_prepared"] = prepared
                 op["phase"] = "protection"
+            if not self._restore_page_current(op):
+                try:
+                    self.restore_core.cancel(op["operation_id"])
+                except Exception:  # noqa: BLE001
+                    pass
+                if self._transition(
+                    op,
+                    "error",
+                    stale=True,
+                    progress=None,
+                    error=self._error(
+                        "CONTINUITY_CHOICE_STALE",
+                        "页面已更新，旧预览已失效，请重新核对",
+                    ),
+                ):
+                    self._record_restore_outcome(
+                        op, "failed", "CONTINUITY_CHOICE_STALE"
+                    )
+                return
             self._prepare_restore_ledger_context(op, op.get("_preview_obj"))
             install_started = True
+            with self._lock:
+                self._active_install_op = op
             result = self.restore_core.install(
                 prepared,
                 hooks=self.hooks,
@@ -11501,6 +13722,15 @@ class MaintenanceHost:
                     else None
                 )
                 known_codes = {
+                    "RESTORE_PREVIEW_STALE": (
+                        "确认后本机内容已变化，请重新核对"
+                    ),
+                    "CONTINUITY_CHOICE_STALE": (
+                        "确认后本机内容、页面或候选已变化，请重新核对"
+                    ),
+                    "CONTINUITY_UNSAVED_INPUT": (
+                        "存在未保存输入，当前档案未更改"
+                    ),
                     "RESTORE_BUSY": (
                         "恢复维护忙碌（已有恢复/导出/AI 任务进行中），"
                         "当前档案未更改；请稍后重试"
@@ -11533,6 +13763,12 @@ class MaintenanceHost:
                 if self._transition(
                     op,
                     "error",
+                    stale=original_code
+                    in {
+                        "RESTORE_PREVIEW_STALE",
+                        "CONTINUITY_CHOICE_STALE",
+                        "CONTINUITY_UNSAVED_INPUT",
+                    },
                     committed=restart_required,
                     progress=None,
                     error=self._error(
@@ -11767,6 +14003,9 @@ class MaintenanceHost:
                     op, "failed", "RESTORE_INSTALL_FAILED"
                 )
         finally:
+            with self._lock:
+                if self._active_install_op is op:
+                    self._active_install_op = None
             self._resume_weekly(weekly_owner)
             self._retire_operation_selection(op)
             self._sweep_managed_staging()

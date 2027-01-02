@@ -42,6 +42,7 @@ import {
   WORKBENCH_UNSAVED_RECHECK_MS,
   type BackupWorkbenchState,
 } from './backupWorkbench'
+import type { MaintenanceOperationRef } from './backupMaintenance'
 import type { AiTaskList, LocalContext } from './types'
 import type { ObservationListItem } from './observation'
 import { isLiveTask } from './ai'
@@ -192,6 +193,12 @@ const workbenchController = createBackupWorkbenchController({
     confirmBackupWorkbenchEmptyTargetRoot: (input) =>
       maintenanceHost.confirmBackupWorkbenchEmptyTargetRoot?.(input) ??
       Promise.resolve({ ok: false, error: { code: 'WORKBENCH_CONFIRMATION_INVALID' } }),
+    verifyBackupWorkbenchRemote: (input) =>
+      maintenanceHost.verifyBackupWorkbenchRemote?.(input) ??
+      Promise.resolve({ ok: false, error: { code: 'BRIDGE_NOT_READY' } }),
+    startBackupWorkbenchContinuation: (input) =>
+      maintenanceHost.startBackupWorkbenchContinuation?.(input) ??
+      Promise.resolve({ ok: false, error: { code: 'BRIDGE_NOT_READY' } }),
   },
   onChange: (next) => {
     workbenchState.value = next
@@ -209,6 +216,7 @@ const UNSAVED_DOCUMENT_EVENTS = [
   'keyup',
 ] as const
 const maintenanceOpen = ref(false)
+const continuationRef = ref<MaintenanceOperationRef | null>(null)
 const setupReplayOpen = ref(false)
 const setupReplayBusy = ref(false)
 /** Display-only restore completion/protection text from the new host. */
@@ -232,6 +240,14 @@ const workbenchBusyAction = computed(() => workbenchState.value.busyAction)
 const workbenchNotice = computed(() => workbenchState.value.actionNotice)
 const workbenchError = computed(() => workbenchState.value.actionError)
 const workbenchUnsavedInput = computed(() => actualUnsavedInput.value)
+const currentArchiveLabel = computed(() => {
+  const current = context.value
+  if (!current) return ''
+  const parts: string[] = []
+  if (current.profile?.display_name) parts.push(current.profile.display_name)
+  if (current.class?.name) parts.push(current.class.name)
+  return parts.join(' · ')
+})
 /** Page-level auto-save and optional Nextcloud todo sync runners. */
 const todoSyncRunnerStore = createTodoSyncStore()
 let autoSaveRunner: ReturnType<typeof createEditorAutoSave> | null = null
@@ -1239,8 +1255,10 @@ async function loadOptionalComponents(): Promise<void> {
   }
 }
 
-async function onMaintenanceRecovered(): Promise<void> {
+async function onMaintenanceRecovered(pending: boolean = false): Promise<void> {
+  const pendingRecovery = pending === true
   try {
+    continuationRef.value = null
     // A restore discards the old profile's theme intent/queue and weekly
     // editor requests; the reload below reads the restored profile in a new
     // epoch. resetForContext itself never reads the retired runtime.
@@ -1259,7 +1277,13 @@ async function onMaintenanceRecovered(): Promise<void> {
     if (pageTicket) void workbenchController.refresh({ force: true })
     refreshUnsavedInput()
     maintenanceOpen.value = false
-    ElMessage.success('已重新读取恢复后的本地资料，请核对当前备份状态')
+    if (pendingRecovery) {
+      maintenanceNotice.value = '已恢复，接续状态待核对'
+      ElMessage.warning('已恢复，接续状态待核对')
+    } else {
+      maintenanceNotice.value = '已从所选版本恢复'
+      ElMessage.success('已从所选版本恢复')
+    }
   } catch (err) {
     ElMessage.error(`恢复后读取资料失败：${String(err)}`)
   }
@@ -1388,6 +1412,45 @@ function handleWorkbenchConsent(binding: string): void {
 function handleWorkbenchEmptyRoot(binding: string): void {
   if (closeLocked.value || closeFinalAllowed.value) return
   void workbenchController.confirmEmptyRoot(binding)
+}
+
+function handleWorkbenchVerifyRemote(
+  binding: string,
+  password: string | null,
+): void {
+  if (closeLocked.value || closeFinalAllowed.value) return
+  void workbenchController.verifyRemote(binding, password)
+}
+
+async function handleWorkbenchContinueWork(binding: string): Promise<void> {
+  if (
+    closeLocked.value ||
+    closeFinalAllowed.value ||
+    maintenanceBusy.value
+  ) {
+    return
+  }
+  const draft = currentBlockingDraft()
+  if (draft) {
+    notifyBlockedDraft(draft)
+    ElMessage.warning(draft.message)
+    return
+  }
+  const result = await workbenchController.continueWork(binding)
+  if (!result.ok || !result.ref) return
+  continuationRef.value = result.ref
+  if (view.value.name === 'settings') {
+    // The embedded backup panel inside Settings consumes the prop directly.
+    return
+  }
+  if (!maintenanceOpen.value) {
+    maintenanceOpen.value = true
+  }
+}
+
+function onMaintenanceOpen(value: boolean): void {
+  maintenanceOpen.value = value
+  if (!value) continuationRef.value = null
 }
 
 function handleWorkbenchHoldRefresh(held: boolean): void {
@@ -3262,6 +3325,8 @@ onMounted(() => {
         @workbench-check="handleWorkbenchCheck"
         @workbench-consent="handleWorkbenchConsent"
         @workbench-empty-root="handleWorkbenchEmptyRoot"
+        @workbench-verify-remote="handleWorkbenchVerifyRemote"
+        @workbench-continue-work="handleWorkbenchContinueWork"
         @workbench-manual-backup="handleWorkbenchManualBackup"
         @workbench-open-settings="handleWorkbenchOpenSettings"
         @workbench-open-detail="handleWorkbenchOpenDetail"
@@ -3445,14 +3510,19 @@ onMounted(() => {
             :workbench-busy-action="workbenchBusyAction"
             :workbench-notice="workbenchNotice"
             :workbench-error="workbenchError"
+            :initial-operation-ref="continuationRef"
+            :current-archive-label="currentArchiveLabel"
             @workbench-refresh="handleWorkbenchRefresh"
             @workbench-invalidated="handleWorkbenchInvalidated"
             @workbench-check="handleWorkbenchCheck"
             @workbench-consent="handleWorkbenchConsent"
             @workbench-empty-root="handleWorkbenchEmptyRoot"
+            @workbench-verify-remote="handleWorkbenchVerifyRemote"
+            @workbench-continue-work="handleWorkbenchContinueWork"
             @workbench-open-settings="handleWorkbenchOpenSettings"
             @workbench-hold-refresh="handleWorkbenchHoldRefresh"
-            @update:open="maintenanceOpen = $event"
+            @continuation-consumed="continuationRef = null"
+            @update:open="onMaintenanceOpen"
             @busy="maintenanceBusy = $event"
             @blocking="maintenanceBlocking = $event"
             @recovered="onMaintenanceRecovered"
@@ -3502,14 +3572,19 @@ onMounted(() => {
       :workbench-busy-action="workbenchBusyAction"
       :workbench-notice="workbenchNotice"
       :workbench-error="workbenchError"
+      :initial-operation-ref="continuationRef"
+      :current-archive-label="currentArchiveLabel"
       @workbench-refresh="handleWorkbenchRefresh"
       @workbench-invalidated="handleWorkbenchInvalidated"
       @workbench-check="handleWorkbenchCheck"
       @workbench-consent="handleWorkbenchConsent"
       @workbench-empty-root="handleWorkbenchEmptyRoot"
+      @workbench-verify-remote="handleWorkbenchVerifyRemote"
+      @workbench-continue-work="handleWorkbenchContinueWork"
       @workbench-open-settings="handleWorkbenchOpenSettings"
       @workbench-hold-refresh="handleWorkbenchHoldRefresh"
-      @update:open="maintenanceOpen = $event"
+      @continuation-consumed="continuationRef = null"
+      @update:open="onMaintenanceOpen"
       @busy="maintenanceBusy = $event"
       @blocking="maintenanceBlocking = $event"
       @recovered="onMaintenanceRecovered"

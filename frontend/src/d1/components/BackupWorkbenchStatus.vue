@@ -22,7 +22,7 @@ const props = withDefaults(
     frozen?: boolean
     panelLocked?: boolean
     panelLockedReason?: string
-    busyAction?: 'check' | 'consent' | 'empty' | null
+    busyAction?: 'check' | 'consent' | 'empty' | 'verify' | 'continue' | null
     actionNotice?: string
     actionError?: string
   }>(),
@@ -45,18 +45,25 @@ const emit = defineEmits<{
   (e: 'check'): void
   (e: 'confirm-consent', binding: string): void
   (e: 'confirm-empty-root', binding: string): void
+  (e: 'verify-remote', binding: string, password: string | null): void
+  (e: 'continue-work', binding: string): void
   (e: 'manual-backup'): void
   (e: 'open-settings'): void
   (e: 'open-detail'): void
   (e: 'hold-refresh', held: boolean): void
 }>()
 
-const confirmAction = ref<'consent' | 'empty_root' | null>(null)
+const confirmAction = ref<'consent' | 'empty_root' | 'verify_remote' | null>(null)
 const pendingBinding = ref('')
 const pendingScopeCode = ref<string | null>(null)
 const confirmPanel = ref<HTMLElement | null>(null)
 const confirmSubmitButton = ref<HTMLButtonElement | null>(null)
 const confirmCancelButton = ref<HTMLButtonElement | null>(null)
+const verifyPasswordInput = ref<HTMLInputElement | null>(null)
+// Only this transient component-local input holds the optional verification
+// password; it is cleared on submit/cancel/scope change/unmount and never
+// leaves the component except in the single verify action event.
+const verifyPassword = ref('')
 let triggerToRestore: HTMLElement | null = null
 
 const view = computed(() => props.view)
@@ -108,6 +115,29 @@ const emptyRootDisabledReason = computed(
     baseDisabledReason.value ||
     '当前尚未满足空目录确认条件，请先重新检查远端目录。',
 )
+const verifyRemoteDisabled = computed(
+  () =>
+    baseDisabledReason.value !== '' ||
+    props.view?.actions.verifyRemote.available !== true,
+)
+const verifyRemoteDisabledReason = computed(
+  () =>
+    baseDisabledReason.value ||
+    '当前状态不能核对远端来源；请先重新检查网络和状态。',
+)
+const continueWorkDisabled = computed(
+  () =>
+    baseDisabledReason.value !== '' ||
+    props.unsavedInput === true ||
+    props.view?.actions.continueWork.available !== true,
+)
+const continueWorkDisabledReason = computed(() => {
+  if (baseDisabledReason.value !== '') return baseDisabledReason.value
+  if (props.unsavedInput === true) {
+    return '还有输入未保存，请先保存或处理后再接续。'
+  }
+  return '当前状态不能直接接续；请先核对来源并重新检查。'
+})
 const manualBackupDisabled = computed(
   () =>
     baseDisabledReason.value !== '' ||
@@ -192,9 +222,11 @@ const nextStep = computed(() => {
     case 'diverged':
       return '分别保留两份后再处理；不要覆盖任何一边。'
     case 'external_clue':
-      return '查看来源后重新检查；不会自动确认后继。'
+      return '点击“核对来源”显式核实；不会自动确认后继或自动接续。'
     case 'remote_successor':
-      return '先保存未保存输入，再按现有流程核对后续版本。'
+      return props.unsavedInput === true
+        ? '请先保存或处理未保存输入；之后可点击“接续工作”下载并预览。'
+        : '点击“接续工作”下载并预览；不会自动安装或上传。'
     case 'local_unuploaded':
       return '立即手动备份；远端受阻时可另存本地。'
     case 'relation_unknown':
@@ -218,6 +250,12 @@ const disabledReason = computed(() => {
   }
   if (showEmptyRootAction.value && emptyRootDisabled.value) {
     return emptyRootDisabledReason.value
+  }
+  if (showVerifyRemoteAction.value && verifyRemoteDisabled.value) {
+    return verifyRemoteDisabledReason.value
+  }
+  if (showContinueWorkAction.value && continueWorkDisabled.value) {
+    return continueWorkDisabledReason.value
   }
   if (showCheckAction.value && checkDisabled.value) {
     return checkDisabledReason.value
@@ -253,6 +291,20 @@ const showEmptyRootAction = computed(
     props.view.consented === true &&
     !props.view.emptyRootConfirmed &&
     props.view.actions.emptyTargetRoot.available === true,
+)
+const showVerifyRemoteAction = computed(
+  () =>
+    props.view?.mainStatus === 'external_clue' &&
+    props.view.actions.verifyRemote.available === true &&
+    typeof props.view.actions.verifyRemote.binding === 'string' &&
+    props.view.actions.verifyRemote.binding.length > 0,
+)
+const showContinueWorkAction = computed(
+  () =>
+    props.view?.mainStatus === 'remote_successor' &&
+    props.view.actions.continueWork.available === true &&
+    typeof props.view.actions.continueWork.binding === 'string' &&
+    props.view.actions.continueWork.binding.length > 0,
 )
 const showSettingsAction = computed(
   () =>
@@ -345,19 +397,21 @@ function closeConfirm(options: {
   confirmAction.value = null
   pendingBinding.value = ''
   pendingScopeCode.value = null
+  verifyPassword.value = ''
   if (options.emitHold !== false && wasOpen) emit('hold-refresh', false)
   if (options.restoreFocus === true) restoreTriggerFocus()
   else triggerToRestore = null
 }
 
 function openConfirm(
-  action: 'consent' | 'empty_root',
+  action: 'consent' | 'empty_root' | 'verify_remote',
   binding: string,
 ): void {
   if (confirmAction.value) return
   triggerToRestore = captureFocusTrigger()
   pendingBinding.value = binding
   pendingScopeCode.value = props.view?.scopeCode ?? null
+  verifyPassword.value = ''
   confirmAction.value = action
   emit('hold-refresh', true)
   void nextTick(() => {
@@ -381,14 +435,35 @@ function openEmptyRootConfirm(): void {
   openConfirm('empty_root', binding)
 }
 
+function onVerifyRemote(): void {
+  if (verifyRemoteDisabled.value) return
+  const binding = props.view?.actions.verifyRemote.binding
+  if (!binding) return
+  openConfirm('verify_remote', binding)
+}
+
+function onContinueWork(): void {
+  if (continueWorkDisabled.value) return
+  const binding = props.view?.actions.continueWork.binding
+  if (!binding) return
+  emit('continue-work', binding)
+}
+
 function submitConfirm(): void {
   const action = confirmAction.value
   const binding = pendingBinding.value
   if (!action || !binding || props.frozen) return
+  if (action === 'verify_remote' && verifyRemoteDisabled.value) return
+  const password =
+    action === 'verify_remote' && verifyPassword.value.length > 0
+      ? verifyPassword.value
+      : null
   const restore = isFocusInsideDialog()
+  if (action === 'verify_remote') verifyPassword.value = ''
   closeConfirm({ restoreFocus: restore })
   if (action === 'consent') emit('confirm-consent', binding)
-  else emit('confirm-empty-root', binding)
+  else if (action === 'empty_root') emit('confirm-empty-root', binding)
+  else emit('verify-remote', binding, password)
 }
 
 function onConfirmKeydown(event: KeyboardEvent): void {
@@ -400,10 +475,11 @@ function onConfirmKeydown(event: KeyboardEvent): void {
   }
   if (event.key !== 'Tab') return
   const focusables = [
+    confirmAction.value === 'verify_remote' ? verifyPasswordInput.value : null,
     confirmSubmitButton.value,
     confirmCancelButton.value,
   ].filter(
-    (el): el is HTMLButtonElement => Boolean(el && !el.disabled),
+    (el): el is HTMLButtonElement | HTMLInputElement => Boolean(el && !el.disabled),
   )
   if (!focusables.length) {
     event.preventDefault()
@@ -453,10 +529,15 @@ function confirmStillValid(): boolean {
   const current = props.view
   if (!current || current.available !== true) return false
   if ((current.scopeCode ?? null) !== pendingScopeCode.value) return false
+  if (action === 'verify_remote' && current.mainStatus !== 'external_clue') {
+    return false
+  }
   const offer =
     action === 'consent'
       ? current.actions.targetConsent
-      : current.actions.emptyTargetRoot
+      : action === 'empty_root'
+        ? current.actions.emptyTargetRoot
+        : current.actions.verifyRemote
   return (
     offer.available === true &&
     offer.binding !== null &&
@@ -472,6 +553,9 @@ watch(
     props.view?.actions.targetConsent.binding,
     props.view?.actions.emptyTargetRoot.available,
     props.view?.actions.emptyTargetRoot.binding,
+    props.view?.actions.verifyRemote.available,
+    props.view?.actions.verifyRemote.binding,
+    props.view?.mainStatus,
   ] as const,
   () => {
     if (!confirmAction.value) return
@@ -492,11 +576,22 @@ watch(
   },
 )
 
+watch(
+  () => props.unsavedInput,
+  (unsaved) => {
+    if (unsaved === true && confirmAction.value === 'verify_remote') {
+      const inside = isFocusInsideDialog()
+      closeConfirm({ restoreFocus: inside })
+    }
+  },
+)
+
 onBeforeUnmount(() => {
   if (confirmAction.value) {
     confirmAction.value = null
     pendingBinding.value = ''
     pendingScopeCode.value = null
+    verifyPassword.value = ''
     emit('hold-refresh', false)
   }
   triggerToRestore = null
@@ -560,6 +655,49 @@ onBeforeUnmount(() => {
       >
         还有输入未保存
       </p>
+      <p
+        v-if="actionNotice"
+        class="workbench-action-notice"
+        role="status"
+        data-d1="backup-workbench-action-notice"
+      >
+        {{ actionNotice }}
+      </p>
+      <p
+        v-if="actionError"
+        class="workbench-action-error"
+        role="alert"
+        data-d1="backup-workbench-action-error"
+      >
+        {{ actionError }}
+      </p>
+      <div
+        v-if="showVerifyRemoteAction || showContinueWorkAction"
+        class="workbench-compact-actions"
+      >
+        <button
+          v-if="showVerifyRemoteAction"
+          type="button"
+          class="workbench-action"
+          data-d1="backup-workbench-verify-remote"
+          :disabled="verifyRemoteDisabled"
+          :title="verifyRemoteDisabled ? verifyRemoteDisabledReason : '核对来源会下载远端原件并产生流量，不会自动接续'"
+          @click="onVerifyRemote"
+        >
+          {{ busyAction === 'verify' ? '正在核对来源…' : '核对来源' }}
+        </button>
+        <button
+          v-if="showContinueWorkAction"
+          type="button"
+          class="workbench-action is-primary"
+          data-d1="backup-workbench-continue"
+          :disabled="continueWorkDisabled"
+          :title="continueWorkDisabled ? continueWorkDisabledReason : '下载并预览可信唯一后继，不会自动安装'"
+          @click="onContinueWork"
+        >
+          {{ busyAction === 'continue' ? '正在开始接续…' : '接续工作' }}
+        </button>
+      </div>
     </template>
 
     <template v-else>
@@ -675,6 +813,28 @@ onBeforeUnmount(() => {
           {{ busyAction === 'empty' ? '正在确认空目录…' : '确认空目录起点' }}
         </button>
         <button
+          v-if="showVerifyRemoteAction"
+          type="button"
+          class="workbench-action"
+          data-d1="backup-workbench-verify-remote"
+          :disabled="verifyRemoteDisabled"
+          :title="verifyRemoteDisabled ? verifyRemoteDisabledReason : '核对来源会下载远端原件并产生流量，不会自动接续'"
+          @click="onVerifyRemote"
+        >
+          {{ busyAction === 'verify' ? '正在核对来源…' : '核对来源' }}
+        </button>
+        <button
+          v-if="showContinueWorkAction"
+          type="button"
+          class="workbench-action is-primary"
+          data-d1="backup-workbench-continue"
+          :disabled="continueWorkDisabled"
+          :title="continueWorkDisabled ? continueWorkDisabledReason : '下载并预览可信唯一后继，不会自动安装'"
+          @click="onContinueWork"
+        >
+          {{ busyAction === 'continue' ? '正在开始接续…' : '接续工作' }}
+        </button>
+        <button
           v-if="showManualBackupAction"
           type="button"
           class="workbench-action is-primary"
@@ -705,6 +865,13 @@ onBeforeUnmount(() => {
       >
         暂不可操作原因：{{ disabledReason }}
       </p>
+      <p
+        v-if="showVerifyRemoteAction"
+        class="workbench-verify-hint"
+        data-d1="backup-workbench-verify-hint"
+      >
+        核对来源会下载远端原件并产生网络流量，仅用于核对来源、原件和关系；不会自动切换或恢复当前档案，也不会自动上传备份。远端备份若已加密，需要输入创建备份时使用的密码，核对不会跳过密码或自动确认后继。
+      </p>
 
       <dl
         v-if="detailFacts.length"
@@ -732,17 +899,38 @@ onBeforeUnmount(() => {
       data-d1="backup-workbench-confirm"
       role="dialog"
       aria-modal="true"
-      :aria-label="confirmAction === 'consent' ? '确认当前目标许可' : '确认空目录起点'"
+      :aria-label="confirmAction === 'consent' ? '确认当前目标许可' : confirmAction === 'empty_root' ? '确认空目录起点' : '核对远端来源'"
       @keydown="onConfirmKeydown"
     >
       <div class="workbench-confirm-panel">
-        <h4>{{ confirmAction === 'consent' ? '确认当前目标许可' : '确认空目录起点' }}</h4>
+        <h4>{{ confirmAction === 'consent' ? '确认当前目标许可' : confirmAction === 'empty_root' ? '确认空目录起点' : '核对远端来源' }}</h4>
         <p v-if="confirmAction === 'consent'">
           确认前请先核实该 WebDAV 目录的访问范围。确认后只记录当前目标的许可并重新检查，不会自动上传、下载或恢复。
         </p>
-        <p v-else>
+        <p v-else-if="confirmAction === 'empty_root'">
           请确认当前远端目录完整且为空，并且是你已核实访问范围的目录。确认后只建立起点并重新检查，不会自动上传；如果目录已有内容，请取消。
         </p>
+        <template v-else>
+          <p>
+            核对会下载远端原件并产生网络流量，只用于验证来源、原件和关系；不会自动切换、恢复或覆盖当前档案，也不会自动上传备份。核实后仍需由你选择“接续工作”并在预览中再次确认。
+          </p>
+          <p data-d1="backup-workbench-encrypted-hint">
+            远端备份若已加密，请输入创建备份时使用的密码。错误口令或未输入时会保留原有选择并提示重新核对，不会跳过密码或自动确认后继。
+          </p>
+          <label class="workbench-password-label">
+            <span>备份密码（如远端备份已加密）</span>
+            <input
+              ref="verifyPasswordInput"
+              v-model="verifyPassword"
+              type="password"
+              class="workbench-password-input"
+              autocomplete="current-password"
+              data-d1="backup-workbench-verify-password"
+              :disabled="frozen"
+              placeholder="仅用于本次核对，关闭后清除"
+            />
+          </label>
+        </template>
         <p
           v-if="confirmAction === 'consent'"
           class="workbench-consent-notice"
@@ -759,7 +947,7 @@ onBeforeUnmount(() => {
             :disabled="frozen"
             @click="submitConfirm"
           >
-            {{ confirmAction === 'consent' ? '确认许可' : '确认空目录起点' }}
+            {{ confirmAction === 'consent' ? '确认许可' : confirmAction === 'empty_root' ? '确认空目录起点' : '核对来源' }}
           </button>
           <button
             ref="confirmCancelButton"
@@ -784,9 +972,24 @@ onBeforeUnmount(() => {
   padding: 10px 12px;
   background: var(--el-bg-color, #fff);
   min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   font-size: 13px;
   line-height: 1.5;
   overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.backup-workbench-status :deep(.el-alert) {
+  height: auto;
+  max-width: 100%;
+  min-width: 0;
+}
+.backup-workbench-status :deep(.el-alert__title),
+.backup-workbench-status :deep(.el-alert__description) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  height: auto;
 }
 .backup-workbench-status.is-compact {
   padding: 8px 10px;
@@ -832,6 +1035,9 @@ onBeforeUnmount(() => {
 .workbench-status-detail {
   margin: 2px 0 0;
   color: var(--el-text-color-regular, #606266);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .workbench-link-button {
   border: 0;
@@ -895,11 +1101,50 @@ onBeforeUnmount(() => {
   padding-left: 18px;
   color: var(--el-color-warning-dark-2, #b88230);
 }
-.workbench-actions {
+.workbench-actions,
+.workbench-compact-actions {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
   margin-top: 8px;
+}
+.workbench-verify-hint,
+.workbench-password-label {
+  margin: 8px 0 0;
+  color: var(--el-text-color-regular, #606266);
+  font-size: 0.92em;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  line-height: 1.5;
+}
+.workbench-action {
+  max-width: 100%;
+  height: auto;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  line-height: 1.4;
+}
+.workbench-password-label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.workbench-password-input {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  border: 1px solid var(--el-border-color, #dcdfe6);
+  border-radius: 6px;
+  padding: 5px 8px;
+  font: inherit;
+  min-height: 30px;
+}
+.workbench-password-input:focus-visible {
+  outline: 2px solid var(--el-color-primary, #409eff);
+  outline-offset: 2px;
 }
 .workbench-action {
   border: 1px solid var(--el-border-color, #dcdfe6);
@@ -941,6 +1186,7 @@ onBeforeUnmount(() => {
   max-width: min(520px, 94vw);
   max-height: 86vh;
   overflow: auto;
+  box-sizing: border-box;
   background: var(--el-bg-color, #fff);
   color: var(--el-text-color-primary, #303133);
   border-radius: 10px;

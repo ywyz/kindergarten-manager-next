@@ -117,6 +117,8 @@ BRIDGE_ALLOWED_ENDPOINTS = frozenset(
         "start_backup_workbench_check",
         "confirm_backup_workbench_target_consent",
         "confirm_backup_workbench_empty_target_root",
+        "verify_backup_workbench_remote",
+        "start_backup_workbench_continuation",
         "webdav_get_config",
         "save_webdav_config",
         "webdav_list_versions",
@@ -208,6 +210,11 @@ WORKBENCH_ERROR_MESSAGES = {
     "CONTINUITY_RESTORE_PENDING": "恢复尚未确认完成，请先完成恢复核对",
     "CONTINUITY_CONFIG_PENDING": "目标配置保存尚未确认，请重新保存配置",
     "RECOVERY_REQUIRED": "上次恢复需要处理，请重启应用",
+    "WEBDAV_ENDPOINT_CHANGED": "当前目标或配置已变化，请刷新状态后重试",
+    "CONTINUITY_UNSAVED_INPUT": "存在未保存输入，请先处理后再试",
+    "CONTINUITY_CHOICE_STALE": "核对已失效，请刷新状态后重新核对",
+    "RESTORE_BUSY": "已有维护操作正在进行，请稍后重试",
+    "WEBDAV_CHECK_BLOCKED": "远端版本集合或内容待核对，请重新检查",
 }
 
 # Required Word parts for a file to be accepted as a DOCX payload (spec
@@ -1805,6 +1812,15 @@ class D1HostApi:
             except Exception:
                 pass
 
+    def _sync_host_page_binding(self, ticket, generation) -> None:
+        host = self._maintenance_host
+        setter = getattr(host, "set_workbench_page_binding", None)
+        if callable(setter) and isinstance(ticket, str) and ticket:
+            try:
+                setter(ticket, generation)
+            except Exception:  # noqa: BLE001 - optional host seam
+                pass
+
     # -- document generation / retire path --------------------------------
     def _block_native_io(self) -> None:
         self._native_io_blocked = True
@@ -2232,6 +2248,8 @@ class D1HostApi:
             "manual_check": {"available": False},
             "target_consent": {"available": False, "binding": None},
             "empty_target_root": {"available": False, "binding": None},
+            "verify_remote": {"available": False, "binding": None},
+            "continue_work": {"available": False, "binding": None},
         }
         return view
 
@@ -2270,6 +2288,8 @@ class D1HostApi:
             "manual_check": {"available": False},
             "target_consent": {"available": False, "binding": None},
             "empty_target_root": {"available": False, "binding": None},
+            "verify_remote": {"available": False, "binding": None},
+            "continue_work": {"available": False, "binding": None},
         }
         base_ok = bool(
             view.get("available") is True
@@ -2339,6 +2359,25 @@ class D1HostApi:
                             "archive_change_seq"
                         ),
                         "check_id": context.get("check_id"),
+                        "device_id": context.get("device_id"),
+                        "ledger_generation": context.get(
+                            "ledger_generation"
+                        ),
+                        "check_set_digest": context.get(
+                            "check_set_digest"
+                        ),
+                        "candidate_snapshot_id": context.get(
+                            "candidate_snapshot_id"
+                        ),
+                        "candidate_version_name": context.get(
+                            "candidate_version_name"
+                        ),
+                        "candidate_package_sha256": context.get(
+                            "candidate_package_sha256"
+                        ),
+                        "candidate_package_size": context.get(
+                            "candidate_package_size"
+                        ),
                         "view_revision": view.get("view_revision"),
                         "scope_code": view.get("scope_code"),
                     }
@@ -2360,6 +2399,62 @@ class D1HostApi:
                     actions["empty_target_root"] = {
                         "available": True,
                         "binding": issue("empty_target_root"),
+                    }
+                digest = context.get("check_set_digest")
+                if (
+                    view.get("main_status") == "external_clue"
+                    and isinstance(view.get("check_id"), str)
+                    and bool(view.get("check_id"))
+                    and context.get("check_id") == view.get("check_id")
+                    and isinstance(digest, str)
+                    and bool(digest)
+                    and isinstance(context.get("device_id"), str)
+                    and bool(context.get("device_id"))
+                    and isinstance(
+                        context.get("ledger_generation"), str
+                    )
+                    and bool(context.get("ledger_generation"))
+                ):
+                    actions["verify_remote"] = {
+                        "available": True,
+                        "binding": issue("verify_remote"),
+                    }
+                candidate_size = context.get("candidate_package_size")
+                if (
+                    view.get("main_status") == "remote_successor"
+                    and view.get("has_unsaved_input") is not True
+                    and view.get("upload_unknown") is not True
+                    and view.get("uploading") is not True
+                    and isinstance(view.get("check_id"), str)
+                    and bool(view.get("check_id"))
+                    and context.get("check_id") == view.get("check_id")
+                    and isinstance(digest, str)
+                    and bool(digest)
+                    and isinstance(context.get("device_id"), str)
+                    and bool(context.get("device_id"))
+                    and isinstance(
+                        context.get("ledger_generation"), str
+                    )
+                    and bool(context.get("ledger_generation"))
+                    and isinstance(
+                        context.get("candidate_snapshot_id"), str
+                    )
+                    and bool(context.get("candidate_snapshot_id"))
+                    and isinstance(
+                        context.get("candidate_version_name"), str
+                    )
+                    and bool(context.get("candidate_version_name"))
+                    and isinstance(
+                        context.get("candidate_package_sha256"), str
+                    )
+                    and len(context.get("candidate_package_sha256"))
+                    == 64
+                    and type(candidate_size) is int
+                    and candidate_size > 0
+                ):
+                    actions["continue_work"] = {
+                        "available": True,
+                        "binding": issue("continue_work"),
                     }
                 return actions
 
@@ -2433,6 +2528,8 @@ class D1HostApi:
             "archive_profile_id",
             "archive_change_seq",
             "check_id",
+            "device_id",
+            "ledger_generation",
         ):
             if record.get(key) != context.get(key):
                 return False
@@ -2473,6 +2570,56 @@ class D1HostApi:
                 and bool(context.get("check_id"))
                 and context.get("check_id") == view.get("check_id")
                 and record.get("check_id") == context.get("check_id")
+            )
+        digest = context.get("check_set_digest")
+        if action == "verify_remote":
+            return bool(
+                view.get("main_status") == "external_clue"
+                and isinstance(context.get("check_id"), str)
+                and bool(context.get("check_id"))
+                and context.get("check_id") == view.get("check_id")
+                and isinstance(digest, str)
+                and bool(digest)
+                and record.get("check_set_digest") == digest
+                and isinstance(record.get("device_id"), str)
+                and bool(record.get("device_id"))
+                and isinstance(record.get("ledger_generation"), str)
+                and bool(record.get("ledger_generation"))
+            )
+        if action == "continue_work":
+            candidate_size = context.get("candidate_package_size")
+            return bool(
+                view.get("main_status") == "remote_successor"
+                and view.get("has_unsaved_input") is False
+                and view.get("upload_unknown") is not True
+                and view.get("uploading") is not True
+                and isinstance(context.get("check_id"), str)
+                and bool(context.get("check_id"))
+                and context.get("check_id") == view.get("check_id")
+                and isinstance(digest, str)
+                and bool(digest)
+                and record.get("check_set_digest") == digest
+                and isinstance(record.get("device_id"), str)
+                and bool(record.get("device_id"))
+                and isinstance(record.get("ledger_generation"), str)
+                and bool(record.get("ledger_generation"))
+                and isinstance(context.get("candidate_snapshot_id"), str)
+                and bool(context.get("candidate_snapshot_id"))
+                and record.get("candidate_snapshot_id")
+                == context.get("candidate_snapshot_id")
+                and isinstance(context.get("candidate_version_name"), str)
+                and bool(context.get("candidate_version_name"))
+                and record.get("candidate_version_name")
+                == context.get("candidate_version_name")
+                and isinstance(
+                    context.get("candidate_package_sha256"), str
+                )
+                and len(context.get("candidate_package_sha256")) == 64
+                and record.get("candidate_package_sha256")
+                == context.get("candidate_package_sha256")
+                and type(candidate_size) is int
+                and candidate_size > 0
+                and record.get("candidate_package_size") == candidate_size
             )
         return False
 
@@ -2729,6 +2876,215 @@ class D1HostApi:
         ):
             return self._workbench_error("WORKBENCH_ACTION_FAILED")
         return {"ok": True, "empty_root_confirmed": True}
+
+    def verify_backup_workbench_remote(
+        self, payload: object = None
+    ) -> dict:
+        """Restricted candidate package verification from external clue."""
+        code, host, page_before = self._workbench_action_guard()
+        if code is not None:
+            return self._workbench_error(code)
+        if (
+            not isinstance(payload, dict)
+            or "binding" not in payload
+            or set(payload.keys()) - {"binding", "password"}
+            or not isinstance(payload.get("binding"), str)
+            or not payload.get("binding")
+        ):
+            return self._workbench_error("INVALID_PAYLOAD")
+        password = payload.get("password")
+        if password is not None and (
+            not isinstance(password, str)
+            or not password
+            or len(password) > 1024
+        ):
+            return self._workbench_error("INVALID_PAYLOAD")
+        record = self._consume_workbench_binding(
+            payload.get("binding"), "verify_remote"
+        )
+        if record is None:
+            return self._workbench_error(
+                "WORKBENCH_CONFIRMATION_INVALID"
+            )
+        try:
+            fresh, context = self._workbench_fetch_status(host)
+        except Exception:
+            return self._workbench_error("WORKBENCH_ACTION_FAILED")
+        if fresh is None or context is None:
+            return self._workbench_error(
+                "WORKBENCH_CONFIRMATION_INVALID"
+            )
+        page_after = self._workbench_page_snapshot()
+        if not self._workbench_binding_matches(
+            record, "verify_remote", page_after, fresh, context
+        ):
+            return self._workbench_error(
+                "WORKBENCH_CONFIRMATION_INVALID"
+            )
+        code2, host2, _page2 = self._workbench_action_guard()
+        if code2 is not None:
+            return self._workbench_error(code2)
+        if host2 is not host:
+            return self._workbench_error(
+                "WORKBENCH_CONFIRMATION_INVALID"
+            )
+        try:
+            result = host2.verify_workbench_remote_candidates(
+                expected_host_instance_id=record.get(
+                    "host_instance_id"
+                ),
+                expected_config_epoch=record.get("config_epoch"),
+                expected_target=record.get("target"),
+                expected_config_generation=record.get(
+                    "config_generation"
+                ),
+                expected_device_id=record.get("device_id"),
+                expected_ledger_generation=record.get(
+                    "ledger_generation"
+                ),
+                expected_archive_lineage_id=record.get(
+                    "archive_profile_id"
+                ),
+                expected_archive_change_seq=record.get(
+                    "archive_change_seq"
+                ),
+                expected_check_id=record.get("check_id"),
+                expected_check_set_digest=record.get(
+                    "check_set_digest"
+                ),
+                password=password,
+            )
+        except Exception as exc:
+            return self._workbench_host_error(exc)
+        if self._workbench_page_snapshot() != page_before:
+            return self._workbench_error("INVALID_PAGE_BINDING")
+        if not isinstance(result, dict):
+            return self._workbench_error("WORKBENCH_ACTION_FAILED")
+        state = result.get("state")
+        if state not in {
+            "successor",
+            "reviewed",
+            "password_required",
+            "pending",
+        }:
+            state = "pending"
+        return {
+            "ok": True,
+            "verified": result.get("verified") is True,
+            "state": state,
+            "password_required": result.get("password_required") is True,
+        }
+
+    def start_backup_workbench_continuation(
+        self, payload: object = None
+    ) -> dict:
+        """One-click continuation bound to the unique trusted successor."""
+        code, host, page_before = self._workbench_action_guard()
+        if code is not None:
+            return self._workbench_error(code)
+        if (
+            not isinstance(payload, dict)
+            or set(payload.keys()) != {"binding"}
+            or not isinstance(payload.get("binding"), str)
+            or not payload.get("binding")
+        ):
+            return self._workbench_error("INVALID_PAYLOAD")
+        binding = payload["binding"]
+        record = self._consume_workbench_binding(
+            binding, "continue_work"
+        )
+        if record is None:
+            return self._workbench_error(
+                "WORKBENCH_CONFIRMATION_INVALID"
+            )
+        try:
+            fresh, context = self._workbench_fetch_status(host)
+        except Exception:
+            return self._workbench_error("WORKBENCH_ACTION_FAILED")
+        if fresh is None or context is None:
+            return self._workbench_error(
+                "WORKBENCH_CONFIRMATION_INVALID"
+            )
+        page_after = self._workbench_page_snapshot()
+        if not self._workbench_binding_matches(
+            record, "continue_work", page_after, fresh, context
+        ):
+            return self._workbench_error(
+                "WORKBENCH_CONFIRMATION_INVALID"
+            )
+        code2, host2, _page2 = self._workbench_action_guard()
+        if code2 is not None:
+            return self._workbench_error(code2)
+        if host2 is not host:
+            return self._workbench_error(
+                "WORKBENCH_CONFIRMATION_INVALID"
+            )
+        request_id = (
+            "wd5-continue-"
+            + hashlib.sha256(binding.encode("utf-8")).hexdigest()[:24]
+        )
+        try:
+            result = host2.start_workbench_continuation(
+                expected_host_instance_id=record.get(
+                    "host_instance_id"
+                ),
+                expected_config_epoch=record.get("config_epoch"),
+                expected_target=record.get("target"),
+                expected_config_generation=record.get(
+                    "config_generation"
+                ),
+                expected_device_id=record.get("device_id"),
+                expected_ledger_generation=record.get(
+                    "ledger_generation"
+                ),
+                expected_archive_lineage_id=record.get(
+                    "archive_profile_id"
+                ),
+                expected_archive_change_seq=record.get(
+                    "archive_change_seq"
+                ),
+                expected_check_id=record.get("check_id"),
+                expected_check_set_digest=record.get(
+                    "check_set_digest"
+                ),
+                expected_candidate_snapshot_id=record.get(
+                    "candidate_snapshot_id"
+                ),
+                expected_candidate_version_name=record.get(
+                    "candidate_version_name"
+                ),
+                expected_candidate_package_sha256=record.get(
+                    "candidate_package_sha256"
+                ),
+                expected_candidate_package_size=record.get(
+                    "candidate_package_size"
+                ),
+                request_id=request_id,
+            )
+        except Exception as exc:
+            return self._workbench_host_error(exc)
+        if self._workbench_page_snapshot() != page_before:
+            return self._workbench_error("INVALID_PAGE_BINDING")
+        if not isinstance(result, dict):
+            return self._workbench_error("WORKBENCH_ACTION_FAILED")
+        operation_id = result.get("operation_id")
+        generation = result.get("generation")
+        returned_request = result.get("request_id")
+        if (
+            not isinstance(operation_id, str)
+            or not operation_id
+            or type(generation) is not int
+            or generation <= 0
+            or not isinstance(returned_request, str)
+            or not returned_request
+        ):
+            return self._workbench_error("WORKBENCH_ACTION_FAILED")
+        return {
+            "ok": True,
+            "request_id": returned_request,
+            "operation_id": operation_id,
+            "generation": generation,
+        }
 
     def cancel_maintenance(self, payload: object = None) -> dict:
         if self._retired:
@@ -3129,6 +3485,9 @@ class D1HostApi:
             # business-ready confirmation must not carry over to the new
             # page. Keep this in the same page lock as the ticket swap.
             self._set_install_business_ready(False)
+        self._sync_host_page_binding(
+            result.get("page_ticket"), result.get("document_generation")
+        )
         if self._ready_receipt is not None:
             result["update_install"] = self._ready_receipt.public_bootstrap()
         return result
