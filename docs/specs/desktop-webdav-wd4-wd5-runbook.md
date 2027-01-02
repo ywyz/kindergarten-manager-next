@@ -1,6 +1,6 @@
 # WD4、WD5　工作台状态与换机接续运行单
 
-[实施方案](desktop-webdav-continuity.md) · [验收](desktop-webdav-continuity-acceptance.md) · [WD2、WD3](desktop-webdav-wd2-wd3-runbook.md) · [WD4 交接](../tasks/current.md#wd4-执行提示词) · [WD5 提示词](../tasks/current.md#wd5-执行提示词)
+[实施方案](desktop-webdav-continuity.md) · [验收](desktop-webdav-continuity-acceptance.md) · [WD2、WD3](desktop-webdav-wd2-wd3-runbook.md) · [WD4 交接](../tasks/current.md#wd4-执行提示词) · [WD5 交接](../tasks/current.md#wd5-执行提示词)
 
 遵循[共同执行条件](../bootstrap/desktop-development-readiness-20261227.md)。下列文案为候选文案。教师看到的原生界面、模拟组件和脚本结果各自记录。
 
@@ -45,6 +45,8 @@
 4.2、4.4 逐行切状态，交叉未传＋离线、未保存＋远端新版、上传中再保存、失败后仍有成功时间及两边修改。对照首页、详情和重启。记录键盘操作、缩放和小窗。误导性成功、敏感详情出现在首页、失去编辑内容或切档串状态均退修。撤出界面候选仍保留账本与本机编辑保护。
 
 ## WD5　从提示到确认接续
+
+[5.1–5.5 复验与整合](../bootstrap/desktop-webdav-wd5-review.md)记录确认失效、整组保护、第三点、中断回退、已安装待核及实机未验范围。
 
 ### G0、G1 接口与身份
 
