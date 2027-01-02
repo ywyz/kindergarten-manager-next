@@ -467,6 +467,7 @@ class MaintenanceHost:
         self._schedule_authority = 0
         self._schedule_binding_local = threading.local()
         self._config_epoch = 0
+        self._archive_resource_cache: tuple[tuple[Any, ...], float, str | None] | None = None
         self._managed_selections: dict[str, Any] = {}
         self._managed_consumed: set[str] = set()
         # Read-only remote origin of a WebDAV-staged selection.  Kept apart
@@ -1168,27 +1169,121 @@ class MaintenanceHost:
                 "code": str(getattr(exc, "code", "CONTINUITY_STATUS_UNAVAILABLE")),
             }
 
+    def _require_workbench_expected_scope(
+        self,
+        *,
+        expected_target: str | None = None,
+        expected_config_generation: str | None = None,
+        expected_archive_lineage_id: str | None = None,
+        expected_archive_change_seq: int | None = None,
+        expected_host_instance_id: str | None = None,
+        expected_config_epoch: int | None = None,
+    ) -> None:
+        """Reject a stale confirmation without writing any operation record."""
+        if (
+            expected_host_instance_id is not None
+            and expected_host_instance_id != self._host_instance_id
+        ):
+            raise MaintenanceHostError(
+                "WEBDAV_SCOPE_CHANGED",
+                "宿主实例已变化，请刷新状态后重试",
+            )
+        if expected_config_epoch is not None and (
+            type(expected_config_epoch) is not int
+            or expected_config_epoch != self._config_epoch
+        ):
+            raise MaintenanceHostError(
+                "WEBDAV_SCOPE_CHANGED",
+                "目标配置代已变化，请刷新状态后重试",
+            )
+        if (
+            expected_target is not None
+            or expected_config_generation is not None
+        ):
+            _endpoint, target, generation = self._webdav_target_identity_now()
+            if (
+                expected_target is not None
+                and target != expected_target
+            ) or (
+                expected_config_generation is not None
+                and generation != expected_config_generation
+            ):
+                raise MaintenanceHostError(
+                    "WEBDAV_SCOPE_CHANGED",
+                    "当前目标或配置已变化，请刷新状态后重试",
+                )
+        if (
+            expected_archive_lineage_id is not None
+            or expected_archive_change_seq is not None
+        ):
+            identity = self._read_archive_identity()
+            if not isinstance(identity, dict):
+                raise MaintenanceHostError(
+                    "WEBDAV_SCOPE_CHANGED",
+                    "当前档案无法核对，请刷新状态后重试",
+                )
+            if (
+                expected_archive_lineage_id is not None
+                and identity.get("lineage_id")
+                != expected_archive_lineage_id
+            ) or (
+                expected_archive_change_seq is not None
+                and identity.get("change_seq") != expected_archive_change_seq
+            ):
+                raise MaintenanceHostError(
+                    "WEBDAV_SCOPE_CHANGED",
+                    "当前档案内容已变化，请刷新状态后重试",
+                )
+
     def grant_webdav_continuity_consent(
-        self, *, consent_version: int = 1
+        self,
+        *,
+        consent_version: int = 1,
+        expected_target: str | None = None,
+        expected_config_generation: str | None = None,
+        expected_archive_lineage_id: str | None = None,
+        expected_archive_change_seq: int | None = None,
+        expected_host_instance_id: str | None = None,
+        expected_config_epoch: int | None = None,
     ) -> dict[str, Any]:
         """Record explicit teacher consent for the current private target/C."""
         self._require_operable()
+        if self._retired:
+            raise MaintenanceHostError("HOST_RETIRED", "宿主已退休，请重新打开应用")
         ledger = self.continuity_store
-        if ledger is None:
+        if ledger is None or getattr(ledger, "unavailable", False):
             raise MaintenanceHostError("CONTINUITY_LEDGER_UNAVAILABLE", "接续账本不可用")
         with self._lock:
+            self._require_workbench_expected_scope(
+                expected_target=expected_target,
+                expected_config_generation=expected_config_generation,
+                expected_archive_lineage_id=expected_archive_lineage_id,
+                expected_archive_change_seq=expected_archive_change_seq,
+                expected_host_instance_id=expected_host_instance_id,
+                expected_config_epoch=expected_config_epoch,
+            )
             self._require_continuity_ready("webdav")
             endpoint, target, generation = self._webdav_target_identity_now()
-        try:
-            result = ledger.record_target_consent(
-                "webdav", target, generation, consent_version=consent_version
+            self._require_workbench_expected_scope(
+                expected_target=expected_target,
+                expected_config_generation=expected_config_generation,
+                expected_archive_lineage_id=expected_archive_lineage_id,
+                expected_archive_change_seq=expected_archive_change_seq,
+                expected_host_instance_id=expected_host_instance_id,
+                expected_config_epoch=expected_config_epoch,
             )
-        except Exception as exc:  # noqa: BLE001
-            raise MaintenanceHostError(
-                str(getattr(exc, "code", "CONTINUITY_CONSENT_FAILED")),
-                "无法记录目标许可",
-            ) from exc
-        with self._lock:
+            try:
+                result = ledger.record_target_consent(
+                    "webdav",
+                    target,
+                    generation,
+                    consent_version=consent_version,
+                )
+            except Exception as exc:  # noqa: BLE001
+                raise MaintenanceHostError(
+                    str(getattr(exc, "code", "CONTINUITY_CONSENT_FAILED")),
+                    "无法记录目标许可",
+                ) from exc
             self._cancel_webdav_checks_locked(
                 "WEBDAV_CHECK_INVALIDATED", "目标许可已更新，重新检查"
             )
@@ -1203,13 +1298,33 @@ class MaintenanceHost:
             "target_safe": True,
         }
 
-    def confirm_webdav_empty_target_root(self) -> dict[str, Any]:
+    def confirm_webdav_empty_target_root(
+        self,
+        *,
+        expected_target: str | None = None,
+        expected_config_generation: str | None = None,
+        expected_check_id: str | None = None,
+        expected_archive_lineage_id: str | None = None,
+        expected_archive_change_seq: int | None = None,
+        expected_host_instance_id: str | None = None,
+        expected_config_epoch: int | None = None,
+    ) -> dict[str, Any]:
         """Confirm a complete empty authorized target as an independent root."""
         self._require_operable()
+        if self._retired:
+            raise MaintenanceHostError("HOST_RETIRED", "宿主已退休，请重新打开应用")
         ledger = self.continuity_store
-        if ledger is None:
+        if ledger is None or getattr(ledger, "unavailable", False):
             raise MaintenanceHostError("CONTINUITY_LEDGER_UNAVAILABLE", "接续账本不可用")
         with self._lock:
+            self._require_workbench_expected_scope(
+                expected_target=expected_target,
+                expected_config_generation=expected_config_generation,
+                expected_archive_lineage_id=expected_archive_lineage_id,
+                expected_archive_change_seq=expected_archive_change_seq,
+                expected_host_instance_id=expected_host_instance_id,
+                expected_config_epoch=expected_config_epoch,
+            )
             self._require_continuity_ready("webdav")
             endpoint, target, generation = self._webdav_target_identity_now()
             scope = self._webdav_check_scope(endpoint, self.webdav_store)
@@ -1240,6 +1355,14 @@ class MaintenanceHost:
                     "WEBDAV_ROOT_UNVERIFIED",
                     "尚未确认远端目录完整且为空，不能建立独立起点",
                 )
+            if (
+                expected_check_id is not None
+                and str(record.get("check_id") or "") != expected_check_id
+            ):
+                raise MaintenanceHostError(
+                    "WEBDAV_ROOT_UNVERIFIED",
+                    "空目录检查已变化，请刷新状态后重试",
+                )
             decision = record.get("decision")
             reason = ""
             if isinstance(decision, dict):
@@ -1250,16 +1373,24 @@ class MaintenanceHost:
                     "WEBDAV_ROOT_UNVERIFIED",
                     "尚未在明确许可后完成空目录复核",
                 )
-        try:
-            confirmed = ledger.confirm_empty_target_root(
-                "webdav", target, generation
+            # Last-moment recheck before the operation record is written.
+            self._require_workbench_expected_scope(
+                expected_target=expected_target,
+                expected_config_generation=expected_config_generation,
+                expected_archive_lineage_id=expected_archive_lineage_id,
+                expected_archive_change_seq=expected_archive_change_seq,
+                expected_host_instance_id=expected_host_instance_id,
+                expected_config_epoch=expected_config_epoch,
             )
-        except Exception as exc:  # noqa: BLE001
-            raise MaintenanceHostError(
-                str(getattr(exc, "code", "CONTINUITY_CONSENT_REQUIRED")),
-                "需先取得目标许可并确认空目录",
-            ) from exc
-        with self._lock:
+            try:
+                confirmed = ledger.confirm_empty_target_root(
+                    "webdav", target, generation
+                )
+            except Exception as exc:  # noqa: BLE001
+                raise MaintenanceHostError(
+                    str(getattr(exc, "code", "CONTINUITY_CONSENT_REQUIRED")),
+                    "需先取得目标许可并确认空目录",
+                ) from exc
             self._cancel_webdav_checks_locked(
                 "WEBDAV_CHECK_INVALIDATED", "空目录起点已确认，重新检查"
             )
@@ -2896,6 +3027,11 @@ class MaintenanceHost:
                             destination="webdav",
                             name=name,
                             full=True,
+                            target=str(detail.get("target") or "") or None,
+                            config_generation=(
+                                str(detail.get("config_generation") or "")
+                                or None
+                            ),
                         )
                         plan_updated = True
                     except Exception:  # noqa: BLE001
@@ -6739,10 +6875,21 @@ class MaintenanceHost:
                     store.save(schedule)
                     if self.continuity_store is not None:
                         try:
+                            plan_target = None
+                            plan_config = None
+                            if isinstance(op, dict):
+                                raw_target = op.get("_ledger_target")
+                                if isinstance(raw_target, str) and raw_target:
+                                    plan_target = raw_target
+                                raw_config = op.get("_ledger_config_generation")
+                                if isinstance(raw_config, str) and raw_config:
+                                    plan_config = raw_config
                             self.continuity_store.record_plan_success(
                                 destination=destination,
                                 name=name,
                                 full=full,
+                                target=plan_target,
+                                config_generation=plan_config,
                             )
                         except Exception:  # noqa: BLE001 - separate ledger fact
                             _LOGGER.warning("CONTINUITY_LEDGER_WRITE_FAILED")
@@ -6973,6 +7120,163 @@ class MaintenanceHost:
             return None
         return {"lineage_id": row[0], "change_seq": row[1]}
 
+    @staticmethod
+    def _strict_wd1_timestamp(value: object) -> str | None:
+        """Return the original WD1 naive-UTC text only when strictly legal."""
+        if not isinstance(value, str):
+            return None
+        try:
+            parsed = datetime.strptime(value, "%Y-%m-%d %H:%M:%S.%f")
+        except (TypeError, ValueError):
+            return None
+        canonical = (
+            f"{parsed.year:04d}-{parsed.month:02d}-{parsed.day:02d} "
+            f"{parsed.hour:02d}:{parsed.minute:02d}:{parsed.second:02d}."
+            f"{parsed.microsecond:06d}"
+        )
+        return value if canonical == value else None
+
+    def _read_workbench_archive_identity(self) -> dict[str, Any] | None:
+        """One read-only query for active lineage, N and strict last save."""
+        runtime = self._runtime_for_ledger()
+        db_path = getattr(runtime, "db_path", None) if runtime is not None else None
+        if db_path is None:
+            return None
+        import sqlite3
+
+        path = Path(db_path)
+        if not path.is_file():
+            return None
+        try:
+            connection = sqlite3.connect(
+                f"{path.as_uri()}?mode=ro", uri=True
+            )
+            try:
+                columns = {
+                    str(row[1])
+                    for row in connection.execute(
+                        "PRAGMA table_info(local_continuity_state)"
+                    ).fetchall()
+                }
+                if "lineage_id" not in columns or "change_seq" not in columns:
+                    return None
+                has_last_change = "last_change_at" in columns
+                if has_last_change:
+                    rows = connection.execute(
+                        "SELECT lineage_id, change_seq, last_change_at "
+                        "FROM local_continuity_state"
+                    ).fetchall()
+                else:
+                    rows = [
+                        (row[0], row[1], None)
+                        for row in connection.execute(
+                            "SELECT lineage_id, change_seq "
+                            "FROM local_continuity_state"
+                        ).fetchall()
+                    ]
+            finally:
+                connection.close()
+        except Exception:  # noqa: BLE001 - unreadable compatibility shape
+            return None
+        if len(rows) != 1:
+            return None
+        lineage, sequence, last_change = rows[0]
+        if (
+            not isinstance(lineage, str)
+            or not (16 <= len(lineage) <= 64)
+            or not all(
+                ch.isascii() and (ch.isalnum() or ch in "_-")
+                for ch in lineage
+            )
+            or type(sequence) is not int
+            or sequence < 0
+        ):
+            return None
+        last_save = None
+        if has_last_change and sequence > 0:
+            last_save = self._strict_wd1_timestamp(last_change)
+        return {
+            "lineage_id": lineage,
+            "change_seq": sequence,
+            "last_change_at": last_save,
+        }
+
+    def _archive_resource_issue(
+        self, db_path: Path, identity: dict[str, Any] | None
+    ) -> str | None:
+        """Cache the expensive full archive/resource digest per generation.
+
+        Status polling may run every few seconds; it must not re-hash every
+        registered photo each time.  Cache keys include archive identity/N,
+        the DB file generation stamp, the validator function identity and the
+        data root, so archive edits or a validator change recompute at once.
+        """
+        def stat_identity(value) -> tuple[Any, ...]:
+            return (
+                getattr(value, "st_dev", None),
+                getattr(value, "st_ino", None),
+                getattr(value, "st_mode", None),
+                value.st_size,
+                value.st_mtime_ns,
+                value.st_ctime_ns,
+                getattr(value, "st_nlink", None),
+            )
+
+        try:
+            stat = db_path.stat()
+            db_stamp = stat_identity(stat)
+        except OSError:
+            db_stamp = None
+        runtime = self._runtime_for_ledger()
+        data_root = getattr(runtime, "data_dir", None) if runtime is not None else None
+        validator = self._validate_archive_resources
+        validator_token = getattr(validator, "__func__", validator)
+        try:
+            from pathlib import PurePosixPath
+
+            from app.local import backup_validate
+
+            source_root = Path(data_root) if data_root is not None else db_path.parent
+            entries = list(backup_validate.iter_registered_resources(db_path))
+            stamp_items = []
+            for entry in entries:
+                rel = entry.get("path") if isinstance(entry, dict) else None
+                if not isinstance(rel, str):
+                    stamp_items.append((repr(rel), None))
+                    continue
+                source = source_root.joinpath(*PurePosixPath(rel).parts)
+                try:
+                    source_stat = source.stat()
+                    stamp_items.append((rel, stat_identity(source_stat)))
+                except OSError:
+                    stamp_items.append((rel, None))
+            resource_stamp = tuple(stamp_items)
+        except Exception:  # noqa: BLE001 - uncertain identity must revalidate
+            return validator(db_path)
+        key = (
+            str(db_path),
+            identity.get("lineage_id") if isinstance(identity, dict) else None,
+            identity.get("change_seq") if isinstance(identity, dict) else None,
+            db_stamp,
+            str(data_root) if data_root is not None else None,
+            resource_stamp,
+            validator_token,
+        )
+        now = time.monotonic()
+        with self._lock:
+            cached = self._archive_resource_cache
+            if (
+                isinstance(cached, tuple)
+                and len(cached) == 3
+                and cached[0] == key
+                and now - cached[1] < 30.0
+            ):
+                return cached[2]
+        result = validator(db_path)
+        with self._lock:
+            self._archive_resource_cache = (key, now, result)
+        return result
+
     def _validate_archive_resources(self, db_path: Path) -> str | None:
         """Read-only check of current archive continuity and required files.
 
@@ -6998,16 +7302,13 @@ class MaintenanceHost:
                     ).fetchall()
                 }
                 if (
-                    "local_profile" not in tables
-                    and "alembic_version" not in tables
+                    "local_profile" in tables
+                    or "alembic_version" in tables
                 ):
-                    # Minimal synthetic continuity fixture: no business
-                    # resource tables to verify.
-                    return None
-                backup_validate._logical_checks(connection)  # noqa: SLF001
-                if "local_listening_records" in tables:
-                    backup_validate._listening_checks(connection)  # noqa: SLF001
-                backup_validate._record_history_checks(connection)  # noqa: SLF001
+                    backup_validate._logical_checks(connection)  # noqa: SLF001
+                    if "local_listening_records" in tables:
+                        backup_validate._listening_checks(connection)  # noqa: SLF001
+                    backup_validate._record_history_checks(connection)  # noqa: SLF001
             finally:
                 connection.close()
             runtime = self._runtime_for_ledger()
@@ -7502,8 +7803,8 @@ class MaintenanceHost:
             if db_path is None:
                 archive_issue = "CONTINUITY_ARCHIVE_UNVERIFIED"
             else:
-                resource_issue = self._validate_archive_resources(
-                    Path(db_path)
+                resource_issue = self._archive_resource_issue(
+                    Path(db_path), identity
                 )
         targets: list[dict[str, str]] = []
         target_issue: str | None = None
@@ -7608,6 +7909,568 @@ class MaintenanceHost:
 
     def backup_continuity_status(self) -> dict[str, Any]:
         return self._safe_continuity_status()
+
+    def _webdav_target_for_status(self) -> tuple[dict[str, Any], Any | None]:
+        store = self.webdav_store
+        empty = {
+            "configured": False,
+            "target": None,
+            "config_generation": None,
+            "issue": "CONTINUITY_TARGET_UNCONFIGURED",
+            "store_id": id(store) if store is not None else None,
+        }
+        if store is None:
+            return empty, None
+        try:
+            metadata_fn = getattr(store, "metadata", None)
+            metadata = metadata_fn() if callable(metadata_fn) else None
+            meta_generation = None
+            if isinstance(metadata, dict):
+                if metadata.get("configured") is False:
+                    return empty, None
+                meta_generation = metadata.get("config_generation")
+                if metadata.get("configured") is True and not (
+                    isinstance(meta_generation, str) and meta_generation
+                ):
+                    return {
+                        **empty,
+                        "issue": "CONTINUITY_TARGET_UNVERIFIED",
+                    }, None
+            endpoint = self._load_endpoint_from(store)
+            maybe_target, maybe_generation = self._target_identity(
+                "webdav", endpoint, store
+            )
+            if not (
+                isinstance(maybe_target, str)
+                and maybe_target
+                and isinstance(maybe_generation, str)
+                and maybe_generation
+            ):
+                return {
+                    **empty,
+                    "issue": "CONTINUITY_TARGET_UNVERIFIED",
+                }, None
+            if (
+                isinstance(meta_generation, str)
+                and meta_generation
+                and meta_generation != maybe_generation
+            ):
+                return {
+                    **empty,
+                    "issue": "CONTINUITY_TARGET_UNVERIFIED",
+                }, None
+            return (
+                {
+                    "configured": True,
+                    "target": maybe_target,
+                    "config_generation": maybe_generation,
+                    "issue": None,
+                    "store_id": id(store),
+                },
+                endpoint,
+            )
+        except MaintenanceHostError as exc:
+            issue = (
+                "CONTINUITY_TARGET_UNCONFIGURED"
+                if exc.code == "WEBDAV_NOT_CONFIGURED"
+                else "CONTINUITY_TARGET_UNVERIFIED"
+            )
+            return {**empty, "issue": issue}, None
+        except Exception:  # noqa: BLE001 - unreadable target stays unverified
+            return {
+                **empty,
+                "issue": "CONTINUITY_TARGET_UNVERIFIED",
+            }, None
+
+    def _archive_status_probe(self) -> dict[str, Any]:
+        try:
+            identity = self._read_workbench_archive_identity()
+        except Exception:  # noqa: BLE001 - status stays a conservative value
+            return {
+                "available": False,
+                "lineage_id": None,
+                "change_seq": None,
+                "last_change_at": None,
+                "db_stamp": None,
+            }
+        if not isinstance(identity, dict):
+            return {
+                "available": False,
+                "lineage_id": None,
+                "change_seq": None,
+                "last_change_at": None,
+                "db_stamp": None,
+            }
+        lineage = identity.get("lineage_id")
+        change_seq = identity.get("change_seq")
+        if (
+            not isinstance(lineage, str)
+            or not lineage
+            or type(change_seq) is not int
+            or change_seq < 0
+        ):
+            return {
+                "available": False,
+                "lineage_id": None,
+                "change_seq": None,
+                "last_change_at": None,
+                "db_stamp": None,
+            }
+        runtime = self._runtime_for_ledger()
+        db_path = getattr(runtime, "db_path", None) if runtime is not None else None
+        stamp = None
+        if db_path is not None:
+            try:
+                stat = Path(db_path).stat()
+                stamp = (str(db_path), stat.st_mtime_ns, stat.st_size)
+            except OSError:
+                stamp = (str(db_path), None, None)
+        return {
+            "available": True,
+            "lineage_id": lineage,
+            "change_seq": change_seq,
+            "last_change_at": identity.get("last_change_at"),
+            "db_stamp": stamp,
+        }
+
+    def _continuity_status_probe(self) -> dict[str, Any]:
+        ledger = self.continuity_store
+        if ledger is None:
+            return {"kind": "none"}
+        probe = getattr(ledger, "workbench_probe", None)
+        if callable(probe):
+            try:
+                value = probe()
+                if isinstance(value, dict):
+                    return value
+            except Exception as exc:  # noqa: BLE001 - identity still differs
+                return {
+                    "object_id": id(ledger),
+                    "read_error": type(exc).__name__,
+                }
+        return {
+            "object_id": id(ledger),
+            "unavailable": bool(getattr(ledger, "unavailable", False)),
+        }
+
+    def _workbench_probe(self) -> tuple[dict[str, Any], Any | None, dict[str, Any]]:
+        target_info, endpoint = self._webdav_target_for_status()
+        archive = self._archive_status_probe()
+        ledger = self._continuity_status_probe()
+        with self._lock:
+            host_state = {
+                "host_id": self._host_instance_id,
+                "host_object": id(self),
+                "retired": bool(self._retired),
+                "recovery_required": bool(self._recovery_required),
+                "config_epoch": int(self._config_epoch),
+                "unsaved_input": bool(self._unsaved_input),
+                "continuity_corrupt": self._continuity_corrupt,
+            }
+            active_ids = sorted(
+                str(op.get("operation_id") or "")
+                for op in self._ops.values()
+                if op.get("phase") not in _TERMINAL
+                and op.get("kind") == "backup"
+                and op.get("category") == "webdav"
+            )
+            check_records = []
+            for scope, record in self._webdav_checks.items():
+                if not isinstance(record, dict):
+                    continue
+                cancel = record.get("cancel")
+                check_records.append(
+                    (
+                        tuple(str(item) for item in scope)
+                        if isinstance(scope, tuple)
+                        else (),
+                        id(record),
+                        record.get("check_id"),
+                        record.get("seq"),
+                        record.get("state"),
+                        record.get("classification"),
+                        record.get("updated_at"),
+                        record.get("completed_at"),
+                        bool(
+                            hasattr(cancel, "is_set") and cancel.is_set()
+                        ),
+                    )
+                )
+            check_records.sort(key=repr)
+        target_key_probe = {
+            key: target_info.get(key)
+            for key in (
+                "configured",
+                "target",
+                "config_generation",
+                "issue",
+                "store_id",
+            )
+        }
+        probe = {
+            "host": host_state,
+            "target": target_key_probe,
+            "archive": archive,
+            "ledger": ledger,
+            "active_ids": active_ids,
+            "check_records": check_records,
+        }
+        return probe, endpoint, target_info
+
+    def _conservative_workbench_raw(self, reason: str) -> dict[str, Any]:
+        with self._lock:
+            unsaved = bool(self._unsaved_input)
+            recovery_required = bool(self._recovery_required)
+        return {
+            "available": False,
+            "configured": False,
+            "recovery_required": recovery_required,
+            "scope_identity": None,
+            "target": None,
+            "config_generation": None,
+            "archive_profile_id": None,
+            "archive_change_seq": None,
+            "archive_last_change_at": None,
+            "target_issue": reason,
+            "ledger_status": {
+                "available": False,
+                "state": "unavailable",
+                "reasons": [reason],
+            },
+            "snapshot": {},
+            "check": None,
+            "active_operation_ids": [],
+            "unsaved_input": unsaved,
+        }
+
+    def _collect_workbench_raw(
+        self,
+        probe: dict[str, Any],
+        endpoint: Any | None,
+        target_info: dict[str, Any],
+    ) -> dict[str, Any]:
+        configured = target_info.get("configured") is True
+        target = target_info.get("target") if configured else None
+        generation = (
+            target_info.get("config_generation") if configured else None
+        )
+        archive = probe.get("archive") or {}
+        archive_profile = (
+            archive.get("lineage_id") if archive.get("available") else None
+        )
+        archive_change_seq = (
+            archive.get("change_seq")
+            if archive.get("available") is True
+            and type(archive.get("change_seq")) is int
+            else None
+        )
+        archive_last_change_at = None
+        if (
+            archive.get("available") is True
+            and isinstance(archive_profile, str)
+            and archive_profile
+            and type(archive_change_seq) is int
+            and archive_change_seq > 0
+        ):
+            candidate = archive.get("last_change_at")
+            if isinstance(candidate, str):
+                archive_last_change_at = candidate
+        base_status = self._safe_continuity_status()
+        snapshot: dict[str, Any] = {}
+        if self.continuity_store is not None:
+            try:
+                if configured and target and generation:
+                    snapshot = self.continuity_store.workbench_snapshot(
+                        "webdav", str(target), str(generation)
+                    )
+                else:
+                    snapshot = self.continuity_store.workbench_snapshot(
+                        "webdav", None, None
+                    )
+            except Exception:  # noqa: BLE001 - fail closed in projection
+                snapshot = {}
+        if not isinstance(snapshot, dict):
+            snapshot = {}
+        check_raw = None
+        check_empty_root_ready = False
+        if configured and endpoint is not None and snapshot:
+            device = snapshot.get("device_id")
+            profile = snapshot.get("profile_id")
+            run_generation = snapshot.get("generation")
+            if (
+                isinstance(device, str)
+                and device
+                and isinstance(profile, str)
+                and profile
+                and isinstance(run_generation, str)
+                and run_generation
+                and snapshot.get("ledger_present") is not False
+                and isinstance(archive_profile, str)
+                and archive_profile
+                and profile == archive_profile
+            ):
+                scope_tuple = (
+                    device,
+                    profile,
+                    run_generation,
+                    "webdav",
+                    str(target),
+                    str(generation),
+                )
+                with self._lock:
+                    record = self._webdav_checks.get(scope_tuple)
+                    cancel = (
+                        record.get("cancel")
+                        if isinstance(record, dict)
+                        else None
+                    )
+                    if (
+                        isinstance(record, dict)
+                        and record.get("scope") == scope_tuple
+                        and record.get("host_id") == self._host_instance_id
+                        and record.get("config_epoch") == self._config_epoch
+                        and not (
+                            hasattr(cancel, "is_set") and cancel.is_set()
+                        )
+                    ):
+                        check_raw = self._public_webdav_check_locked(record)
+                        try:
+                            decision = record.get("decision")
+                            reason = ""
+                            if isinstance(decision, dict):
+                                reason = str(decision.get("reason") or "")
+                            reason = reason or str(record.get("reason") or "")
+                            check_empty_root_ready = bool(
+                                record.get("complete") is True
+                                and record.get("truncated") is False
+                                and int(record.get("raw_valid_count") or 0) == 0
+                                and int(record.get("descriptor_count") or 0) == 0
+                                and int(record.get("partial_count") or 0) == 0
+                                and int(record.get("unknown_count") or 0) == 0
+                                and not record.get("visible_versions")
+                                and reason != "CONSENT_REQUIRED"
+                            )
+                        except Exception:  # noqa: BLE001 - not verifiable
+                            check_empty_root_ready = False
+        with self._lock:
+            active_ids = [
+                op["operation_id"]
+                for op in self._ops.values()
+                if op.get("phase") not in _TERMINAL
+                and op.get("kind") == "backup"
+                and op.get("category") == "webdav"
+            ]
+            unsaved = bool(self._unsaved_input)
+            config_epoch = self._config_epoch
+            recovery_required = bool(self._recovery_required)
+        if snapshot:
+            scope_identity_parts = [
+                self._host_instance_id,
+                str(config_epoch),
+                str(snapshot.get("device_id") or ""),
+                str(snapshot.get("profile_id") or ""),
+                str(snapshot.get("generation") or ""),
+                str(target or ""),
+                str(generation or ""),
+                str(archive_profile or ""),
+            ]
+        else:
+            scope_identity_parts = [
+                self._host_instance_id,
+                str(config_epoch),
+                "",
+                str(archive_profile or ""),
+                "",
+                str(target or ""),
+                str(generation or ""),
+                str(archive_profile or ""),
+            ]
+        return {
+            "available": True,
+            "configured": configured,
+            "recovery_required": recovery_required,
+            "scope_identity": "|".join(scope_identity_parts),
+            "target": target,
+            "config_generation": generation,
+            "archive_profile_id": archive_profile,
+            "archive_change_seq": archive_change_seq,
+            "archive_last_change_at": archive_last_change_at,
+            "target_issue": target_info.get("issue"),
+            "ledger_status": base_status,
+            "snapshot": snapshot,
+            "check": check_raw,
+            "check_empty_root_ready": check_empty_root_ready,
+            "active_operation_ids": active_ids,
+            "unsaved_input": unsaved,
+            "host_instance_id": self._host_instance_id,
+            "config_epoch": config_epoch,
+        }
+
+    def _workbench_status_raw(self) -> dict[str, Any]:
+        """Gather one coherent read-only host snapshot; no network I/O.
+
+        Host/config epoch, target/config generation, archive lineage/N/DB
+        stamp, ledger bytes and active operation/check generation are probed
+        before and after.  Any change discards the mixed read and retries a
+        bounded number of times; persistent instability fails closed without
+        reusing the old target or success time.
+        """
+        if self._retired:
+            return {
+                "available": False,
+                "configured": False,
+                "recovery_required": bool(self._recovery_required),
+                "scope_identity": self._host_instance_id,
+                "target": None,
+                "config_generation": None,
+                "archive_profile_id": None,
+                "ledger_status": {"available": False, "state": "unavailable"},
+                "snapshot": {},
+                "check": None,
+                "active_operation_ids": [],
+                "unsaved_input": bool(self._unsaved_input),
+            }
+        for _attempt in range(3):
+            try:
+                before, endpoint, target_info = self._workbench_probe()
+            except Exception:  # noqa: BLE001 - unreadable snapshot fails closed
+                return self._conservative_workbench_raw(
+                    "CONTINUITY_STATUS_UNAVAILABLE"
+                )
+            if before.get("host", {}).get("retired"):
+                return self._conservative_workbench_raw(
+                    "HOST_RETIRED"
+                )
+            try:
+                raw = self._collect_workbench_raw(
+                    before, endpoint, target_info
+                )
+            except Exception:  # noqa: BLE001 - discard mixed/failed read
+                raw = None
+            try:
+                after, _endpoint, _target = self._workbench_probe()
+            except Exception:  # noqa: BLE001 - cannot verify coherence
+                after = None
+            if raw is not None and after == before:
+                return raw
+        return self._conservative_workbench_raw(
+            "CONTINUITY_STATUS_CHANGED"
+        )
+
+    def backup_workbench_status(self) -> dict[str, Any]:
+        """WD4 same-generation read-only status projection (no I/O network)."""
+        import continuity_view
+
+        try:
+            return continuity_view.build_backup_workbench_status(
+                self._workbench_status_raw()
+            )
+        except Exception:  # noqa: BLE001 - status always returns a safe value
+            return continuity_view.build_backup_workbench_status(
+                {
+                    "available": False,
+                    "configured": False,
+                    "recovery_required": bool(self._recovery_required),
+                    "scope_identity": self._host_instance_id,
+                    "target": None,
+                    "config_generation": None,
+                    "archive_profile_id": None,
+                    "ledger_status": {
+                        "available": False,
+                        "state": "unavailable",
+                    },
+                    "snapshot": {},
+                    "check": None,
+                    "active_operation_ids": [],
+                    "unsaved_input": bool(self._unsaved_input),
+                }
+            )
+
+    def get_backup_workbench_status(self) -> dict[str, Any]:
+        return self.backup_workbench_status()
+
+    def backup_workbench_status_with_context(self) -> dict[str, Any]:
+        """Internal status + binding context; raw context never crosses UI."""
+        import continuity_view
+
+        raw = self._workbench_status_raw()
+        view = continuity_view.build_backup_workbench_status(raw)
+        check_id = view.get("check_id")
+        return {
+            "view": view,
+            "binding": {
+                "target": raw.get("target"),
+                "config_generation": raw.get("config_generation"),
+                "scope_identity": raw.get("scope_identity"),
+                "archive_profile_id": raw.get("archive_profile_id"),
+                "archive_change_seq": raw.get("archive_change_seq"),
+                "host_instance_id": raw.get("host_instance_id"),
+                "config_epoch": raw.get("config_epoch"),
+                "check_id": check_id,
+                "empty_root_check_ready": bool(
+                    check_id
+                    and raw.get("check_empty_root_ready") is True
+                ),
+            },
+        }
+
+    def start_backup_workbench_check(self) -> dict[str, Any]:
+        """Start one read-only background listing check without waiting."""
+        if self._retired:
+            raise MaintenanceHostError("HOST_RETIRED", "宿主已退休，请重新打开应用")
+        self._require_operable()
+        if self.webdav_store is None or self.webdav_work_root is None:
+            raise MaintenanceHostError("WEBDAV_UNAVAILABLE", "本机未启用 WebDAV 备份")
+        ledger = self.continuity_store
+        if ledger is None or getattr(ledger, "unavailable", False):
+            raise MaintenanceHostError(
+                "CONTINUITY_LEDGER_UNAVAILABLE", "本机接续记录不可用，请核对后再试"
+            )
+        # Cheap read-only checks only: never hash archive resources or wait
+        # for the network on the bridge callback.
+        archive = self._archive_status_probe()
+        if archive.get("available") is not True:
+            raise MaintenanceHostError(
+                "WEBDAV_CHECK_UNAVAILABLE", "当前档案尚未核实，请刷新状态后再试"
+            )
+        try:
+            snapshot = ledger.workbench_snapshot("webdav", None, None)
+        except Exception as exc:  # noqa: BLE001 - corrupt/unreadable ledger
+            raise MaintenanceHostError(
+                "CONTINUITY_LEDGER_UNAVAILABLE", "本机接续记录不可用，请核对后再试"
+            ) from exc
+        if not isinstance(snapshot, dict) or snapshot.get("ledger_present") is not True:
+            raise MaintenanceHostError(
+                "CONTINUITY_LEDGER_UNAVAILABLE", "本机接续记录不可用，请核对后再试"
+            )
+        if snapshot.get("restore_pending") is True:
+            raise MaintenanceHostError(
+                "CONTINUITY_RESTORE_PENDING", "恢复尚未确认完成，请先完成恢复核对"
+            )
+        if snapshot.get("config_pending") is True:
+            raise MaintenanceHostError(
+                "CONTINUITY_CONFIG_PENDING", "目标配置保存尚未确认，请重新保存配置"
+            )
+        snapshot_profile = snapshot.get("profile_id")
+        if (
+            isinstance(snapshot_profile, str)
+            and snapshot_profile
+            and snapshot_profile != archive.get("lineage_id")
+        ):
+            raise MaintenanceHostError(
+                "WEBDAV_CHECK_UNAVAILABLE", "当前档案与接续记录不一致，请刷新状态后再试"
+            )
+        endpoint, _target, _generation = self._webdav_target_identity_now()
+        record = self._start_webdav_check(
+            endpoint, force=True, retry_enabled=False
+        )
+        with self._lock:
+            public = self._public_webdav_check_locked(record)
+        return {
+            "accepted": True,
+            "check_id": public.get("check_id"),
+            "state": public.get("state"),
+        }
 
     def _reconcile_startup_restore(self) -> dict[str, Any]:
         ledger = self.continuity_store

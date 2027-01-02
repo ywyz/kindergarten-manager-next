@@ -5558,12 +5558,165 @@ async function testReplayKeepsExistingAiAndWebdavWithoutReentryOrImplicitClear()
   ok('settings replay: matching AI/WebDAV config proceeds without reentry and never clears implicitly')
 }
 
+async function testWorkbenchStatusAndUnsavedSyncUseBoundPageTicket() {
+  const host = hostApi()
+  const calls = []
+  host.api.get_bootstrap = async () => ({
+    bridge_protocol: 1,
+    launch_token: 'T',
+    page_ticket: 'ticket-test',
+    document_generation: 4,
+  })
+  const rawWorkbench = {
+    available: true,
+    configured: true,
+    consented: false,
+    empty_root_confirmed: false,
+    has_trusted_base: true,
+    scope_code: 'scope_0123456789abcdef01234567',
+    main_status: 'covered',
+    main_text: '本机已保存内容已备份到此目标',
+    main_detail: '本机已保存内容已备份到此目标；不代表其他电脑已收到。',
+    parallel: [],
+    local_change_seq: 7,
+    covered_change_seq: 7,
+    has_unuploaded_changes: false,
+    has_unsaved_input: false,
+    upload_unknown: false,
+    uploading: false,
+    package_verified_waiting_descriptor: false,
+    descriptor_pending: false,
+    relation_pending: false,
+    restore_pending: false,
+    config_pending: false,
+    offline: false,
+    recovery_required: false,
+    last_local_save_at: '2027-01-02T16:30:00Z',
+    last_confirmed_upload_at: '2027-01-02T10:00:00Z',
+    last_confirmed_upload_trigger: 'scheduled',
+    adopted_at: null,
+    last_local_backup_at: null,
+    last_plan_success_at: null,
+    last_check_at: '2027-01-02T13:00:00Z',
+    last_check_completed_at: '2027-01-02T13:00:00Z',
+    last_check_state: 'complete',
+    last_check_result: 'safe_same_source',
+    last_check_reason: 'COVERED',
+    last_failure: null,
+    relation: { classification: 'covered', reason: 'COVERED', branch_count: 0 },
+    check_id: 'check0123456789abcdef',
+    first_backup_required: false,
+    view_revision: 'rev_0123456789abcdef',
+    actions: {
+      manual_check: { available: true },
+      target_consent: { available: true, binding: 'abcdefgh_12345678' },
+      empty_target_root: { available: false, binding: null },
+    },
+  }
+  host.api.get_backup_workbench_status = async () => {
+    calls.push({ name: 'status' })
+    return rawWorkbench
+  }
+  host.api.set_backup_workbench_unsaved_input = async (payload) => {
+    calls.push({ name: 'unsaved', payload })
+    return { ok: true, accepted: true, unsaved_input: payload.unsaved_input, seq: payload.seq }
+  }
+  host.api.confirm_backup_workbench_target_consent = async (payload) => {
+    calls.push({ name: 'consent', payload })
+    return { ok: true, consented: true }
+  }
+  host.api.start_backup_workbench_check = async (payload) => {
+    calls.push({ name: 'check', payload })
+    return { ok: true, accepted: true, check_id: 'check12345678', state: 'checking' }
+  }
+  const app = await mountApp({ hostCalls: host })
+  app.harness.runMounted()
+  await waitUntil(() => app.state.bootState.value === 'ready', 'boot')
+  await waitUntil(
+    () => app.state.workbenchState.value.view?.available === true,
+    'workbench status loaded',
+  )
+  assert.equal(app.state.workbenchState.value.view.mainStatus, 'covered')
+  assert.ok(calls.some((call) => call.name === 'status'))
+
+  let dirty = true
+  app.state.registerEditor({
+    isDirty: () => dirty,
+    identity: () => 'daily:1',
+    saveCurrent: async () => 'unchanged',
+  })
+  await waitUntil(
+    () =>
+      calls.some(
+        (call) =>
+          call.name === 'unsaved' &&
+          call.payload.unsaved_input === true &&
+          call.payload.page_ticket === 'ticket-test',
+      ),
+    'unsaved true sync',
+  )
+  const trueCall = calls.find(
+    (call) => call.name === 'unsaved' && call.payload.unsaved_input === true,
+  )
+  const initialFalse = calls.find(
+    (call) => call.name === 'unsaved' && call.payload.unsaved_input === false,
+  )
+  assert.ok(initialFalse.payload.seq >= 1)
+  assert.ok(trueCall.payload.seq > initialFalse.payload.seq)
+  dirty = false
+  app.state.refreshUnsavedInput()
+  await waitUntil(
+    () =>
+      calls.some(
+        (call) =>
+          call.name === 'unsaved' &&
+          call.payload.unsaved_input === false &&
+          call.payload.seq > trueCall.payload.seq,
+      ),
+    'unsaved false sync',
+  )
+  assert.ok(
+    calls
+      .filter((call) => call.name === 'unsaved')
+      .every((call) => call.payload.page_ticket === 'ticket-test'),
+  )
+  app.state.handleWorkbenchConsent('abcdefgh_12345678')
+  await waitUntil(
+    () => calls.some((call) => call.name === 'consent'),
+    'consent action',
+  )
+  const consent = calls.find((call) => call.name === 'consent').payload
+  assert.deepEqual({ ...consent }, { confirmed: true, binding: 'abcdefgh_12345678' })
+  await waitUntil(
+    () => app.state.workbenchState.value.busyAction === null,
+    'consent action settled',
+  )
+  app.state.handleWorkbenchCheck()
+  await waitUntil(() => calls.some((call) => call.name === 'check'), 'check action')
+  assert.deepEqual({ ...calls.find((call) => call.name === 'check').payload }, {})
+
+  // Old hosts without the new endpoint remain usable and never show old success.
+  const oldHost = hostApi()
+  const oldApp = await mountApp({ hostCalls: oldHost })
+  oldApp.harness.runMounted()
+  await waitUntil(() => oldApp.state.bootState.value === 'ready', 'old boot')
+  await waitUntil(
+    () => oldApp.state.workbenchState.value.view?.available === false,
+    'old host unavailable status',
+  )
+  assert.equal(oldApp.state.workbenchState.value.view.mainStatus, 'unavailable')
+  assert.match(oldApp.state.workbenchState.value.view.mainDetail, /尚未提供新的工作台状态/)
+  assert.ok(oldHost.calls.some((call) => call.name === 'set_page_busy'))
+  ok('App wires shared workbench status/actions with strict page-bound unsaved sync and old-host fallback')
+}
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
 
 const tests = [
   testRestrictedReleaseHidesPausedModulesAndNavigation,
+  testWorkbenchStatusAndUnsavedSyncUseBoundPageTicket,
   testSettingsCollapsesMainModuleNavigation,
   testCloseFlushesStalePageBarrierBeforeAllow,
   testCloseFailedPageBarrierDeniesImmediately,

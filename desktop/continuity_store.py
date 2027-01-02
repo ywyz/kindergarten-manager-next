@@ -213,9 +213,93 @@ def _empty_coverage() -> dict[str, Any]:
     }
 
 
-def _ensure_scope_v2_fields(scope: dict[str, Any]) -> None:
+def _legacy_upload_attributable(
+    scope: dict[str, Any],
+    upload: object,
+    *,
+    state: dict[str, Any] | None = None,
+    scope_key: str | None = None,
+) -> bool:
+    """Return True only when a pre-WD4 upload belongs to this generation.
+
+    A restored generation copies the previous generation's
+    ``last_confirmed_upload`` for WD1 compatibility.  Migrating that value
+    into ``latest_confirmed_upload`` without a current-generation proof is
+    how the old 09:00 time reappeared in a fresh scope.  Explicit attribution
+    is accepted; otherwise an operation in this exact scope must match the
+    upload's snapshot, package, sequence and confirmation time.  Missing
+    proof (including any copied record with an adoption but no matching
+    current-generation operation) stays blank.
+    """
+    if not isinstance(upload, dict):
+        return False
+    for key in ("device_id", "generation", "profile_id"):
+        if key in upload:
+            if upload.get(key) != scope.get(key):
+                return False
+    if all(
+        isinstance(upload.get(key), str) and upload.get(key)
+        for key in ("device_id", "generation", "profile_id")
+    ):
+        return True
+    upload_at = upload.get("at")
+    if not isinstance(state, dict) or not isinstance(scope_key, str):
+        return False
+    operations = state.get("operations")
+    if not isinstance(operations, dict):
+        return False
+    for op in operations.values():
+        if not isinstance(op, dict):
+            continue
+        if op.get("scope_key") != scope_key:
+            continue
+        if (
+            op.get("device_id") != scope.get("device_id")
+            or op.get("generation") != scope.get("generation")
+            or op.get("profile_id") != scope.get("profile_id")
+        ):
+            continue
+        if op.get("stage") != "confirmed":
+            continue
+        if op.get("package_verified") is not True:
+            continue
+        if (
+            op.get("snapshot_id") != upload.get("snapshot_id")
+            or op.get("package_sha256") != upload.get("package_sha256")
+            or op.get("n") != upload.get("n")
+        ):
+            continue
+        if (
+            not isinstance(op.get("confirmed_at"), str)
+            or op.get("confirmed_at") != upload_at
+        ):
+            continue
+        return True
+    return False
+
+
+def _ensure_scope_v2_fields(
+    scope: dict[str, Any],
+    *,
+    state: dict[str, Any] | None = None,
+    scope_key: str | None = None,
+) -> None:
     scope.setdefault("coverage", _empty_coverage())
     scope.setdefault("last_confirmed_upload", None)
+    if "latest_confirmed_upload" not in scope:
+        # Pre-WD4 ledgers only had the K-coupled record.  Migrate it only
+        # when this exact generation can prove attribution; otherwise the
+        # new/restored generation's latest confirmed upload stays blank.
+        legacy_upload = scope.get("last_confirmed_upload")
+        if _legacy_upload_attributable(
+            scope, legacy_upload, state=state, scope_key=scope_key
+        ):
+            latest = _copy(legacy_upload)
+            latest["trigger"] = None
+            latest["start_seq"] = None
+            scope["latest_confirmed_upload"] = latest
+        else:
+            scope["latest_confirmed_upload"] = None
     scope.setdefault("last_adoption", None)
     scope.setdefault("last_failure", None)
     scope.setdefault("verified_packages", {})
@@ -260,6 +344,7 @@ def _empty_scope(
         "config_generation": config_generation,
         "coverage": _empty_coverage(),
         "last_confirmed_upload": None,
+        "latest_confirmed_upload": None,
         "last_adoption": None,
         "last_failure": None,
         "created_at": now,
@@ -649,6 +734,7 @@ class ContinuityStore:
             "last_local_success": None,
             "plan_success": None,
             "last_failure": None,
+            "next_operation_seq": 0,
             "checksum": "",
         }
 
@@ -803,6 +889,20 @@ class ContinuityStore:
                 "历史接续账本校验异常，账本已停用",
             ) from exc
 
+    @staticmethod
+    def _upgrade_v1_state(data: dict[str, Any]) -> dict[str, Any]:
+        state = _copy(data)
+        state["version"] = LEDGER_VERSION
+        for op in state["operations"].values():
+            _ensure_operation_v2_fields(op, legacy=True)
+        for key, scope in state["scopes"].items():
+            _ensure_scope_v2_fields(scope, state=state, scope_key=key)
+        state.setdefault("observed_n", None)
+        state.setdefault("last_restore_completed", None)
+        state.setdefault("last_failure", None)
+        state.setdefault("next_operation_seq", 0)
+        return state
+
     def _migrate_v1_locked(
         self, raw: bytes, data: dict[str, Any]
     ) -> dict[str, Any]:
@@ -839,22 +939,16 @@ class ContinuityStore:
                     "CONTINUITY_LEDGER_WRITE_FAILED",
                     "历史接续账本原字节副本读回不一致",
                 )
-        state = _copy(data)
-        state["version"] = LEDGER_VERSION
-        for op in state["operations"].values():
-            _ensure_operation_v2_fields(op, legacy=True)
-        for scope in state["scopes"].values():
-            _ensure_scope_v2_fields(scope)
-        state.setdefault("observed_n", None)
-        state.setdefault("last_restore_completed", None)
-        state.setdefault("last_failure", None)
+        state = self._upgrade_v1_state(data)
         self._write_under_lock(state)
         return state
 
-    def _load_under_lock(self, *, create: bool) -> dict[str, Any]:
+    def _load_under_lock(
+        self, *, create: bool, read_only: bool = False
+    ) -> dict[str, Any]:
         raw = self._read_file()
         if raw is None:
-            if not create:
+            if not create or read_only:
                 return self._new_state()
             state = self._new_state()
             self._write_under_lock(state)
@@ -869,6 +963,16 @@ class ContinuityStore:
             v1 = self._validate_ledger_data(
                 raw, expected_version=LEGACY_LEDGER_VERSION
             )
+            if read_only:
+                history = self._read_restricted_bytes(
+                    self.backup_v1_path, "历史接续账本"
+                )
+                if history is not None and history != raw:
+                    raise ContinuityStoreError(
+                        "CONTINUITY_LEDGER_MIGRATION_CONFLICT",
+                        "历史接续账本备份与当前旧账不一致，已停用",
+                    )
+                return self._upgrade_v1_state(v1)
             return self._migrate_v1_locked(raw, v1)
         if version != LEDGER_VERSION:
             raise ContinuityStoreError(
@@ -881,10 +985,13 @@ class ContinuityStore:
         data.setdefault("observed_n", None)
         data.setdefault("last_restore_completed", None)
         data.setdefault("last_failure", None)
+        data.setdefault("next_operation_seq", 0)
         for op in data["operations"].values():
             _ensure_operation_v2_fields(op)
-        for scope in data["scopes"].values():
-            _ensure_scope_v2_fields(scope)
+        for key, scope in data["scopes"].items():
+            _ensure_scope_v2_fields(
+                scope, state=data, scope_key=key
+            )
         return data
 
     def _write_under_lock(self, state: dict[str, Any]) -> None:
@@ -1212,6 +1319,7 @@ class ContinuityStore:
                 "target_name": None,
                 "manifest_created_at": None,
                 "confirmed_at": None,
+                "start_seq": None,
                 "last_error": None,
                 "proof_kind": None,
                 "remote_sha256": None,
@@ -1240,6 +1348,12 @@ class ContinuityStore:
                         "CONTINUITY_OPERATION_CONFLICT", "同一恢复操作标识对应不同作用域"
                     )
                 return _copy(existing)
+            next_seq = state.get("next_operation_seq")
+            if type(next_seq) is not int or next_seq < 0:
+                next_seq = 0
+            next_seq += 1
+            state["next_operation_seq"] = next_seq
+            record["start_seq"] = next_seq
             state.setdefault("operations", {})[operation_id] = record
             self._write_under_lock(state)
             return _copy(record)
@@ -2877,6 +2991,35 @@ class ContinuityStore:
                     "target_name": op["target_name"],
                 }
                 updated_k = True
+            # WD4's latest confirmed upload is ordered by operation/confirmation
+            # order, not by K advancement, duplicate callbacks, late older
+            # answers or max wall-clock time.  The legacy K-coupled record
+            # above stays unchanged for WD1 compatibility.
+            latest_upload = scope.get("latest_confirmed_upload")
+            replace_latest = True
+            op_seq = op.get("start_seq")
+            if isinstance(latest_upload, dict):
+                prev_seq = latest_upload.get("start_seq")
+                if type(prev_seq) is int:
+                    replace_latest = (
+                        type(op_seq) is int and op_seq > prev_seq
+                    )
+                elif type(op_seq) is not int:
+                    replace_latest = True
+            if replace_latest:
+                trigger = op.get("trigger")
+                scope["latest_confirmed_upload"] = {
+                    "at": now,
+                    "n": n,
+                    "trigger": trigger
+                    if trigger in ("manual", "scheduled")
+                    else None,
+                    "start_seq": op_seq if type(op_seq) is int else None,
+                    "snapshot_id": op["snapshot_id"],
+                    "package_sha256": op["package_sha256"],
+                    "package_size": op["package_size"],
+                    "target_name": op["target_name"],
+                }
             self._record_verified_package_in_scope(scope, op, now)
             own = scope.setdefault("own_published", [])
             if isinstance(own, list) and op.get("snapshot_id") not in own:
@@ -3137,6 +3280,9 @@ class ContinuityStore:
                     "n": n if type(n) is int else None,
                     "full": bool(full),
                     "trigger": op.get("trigger"),
+                    "device_id": state.get("device_id"),
+                    "generation": state.get("generation"),
+                    "profile_id": state.get("profile_id"),
                 }
                 state["last_local_success"] = facts
                 if type(n) is int and n >= 0:
@@ -3155,6 +3301,8 @@ class ContinuityStore:
         destination: str,
         name: str,
         full: bool,
+        target: str | None = None,
+        config_generation: str | None = None,
     ) -> None:
         if destination not in ("local", "webdav", "nextcloud"):
             raise ContinuityStoreError("CONTINUITY_TARGET_INVALID", "计划目标不合法")
@@ -3165,6 +3313,15 @@ class ContinuityStore:
                 "destination": destination,
                 "full": bool(full),
                 "name": str(name),
+                "target": target if isinstance(target, str) else None,
+                "config_generation": (
+                    config_generation
+                    if isinstance(config_generation, str)
+                    else None
+                ),
+                "device_id": state.get("device_id"),
+                "generation": state.get("generation"),
+                "profile_id": state.get("profile_id"),
             }
             self._write_under_lock(state)
 
@@ -3584,6 +3741,129 @@ class ContinuityStore:
         return _copy(latest) if latest is not None else None
 
     # -- safe public status ----------------------------------------------
+    def workbench_probe(self) -> dict[str, Any]:
+        """Read-only ledger revision probe; never creates or migrates files."""
+        if getattr(self, "unavailable", False):
+            return {
+                "object_id": id(self),
+                "unavailable": True,
+                "present": False,
+                "sha256": None,
+                "version": None,
+            }
+        with self._locked():
+            try:
+                raw = self._read_file()
+            except ContinuityStoreError as exc:
+                return {
+                    "object_id": id(self),
+                    "read_error": str(exc.code),
+                    "present": None,
+                    "sha256": None,
+                    "version": None,
+                }
+            if raw is None:
+                return {
+                    "object_id": id(self),
+                    "present": False,
+                    "sha256": None,
+                    "size": 0,
+                    "version": None,
+                }
+            digest = hashlib.sha256(raw).hexdigest()
+            try:
+                header = self._parse_ledger_json(raw)
+                version = (
+                    header.get("version")
+                    if type(header.get("version")) is int
+                    else None
+                )
+                result = {
+                    "object_id": id(self),
+                    "present": True,
+                    "sha256": digest,
+                    "size": len(raw),
+                    "version": version,
+                }
+                if version is None:
+                    result["read_error"] = (
+                        "CONTINUITY_LEDGER_VERSION_INVALID"
+                    )
+                return result
+            except ContinuityStoreError as exc:
+                return {
+                    "object_id": id(self),
+                    "present": True,
+                    "read_error": str(exc.code),
+                    "sha256": digest,
+                    "size": len(raw),
+                    "version": None,
+                }
+
+    def workbench_snapshot(
+        self,
+        kind: str = "webdav",
+        target: str | None = None,
+        config_generation: str | None = None,
+    ) -> dict[str, Any]:
+        """Return one read-only, coherent ledger snapshot for WD4 projection.
+
+        No network, no writes and no creation of a missing ledger; callers
+        must sanitize/project it before it crosses the bridge.  ``target`` and
+        ``config_generation`` may be omitted for an unconfigured WebDAV target
+        so local backup success still has a current-archive snapshot.
+        """
+        has_scope = target is not None or config_generation is not None
+        if has_scope:
+            self._validate_remote_scope(
+                kind,
+                target if isinstance(target, str) else "",
+                config_generation
+                if isinstance(config_generation, str)
+                else "",
+            )
+        with self._locked():
+            raw = self._read_file()
+            state = self._load_under_lock(
+                create=False, read_only=True
+            )
+            ledger_present = raw is not None
+            scope_key = None
+            scope = None
+            operations: list[dict[str, Any]] = []
+            if has_scope and target and config_generation:
+                scope_key = _scope_key(
+                    state["device_id"],
+                    state["generation"],
+                    state.get("profile_id"),
+                    kind,
+                    target,
+                    config_generation,
+                )
+                candidate = (state.get("scopes") or {}).get(scope_key)
+                if isinstance(candidate, dict):
+                    scope = candidate
+                    operations = [
+                        _copy(op)
+                        for op in (state.get("operations") or {}).values()
+                        if isinstance(op, dict)
+                        and op.get("scope_key") == scope_key
+                    ]
+            return {
+                "ledger_present": ledger_present,
+                "device_id": state.get("device_id"),
+                "generation": state.get("generation"),
+                "profile_id": state.get("profile_id"),
+                "restore_pending": state.get("restore") is not None,
+                "config_pending": bool(state.get("config_transitions")),
+                "scope": _copy(scope) if isinstance(scope, dict) else None,
+                "operations": operations,
+                "last_local_success": _copy(
+                    state.get("last_local_success")
+                ),
+                "plan_success": _copy(state.get("plan_success")),
+            }
+
     def _empty_status(self, *, reason: str | None = None) -> dict[str, Any]:
         return {
             "available": True,
@@ -3619,7 +3899,9 @@ class ContinuityStore:
         ledger_missing = False
         try:
             with self._locked():
-                state = self._load_under_lock(create=False)
+                state = self._load_under_lock(
+                    create=False, read_only=True
+                )
                 ledger_missing = not self.path.is_file()
         except ContinuityStoreError as exc:
             result = self._empty_status(reason=exc.code)

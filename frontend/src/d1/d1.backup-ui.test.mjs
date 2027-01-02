@@ -2520,6 +2520,62 @@ async function testContinuityPanelModesViewsSetupAndOldHost() {
   ok('continuity display works in settings views; setup skips history and old hosts keep flows')
 }
 
+async function testWorkbenchPanelSharesStatusAndEmitsRefreshOnTargetChange() {
+  let legacyReads = 0
+  const fake = makeHost({
+    getBackupContinuityStatus: async () => {
+      legacyReads += 1
+      return continuityStatus()
+    },
+  })
+  const { state, props, emitted, unmount } = await mountPanel({
+    host: fake.host,
+    showWorkbenchStatus: true,
+    workbenchView: null,
+    workbenchUnsavedInput: true,
+  })
+  await flush()
+  assert.equal(legacyReads, 0, 'hidden WD1 status is never requested')
+  props.view = 'local-backup'
+  await flush()
+  assert.equal(legacyReads, 0, 'view switch never requests hidden WD1 status')
+  state.openWebdavConfig()
+  state.webdavUrl.value = 'https://dav.example/backup/'
+  state.webdavUsername.value = 'teacher'
+  state.webdavPassword.value = 'secret'
+  await state.saveWebdavConfigAction()
+  await flush()
+  assert.equal(state.webdavNotice.value, 'WebDAV 已连接并保存到本机')
+  assert.equal(legacyReads, 0, 'config save refreshes only the shared workbench view')
+  assert.ok(emitted.some(([name]) => name === 'workbench-invalidated'))
+  assert.ok(emitted.some(([name]) => name === 'workbench-refresh'))
+  // Existing manual backup entry opens its explicit password/plaintext choice.
+  props.view = 'all'
+  await flush()
+  state.onWorkbenchManualBackup()
+  assert.equal(state.phase.value, 'password')
+  assert.equal(state.backupTargetKind.value, 'webdav')
+  state.cancel()
+  await flush()
+  state.onWorkbenchOpenSettings()
+  assert.equal(state.webdavView.value, 'config')
+  assert.equal(state.webdavNotice.value, '')
+
+  // While an operation is not idle the manual/settings entries show a clear
+  // disabled reason and never silently drop a programmatic reaction.
+  state.phase.value = 'creating'
+  await flush()
+  assert.match(state.workbenchPanelLockReason.value, /进行中/)
+  const phaseBefore = state.phase.value
+  state.onWorkbenchManualBackup()
+  assert.equal(state.phase.value, phaseBefore)
+  assert.match(state.workbenchActionError.value, /进行中/)
+  state.phase.value = 'idle'
+  await flush()
+  unmount()
+  ok('backup panel shares workbench props/events, skips hidden WD1 reads and explains blocked actions')
+}
+
 async function main() {
   const tests = [
     testSetupOnlyOffersRestoreAndCancelLeavesIdle,
@@ -2564,6 +2620,7 @@ async function main() {
     testContinuityFailedStateStaysPendingUntilLatestSuccess,
     testContinuityPanelReloadsOnConfigAndCompletion,
     testContinuityPanelModesViewsSetupAndOldHost,
+    testWorkbenchPanelSharesStatusAndEmitsRefreshOnTargetChange,
   ]
   for (const test of tests) {
     await test()

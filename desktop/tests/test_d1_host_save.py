@@ -475,6 +475,13 @@ class TestBridgeSurface:
         return set(functions)
 
     def test_exposed_endpoints_are_exactly_the_agreed_set(self, tmp_path):
+        assert {
+            "get_backup_workbench_status",
+            "set_backup_workbench_unsaved_input",
+            "start_backup_workbench_check",
+            "confirm_backup_workbench_target_consent",
+            "confirm_backup_workbench_empty_target_root",
+        } <= set(d1_host_api.BRIDGE_ALLOWED_ENDPOINTS)
         api = make_api(tmp_path)
         # Give the real coordinator the recursive exposure would otherwise
         # reach; it must stay private.

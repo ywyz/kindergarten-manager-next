@@ -431,6 +431,7 @@ function baseStatus(overrides = {}) {
   const settings = read('views/SettingsView.vue')
   const setup = read('views/SetupView.vue')
   const bridge = read('bridge.ts')
+  const backupPanel = read('views/BackupRestorePanel.vue')
 
   assert.match(app, /<BackupRestorePanel/)
   assert.match(app, /:host="maintenanceHost"/)
@@ -438,8 +439,16 @@ function baseStatus(overrides = {}) {
   assert.match(app, /@blocking="maintenanceBlocking = \$event"/)
   assert.match(app, /@recovered="onMaintenanceRecovered"/)
   assert.match(app, /completion\.target === 'webdav'/)
-  assert.match(app, /WebDAV 备份已创建/)
+  assert.match(app, /WebDAV 备份操作已结束，请在备份状态中核对结果/)
   assert.match(app, /完整本地备份已创建/)
+  assert.match(app, /workbench-open-detail/)
+  assert.match(app, /@workbench-open-detail="handleWorkbenchOpenDetail"/)
+  assert.match(app, /if \(maintenanceOpen\.value\) return/)
+  assert.match(app, /backupPanelView\.value = 'webdav-backup'/)
+  assert.doesNotMatch(app, /WebDAV 备份已创建/)
+  assert.match(backupPanel, /showWorkbenchStatus === true/)
+  assert.match(backupPanel, /是否已确认覆盖请以当前备份状态为准/)
+  assert.doesNotMatch(backupPanel, /备份已完成并校验/)
   assert.match(app, /maintenanceLocked/)
   assert.match(app, /page_business_ready\?\.\(/)
   assert.match(app, /bootstrapInfo\.maintenance_notice/)
@@ -1435,6 +1444,96 @@ function baseStatus(overrides = {}) {
   assert.equal(failedInitial.headline, '暂时无法读取备份状态')
   assert.equal(failedInitial.facts.length, 0)
   ok('historical/fault/pending/contradictory states never inherit current proof or green')
+}
+
+// --- WD4 workbench bridge adapter contract --------------------------------
+{
+  const calls = []
+  const rawStatus = {
+    available: true,
+    configured: true,
+    consented: true,
+    empty_root_confirmed: true,
+    has_trusted_base: true,
+    main_status: 'covered',
+    scope_code: 'scope_0123456789abcdef01234567',
+    view_revision: 'rev_0123456789abcdef',
+    check_id: 'check0123456789abcdef',
+    actions: {
+      manual_check: { available: true },
+      target_consent: { available: true, binding: 'abcdefgh_12345678' },
+      empty_target_root: { available: false, binding: null },
+    },
+  }
+  installApi({
+    async get_backup_workbench_status() {
+      calls.push(['status'])
+      return rawStatus
+    },
+    async set_backup_workbench_unsaved_input(payload) {
+      calls.push(['unsaved', payload])
+      return { ok: true, accepted: true, unsaved_input: payload.unsaved_input, seq: payload.seq }
+    },
+    async start_backup_workbench_check(payload) {
+      calls.push(['check', payload])
+      return { ok: true, accepted: true, check_id: 'check12345678', state: 'checking' }
+    },
+    async confirm_backup_workbench_target_consent(payload) {
+      calls.push(['consent', payload])
+      return { ok: true, consented: true }
+    },
+    async confirm_backup_workbench_empty_target_root(payload) {
+      calls.push(['empty', payload])
+      return { ok: true, empty_root_confirmed: true }
+    },
+  })
+  const host = createBackupRestoreHost()
+  assert.equal((await host.getBackupWorkbenchStatus()).main_status, 'covered')
+  assert.deepEqual(
+    await host.setBackupWorkbenchUnsavedInput({
+      seq: 2,
+      unsavedInput: true,
+      pageTicket: 'ticket-1',
+    }),
+    { ok: true, accepted: true, unsaved_input: true, seq: 2 },
+  )
+  assert.equal((await host.startBackupWorkbenchCheck()).check_id, 'check12345678')
+  assert.deepEqual(
+    await host.confirmBackupWorkbenchTargetConsent({
+      confirmed: true,
+      binding: 'abcdefgh_12345678',
+    }),
+    { ok: true, consented: true },
+  )
+  assert.deepEqual(
+    await host.confirmBackupWorkbenchEmptyTargetRoot({
+      confirmed: true,
+      binding: 'zzzzzzzz_12345678',
+    }),
+    { ok: true, empty_root_confirmed: true },
+  )
+  assert.deepEqual(calls, [
+    ['status'],
+    ['unsaved', { seq: 2, unsaved_input: true, page_ticket: 'ticket-1' }],
+    ['check', {}],
+    ['consent', { confirmed: true, binding: 'abcdefgh_12345678' }],
+    ['empty', { confirmed: true, binding: 'zzzzzzzz_12345678' }],
+  ])
+
+  installApi({})
+  const oldHost = createBackupRestoreHost()
+  const missing = await oldHost.getBackupWorkbenchStatus()
+  assert.equal(missing.available, false)
+  assert.equal(missing.error.code, 'HOST_CORE_UNAVAILABLE')
+  assert.equal((await oldHost.startBackupWorkbenchCheck()).ok, false)
+  assert.equal(
+    (await oldHost.confirmBackupWorkbenchTargetConsent({
+      confirmed: true,
+      binding: 'abcdefgh_12345678',
+    })).ok,
+    false,
+  )
+  ok('workbench bridge uses closed snake_case payloads and degrades safely on old hosts')
 }
 
 console.log(`OK B2 backup host adapter (${passed} groups)`)

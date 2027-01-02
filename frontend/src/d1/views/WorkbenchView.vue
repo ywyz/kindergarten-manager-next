@@ -28,6 +28,7 @@ import type {
 } from '../types'
 import type { BlockingDraft } from '../leave'
 import type { TodoStore } from '../todos'
+import type { BackupWorkbenchView } from '../backupWorkbench'
 
 const props = defineProps<{
   context: LocalContext
@@ -36,6 +37,13 @@ const props = defineProps<{
   todoStore?: TodoStore | null
   /** Optional Nextcloud component registration; hidden and inert when false. */
   nextcloudInstalled?: boolean
+  workbenchView?: BackupWorkbenchView | null
+  workbenchLoading?: boolean
+  workbenchReadFailed?: boolean
+  workbenchUnsavedInput?: boolean
+  workbenchBusyAction?: 'check' | 'consent' | 'empty' | null
+  workbenchNotice?: string
+  workbenchError?: string
 }>()
 const emit = defineEmits<{
   (
@@ -55,6 +63,14 @@ const emit = defineEmits<{
   (e: 'open-feedback'): void
   (e: 'reload-context'): Promise<LocalContext>
   (e: 'busy', value: boolean): void
+  (e: 'workbench-refresh'): void
+  (e: 'workbench-check'): void
+  (e: 'workbench-consent', binding: string): void
+  (e: 'workbench-empty-root', binding: string): void
+  (e: 'workbench-manual-backup'): void
+  (e: 'workbench-open-settings'): void
+  (e: 'workbench-open-detail'): void
+  (e: 'workbench-hold-refresh', held: boolean): void
 }>()
 
 function onTodoBusy(value: boolean): void {
@@ -641,6 +657,21 @@ defineExpose({ reload, blockingDraft, dailyView, captureDailyCalendarState, rest
         @open-plan="openHomePlan(homeSelectedStatus)"
         @refresh-plan="refreshHomePlanAndEligibility"
         :selected-plan-status="homeSelectedStatus"
+        :workbench-view="props.workbenchView ?? null"
+        :workbench-loading="props.workbenchLoading === true"
+        :workbench-read-failed="props.workbenchReadFailed === true"
+        :workbench-unsaved-input="props.workbenchUnsavedInput === true"
+        :workbench-busy-action="props.workbenchBusyAction ?? null"
+        :workbench-notice="props.workbenchNotice ?? ''"
+        :workbench-error="props.workbenchError ?? ''"
+        @workbench-refresh="emit('workbench-refresh')"
+        @workbench-check="emit('workbench-check')"
+        @workbench-consent="(binding) => emit('workbench-consent', binding)"
+        @workbench-empty-root="(binding) => emit('workbench-empty-root', binding)"
+        @workbench-manual-backup="emit('workbench-manual-backup')"
+        @workbench-open-settings="emit('workbench-open-settings')"
+        @workbench-open-detail="emit('workbench-open-detail')"
+        @workbench-hold-refresh="(held) => emit('workbench-hold-refresh', held)"
       />
       <div class="home-plan-status kgm-sheet" data-d1="workbench-home-plan-status">
         <div class="home-plan-status-main">

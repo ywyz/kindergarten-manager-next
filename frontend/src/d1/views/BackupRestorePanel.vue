@@ -8,6 +8,8 @@
  * adapter.  No path, PID, command, URL or base64 payload is handled here.
  */
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import BackupWorkbenchStatus from '../components/BackupWorkbenchStatus.vue'
+import type { BackupWorkbenchView } from '../backupWorkbench'
 import {
   BACKUP_UNSAVED_INPUT_NOTICE,
   canCancelPhase,
@@ -74,8 +76,17 @@ const props = withDefaults(
       | 'local-restore'
       | 'webdav-restore'
       | 'schedule'
+    /** WD4 shared status view supplied by App (single controller instance). */
+    showWorkbenchStatus?: boolean
+    workbenchView?: BackupWorkbenchView | null
+    workbenchLoading?: boolean
+    workbenchReadFailed?: boolean
+    workbenchUnsavedInput?: boolean
+    workbenchBusyAction?: 'check' | 'consent' | 'empty' | null
+    workbenchNotice?: string
+    workbenchError?: string
   }>(),
-  { view: 'all' },
+  { view: 'all', showWorkbenchStatus: false },
 )
 
 const emit = defineEmits<{
@@ -84,6 +95,13 @@ const emit = defineEmits<{
   (e: 'blocking', value: boolean): void
   (e: 'completed', value: MaintenanceCompletion): void
   (e: 'recovered'): void
+  (e: 'workbench-refresh'): void
+  (e: 'workbench-invalidated'): void
+  (e: 'workbench-check'): void
+  (e: 'workbench-consent', binding: string): void
+  (e: 'workbench-empty-root', binding: string): void
+  (e: 'workbench-open-settings'): void
+  (e: 'workbench-hold-refresh', held: boolean): void
 }>()
 
 const POLL_MS = 350
@@ -189,6 +207,23 @@ const continuityPresentation = computed(() =>
     : null,
 )
 const continuityUnsavedNotice = BACKUP_UNSAVED_INPUT_NOTICE
+const workbenchLocalNotice = ref('')
+const workbenchLocalError = ref('')
+const pendingWorkbenchConfig = ref(false)
+const workbenchActionNotice = computed(
+  () => workbenchLocalNotice.value || props.workbenchNotice || '',
+)
+const workbenchActionError = computed(
+  () => workbenchLocalError.value || props.workbenchError || '',
+)
+const workbenchPanelLockReason = computed(() => {
+  if (phase.value !== 'idle') {
+    return '当前备份或恢复操作进行中，完成或取消后再操作。'
+  }
+  if (webdavLoading.value) return '正在读取或保存 WebDAV 配置，请稍候。'
+  if (props.frozen) return '当前页面已冻结，暂不可操作。'
+  return ''
+})
 
 const webdavConfigured = computed(
   () =>
@@ -401,8 +436,48 @@ watch(
   () => {
     if (phase.value === 'idle') {
       resetWebdavView()
-      if (props.open && props.mode === 'settings') void reloadContinuityStatus()
+      if (
+        props.open &&
+        props.mode === 'settings' &&
+        props.showWorkbenchStatus !== true
+      ) {
+        void reloadContinuityStatus()
+      }
+      if (
+        pendingWorkbenchConfig.value &&
+        showWebdavBackupSection.value &&
+        !props.frozen &&
+        !webdavLoading.value
+      ) {
+        pendingWorkbenchConfig.value = false
+        openWebdavConfig()
+      }
     }
+  },
+)
+
+watch(
+  () => props.showWorkbenchStatus,
+  (value) => {
+    workbenchLocalNotice.value = ''
+    workbenchLocalError.value = ''
+    pendingWorkbenchConfig.value = false
+    if (value === true) resetContinuityState()
+  },
+)
+
+watch(
+  () => props.workbenchView?.viewRevision,
+  () => {
+    workbenchLocalNotice.value = ''
+    workbenchLocalError.value = ''
+  },
+)
+
+watch(
+  () => phase.value,
+  (value) => {
+    if (value === 'idle') workbenchLocalError.value = ''
   },
 )
 
@@ -493,6 +568,13 @@ async function reloadContinuityStatus(
   options: { invalidate?: boolean } = {},
 ): Promise<void> {
   if (disposed || !props.open || props.mode === 'setup') return
+  // With the WD4 shared workbench view enabled, the old hidden WD1 panel must
+  // not issue a second status read; old hosts keep the legacy path only when
+  // the shared view is not requested.
+  if (props.showWorkbenchStatus === true) {
+    resetContinuityState()
+    return
+  }
   const myEpoch = ++continuityEpoch
   if (options.invalidate === true) {
     // A target/config or archive generation change must never reuse the
@@ -538,7 +620,9 @@ async function initialize(): Promise<void> {
   resetLocal()
   const myEpoch = epoch
   kind.value = props.mode === 'setup' ? 'restore' : 'backup'
-  if (props.mode === 'settings') void reloadContinuityStatus()
+  if (props.mode === 'settings' && props.showWorkbenchStatus !== true) {
+    void reloadContinuityStatus()
+  }
   try {
     const state = await props.host.getStartupMaintenanceState()
     if (!active(myEpoch)) return
@@ -735,9 +819,12 @@ async function saveWebdavConfigAction(): Promise<void> {
     webdavPassword.value = ''
     webdavNotice.value = 'WebDAV 已连接并保存到本机'
     webdavView.value = 'none'
+    clearWorkbenchLocalMessages()
     // Saving config rotates the config generation even for identical values;
     // never keep showing the old target's coverage while re-reading.
     void reloadContinuityStatus({ invalidate: true })
+    emit('workbench-invalidated')
+    emit('workbench-refresh')
   } catch (err) {
     if (!active(myEpoch)) return
     webdavError.value = webdavErrorMessage(err)
@@ -760,6 +847,7 @@ async function openWebdavVersions(): Promise<void> {
     if (!active(myEpoch)) return
     webdavVersions.value = result.versions
     webdavFingerprint.value = result.endpointFingerprint
+    emit('workbench-refresh')
     if (result.versions.length === 0) {
       webdavNotice.value = '远端还没有可恢复的备份版本'
     }
@@ -1350,6 +1438,60 @@ function complete(status: MaintenanceStatus): void {
   void reloadContinuityStatus({
     invalidate: completion.kind === 'restore',
   })
+  if (completion.kind === 'restore') emit('workbench-invalidated')
+  emit('workbench-refresh')
+}
+
+function clearWorkbenchLocalMessages(): void {
+  workbenchLocalNotice.value = ''
+  workbenchLocalError.value = ''
+}
+
+function onWorkbenchManualBackup(): void {
+  clearWorkbenchLocalMessages()
+  if (workbenchPanelLockReason.value) {
+    workbenchLocalError.value = workbenchPanelLockReason.value
+    return
+  }
+  if (canStartWebdavBackup.value) {
+    openWebdavBackupChoice()
+    return
+  }
+  if (!webdavAvailable.value) {
+    workbenchLocalError.value =
+      '当前环境未提供 WebDAV 配置；仍可使用本地备份与恢复。'
+    return
+  }
+  if (props.embedded && !showWebdavBackupSection.value) {
+    pendingWorkbenchConfig.value = true
+    emit('workbench-open-settings')
+    return
+  }
+  openWebdavConfig()
+  workbenchLocalNotice.value = '请先核对并保存 WebDAV 设置，再开始手动备份。'
+}
+
+function onWorkbenchOpenSettings(): void {
+  clearWorkbenchLocalMessages()
+  if (workbenchPanelLockReason.value) {
+    workbenchLocalError.value = workbenchPanelLockReason.value
+    return
+  }
+  if (!webdavAvailable.value) {
+    workbenchLocalError.value =
+      '当前环境未提供 WebDAV 配置；仍可使用本地备份与恢复。'
+    return
+  }
+  if (!props.embedded) {
+    openWebdavConfig()
+    return
+  }
+  if (showWebdavBackupSection.value) {
+    openWebdavConfig()
+    return
+  }
+  pendingWorkbenchConfig.value = true
+  emit('workbench-open-settings')
 }
 
 async function confirmRestoreAction(): Promise<void> {
@@ -1613,7 +1755,34 @@ function onDialogValue(value: boolean): void {
           </div>
 
           <div
-            v-if="props.mode !== 'setup'"
+            v-if="props.mode !== 'setup' && props.showWorkbenchStatus === true"
+            class="kgm-sheet"
+            data-d1="backup-workbench-detail"
+          >
+            <div class="kgm-sheet-header">本机备份与接续状态</div>
+            <BackupWorkbenchStatus
+              :view="props.workbenchView ?? null"
+              :loading="props.workbenchLoading === true"
+              :read-failed="props.workbenchReadFailed === true"
+              :unsaved-input="props.workbenchUnsavedInput === true"
+              :frozen="props.frozen === true"
+              :panel-locked="workbenchPanelLockReason !== ''"
+              :panel-locked-reason="workbenchPanelLockReason"
+              :busy-action="props.workbenchBusyAction ?? null"
+              :action-notice="workbenchActionNotice"
+              :action-error="workbenchActionError"
+              @refresh="emit('workbench-refresh')"
+              @check="emit('workbench-check')"
+              @confirm-consent="(binding) => emit('workbench-consent', binding)"
+              @confirm-empty-root="(binding) => emit('workbench-empty-root', binding)"
+              @manual-backup="onWorkbenchManualBackup"
+              @open-settings="onWorkbenchOpenSettings"
+              @hold-refresh="(held) => emit('workbench-hold-refresh', held)"
+            />
+          </div>
+
+          <div
+            v-if="props.mode !== 'setup' && props.showWorkbenchStatus !== true"
             class="kgm-sheet"
             data-d1="backup-continuity"
           >
@@ -2072,8 +2241,12 @@ function onDialogValue(value: boolean): void {
           <div v-else-if="phase === 'completed'" class="kgm-sheet">
             <el-result
               icon="success"
-              :title="kind === 'restore' ? '恢复完成' : '备份完成'"
-              :sub-title="kind === 'restore' ? '资料已恢复并重新打开。' : '备份已完成并校验。'"
+              :title="kind === 'restore' ? '恢复完成' : '备份操作已结束'"
+              :sub-title="
+                kind === 'restore'
+                  ? '资料已恢复并重新打开；接续状态请以当前备份状态为准。'
+                  : '本次备份操作已结束；是否已确认覆盖请以当前备份状态为准。'
+              "
             />
             <el-alert
               v-if="protection"

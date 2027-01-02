@@ -228,6 +228,22 @@ export interface HostApi {
   /** WD1 batch 05 safe read-only continuity status (old hosts may omit). */
   get_backup_continuity_status?: () => Promise<unknown>
   get_continuity_status?: () => Promise<unknown>
+  /** WD4 restricted workbench status and explicit action endpoints. */
+  get_backup_workbench_status?: () => Promise<unknown>
+  set_backup_workbench_unsaved_input?: (payload: {
+    seq: number
+    unsaved_input: boolean
+    page_ticket: string
+  }) => Promise<unknown>
+  start_backup_workbench_check?: (payload?: Record<string, never>) => Promise<unknown>
+  confirm_backup_workbench_target_consent?: (payload: {
+    confirmed: true
+    binding: string
+  }) => Promise<unknown>
+  confirm_backup_workbench_empty_target_root?: (payload: {
+    confirmed: true
+    binding: string
+  }) => Promise<unknown>
   /** Page-side write barrier for close/update (observation create/import/…). */
   set_page_busy?: (payload: {
     busy: boolean
@@ -736,6 +752,56 @@ export function createBackupRestoreHost(): BackupRestoreHost {
         }
       }
       return await read.call(api)
+    },
+    async getBackupWorkbenchStatus() {
+      const api = hostGlobal()?.api
+      if (!api || typeof api.get_backup_workbench_status !== 'function') {
+        return {
+          available: false,
+          main_status: 'unavailable',
+          main_detail: '当前宿主尚未提供新的工作台状态。',
+          error: { code: 'HOST_CORE_UNAVAILABLE', message: '当前宿主尚未提供新的工作台状态。' },
+        }
+      }
+      return await api.get_backup_workbench_status()
+    },
+    async setBackupWorkbenchUnsavedInput(input) {
+      const api = hostGlobal()?.api
+      if (!api || typeof api.set_backup_workbench_unsaved_input !== 'function') {
+        return { ok: false, error: { code: 'BRIDGE_NOT_READY', message: '页面尚未完成桥接握手' } }
+      }
+      return await api.set_backup_workbench_unsaved_input({
+        seq: input.seq,
+        unsaved_input: input.unsavedInput === true,
+        page_ticket: input.pageTicket,
+      })
+    },
+    async startBackupWorkbenchCheck() {
+      const api = hostGlobal()?.api
+      if (!api || typeof api.start_backup_workbench_check !== 'function') {
+        return { ok: false, error: { code: 'BRIDGE_NOT_READY', message: '页面尚未完成桥接握手' } }
+      }
+      return await api.start_backup_workbench_check({})
+    },
+    async confirmBackupWorkbenchTargetConsent(input) {
+      const api = hostGlobal()?.api
+      if (!api || typeof api.confirm_backup_workbench_target_consent !== 'function') {
+        return { ok: false, error: { code: 'BRIDGE_NOT_READY', message: '页面尚未完成桥接握手' } }
+      }
+      return await api.confirm_backup_workbench_target_consent({
+        confirmed: true,
+        binding: input.binding,
+      })
+    },
+    async confirmBackupWorkbenchEmptyTargetRoot(input) {
+      const api = hostGlobal()?.api
+      if (!api || typeof api.confirm_backup_workbench_empty_target_root !== 'function') {
+        return { ok: false, error: { code: 'BRIDGE_NOT_READY', message: '页面尚未完成桥接握手' } }
+      }
+      return await api.confirm_backup_workbench_empty_target_root({
+        confirmed: true,
+        binding: input.binding,
+      })
     },
   }
 }

@@ -118,6 +118,15 @@ function loadComponent() {
       if (id === '../workbench-calendar-data') return dataModule
       if (id === '../workbench-calendar') return calendarModule
       if (id === '../todos') return { createTodoApi }
+      if (id === '../components/BackupWorkbenchStatus.vue') {
+        return {
+          default: {
+            name: 'BackupWorkbenchStatus',
+            props: ['view', 'compact'],
+            setup: () => () => null,
+          },
+        }
+      }
       throw new Error(`unexpected import ${id}`)
     },
     Intl,
@@ -873,6 +882,23 @@ async function main() {
     assert.match(viewSource, /@open-todos="emit\('open-todos'\)"/)
     assert.match(viewSource, /if \(activePanel\.value === 'daily'\) void load\(\)/)
     ok('home source uses its own todo API/sequence and leaves the teaching calendar untouched')
+  }
+  // WD4 G2-C compact shared status fits the existing home grid and forwards
+  // refresh/check/confirmation actions with explicit hold while confirming.
+  {
+    assert.match(panelSource, /data-d1="workbench-home-backup-status"/)
+    assert.match(panelSource, /<BackupWorkbenchStatus/)
+    assert.match(panelSource, /:compact="true"/)
+    assert.match(panelSource, /:unsaved-input="props\.workbenchUnsavedInput === true"/)
+    assert.match(panelSource, /@refresh="emit\('workbench-refresh'\)"/)
+    assert.match(panelSource, /@check="emit\('workbench-check'\)"/)
+    assert.match(panelSource, /@open-detail="emit\('workbench-open-detail'\)"/)
+    assert.match(panelSource, /@hold-refresh="\(held\) => emit\('workbench-hold-refresh', held\)"/)
+    const styles = (panelSource.match(/<style[\s\S]*?<\/style>/g) || []).join('\n')
+    assert.match(styles, /\.home-backup-status\s*\{[^}]*grid-column:\s*1 \/ -1/)
+    assert.match(styles, /min-width:\s*0/)
+    assert.ok(panelSource.includes('workbench-home-backup-status'))
+    ok('home embeds the compact shared backup status without breaking responsive grid')
   }
 
   console.log(`\nworkbench-home: ${passed} checks passed`)

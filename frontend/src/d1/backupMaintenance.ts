@@ -255,6 +255,22 @@ export interface BackupRestoreHost {
   }>
   /** Read-only continuity status; old hosts may omit this method. */
   getBackupContinuityStatus?(): Promise<unknown>
+  /** WD4 restricted workbench status/actions (old hosts may omit). */
+  getBackupWorkbenchStatus?(): Promise<unknown>
+  setBackupWorkbenchUnsavedInput?(input: {
+    seq: number
+    unsavedInput: boolean
+    pageTicket: string
+  }): Promise<unknown>
+  startBackupWorkbenchCheck?(): Promise<unknown>
+  confirmBackupWorkbenchTargetConsent?(input: {
+    confirmed: true
+    binding: string
+  }): Promise<unknown>
+  confirmBackupWorkbenchEmptyTargetRoot?(input: {
+    confirmed: true
+    binding: string
+  }): Promise<unknown>
   chooseBackupTarget(): Promise<
     { ok: true; target: BackupTargetSelection } | { ok: false; canceled: true }
   >

@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import copy
 import errno
 import hashlib
 import hmac
@@ -111,6 +112,11 @@ BRIDGE_ALLOWED_ENDPOINTS = frozenset(
         "choose_backup_schedule_folder",
         "get_backup_continuity_status",
         "get_continuity_status",
+        "get_backup_workbench_status",
+        "set_backup_workbench_unsaved_input",
+        "start_backup_workbench_check",
+        "confirm_backup_workbench_target_consent",
+        "confirm_backup_workbench_empty_target_root",
         "webdav_get_config",
         "save_webdav_config",
         "webdav_list_versions",
@@ -135,6 +141,74 @@ BRIDGE_ALLOWED_ENDPOINTS = frozenset(
         "get_weekly_export_result",
     }
 )
+
+WORKBENCH_BINDING_TTL_SECONDS = 300.0
+WORKBENCH_VIEW_KEYS = (
+    "available",
+    "configured",
+    "consented",
+    "empty_root_confirmed",
+    "has_trusted_base",
+    "scope_code",
+    "main_status",
+    "main_text",
+    "main_detail",
+    "parallel",
+    "local_change_seq",
+    "covered_change_seq",
+    "has_unuploaded_changes",
+    "has_unsaved_input",
+    "upload_unknown",
+    "uploading",
+    "package_verified_waiting_descriptor",
+    "descriptor_pending",
+    "relation_pending",
+    "restore_pending",
+    "config_pending",
+    "offline",
+    "recovery_required",
+    "last_confirmed_upload_at",
+    "last_confirmed_upload_trigger",
+    "adopted_at",
+    "last_local_backup_at",
+    "last_plan_success_at",
+    "last_local_save_at",
+    "last_check_at",
+    "last_check_completed_at",
+    "last_check_state",
+    "last_check_result",
+    "last_check_reason",
+    "last_failure",
+    "relation",
+    "check_id",
+    "first_backup_required",
+    "view_revision",
+)
+WORKBENCH_ERROR_MESSAGES = {
+    "BRIDGE_NOT_READY": "页面尚未完成桥接握手",
+    "HOST_RETIRED": "宿主已退休，请重新打开应用",
+    "HOST_SWITCHING": "正在切换档案，已拒绝新的操作",
+    "HOST_CLOSING": "窗口正在关闭，已拒绝新的操作",
+    "HOST_CORE_UNAVAILABLE": "维护服务尚未就绪",
+    "MAINTENANCE_ACTIVE": "维护或恢复尚未完成，请稍后再试",
+    "MAINTENANCE_UNAVAILABLE": "暂时无法确认维护状态，请稍后再试",
+    "INVALID_PAYLOAD": "请求参数不合法",
+    "INVALID_PAGE_BINDING": "页面绑定已失效，请重新载入",
+    "STALE_UNSAVED_SEQUENCE": "未保存状态已被更新的请求覆盖",
+    "WORKBENCH_CONFIRMATION_INVALID": "确认已失效，请刷新状态后重试",
+    "WORKBENCH_ACTION_FAILED": "操作未完成，请刷新状态后重试",
+    "WORKBENCH_STATUS_UNAVAILABLE": "暂时无法读取备份状态，请稍后重试",
+    "WEBDAV_SCOPE_CHANGED": "当前目标或配置已变化，请刷新状态后重试",
+    "WEBDAV_ROOT_UNVERIFIED": "远端空目录尚未核实，请重新检查",
+    "WEBDAV_CONSENT_REQUIRED": "需先完成当前目标确认",
+    "WEBDAV_CHECK_UNAVAILABLE": "当前档案或目标尚未核实，请刷新状态后再试",
+    "WEBDAV_UNAVAILABLE": "本机未启用 WebDAV 备份",
+    "WEBDAV_NOT_CONFIGURED": "尚未配置 WebDAV",
+    "CONTINUITY_LEDGER_UNAVAILABLE": "本机接续记录不可用，请核对后再试",
+    "CONTINUITY_RESTORE_PENDING": "恢复尚未确认完成，请先完成恢复核对",
+    "CONTINUITY_CONFIG_PENDING": "目标配置保存尚未确认，请重新保存配置",
+    "RECOVERY_REQUIRED": "上次恢复需要处理，请重启应用",
+}
 
 # Required Word parts for a file to be accepted as a DOCX payload (spec
 # §12.3: non-empty DOCX, invalid ZIP / missing parts refused before the
@@ -1658,6 +1732,11 @@ class D1HostApi:
         self._page_ticket_mode = False
         self._page_lock = threading.RLock()
         self._ui_state_lock = threading.RLock()
+        self._wd4_lock = threading.RLock()
+        self._wd4_page_epoch = 0
+        self._wd4_unsaved_seq = 0
+        self._wd4_unsaved_value = False
+        self._wd4_bindings: dict[str, dict] = {}
         self._close_coordinator: CloseCoordinator | None = None
         self._maintenance_host = maintenance_host
         self._weekly_export_manager = weekly_export_manager
@@ -1717,6 +1796,8 @@ class D1HostApi:
             self._retired = True
             self._page_ready = False
             self._set_install_business_ready(False)
+            with self._wd4_lock:
+                self._wd4_bindings.clear()
         host = self._maintenance_host
         if host is not None:
             try:
@@ -2012,6 +2093,642 @@ class D1HostApi:
 
     def get_continuity_status(self) -> dict:
         return self.get_backup_continuity_status()
+
+    # -- WD4 workbench bridge (sanitized view + closed-value actions) -----
+    @staticmethod
+    def _workbench_error(code: object, *, include_ok: bool = True) -> dict:
+        text_code = str(code or "")
+        if text_code not in WORKBENCH_ERROR_MESSAGES:
+            text_code = "WORKBENCH_ACTION_FAILED"
+        error = {
+            "code": text_code,
+            "message": WORKBENCH_ERROR_MESSAGES[text_code],
+        }
+        return {"ok": False, "error": error} if include_ok else {"error": error}
+
+    def _workbench_host_error(
+        self, exc: BaseException, *, include_ok: bool = True
+    ) -> dict:
+        code = str(getattr(exc, "code", "") or "")
+        if code not in WORKBENCH_ERROR_MESSAGES:
+            code = "WORKBENCH_ACTION_FAILED"
+        return self._workbench_error(code, include_ok=include_ok)
+
+    def _workbench_page_snapshot(self) -> dict:
+        with self._page_lock:
+            return {
+                "ready": bool(self._page_ready),
+                "bound": bool(self._page_ticket_bound),
+                "ticket": self._page_ticket,
+                "generation": self._document_generation,
+            }
+
+    def _workbench_closing(self) -> bool:
+        coordinator = getattr(self, "_close_coordinator", None)
+        if coordinator is None:
+            return False
+        if getattr(coordinator, "_state", None) in ("pending", "closing"):
+            return True
+        try:
+            final = getattr(coordinator, "is_final_closing", None)
+            if callable(final) and final() is True:
+                return True
+        except Exception:
+            return True
+        return False
+
+    def _workbench_status_guard(self):
+        if self._retired:
+            return "HOST_RETIRED", None, None
+        if self._native_io_blocked:
+            return "HOST_SWITCHING", None, None
+        if self._workbench_closing():
+            return "HOST_CLOSING", None, None
+        page = self._workbench_page_snapshot()
+        if not page["ready"]:
+            return "BRIDGE_NOT_READY", None, None
+        host = self._maintenance_host
+        if host is None:
+            return "HOST_CORE_UNAVAILABLE", None, None
+        if getattr(host, "_retired", False):
+            return "HOST_RETIRED", None, None
+        return None, host, page
+
+    def _workbench_action_guard(self):
+        code, host, page = self._workbench_status_guard()
+        if code is not None:
+            return code, None, None
+        if not page["bound"] or not isinstance(page["ticket"], str) or not page["ticket"]:
+            return "BRIDGE_NOT_READY", None, None
+        if getattr(host, "_recovery_required", False):
+            return "MAINTENANCE_ACTIVE", None, None
+        startup = getattr(host, "startup_state", None)
+        if callable(startup):
+            try:
+                state = startup()
+            except Exception:
+                return "MAINTENANCE_UNAVAILABLE", None, None
+            if not isinstance(state, dict) or state.get("state") != "ready":
+                return "MAINTENANCE_ACTIVE", None, None
+        return None, host, page
+
+    def _workbench_unavailable_view(
+        self, code: object, *, clear_bindings: bool = True
+    ) -> dict:
+        text_code = str(code or "")
+        if text_code not in WORKBENCH_ERROR_MESSAGES:
+            text_code = "WORKBENCH_STATUS_UNAVAILABLE"
+        if clear_bindings:
+            with self._wd4_lock:
+                self._wd4_bindings.clear()
+        view: dict = {}
+        try:
+            import continuity_view
+
+            host = self._maintenance_host
+            raw = {
+                "available": False,
+                "configured": False,
+                "recovery_required": bool(
+                    getattr(host, "_recovery_required", False)
+                ),
+                "scope_identity": None,
+                "target": None,
+                "config_generation": None,
+                "archive_profile_id": None,
+                "ledger_status": {
+                    "available": False,
+                    "state": "unavailable",
+                    "reasons": [text_code],
+                },
+                "snapshot": {},
+                "check": None,
+                "active_operation_ids": [],
+                "unsaved_input": False,
+            }
+            projected = continuity_view.build_backup_workbench_status(raw)
+            view = {
+                key: copy.deepcopy(projected.get(key))
+                for key in WORKBENCH_VIEW_KEYS
+                if key in projected
+            }
+        except Exception:
+            view = {
+                "available": False,
+                "configured": False,
+                "main_status": "unavailable",
+                "main_text": "暂时无法读取备份状态",
+                "main_detail": "",
+                "parallel": [],
+            }
+        view["error"] = {
+            "code": text_code,
+            "message": WORKBENCH_ERROR_MESSAGES.get(
+                text_code,
+                WORKBENCH_ERROR_MESSAGES["WORKBENCH_STATUS_UNAVAILABLE"],
+            ),
+        }
+        view["actions"] = {
+            "manual_check": {"available": False},
+            "target_consent": {"available": False, "binding": None},
+            "empty_target_root": {"available": False, "binding": None},
+        }
+        return view
+
+    def _workbench_fetch_status(self, host):
+        method = getattr(host, "backup_workbench_status_with_context", None)
+        if callable(method):
+            result = method()
+            if not isinstance(result, dict):
+                return None, None
+            view = result.get("view")
+            context = result.get("binding")
+            if not isinstance(view, dict) or not isinstance(context, dict):
+                return None, None
+            picked = {
+                key: copy.deepcopy(view.get(key))
+                for key in WORKBENCH_VIEW_KEYS
+                if key in view
+            }
+            return picked, context
+        legacy = getattr(host, "backup_workbench_status", None)
+        if callable(legacy):
+            view = legacy()
+            if isinstance(view, dict):
+                picked = {
+                    key: copy.deepcopy(view.get(key))
+                    for key in WORKBENCH_VIEW_KEYS
+                    if key in view
+                }
+                return picked, {}
+        return None, None
+
+    def _workbench_issue_actions(
+        self, view: dict, context: dict, page: dict
+    ) -> dict | None:
+        actions = {
+            "manual_check": {"available": False},
+            "target_consent": {"available": False, "binding": None},
+            "empty_target_root": {"available": False, "binding": None},
+        }
+        base_ok = bool(
+            view.get("available") is True
+            and view.get("configured") is True
+            and view.get("main_status")
+            not in {
+                "maintenance_blocked",
+                "config_pending",
+                "ledger_corrupt",
+                "ledger_unavailable",
+                "unavailable",
+            }
+            and view.get("recovery_required") is not True
+            and view.get("restore_pending") is not True
+            and view.get("config_pending") is not True
+            and isinstance(context.get("target"), str)
+            and bool(context.get("target"))
+            and isinstance(context.get("config_generation"), str)
+            and bool(context.get("config_generation"))
+            and isinstance(context.get("host_instance_id"), str)
+            and bool(context.get("host_instance_id"))
+            and isinstance(context.get("scope_identity"), str)
+            and bool(context.get("scope_identity"))
+            and type(context.get("archive_change_seq")) is int
+        )
+        with self._page_lock:
+            current_page = {
+                "ready": bool(self._page_ready),
+                "bound": bool(self._page_ticket_bound),
+                "ticket": self._page_ticket,
+                "generation": self._document_generation,
+            }
+            if current_page != page:
+                return None
+            with self._wd4_lock:
+                self._wd4_bindings.clear()
+                if not base_ok:
+                    return actions
+                actions["manual_check"] = {"available": True}
+                if not (
+                    page.get("ready") is True
+                    and page.get("bound") is True
+                    and isinstance(page.get("ticket"), str)
+                    and page.get("ticket")
+                ):
+                    return actions
+                now = time.monotonic()
+
+                def issue(kind: str) -> str:
+                    token = secrets.token_urlsafe(24)
+                    self._wd4_bindings[token] = {
+                        "action": kind,
+                        "issued_at": now,
+                        "page_ticket": page.get("ticket"),
+                        "document_generation": page.get("generation"),
+                        "host_instance_id": context.get("host_instance_id"),
+                        "config_epoch": context.get("config_epoch"),
+                        "target": context.get("target"),
+                        "config_generation": context.get(
+                            "config_generation"
+                        ),
+                        "scope_identity": context.get("scope_identity"),
+                        "archive_profile_id": context.get(
+                            "archive_profile_id"
+                        ),
+                        "archive_change_seq": context.get(
+                            "archive_change_seq"
+                        ),
+                        "check_id": context.get("check_id"),
+                        "view_revision": view.get("view_revision"),
+                        "scope_code": view.get("scope_code"),
+                    }
+                    return token
+
+                if view.get("consented") is not True:
+                    actions["target_consent"] = {
+                        "available": True,
+                        "binding": issue("target_consent"),
+                    }
+                if (
+                    view.get("consented") is True
+                    and view.get("empty_root_confirmed") is not True
+                    and context.get("empty_root_check_ready") is True
+                    and isinstance(view.get("check_id"), str)
+                    and bool(view.get("check_id"))
+                    and context.get("check_id") == view.get("check_id")
+                ):
+                    actions["empty_target_root"] = {
+                        "available": True,
+                        "binding": issue("empty_target_root"),
+                    }
+                return actions
+
+    def get_backup_workbench_status(self) -> dict:
+        """Read-only same-generation sanitized view plus bounded action offers."""
+        code, host, page = self._workbench_status_guard()
+        if code is not None:
+            return self._workbench_unavailable_view(code)
+        try:
+            view, context = self._workbench_fetch_status(host)
+        except Exception:
+            view, context = None, None
+        if view is None or context is None:
+            return self._workbench_unavailable_view(
+                "WORKBENCH_STATUS_UNAVAILABLE"
+            )
+        try:
+            actions = self._workbench_issue_actions(view, context, page)
+        except Exception:
+            return self._workbench_unavailable_view(
+                "WORKBENCH_STATUS_UNAVAILABLE"
+            )
+        if actions is None or self._workbench_page_snapshot() != page:
+            return self._workbench_unavailable_view(
+                "INVALID_PAGE_BINDING", clear_bindings=False
+            )
+        view["actions"] = actions
+        return view
+
+    def _consume_workbench_binding(
+        self, token: object, expected_action: str
+    ) -> dict | None:
+        if not isinstance(token, str) or not token:
+            return None
+        with self._wd4_lock:
+            record = self._wd4_bindings.pop(token, None)
+        if not isinstance(record, dict):
+            return None
+        if record.get("action") != expected_action:
+            return None
+        try:
+            issued_at = float(record.get("issued_at"))
+        except (TypeError, ValueError):
+            return None
+        if time.monotonic() - issued_at > WORKBENCH_BINDING_TTL_SECONDS:
+            return None
+        return record
+
+    def _workbench_binding_matches(
+        self,
+        record: dict,
+        action: str,
+        page: dict,
+        view: dict,
+        context: dict,
+    ) -> bool:
+        if (
+            page.get("ready") is not True
+            or page.get("bound") is not True
+            or not isinstance(page.get("ticket"), str)
+            or page.get("ticket") != record.get("page_ticket")
+            or page.get("generation") != record.get("document_generation")
+        ):
+            return False
+        for key in (
+            "host_instance_id",
+            "config_epoch",
+            "target",
+            "config_generation",
+            "scope_identity",
+            "archive_profile_id",
+            "archive_change_seq",
+            "check_id",
+        ):
+            if record.get(key) != context.get(key):
+                return False
+        if (
+            not isinstance(record.get("target"), str)
+            or not record.get("target")
+            or not isinstance(record.get("config_generation"), str)
+            or not record.get("config_generation")
+            or type(record.get("archive_change_seq")) is not int
+            or record.get("view_revision") != view.get("view_revision")
+            or record.get("scope_code") != view.get("scope_code")
+        ):
+            return False
+        if (
+            view.get("available") is not True
+            or view.get("configured") is not True
+            or view.get("recovery_required") is True
+            or view.get("restore_pending") is True
+            or view.get("config_pending") is True
+            or view.get("main_status")
+            in {
+                "maintenance_blocked",
+                "config_pending",
+                "ledger_corrupt",
+                "ledger_unavailable",
+                "unavailable",
+            }
+        ):
+            return False
+        if action == "target_consent":
+            return view.get("consented") is not True
+        if action == "empty_target_root":
+            return bool(
+                view.get("consented") is True
+                and view.get("empty_root_confirmed") is not True
+                and context.get("empty_root_check_ready") is True
+                and isinstance(context.get("check_id"), str)
+                and bool(context.get("check_id"))
+                and context.get("check_id") == view.get("check_id")
+                and record.get("check_id") == context.get("check_id")
+            )
+        return False
+
+    def set_backup_workbench_unsaved_input(self, payload: object = None) -> dict:
+        """Strict-boolean, per-page sequenced unsaved indicator sync."""
+        code, host, page = self._workbench_action_guard()
+        if code is not None:
+            return self._workbench_error(code)
+        if not isinstance(payload, dict):
+            return self._workbench_error("INVALID_PAYLOAD")
+        allowed = {"seq", "unsaved_input", "page_ticket"}
+        if set(payload.keys()) - allowed or "seq" not in payload or "unsaved_input" not in payload:
+            return self._workbench_error("INVALID_PAYLOAD")
+        seq = payload.get("seq")
+        unsaved = payload.get("unsaved_input")
+        if (
+            type(seq) is not int
+            or seq <= 0
+            or type(unsaved) is not bool
+        ):
+            return self._workbench_error("INVALID_PAYLOAD")
+        ticket = payload.get("page_ticket")
+        if (
+            "page_ticket" not in payload
+            or not isinstance(ticket, str)
+            or not ticket
+            or page.get("ready") is not True
+            or page.get("bound") is not True
+            or ticket != page.get("ticket")
+        ):
+            return self._workbench_error("INVALID_PAGE_BINDING")
+        # Validate the current ticket/sequence and apply the host update under
+        # page->wd4 lock order so a concurrent bootstrap cannot cross it.
+        with self._page_lock:
+            if (
+                not self._page_ready
+                or not self._page_ticket_bound
+                or self._page_ticket != ticket
+                or self._document_generation != page.get("generation")
+            ):
+                return self._workbench_error("INVALID_PAGE_BINDING")
+            with self._wd4_lock:
+                if seq <= self._wd4_unsaved_seq:
+                    return {
+                        "ok": False,
+                        "accepted": False,
+                        "error": {
+                            "code": "STALE_UNSAVED_SEQUENCE",
+                            "message": WORKBENCH_ERROR_MESSAGES[
+                                "STALE_UNSAVED_SEQUENCE"
+                            ],
+                        },
+                        "unsaved_input": bool(self._wd4_unsaved_value),
+                        "seq": self._wd4_unsaved_seq,
+                    }
+                try:
+                    result = host.set_continuity_unsaved_input(unsaved)
+                except Exception as exc:
+                    return self._workbench_host_error(exc)
+                actual = unsaved
+                if (
+                    isinstance(result, dict)
+                    and type(result.get("unsaved_input")) is bool
+                ):
+                    actual = result["unsaved_input"]
+                self._wd4_unsaved_seq = seq
+                self._wd4_unsaved_value = bool(actual)
+                return {
+                    "ok": True,
+                    "accepted": True,
+                    "unsaved_input": bool(actual),
+                    "seq": seq,
+                }
+
+    def start_backup_workbench_check(self, payload: object = None) -> dict:
+        """Read-only non-blocking manual check; no package GET or publish."""
+        del payload
+        code, host, _page = self._workbench_action_guard()
+        if code is not None:
+            return self._workbench_error(code)
+        try:
+            result = host.start_backup_workbench_check()
+        except Exception as exc:
+            return self._workbench_host_error(exc)
+        if not isinstance(result, dict) or result.get("accepted") is not True:
+            return self._workbench_error("WORKBENCH_ACTION_FAILED")
+        raw_id = result.get("check_id")
+        check_id = None
+        if (
+            isinstance(raw_id, str)
+            and 1 <= len(raw_id) <= 64
+            and all(
+                ch
+                in "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_"
+                for ch in raw_id
+            )
+        ):
+            check_id = raw_id
+        state = result.get("state")
+        if state not in {
+            "checking",
+            "pending",
+            "retry_wait",
+            "complete",
+            "blocked",
+            "error",
+            "cancelled",
+            "invalidated",
+            "not_started",
+        }:
+            state = "checking"
+        return {
+            "ok": True,
+            "accepted": True,
+            "check_id": check_id,
+            "state": state,
+        }
+
+    def confirm_backup_workbench_target_consent(
+        self, payload: object = None
+    ) -> dict:
+        """One explicit target-consent confirmation bound to the current view."""
+        code, host, page = self._workbench_action_guard()
+        if code is not None:
+            return self._workbench_error(code)
+        if (
+            not isinstance(payload, dict)
+            or set(payload.keys()) != {"confirmed", "binding"}
+            or payload.get("confirmed") is not True
+            or not isinstance(payload.get("binding"), str)
+            or not payload.get("binding")
+        ):
+            return self._workbench_error("INVALID_PAYLOAD")
+        record = self._consume_workbench_binding(
+            payload.get("binding"), "target_consent"
+        )
+        if record is None:
+            return self._workbench_error(
+                "WORKBENCH_CONFIRMATION_INVALID"
+            )
+        try:
+            fresh, context = self._workbench_fetch_status(host)
+        except Exception:
+            return self._workbench_error("WORKBENCH_ACTION_FAILED")
+        if fresh is None or context is None:
+            return self._workbench_error(
+                "WORKBENCH_CONFIRMATION_INVALID"
+            )
+        page_after = self._workbench_page_snapshot()
+        if not self._workbench_binding_matches(
+            record, "target_consent", page_after, fresh, context
+        ):
+            return self._workbench_error(
+                "WORKBENCH_CONFIRMATION_INVALID"
+            )
+        code2, host2, _page2 = self._workbench_action_guard()
+        if code2 is not None:
+            return self._workbench_error(code2)
+        if host2 is not host:
+            return self._workbench_error(
+                "WORKBENCH_CONFIRMATION_INVALID"
+            )
+        try:
+            result = host2.grant_webdav_continuity_consent(
+                consent_version=1,
+                expected_target=record.get("target"),
+                expected_config_generation=record.get(
+                    "config_generation"
+                ),
+                expected_archive_lineage_id=record.get(
+                    "archive_profile_id"
+                ),
+                expected_archive_change_seq=record.get(
+                    "archive_change_seq"
+                ),
+                expected_host_instance_id=record.get(
+                    "host_instance_id"
+                ),
+                expected_config_epoch=record.get("config_epoch"),
+            )
+        except Exception as exc:
+            return self._workbench_host_error(exc)
+        if not isinstance(result, dict) or result.get("consented") is not True:
+            return self._workbench_error("WORKBENCH_ACTION_FAILED")
+        return {"ok": True, "consented": True}
+
+    def confirm_backup_workbench_empty_target_root(
+        self, payload: object = None
+    ) -> dict:
+        """One explicit independent empty-root confirmation bound to view/check."""
+        code, host, page = self._workbench_action_guard()
+        if code is not None:
+            return self._workbench_error(code)
+        if (
+            not isinstance(payload, dict)
+            or set(payload.keys()) != {"confirmed", "binding"}
+            or payload.get("confirmed") is not True
+            or not isinstance(payload.get("binding"), str)
+            or not payload.get("binding")
+        ):
+            return self._workbench_error("INVALID_PAYLOAD")
+        record = self._consume_workbench_binding(
+            payload.get("binding"), "empty_target_root"
+        )
+        if record is None:
+            return self._workbench_error(
+                "WORKBENCH_CONFIRMATION_INVALID"
+            )
+        try:
+            fresh, context = self._workbench_fetch_status(host)
+        except Exception:
+            return self._workbench_error("WORKBENCH_ACTION_FAILED")
+        if fresh is None or context is None:
+            return self._workbench_error(
+                "WORKBENCH_CONFIRMATION_INVALID"
+            )
+        page_after = self._workbench_page_snapshot()
+        if not self._workbench_binding_matches(
+            record, "empty_target_root", page_after, fresh, context
+        ):
+            return self._workbench_error(
+                "WORKBENCH_CONFIRMATION_INVALID"
+            )
+        code2, host2, _page2 = self._workbench_action_guard()
+        if code2 is not None:
+            return self._workbench_error(code2)
+        if host2 is not host:
+            return self._workbench_error(
+                "WORKBENCH_CONFIRMATION_INVALID"
+            )
+        try:
+            result = host2.confirm_webdav_empty_target_root(
+                expected_target=record.get("target"),
+                expected_config_generation=record.get(
+                    "config_generation"
+                ),
+                expected_check_id=record.get("check_id"),
+                expected_archive_lineage_id=record.get(
+                    "archive_profile_id"
+                ),
+                expected_archive_change_seq=record.get(
+                    "archive_change_seq"
+                ),
+                expected_host_instance_id=record.get(
+                    "host_instance_id"
+                ),
+                expected_config_epoch=record.get("config_epoch"),
+            )
+        except Exception as exc:
+            return self._workbench_host_error(exc)
+        if (
+            not isinstance(result, dict)
+            or result.get("empty_root_confirmed") is not True
+        ):
+            return self._workbench_error("WORKBENCH_ACTION_FAILED")
+        return {"ok": True, "empty_root_confirmed": True}
 
     def cancel_maintenance(self, payload: object = None) -> dict:
         if self._retired:
@@ -2385,6 +3102,13 @@ class D1HostApi:
             # previous ticket is retired; a late ready/busy from it is refused.
             self._page_ticket = secrets.token_urlsafe(24)
             self._page_ticket_bound = False
+            # A fresh page starts with a clean workbench page binding.  Old
+            # confirmations and old unsaved sequences cannot cross pages.
+            with self._wd4_lock:
+                self._wd4_page_epoch += 1
+                self._wd4_bindings.clear()
+                self._wd4_unsaved_seq = 0
+                self._wd4_unsaved_value = False
             # A fresh page must load business again: an old page's ack can
             # never satisfy the new page's reopen waiter.
             self._business_ready.clear()

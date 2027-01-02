@@ -26,6 +26,8 @@ import {
   type WorkbenchDayDetails,
 } from '../workbench-calendar'
 import { createTodoApi, type LocalTodo, type TodoStore } from '../todos'
+import BackupWorkbenchStatus from '../components/BackupWorkbenchStatus.vue'
+import type { BackupWorkbenchView } from '../backupWorkbench'
 
 interface SelectedPlanStatus {
   date: string
@@ -45,11 +47,25 @@ const props = withDefaults(defineProps<{
   today?: string
   store?: TodoStore | null
   selectedPlanStatus?: SelectedPlanStatus | null
+  workbenchView?: BackupWorkbenchView | null
+  workbenchLoading?: boolean
+  workbenchReadFailed?: boolean
+  workbenchUnsavedInput?: boolean
+  workbenchBusyAction?: 'check' | 'consent' | 'empty' | null
+  workbenchNotice?: string
+  workbenchError?: string
 }>(), {
   disabled: false,
   today: '',
   store: null,
   selectedPlanStatus: null,
+  workbenchView: null,
+  workbenchLoading: false,
+  workbenchReadFailed: false,
+  workbenchUnsavedInput: false,
+  workbenchBusyAction: null,
+  workbenchNotice: '',
+  workbenchError: '',
 })
 
 const emit = defineEmits<{
@@ -58,6 +74,14 @@ const emit = defineEmits<{
   (e: 'date-dialog-open', date: string): void
   (e: 'open-plan'): void
   (e: 'refresh-plan'): void
+  (e: 'workbench-refresh'): void
+  (e: 'workbench-check'): void
+  (e: 'workbench-consent', binding: string): void
+  (e: 'workbench-empty-root', binding: string): void
+  (e: 'workbench-manual-backup'): void
+  (e: 'workbench-open-settings'): void
+  (e: 'workbench-open-detail'): void
+  (e: 'workbench-hold-refresh', held: boolean): void
 }>()
 
 const currentToday = ref(chinaTodayIso())
@@ -515,6 +539,27 @@ defineExpose({
 <template>
   <div class="workbench-home-shell">
     <div class="workbench-home" data-d1="workbench-home">
+    <div class="home-backup-status" data-d1="workbench-home-backup-status">
+      <BackupWorkbenchStatus
+        :view="props.workbenchView ?? null"
+        :loading="props.workbenchLoading === true"
+        :read-failed="props.workbenchReadFailed === true"
+        :unsaved-input="props.workbenchUnsavedInput === true"
+        :compact="true"
+        :frozen="props.disabled"
+        :busy-action="props.workbenchBusyAction ?? null"
+        :action-notice="props.workbenchNotice ?? ''"
+        :action-error="props.workbenchError ?? ''"
+        @refresh="emit('workbench-refresh')"
+        @check="emit('workbench-check')"
+        @confirm-consent="(binding) => emit('workbench-consent', binding)"
+        @confirm-empty-root="(binding) => emit('workbench-empty-root', binding)"
+        @manual-backup="emit('workbench-manual-backup')"
+        @open-settings="emit('workbench-open-settings')"
+        @open-detail="emit('workbench-open-detail')"
+        @hold-refresh="(held) => emit('workbench-hold-refresh', held)"
+      />
+    </div>
     <section class="kgm-sheet home-calendar" data-d1="workbench-home-calendar">
       <header class="home-calendar-head">
         <div>
@@ -725,6 +770,10 @@ defineExpose({
   grid-template-columns: minmax(0, 1fr) minmax(260px, 300px);
   gap: 16px;
   align-items: start;
+  min-width: 0;
+}
+.home-backup-status {
+  grid-column: 1 / -1;
   min-width: 0;
 }
 .home-calendar,

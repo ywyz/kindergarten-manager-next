@@ -865,4 +865,18 @@ function assertMonthGrid(section, month) {
   ok('home daily status: today and selected date show has/no plan and open the correct saved/draft entry')
 }
 
+// WD4 G2-C: the shared status view is wired into home compactly and forwards
+// all explicit status actions through the parent shell.
+{
+  assert.match(source, /:workbench-view="props\.workbenchView \?\? null"/)
+  assert.match(source, /:workbench-unsaved-input="props\.workbenchUnsavedInput === true"/)
+  assert.match(source, /@workbench-check="emit\('workbench-check'\)"/)
+  assert.match(source, /@workbench-consent="\(binding\) => emit\('workbench-consent', binding\)"/)
+  assert.match(source, /@workbench-empty-root="\(binding\) => emit\('workbench-empty-root', binding\)"/)
+  assert.match(source, /@workbench-manual-backup="emit\('workbench-manual-backup'\)"/)
+  assert.match(source, /@workbench-open-detail="emit\('workbench-open-detail'\)"/)
+  assert.match(source, /@workbench-hold-refresh="\(held\) => emit\('workbench-hold-refresh', held\)"/)
+  ok('workbench view forwards the shared status props and bounded actions')
+}
+
 console.log(`workbench: ${passed} checks passed`)

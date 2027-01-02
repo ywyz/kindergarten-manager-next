@@ -36,6 +36,12 @@ import {
   type SaveOutcome,
 } from './leave'
 import { effectiveInstallFailure, isUpdateBusy, type UpdateChannel, type UpdateStatus } from './update'
+import {
+  createBackupWorkbenchController,
+  WORKBENCH_STATUS_REFRESH_MS,
+  WORKBENCH_UNSAVED_RECHECK_MS,
+  type BackupWorkbenchState,
+} from './backupWorkbench'
 import type { AiTaskList, LocalContext } from './types'
 import type { ObservationListItem } from './observation'
 import { isLiveTask } from './ai'
@@ -154,6 +160,54 @@ const settingsViewRef = ref<{
 const blockedDraftNotice = ref<BlockingDraft | null>(null)
 /** B2 maintenance panel: independent from pageBusy/close lock. */
 const maintenanceHost = createBackupRestoreHost()
+const workbenchState = ref<BackupWorkbenchState>({
+  view: null,
+  loading: false,
+  readFailed: false,
+  busyAction: null,
+  actionNotice: '',
+  actionError: '',
+  unsavedInput: false,
+  pageReady: false,
+})
+const actualUnsavedInput = ref(false)
+const workbenchController = createBackupWorkbenchController({
+  host: {
+    getBackupWorkbenchStatus: () =>
+      maintenanceHost.getBackupWorkbenchStatus?.() ??
+      Promise.resolve({
+        available: false,
+        main_status: 'unavailable',
+        error: { code: 'HOST_CORE_UNAVAILABLE' },
+      }),
+    setBackupWorkbenchUnsavedInput: (input) =>
+      maintenanceHost.setBackupWorkbenchUnsavedInput?.(input) ??
+      Promise.resolve({ ok: false, error: { code: 'BRIDGE_NOT_READY' } }),
+    startBackupWorkbenchCheck: () =>
+      maintenanceHost.startBackupWorkbenchCheck?.() ??
+      Promise.resolve({ ok: false, error: { code: 'BRIDGE_NOT_READY' } }),
+    confirmBackupWorkbenchTargetConsent: (input) =>
+      maintenanceHost.confirmBackupWorkbenchTargetConsent?.(input) ??
+      Promise.resolve({ ok: false, error: { code: 'WORKBENCH_CONFIRMATION_INVALID' } }),
+    confirmBackupWorkbenchEmptyTargetRoot: (input) =>
+      maintenanceHost.confirmBackupWorkbenchEmptyTargetRoot?.(input) ??
+      Promise.resolve({ ok: false, error: { code: 'WORKBENCH_CONFIRMATION_INVALID' } }),
+  },
+  onChange: (next) => {
+    workbenchState.value = next
+  },
+})
+let workbenchPollTimer: ReturnType<typeof setInterval> | null = null
+let unsavedPollTimer: ReturnType<typeof setInterval> | null = null
+let unsavedRecheckTimer: ReturnType<typeof setTimeout> | null = null
+let pageGeneration = 1
+const UNSAVED_DOCUMENT_EVENTS = [
+  'input',
+  'change',
+  'compositionend',
+  'focusout',
+  'keyup',
+] as const
 const maintenanceOpen = ref(false)
 const setupReplayOpen = ref(false)
 const setupReplayBusy = ref(false)
@@ -171,6 +225,13 @@ const maintenanceMode = computed<'setup' | 'settings'>(() =>
 const backupPanelView = ref<
   'webdav-backup' | 'local-backup' | 'local-restore' | 'webdav-restore' | 'schedule'
 >('webdav-backup')
+const workbenchView = computed(() => workbenchState.value.view)
+const workbenchLoading = computed(() => workbenchState.value.loading)
+const workbenchReadFailed = computed(() => workbenchState.value.readFailed)
+const workbenchBusyAction = computed(() => workbenchState.value.busyAction)
+const workbenchNotice = computed(() => workbenchState.value.actionNotice)
+const workbenchError = computed(() => workbenchState.value.actionError)
+const workbenchUnsavedInput = computed(() => actualUnsavedInput.value)
 /** Page-level auto-save and optional Nextcloud todo sync runners. */
 const todoSyncRunnerStore = createTodoSyncStore()
 let autoSaveRunner: ReturnType<typeof createEditorAutoSave> | null = null
@@ -921,6 +982,7 @@ function registerEditor(bridge: LeaveEditor | null): void {
   // cannot clear another page's bridge.
   if (view.value.name === 'observation-editor') {
     registerEditorFor(`observation:${view.value.observationId}`, bridge)
+    refreshUnsavedInput()
     return
   }
   if (view.value.name === 'editor') {
@@ -928,16 +990,19 @@ function registerEditor(bridge: LeaveEditor | null): void {
       `daily:${view.value.planDate}:${view.value.planId ?? ''}`,
       bridge,
     )
+    refreshUnsavedInput()
     return
   }
   if (view.value.name === 'weekly-editor') {
     registerWeeklyEditor(bridge)
+    refreshUnsavedInput()
     return
   }
   if (bridge) {
     editorBridge = bridge
     editorBridgeOwner = null
   }
+  refreshUnsavedInput()
 }
 
 function registerWeeklyEditor(bridge: LeaveEditor | null): void {
@@ -1189,8 +1254,12 @@ async function onMaintenanceRecovered(): Promise<void> {
     if (context.value?.profile?.id) {
       await desktopPreferences.load(context.value.profile.id, true)
     }
+    maintenanceNotice.value = ''
+    workbenchController.clearStatus()
+    if (pageTicket) void workbenchController.refresh({ force: true })
+    refreshUnsavedInput()
     maintenanceOpen.value = false
-    ElMessage.success('恢复完成，已重新读取本地资料')
+    ElMessage.success('已重新读取恢复后的本地资料，请核对当前备份状态')
   } catch (err) {
     ElMessage.error(`恢复后读取资料失败：${String(err)}`)
   }
@@ -1203,12 +1272,13 @@ function onMaintenanceCompleted(completion: {
   if (completion.kind === 'backup') {
     ElMessage.success(
       completion.target === 'webdav'
-        ? 'WebDAV 备份已创建'
+        ? 'WebDAV 备份操作已结束，请在备份状态中核对结果'
         : completion.target === 'nextcloud'
-          ? 'Nextcloud 备份已创建'
+          ? 'Nextcloud 备份操作已结束，请在备份状态中核对结果'
           : '完整本地备份已创建',
     )
   }
+  void workbenchController.refresh({ force: true })
 }
 
 /** Open the panel only from a stable page: an unconfirmed draft blocks it. */
@@ -1222,6 +1292,177 @@ function openMaintenance(): void {
   }
   maintenanceOpen.value = true
 }
+
+// -- WD4 workbench status / unsaved-input synchronization -------------------
+function computeActualUnsavedInput(): boolean {
+  try {
+    if (editorBridge?.isDirty?.() === true) return true
+    return currentBlockingDraft() !== null
+  } catch {
+    return true
+  }
+}
+
+function refreshUnsavedInput(): void {
+  if (closeLocked.value || closeFinalAllowed.value) return
+  const next = computeActualUnsavedInput()
+  actualUnsavedInput.value = next
+  workbenchController.setUnsavedInput(next)
+}
+
+function scheduleUnsavedRecheck(): void {
+  if (closeLocked.value || closeFinalAllowed.value) return
+  if (unsavedRecheckTimer !== null) return
+  unsavedRecheckTimer = setTimeout(() => {
+    unsavedRecheckTimer = null
+    if (closeLocked.value || closeFinalAllowed.value) return
+    refreshUnsavedInput()
+  }, 50)
+}
+
+function onUnsavedDocumentEvent(): void {
+  scheduleUnsavedRecheck()
+}
+
+function onWindowFocusUnsaved(): void {
+  scheduleUnsavedRecheck()
+}
+
+function stopWorkbenchTimers(): void {
+  if (workbenchPollTimer !== null) {
+    clearInterval(workbenchPollTimer)
+    workbenchPollTimer = null
+  }
+  if (unsavedPollTimer !== null) {
+    clearInterval(unsavedPollTimer)
+    unsavedPollTimer = null
+  }
+  if (unsavedRecheckTimer !== null) {
+    clearTimeout(unsavedRecheckTimer)
+    unsavedRecheckTimer = null
+  }
+}
+
+function startWorkbenchTimers(): void {
+  if (typeof document === 'undefined' || !document.body) return
+  if (workbenchPollTimer === null) {
+    workbenchPollTimer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return
+      if (closeLocked.value || closeFinalAllowed.value) return
+      void workbenchController.refresh()
+    }, WORKBENCH_STATUS_REFRESH_MS)
+  }
+  if (unsavedPollTimer === null) {
+    unsavedPollTimer = setInterval(() => {
+      if (closeLocked.value || closeFinalAllowed.value) return
+      refreshUnsavedInput()
+    }, WORKBENCH_UNSAVED_RECHECK_MS)
+  }
+}
+
+function bindWorkbenchPage(): void {
+  workbenchController.setPage(pageTicket, pageGeneration)
+  if (pageTicket) void workbenchController.refresh()
+  refreshUnsavedInput()
+}
+
+function handleWorkbenchRefresh(): void {
+  if (closeLocked.value || closeFinalAllowed.value) return
+  void workbenchController.refresh({ force: true })
+}
+
+function handleWorkbenchInvalidated(): void {
+  workbenchController.clearStatus()
+}
+
+function handleWorkbenchCheck(): void {
+  if (closeLocked.value || closeFinalAllowed.value) return
+  void workbenchController.startCheck()
+}
+
+function handleWorkbenchConsent(binding: string): void {
+  if (closeLocked.value || closeFinalAllowed.value) return
+  void workbenchController.confirmConsent(binding)
+}
+
+function handleWorkbenchEmptyRoot(binding: string): void {
+  if (closeLocked.value || closeFinalAllowed.value) return
+  void workbenchController.confirmEmptyRoot(binding)
+}
+
+function handleWorkbenchHoldRefresh(held: boolean): void {
+  workbenchController.holdRefresh(held === true)
+}
+
+function handleWorkbenchManualBackup(): void {
+  openWorkbenchMaintenance()
+}
+
+function handleWorkbenchOpenDetail(): void {
+  openWorkbenchMaintenance()
+}
+
+function handleWorkbenchOpenSettings(): void {
+  if (
+    maintenanceLocked.value ||
+    closeLocked.value ||
+    closeFinalAllowed.value
+  ) {
+    return
+  }
+  if (view.value.name === 'settings') {
+    // Embedded backup panel: switch its visible section instead of opening a
+    // second maintenance dialog inside the already-open panel.
+    backupPanelView.value = 'webdav-backup'
+    return
+  }
+  if (maintenanceOpen.value) return
+  openWorkbenchMaintenance()
+}
+
+function openWorkbenchMaintenance(): void {
+  if (
+    maintenanceLocked.value ||
+    closeLocked.value ||
+    closeFinalAllowed.value
+  ) {
+    return
+  }
+  // Never stack a second maintenance dialog on top of the open one.
+  if (maintenanceOpen.value) return
+  const draft = currentBlockingDraft()
+  if (draft) {
+    notifyBlockedDraft(draft)
+    ElMessage.warning(draft.message)
+    return
+  }
+  void leaveForAction('calendar', () => {
+    maintenanceOpen.value = true
+    return 'left'
+  })
+}
+
+watch(
+  () => [
+    settingsDraftActive.value,
+    settingsDraftTargets.value,
+    observationsBusy.value,
+    weeklyListBusy.value,
+    weeklyEditorBusy.value,
+    listeningListBusy.value,
+    listeningEditorBusy.value,
+    curriculumEditorBusy.value,
+  ] as const,
+  () => scheduleUnsavedRecheck(),
+  { deep: true },
+)
+watch(
+  () => view.value,
+  () => {
+    scheduleUnsavedRecheck()
+  },
+  { deep: true },
+)
 
 /** Recompute the notice from the live structured targets. */
 function refreshBlockedNotice(): void {
@@ -2623,6 +2864,11 @@ async function bootstrap(): Promise<void> {
       typeof bootstrapInfo.page_ticket === 'string'
         ? bootstrapInfo.page_ticket
         : ''
+    pageGeneration =
+      typeof bootstrapInfo.document_generation === 'number' &&
+      Number.isSafeInteger(bootstrapInfo.document_generation)
+        ? bootstrapInfo.document_generation
+        : 1
     bootstrapNotice =
       typeof bootstrapInfo.maintenance_notice === 'string'
         ? bootstrapInfo.maintenance_notice
@@ -2642,6 +2888,7 @@ async function bootstrap(): Promise<void> {
     // Re-send the page's current write barrier after the handshake; any
     // pre-ready notification was refused by the host.
     void syncPageBusy()
+    bindWorkbenchPage()
   } catch (err) {
     bootState.value = 'error'
     bootError.value = `初始化失败：${String(err)}`
@@ -2684,7 +2931,15 @@ async function bootstrap(): Promise<void> {
 onBeforeUnmount(() => {
   if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
     window.removeEventListener('keydown', onShortcutKeydown, true)
+    window.removeEventListener('focus', onWindowFocusUnsaved)
   }
+  if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+    for (const eventName of UNSAVED_DOCUMENT_EVENTS) {
+      document.removeEventListener(eventName, onUnsavedDocumentEvent, true)
+    }
+  }
+  stopWorkbenchTimers()
+  workbenchController.clearPage()
   autoSaveRunner?.stop()
   autoSaveRunner = null
   todoSyncRunner?.stop()
@@ -2710,6 +2965,12 @@ onBeforeUnmount(() => {
 onMounted(() => {
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.addEventListener('keydown', onShortcutKeydown, true)
+    window.addEventListener('focus', onWindowFocusUnsaved)
+  }
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    for (const eventName of UNSAVED_DOCUMENT_EVENTS) {
+      document.addEventListener(eventName, onUnsavedDocumentEvent, true)
+    }
   }
   // The real WebView has a document/body; Node component harnesses may not.
   // Do not keep test processes alive with background timers in that case.
@@ -2724,6 +2985,7 @@ onMounted(() => {
         || currentBlockingDraft() !== null,
     })
     autoSaveRunner.start()
+    startWorkbenchTimers()
     void startNextcloudRunnerIfInstalled()
   }
   // Verification hooks for the packaged selftest driver: state and view
@@ -2766,6 +3028,9 @@ onMounted(() => {
     updateSwitching: () => updateSwitching.value,
     installRequested: () => installRequested.value,
     installError: () => installError.value,
+    workbench: () => workbenchState.value,
+    unsavedInput: () => actualUnsavedInput.value,
+    refreshUnsavedInput,
   }
   ;(window as unknown as { __d1AppCloseChoice?: object }).__d1AppCloseChoice = {
     visible: () => closeChoiceVisible.value,
@@ -2986,6 +3251,21 @@ onMounted(() => {
         :panel="view.panel ?? 'home'"
         :frozen="closeLocked"
         :todo-store="todoStore"
+        :workbench-view="workbenchView"
+        :workbench-loading="workbenchLoading"
+        :workbench-read-failed="workbenchReadFailed"
+        :workbench-unsaved-input="workbenchUnsavedInput"
+        :workbench-busy-action="workbenchBusyAction"
+        :workbench-notice="workbenchNotice"
+        :workbench-error="workbenchError"
+        @workbench-refresh="handleWorkbenchRefresh"
+        @workbench-check="handleWorkbenchCheck"
+        @workbench-consent="handleWorkbenchConsent"
+        @workbench-empty-root="handleWorkbenchEmptyRoot"
+        @workbench-manual-backup="handleWorkbenchManualBackup"
+        @workbench-open-settings="handleWorkbenchOpenSettings"
+        @workbench-open-detail="handleWorkbenchOpenDetail"
+        @workbench-hold-refresh="handleWorkbenchHoldRefresh"
         @open-todos="() => void openTodosFromWorkbench()"
         @open-editor="openEditorFromWorkbench"
         @open-weekly-plans="() => void openWeeklyPlansFromWorkbench()"
@@ -3157,6 +3437,21 @@ onMounted(() => {
             :mode="maintenanceMode"
             :host="maintenanceHost"
             :frozen="closeLocked"
+            :show-workbench-status="true"
+            :workbench-view="workbenchView"
+            :workbench-loading="workbenchLoading"
+            :workbench-read-failed="workbenchReadFailed"
+            :workbench-unsaved-input="workbenchUnsavedInput"
+            :workbench-busy-action="workbenchBusyAction"
+            :workbench-notice="workbenchNotice"
+            :workbench-error="workbenchError"
+            @workbench-refresh="handleWorkbenchRefresh"
+            @workbench-invalidated="handleWorkbenchInvalidated"
+            @workbench-check="handleWorkbenchCheck"
+            @workbench-consent="handleWorkbenchConsent"
+            @workbench-empty-root="handleWorkbenchEmptyRoot"
+            @workbench-open-settings="handleWorkbenchOpenSettings"
+            @workbench-hold-refresh="handleWorkbenchHoldRefresh"
             @update:open="maintenanceOpen = $event"
             @busy="maintenanceBusy = $event"
             @blocking="maintenanceBlocking = $event"
@@ -3191,14 +3486,29 @@ onMounted(() => {
       />
     </el-dialog>
 
-    <!-- Standalone (setup/recovery) keeps the dialog path; normal Settings
-         embeds the same controller through the slot above. -->
+    <!-- Standalone dialog uses the same workbench controller for setup and
+         explicit workbench entry; Settings embeds the same panel above. -->
     <BackupRestorePanel
-      v-if="maintenanceOpen && bootState === 'uninitialized'"
+      v-if="maintenanceOpen"
       :open="maintenanceOpen"
       :mode="maintenanceMode"
       :host="maintenanceHost"
       :frozen="closeLocked"
+      :show-workbench-status="maintenanceMode === 'settings'"
+      :workbench-view="workbenchView"
+      :workbench-loading="workbenchLoading"
+      :workbench-read-failed="workbenchReadFailed"
+      :workbench-unsaved-input="workbenchUnsavedInput"
+      :workbench-busy-action="workbenchBusyAction"
+      :workbench-notice="workbenchNotice"
+      :workbench-error="workbenchError"
+      @workbench-refresh="handleWorkbenchRefresh"
+      @workbench-invalidated="handleWorkbenchInvalidated"
+      @workbench-check="handleWorkbenchCheck"
+      @workbench-consent="handleWorkbenchConsent"
+      @workbench-empty-root="handleWorkbenchEmptyRoot"
+      @workbench-open-settings="handleWorkbenchOpenSettings"
+      @workbench-hold-refresh="handleWorkbenchHoldRefresh"
       @update:open="maintenanceOpen = $event"
       @busy="maintenanceBusy = $event"
       @blocking="maintenanceBlocking = $event"
